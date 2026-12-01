@@ -931,6 +931,107 @@ enum Selftest {
         expect(
             hud.menuTrackingDepth == 0,
             "HUD mouse tracking resumes only after the root menu closes")
+
+        // An orphaned begin notification (e.g. submenu torn down during a Space
+        // transition) recovers when idle outside .eventTracking instead of
+        // permanently stranding the pill in click-through mode.
+        NotificationCenter.default.post(
+            name: NSMenu.didBeginTrackingNotification, object: rootMenu)
+        expect(hud.menuTrackingDepth == 1, "orphaned menu tracking begins normally")
+        hud.resetMenuTrackingIfIdle()
+        expect(hud.menuTrackingDepth == 0,
+               "resetMenuTrackingIfIdle clears orphaned menu tracking outside .eventTracking")
+
+        // Minimized/standby pill claims hits directly on HUDHostingView and
+        // serves its context menu inside the standby hit rect (and nil outside).
+        let standbyHud = HUDPanel(pillEnabled: { false })
+        standbyHud.transition(to: .standby)
+        if let hosting = standbyHud.contentViewForTesting {
+            let hitRect = HUDPanel.hitRect(
+                for: .standby, edge: standbyHud.model.edge, context: nil)
+            let inside = NSPoint(x: hitRect.midX, y: hitRect.midY)
+            let outside = NSPoint(x: 2, y: 2)
+            expect(hosting.hitTest(inside) === hosting,
+                   "standby pill hitTest returns HUDHostingView directly")
+            expect(hosting.hitTest(outside) == nil,
+                   "transparent panel margin outside standby pill stays click-through")
+            if let insideEvent = NSEvent.mouseEvent(
+                with: .rightMouseDown, location: inside, modifierFlags: [],
+                timestamp: 0, windowNumber: 0, context: nil,
+                eventNumber: 1, clickCount: 1, pressure: 1
+            ) {
+                let titles = hosting.menu(for: insideEvent)?.items.map(\.title) ?? []
+                expect(
+                    titles.contains("Start Dictation") && titles.contains("Open Velora")
+                        && titles.contains("Hide Pill"),
+                    "standby pill context menu resolves inside hit rect")
+            }
+            if let outsideEvent = NSEvent.mouseEvent(
+                with: .rightMouseDown, location: outside, modifierFlags: [],
+                timestamp: 0, windowNumber: 0, context: nil,
+                eventNumber: 2, clickCount: 1, pressure: 1
+            ) {
+                expect(hosting.menu(for: outsideEvent) == nil,
+                       "context menu stays nil outside the standby pill hit rect")
+            }
+        } else {
+            expect(false, "HUDPanel exposes hosting content view")
+        }
+
+        // AppActivation drops back to .accessory when Velora is inactive on a
+        // full-screen Space (or Space without a visible Velora window) so the
+        // menubar dropdown and HUD context menu render over full-screen apps.
+        expect(
+            AppActivation.desiredPolicy(
+                holds: 0, appIsActive: false, hasUntrackedHold: false,
+                hasVisibleRegularWindowOnActiveSpace: false, frontmostAppIsFullScreen: false
+            ) == .accessory,
+            "AppActivation stays .accessory with no open regular windows")
+        expect(
+            AppActivation.desiredPolicy(
+                holds: 1, appIsActive: true, hasUntrackedHold: false,
+                hasVisibleRegularWindowOnActiveSpace: true, frontmostAppIsFullScreen: false
+            ) == .regular,
+            "AppActivation is .regular while Velora is active")
+        expect(
+            AppActivation.desiredPolicy(
+                holds: 1, appIsActive: false, hasUntrackedHold: false,
+                hasVisibleRegularWindowOnActiveSpace: true, frontmostAppIsFullScreen: false
+            ) == .regular,
+            "AppActivation stays .regular on a Desktop Space with a visible Velora window")
+        expect(
+            AppActivation.desiredPolicy(
+                holds: 1, appIsActive: false, hasUntrackedHold: false,
+                hasVisibleRegularWindowOnActiveSpace: false, frontmostAppIsFullScreen: false
+            ) == .accessory,
+            "AppActivation drops to .accessory when Velora windows live on another Space or are minimized")
+        expect(
+            AppActivation.desiredPolicy(
+                holds: 1, appIsActive: false, hasUntrackedHold: false,
+                hasVisibleRegularWindowOnActiveSpace: true, frontmostAppIsFullScreen: true
+            ) == .accessory,
+            "AppActivation drops to .accessory when a foreign full-screen app is frontmost on another display")
+        expect(
+            AppActivation.desiredPolicy(
+                holds: 1, appIsActive: false, hasUntrackedHold: true,
+                hasVisibleRegularWindowOnActiveSpace: false, frontmostAppIsFullScreen: true
+            ) == .regular,
+            "AppActivation keeps .regular during an explicit untracked modal hold")
+        expect(
+            AppActivation.windowCoversFullScreen(
+                windowSize: CGSize(width: 3360, height: 1890),
+                screenSizes: [CGSize(width: 3360, height: 1890)]),
+            "native full-screen window matches full display frame")
+        expect(
+            !AppActivation.windowCoversFullScreen(
+                windowSize: CGSize(width: 3360, height: 1860),
+                screenSizes: [CGSize(width: 3360, height: 1890)]),
+            "desktop window under the menu bar does not count as native full-screen")
+        expect(
+            AppActivation.windowCoversFullScreen(
+                windowSize: CGSize(width: 1440, height: 900),
+                screenSizes: [CGSize(width: 3360, height: 1890), CGSize(width: 1440, height: 900)]),
+            "full-screen window on secondary display is detected")
     }
 
     private static func testUpdateChecker() {

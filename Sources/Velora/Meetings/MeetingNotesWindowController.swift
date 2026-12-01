@@ -656,7 +656,7 @@ final class MeetingNotesWindowController: NSWindowController, NSWindowDelegate {
         model.windowClosed()
         if holdsActivation {
             holdsActivation = false
-            AppActivation.releaseRegular()
+            AppActivation.releaseRegular(for: window)
         }
     }
 }

@@ -1,26 +1,163 @@
 import AppKit
 
 /// Ref-counted activation policy. While any real window (Settings,
-/// onboarding) is open the app must be a REGULAR app — that's what puts
-/// "Velora / File / Edit…" in the menu bar and a Dock icon under the window
-/// (user report: focusing Settings showed no app menus, unlike every other
-/// app). When the last window closes the app returns to the menubar-accessory
-/// policy. A plain set/restore in each window controller would break with two
-/// windows open: closing either one would yank the policy out from under the
-/// other.
+/// onboarding) is open on the active Desktop Space — or Velora is active —
+/// the app runs as a REGULAR app so "Velora / File / Edit…" appear in the
+/// menu bar and a Dock icon sits under the window. When the user switches to
+/// a native full-screen app Space (or a Space without a visible Velora
+/// window, or minimizes every Velora window while inactive), Velora drops
+/// back to `.accessory` so its menubar dropdown and floating HUD context menu
+/// continue to render over full-screen apps instead of being suppressed by
+/// macOS. When the last window closes, the policy returns to `.accessory`.
 enum AppActivation {
-    private static var holds = 0
-
-    static func acquireRegular() {
-        holds += 1
-        NSApp.setActivationPolicy(.regular)
+    private final class WeakWindow {
+        weak var window: NSWindow?
+        init(_ window: NSWindow) { self.window = window }
     }
 
-    static func releaseRegular() {
+    private static var holds = 0
+    private static var trackedWindows: [ObjectIdentifier: WeakWindow] = [:]
+    private static var observersInstalled = false
+    private static var appObservers: [NSObjectProtocol] = []
+    private static var workspaceObservers: [NSObjectProtocol] = []
+
+    /// Pure decision rule for the effective activation policy; exposed for Selftest.
+    static func desiredPolicy(
+        holds: Int,
+        appIsActive: Bool,
+        hasUntrackedHold: Bool,
+        hasVisibleRegularWindowOnActiveSpace: Bool,
+        frontmostAppIsFullScreen: Bool
+    ) -> NSApplication.ActivationPolicy {
+        guard holds > 0 else { return .accessory }
+        if appIsActive || hasUntrackedHold { return .regular }
+        if frontmostAppIsFullScreen { return .accessory }
+        return hasVisibleRegularWindowOnActiveSpace ? .regular : .accessory
+    }
+
+    /// True when a frontmost layer-0 window covers an entire screen (native
+    /// macOS full-screen Space, including on a secondary monitor when
+    /// "Displays have separate Spaces" is enabled).
+    static func windowCoversFullScreen(
+        windowSize: CGSize,
+        screenSizes: [CGSize]
+    ) -> Bool {
+        screenSizes.contains { screen in
+            screen.width > 0 && screen.height > 0
+                && abs(windowSize.width - screen.width) <= 2
+                && abs(windowSize.height - screen.height) <= 2
+        }
+    }
+
+    /// Installs Space, app-activation, and window-minimization observers so
+    /// switching into a full-screen app drops Velora to `.accessory` even while
+    /// a shell window remains open on Desktop. Call once on launch.
+    static func installObservers() {
+        guard !observersInstalled else { return }
+        observersInstalled = true
+        let defaultCenter = NotificationCenter.default
+        for name in [
+            NSApplication.didBecomeActiveNotification,
+            NSApplication.didResignActiveNotification,
+            NSWindow.didMiniaturizeNotification,
+            NSWindow.didDeminiaturizeNotification,
+        ] {
+            appObservers.append(defaultCenter.addObserver(
+                forName: name, object: nil, queue: .main
+            ) { _ in
+                syncPolicy()
+            })
+        }
+        let workspaceCenter = NSWorkspace.shared.notificationCenter
+        for name in [
+            NSWorkspace.activeSpaceDidChangeNotification,
+            NSWorkspace.didActivateApplicationNotification,
+        ] {
+            workspaceObservers.append(workspaceCenter.addObserver(
+                forName: name, object: nil, queue: .main
+            ) { _ in
+                syncPolicy()
+            })
+        }
+    }
+
+    static func acquireRegular(for window: NSWindow? = nil) {
+        holds += 1
+        if let window {
+            trackedWindows[ObjectIdentifier(window)] = WeakWindow(window)
+        }
+        apply(.regular)
+    }
+
+    /// Re-asserts `.regular` before explicitly bringing an already-open window
+    /// forward (e.g. clicking "Open Velora" from a full-screen Space where
+    /// Velora had temporarily dropped to `.accessory`).
+    static func ensureRegular() {
+        guard holds > 0 else { return }
+        apply(.regular)
+    }
+
+    static func releaseRegular(for window: NSWindow? = nil) {
+        if let window {
+            trackedWindows.removeValue(forKey: ObjectIdentifier(window))
+        }
         holds = max(0, holds - 1)
         if holds == 0 {
-            NSApp.setActivationPolicy(.accessory)
+            trackedWindows.removeAll()
+            apply(.accessory)
+        } else {
+            syncPolicy()
         }
+    }
+
+    static func syncPolicy() {
+        pruneReleasedWindows()
+        let isActive = NSApp.isActive
+        let hasUntrackedHold = holds > trackedWindows.count
+        let hasVisibleWindowHere = trackedWindows.values.contains { entry in
+            guard let window = entry.window else { return false }
+            return window.isVisible && !window.isMiniaturized && window.isOnActiveSpace
+        }
+        let frontFullScreen = !isActive && isForeignFrontmostAppFullScreen()
+        let desired = desiredPolicy(
+            holds: holds,
+            appIsActive: isActive,
+            hasUntrackedHold: hasUntrackedHold,
+            hasVisibleRegularWindowOnActiveSpace: hasVisibleWindowHere,
+            frontmostAppIsFullScreen: frontFullScreen)
+        apply(desired)
+    }
+
+    private static func pruneReleasedWindows() {
+        trackedWindows = trackedWindows.filter { $0.value.window != nil }
+    }
+
+    private static func isForeignFrontmostAppFullScreen() -> Bool {
+        guard let front = NSWorkspace.shared.frontmostApplication else { return false }
+        let ownPID = ProcessInfo.processInfo.processIdentifier
+        guard front.processIdentifier != ownPID else { return false }
+        let screenSizes = NSScreen.screens.map(\.frame.size)
+        guard !screenSizes.isEmpty,
+              let list = CGWindowListCopyWindowInfo(
+                  [.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID
+              ) as? [[String: Any]]
+        else { return false }
+        for info in list {
+            guard (info[kCGWindowOwnerPID as String] as? pid_t) == front.processIdentifier,
+                  (info[kCGWindowLayer as String] as? Int) == 0,
+                  let boundsDict = info[kCGWindowBounds as String] as? NSDictionary,
+                  let bounds = CGRect(dictionaryRepresentation: boundsDict)
+            else { continue }
+            if windowCoversFullScreen(windowSize: bounds.size, screenSizes: screenSizes) {
+                return true
+            }
+        }
+        return false
+    }
+
+    private static func apply(_ policy: NSApplication.ActivationPolicy) {
+        guard NSApp.activationPolicy() != policy else { return }
+        NSApp.setActivationPolicy(policy)
     }
 }
 

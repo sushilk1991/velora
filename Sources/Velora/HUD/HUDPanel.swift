@@ -54,10 +54,13 @@ final class HUDPanel: NSObject {
     var level: NSWindow.Level { panel.level }
     /// Selftest hook: the pill's AppKit tooltip right now.
     var toolTip: String? { panel.contentView?.toolTip }
+    /// Selftest hook: the panel's hosting view for hit-test and context-menu checks.
+    var contentViewForTesting: NSView? { panel.contentView }
     /// DESIGN.md §6 HUD copy: ≤ 4 words a phrase, joined by a full stop.
     private static let standbyToolTip = "Click to dictate. Right-click for more."
     private var hideWorkItem: DispatchWorkItem?
     private var screenObserver: NSObjectProtocol?
+    private var spaceObserver: NSObjectProtocol?
     /// Cursor tracking for `ignoresMouseEvents` (see init): event monitors for
     /// low latency plus a slow timer safety net, running only while visible.
     private var mouseMonitors: [Any] = []
@@ -133,6 +136,7 @@ final class HUDPanel: NSObject {
         hosting.onTap = { [weak self] in self?.onTap?() }
         hosting.onDragEnded = { [weak self] in self?.finalizeUserDrag() }
         hosting.menuProvider = { [weak self] in self?.buildContextMenu() }
+        hosting.onContextMenuClosed = { [weak self] in self?.resetMenuTrackingIfIdle() }
         panel.contentView = hosting
 
         model.edge = HUDEdge.edge(
@@ -167,10 +171,26 @@ final class HUDPanel: NSObject {
                 self?.menuTrackingDidEnd()
             },
         ]
+        // Clear any orphaned menu-tracking depth if AppKit dropped a nested
+        // submenu's end notification during a Space transition, and resync
+        // interactivity on the newly active Space.
+        spaceObserver = NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.activeSpaceDidChangeNotification,
+            object: nil, queue: .main
+        ) { [weak self] _ in
+            guard let self else { return }
+            self.resetMenuTrackingIfIdle()
+            if self.panel.isVisible, !self.model.state.isHidden {
+                self.syncMouseInteractivity()
+            }
+        }
     }
 
     deinit {
         if let screenObserver { NotificationCenter.default.removeObserver(screenObserver) }
+        if let spaceObserver {
+            NSWorkspace.shared.notificationCenter.removeObserver(spaceObserver)
+        }
         for observer in menuTrackingObservers {
             NotificationCenter.default.removeObserver(observer)
         }
@@ -230,10 +250,10 @@ final class HUDPanel: NSObject {
             return
         }
         if mouseSyncTimer == nil {
-            let timer = Timer(timeInterval: 0.08, repeats: true) { [weak self] _ in
+            let timer = Timer(timeInterval: 0.04, repeats: true) { [weak self] _ in
                 self?.syncMouseInteractivity()
             }
-            timer.tolerance = 0.04
+            timer.tolerance = 0.015
             RunLoop.main.add(timer, forMode: .common)
             mouseSyncTimer = timer
         }
@@ -259,6 +279,12 @@ final class HUDPanel: NSObject {
             ) {
                 mouseMonitors.append(monitor)
             }
+            if let monitor = NSEvent.addGlobalMonitorForEvents(
+                matching: .rightMouseDown,
+                handler: { [weak self] _ in self?.recoverMissedRightClick() }
+            ) {
+                mouseMonitors.append(monitor)
+            }
         }
         syncMouseInteractivity()
     }
@@ -281,6 +307,20 @@ final class HUDPanel: NSObject {
         startMouseSync()
     }
 
+    /// Safety valve against unbalanced `NSMenu.didBeginTrackingNotification`
+    /// pairs (e.g. a submenu torn down mid-Space-switch): once the run loop is
+    /// back outside `.eventTracking`, clear any leftover depth so the pill
+    /// never stays permanently click-through.
+    func resetMenuTrackingIfIdle() {
+        guard menuTrackingDepth > 0,
+              RunLoop.current.currentMode != .eventTracking
+        else { return }
+        menuTrackingDepth = 0
+        if panel.isVisible, !model.state.isHidden {
+            startMouseSync()
+        }
+    }
+
     /// A click can land in the instant between the cursor reaching the pill
     /// and the panel turning interactive (monitor latency / the timer gap).
     /// The window server has already routed that click to the app underneath
@@ -293,6 +333,27 @@ final class HUDPanel: NSObject {
         guard interactiveRect().contains(NSEvent.mouseLocation) else { return }
         panel.ignoresMouseEvents = false  // the cursor is on the pill now
         onTap?()
+    }
+
+    /// Same race recovery for right-clicks — especially noticeable on the small
+    /// 64×30 minimized standby pill where a quick move + right-click can land
+    /// before `syncMouseInteractivity` flips `ignoresMouseEvents` off.
+    private func recoverMissedRightClick() {
+        guard panel.ignoresMouseEvents, menuTrackingDepth == 0,
+              panel.isVisible, !model.state.isHidden
+        else { return }
+        let mouse = NSEvent.mouseLocation
+        guard interactiveRect().contains(mouse) else { return }
+        panel.ignoresMouseEvents = false
+        guard let hosting = panel.contentView as? HUDHostingView<HUDView> else { return }
+        let windowPoint = panel.convertPoint(fromScreen: mouse)
+        let viewPoint = hosting.convert(windowPoint, from: nil)
+        DispatchQueue.main.async { [weak self, weak hosting] in
+            guard let self, let hosting,
+                  self.panel.isVisible, !self.model.state.isHidden
+            else { return }
+            hosting.presentContextMenu(at: viewPoint)
+        }
     }
 
     private func stopMouseSync() {
@@ -920,6 +981,7 @@ private final class HUDHostingView<Content: View>: NSHostingView<Content> {
     /// Fires once when a capsule drag finishes (`performDrag` returned).
     var onDragEnded: (() -> Void)?
     var menuProvider: (() -> NSMenu?)?
+    var onContextMenuClosed: (() -> Void)?
 
     private var pressStart: NSPoint?
     private var didDrag = false
@@ -932,10 +994,30 @@ private final class HUDHostingView<Content: View>: NSHostingView<Content> {
 
     override func hitTest(_ point: NSPoint) -> NSView? {
         let capsule = capsuleHitRect?() ?? .zero
-        return capsule.contains(point) ? super.hitTest(point) : nil
+        guard capsule.contains(point) else { return nil }
+        // In non-button states (standby pill, listening, transcribing…), claim
+        // the hit directly so hidden `.opacity(0)` SwiftUI buttons or macOS 26+
+        // glass subviews cannot swallow right-clicks or drags.
+        if wantsNativeMouse?() == true {
+            return super.hitTest(point) ?? self
+        }
+        return self
+    }
+
+    override func menu(for event: NSEvent) -> NSMenu? {
+        let location = convert(event.locationInWindow, from: nil)
+        guard (capsuleHitRect?() ?? .zero).contains(location) else { return nil }
+        return menuProvider?()
     }
 
     override func mouseDown(with event: NSEvent) {
+        if event.modifierFlags.contains(.control) {
+            let location = convert(event.locationInWindow, from: nil)
+            if (capsuleHitRect?() ?? .zero).contains(location) {
+                presentContextMenu(at: location)
+                return
+            }
+        }
         if wantsNativeMouse?() == true {
             super.mouseDown(with: event)
             return
@@ -974,8 +1056,18 @@ private final class HUDHostingView<Content: View>: NSHostingView<Content> {
     }
 
     override func rightMouseDown(with event: NSEvent) {
+        let location = convert(event.locationInWindow, from: nil)
+        guard (capsuleHitRect?() ?? .zero).contains(location) else { return }
+        presentContextMenu(at: location)
+    }
+
+    func presentContextMenu(at location: NSPoint) {
         guard let menu = menuProvider?() else { return }
-        NSMenu.popUpContextMenu(menu, with: event, for: self)
+        // Anchor directly to this view inside the `.fullScreenAuxiliary` panel:
+        // `NSMenu.popUpContextMenu(_:with:for:)` fails silently over native
+        // full-screen Spaces when Velora is inactive.
+        menu.popUp(positioning: nil, at: location, in: self)
+        onContextMenuClosed?()
     }
 }
 

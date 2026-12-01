@@ -228,25 +228,36 @@ struct HUDView: View {
         ZStack {
             standbyContent
                 .opacity(isStandby ? 1 : 0)
+                .allowsHitTesting(isStandby)
             recordingContent
                 .opacity(recordingContentOpacity)
+                .allowsHitTesting(recordingContentOpacity > 0)
             meetingSuggestionContent
                 .opacity(isMeetingSuggestion ? 1 : 0)
+                .allowsHitTesting(isMeetingSuggestion)
             meetingContent
                 .opacity(isMeetingRecording ? 1 : 0)
+                .allowsHitTesting(isMeetingRecording)
             meetingEndContent
                 .opacity(isMeetingEnd ? 1 : 0)
+                .allowsHitTesting(isMeetingEnd)
             checkmark
+                .allowsHitTesting(false)
             errorContent
                 .opacity(isError ? 1 : 0)
+                .allowsHitTesting(isError)
             learnedContent
                 .opacity(isLearned ? 1 : 0)
+                .allowsHitTesting(isLearned)
             noticeContent
                 .opacity(isNotice ? 1 : 0)
+                .allowsHitTesting(isNotice)
             diffContent
                 .opacity(isDiff ? 1 : 0)
+                .allowsHitTesting(isDiff)
             actionResultContent
                 .opacity(isActionResult ? 1 : 0)
+                .allowsHitTesting(isActionResult)
         }
     }
 

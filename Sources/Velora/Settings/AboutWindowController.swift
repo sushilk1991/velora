@@ -42,7 +42,7 @@ final class AboutWindowController: NSWindowController, NSWindowDelegate {
     func windowWillClose(_ notification: Notification) {
         if holdsActivation {
             holdsActivation = false
-            AppActivation.releaseRegular()
+            AppActivation.releaseRegular(for: window)
         }
     }
 }

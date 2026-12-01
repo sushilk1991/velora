@@ -83,9 +83,9 @@ private final class AlertSession: NSObject, NSWindowDelegate {
         // restoring a policy captured before the user opened Settings would
         // strip the regular-app state out from under the still-open window
         // (review finding).
-        AppActivation.acquireRegular()
         alert.layout()
         let window = alert.window
+        AppActivation.acquireRegular(for: window)
         window.delegate = self
         window.level = .modalPanel
         window.hidesOnDeactivate = false
@@ -132,7 +132,7 @@ private final class AlertSession: NSObject, NSWindowDelegate {
         finished = true
         alert.window.orderOut(nil)
         alert.window.delegate = nil
-        AppActivation.releaseRegular()
+        AppActivation.releaseRegular(for: alert.window)
         veloraLog("Velora: consent alert response=\(response.rawValue)")
         completion(response)
         onFinish()

@@ -290,14 +290,19 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
         _ controller: NSWindowController,
         holding holds: inout Bool
     ) {
-        if !holds {
-            holds = true
-            AppActivation.acquireRegular()
-        }
         guard let window = controller.window else {
             return
         }
+        if !holds {
+            holds = true
+            AppActivation.acquireRegular(for: window)
+        } else {
+            AppActivation.ensureRegular()
+        }
         window.collectionBehavior.insert(.moveToActiveSpace)
+        if window.isMiniaturized {
+            window.deminiaturize(nil)
+        }
         controller.showWindow(nil)
         window.orderFrontRegardless()
         NSApp.activate(ignoringOtherApps: true)
@@ -389,7 +394,7 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
         model.flushMeetingNotesPrompt()
         if holdsActivation {
             holdsActivation = false
-            AppActivation.releaseRegular()
+            AppActivation.releaseRegular(for: window)
         }
     }
 }

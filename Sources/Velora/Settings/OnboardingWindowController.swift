@@ -63,7 +63,7 @@ final class OnboardingWindowController: NSWindowController, NSWindowDelegate {
         AppConfig.shared.onboardingComplete = true
         if holdsActivation {
             holdsActivation = false
-            AppActivation.releaseRegular()
+            AppActivation.releaseRegular(for: window)
         }
         onComplete?()
     }

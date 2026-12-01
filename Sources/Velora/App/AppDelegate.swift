@@ -214,6 +214,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         // No Dock icon. LSUIElement covers the bundled app; the programmatic
         // call is the reliable path for bare `swift build` binaries.
         NSApp.setActivationPolicy(.accessory)
+        AppActivation.installObservers()
         // Ready before any window opens: the moment the app becomes regular
         // (AppActivation), the menu bar must show real menus.
         MainMenu.install(target: self, hotkeys: globalHotkeys)

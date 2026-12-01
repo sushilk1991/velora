@@ -141,7 +141,9 @@ final class UpdateWindowController: NSWindowController, NSWindowDelegate {
         model.present(release)
         if !holdsActivation {
             holdsActivation = true
-            AppActivation.acquireRegular()
+            AppActivation.acquireRegular(for: window)
+        } else {
+            AppActivation.ensureRegular()
         }
         return true
     }
@@ -158,7 +160,7 @@ final class UpdateWindowController: NSWindowController, NSWindowDelegate {
     func windowWillClose(_ notification: Notification) {
         if holdsActivation {
             holdsActivation = false
-            AppActivation.releaseRegular()
+            AppActivation.releaseRegular(for: window)
         }
     }
 }
