@@ -312,7 +312,7 @@ roles, authored labels, geometry, supported actions, generic selected/focused
 state, and stable per-snapshot indices. Editable values are excluded so text
 the action just typed cannot confirm its own target. Every string is defanged
 (chat-template control markers neutralized, line structure collapsed) before
-it reaches the prompt. Capture walks at most 500 nodes in 2 seconds (the
+it reaches the prompt. Capture walks at most 800 nodes in 2 seconds (the
 prompt's real guard is ACTION_MAX_INPUT_TOKENS); there is no per-node child
 cap, and depth 128 is only a pathology guard beside the visited-element
 check, so deep Electron composers and long lists such as System Settings'
@@ -325,49 +325,66 @@ projection; an invalid control frame that survives those guards fails locally
 instead of silently turning into a planner timeout.
 
 The full chat-template input for every Action model call is capped at 16,384
-tokens before MLX prefill begins. Normal 500-node trees become much smaller after
+tokens before MLX prefill begins. Normal 800-node trees become much smaller after
 semantic projection; a pathological screen that still exceeds the cap fails
-closed without allocating a huge Metal working set. The Action controller alone
-retains its small stable rules prefix in a session-scoped cache. Reviewer and
-verifier trees change after each UI action, so those calls are one-shot and
-retain no stale KV snapshot. `action_end` drops the controller snapshot and
-clears unused MLX buffers. When Darwin reports warning or critical memory
-pressure it also reaps the weight-owning cleanup sidecar after an eight-second
-idle grace; a new action or dictation cancels that pending reap. The next
-dictation, edit, meeting-note, or Action request lazily reloads the same pinned
-model and warm dictation prefix. Loading is bounded, retryable, cancellable, and
-runs outside the control-frame dispatcher, so ping and cancellation remain
-responsive. Under normal pressure the ordinary dictation prefix stays resident
-for latency.
+closed without allocating a huge Metal working set. The Action controller runs
+single-pass per turn (retaining its stable rules prefix in a session-scoped KV
+cache), without extra speculative reviewer or non-send goal-verifier LLM calls.
+An independent one-shot Target Verifier (`cache_scope=None`) runs strictly for
+recipient-addressed sends so external delivery targets remain verified against
+live AX elements without polluting the dictation prefix cache. `action_end`
+drops the controller snapshot and clears unused MLX buffers. When Darwin reports
+warning or critical memory pressure it also reaps the weight-owning cleanup
+sidecar after an eight-second idle grace; a new action or dictation cancels that
+pending reap. The next dictation, edit, meeting-note, or Action request lazily
+reloads the same pinned model and warm dictation prefix. Loading is bounded,
+retryable, cancellable, and runs outside the control-frame dispatcher, so ping
+and cancellation remain responsive. Under normal pressure the ordinary dictation
+prefix stays resident for latency.
 
 The private model-worker transport uses a guarded 4 MiB ceiling in both
 directions. Python's 64 KiB default cannot carry the worst-case bounded AX
 prompt (or a fallback response that echoes it). A common system prompt used by
 reusable prefix-cache candidates is transmitted once and reconstructed in the
-child rather than duplicated on the wire; changing reviewer/verifier trees are
-not prefix candidates. The upstream 500-node AX snapshot remains the actual
+child rather than duplicated on the wire; changing target-verifier trees are
+not prefix candidates. The upstream 800-node AX snapshot remains the actual
 data bound. Either side rejects an over-limit message before socket I/O, and a
 malformed response retires the child on a bounded wall.
 
-A controller, reviewer, or verifier timeout is infrastructure failure, not a
+A controller or target-verifier timeout is infrastructure failure, not a
 rejected plan. If the isolated cleanup child is replacing itself, the current
 turn waits up to 12 seconds for the new child and retries once. If it still
 cannot answer, the engine returns `planner_unavailable` without spending the
 session's plan-rejection budget; it never spins fresh observations against a
 model that is still warming.
 
-**Step vocabulary** (closed by design — no shell, no scripts, no raw
-coordinates): `open_app`, `open_url`, `wait_frontmost`, `verify_context`,
-`press_ui`, `set_ui`, `menu_item`, `find_ui`, `search_text`, `type_text`, `key`,
-`pause`; `verify_ui` is inserted only from reviewer evidence. `press_ui` names
-an exact element from the current, complete snapshot and is refused if the
-snapshot, app, role, label, or required capability changed: editable roles
-require AXFocus; other roles require AXPress, and a switch (an element with a
-`toggle` state) is never pressed blindly. It also refuses labels naming
-committing controls (send/delete/pay/confirm/…), so navigation or editable
-focus cannot deliver. Every indexed action ends its batch and requires a fresh
-observation before continuing.
-`press_element` is a
+**Step vocabulary** (bounded by design — no raw coordinates): `open_app`,
+`open_url`, `wait_frontmost`, `verify_context`, `press_ui`, `set_ui`,
+`menu_item`, `find_ui`, `search_text`, `type_text`, `paste_text`,
+`replace_text`, `key`, `pause`, `media_control`, `verify_state`,
+`play_first_video`, direct native macOS hands (`system_control`,
+`window_control`, `scroll`, `clipboard`, `browser_control`, `find_files`,
+`answer`), plus opt-in power-user hands (`run_command`, `coding_agent` —
+disabled by default until the user enables **Shell & coding agent access** in
+Settings > Action Mode, with `shell_safety.py` AST risk tiering blocking
+catastrophic/pipe-to-shell commands and escalating mutations to `sends=true`);
+`verify_ui` is inserted only from Target Verifier evidence on send actions.
+Zero-LLM instant skills (`action_skills.py`) resolve common system controls,
+window tiling/listing, browser tab/page/bookmark/download controls, Spotlight
+searches, media commands, live info queries, and web navigation in milliseconds
+without invoking the local LLM. Context snapshots include a cached
+`SystemProfile` (`~/.velora/cache/system-profile.json`, live default apps,
+installed CLIs/coding agents, recent project directories) and a 5-minute
+rolling memory of the last 3 completed commands (`ActionRecentMemory`). The
+planner runs 100% on-device MLX by default (`action_brain.py`), with an
+optional opt-in Settings selector for local CLI brains (`claude`, `codex`,
+`pi`) that still route every proposed turn through the exact same Python +
+Swift safety validators. `press_ui` names an exact element from the current
+snapshot and is refused if the snapshot, app, role, label, or required
+capability changed. It refuses truly destructive, financial, or externally
+committing controls (send/delete/pay/purchase/sign out/quit…) while allowing
+ordinary reversible UI controls. Every indexed action ends its batch and
+requires a fresh observation before continuing. `press_element` is a
 label-addressed legacy fallback only when no structured snapshot exists. There
 is no app-to-role navigation table.
 
@@ -396,34 +413,33 @@ The semantic verbs (contract and probe evidence:
   of it while in the other state becomes `find_ui` for its label.
 - `menu_item` names a menu-bar path. Swift resolves it live from the app's
   AXMenuBar (prewarmed per pid+bundle while the user speaks) and presses the
-  leaf without opening a menu. It refuses commit or content-edit leaves:
-  the press denylist, `// menu_deny:` (paste/cut/undo/redo), and any item whose
-  shortcut is ⌘ plus Q/W/S/X/V/Z/H, Delete, Return, Enter or Escape. The
-  planner sees only menu paths the spoken command matches. The UI-action
-  reviewer is skipped only when the command is that menu command (every
-  spoken word is in the path); a press the app rejects after resolution
-  ends the action rather than being retried, since it may already have run.
+  leaf without opening a menu. It refuses destructive/committing leaves via
+  the press denylist and blocks quit (`⌘Q`), while allowing standard editing
+  and view menu commands. A press the app rejects after resolution ends the
+  action rather than being retried, since it may already have run.
 - `find_ui` re-walks the observed window for labels containing the text and
   returns the matches with their ancestors, for windows whose tree the
-  500-node walk truncates. A find-scoped tree authorizes navigation and
+  800-node walk truncates. A find-scoped tree authorizes navigation and
   `verify_state` only: never indexed text, `verify_ui`, or target evidence.
-  `verify_state` binds to a routed window's id, so in the foreground an
-  action that acted on a find result ends as performed but unverified.
 
 **The safety gate is implemented twice**, in `velora_engine/actions.py` and again
 in `Sources/Velora/Actions/ActionPlan.swift`. That is deliberate: the engine
 guards what the model may propose, the app guards what the machine will do, and
 only the app holds the Accessibility grant. Its rules:
 
-- URL schemes are allow-listed down to seven whose worst case is a window
-  opening (`https`, `http`, `slack`, `mailto`, `tel`, `facetime`, `sms`).
-  `file:`, `javascript:` and `data:` are rejected, and so are app deeplinks such
-  as `shortcuts://run-shortcut`, which would reach a scripting bridge.
+- URL schemes are allow-listed to web, messaging, and non-scripting native app
+  deeplinks (`https`, `http`, `slack`, `mailto`, `tel`, `facetime`, `sms`,
+  `spotify`, `x-apple.systempreferences`, `notion`, `linear`, `discord`,
+  `zoommtg`, `tg`, `whatsapp`, `notes`, `reminders`, `calshow`). `file:`,
+  `javascript:`, `data:`, and scripting-bridge schemes (`shortcuts:`,
+  `obsidian:`, `raycast:`, `vscode:`, `cursor:`) remain blocked.
 - No `type_text` or `key` step may run before a `wait_frontmost` or
   `verify_context` step, so typed text can never land in whatever window happened
   to be in front.
-- `type_text` may not contain a newline — in a chat composer a bare Return is a
-  send, and the app owns that decision through an explicit `key` step.
+- `type_text` stays single-line (no newlines), while `paste_text` and
+  `replace_text` support multi-line text (`\n`) via concealed multi-type
+  `NSPasteboard` save/restore (`org.nspasteboard.ConcealedType` + race-safe
+  `changeCount` check).
 - For every delivery action, message content itself is refused until the
   separate target-verifier call cites an exact active-recipient element. This
   applies even to an app Velora has never seen. A matching label is identity
@@ -432,13 +448,12 @@ only the app holds the Accessibility grant. Its rules:
   target, even when selected or focused. The verifier must instead cite unique
   target-bound content outside that collection, and the app re-reads its exact
   identity before typing. An unmodified Return that would commit the typed text
-  requires the same check again after typing and before Return. Navigation
-  completion uses the same invariant.
+  requires the same check again after typing and before Return.
 - `verify_context` requires ALL its terms, matched whole-word, each at least
   three characters and never the target app's own name — "Slack" appears in
   every Slack window title and would prove nothing.
-- Every budget is capped and **spans the whole action, not one turn** (24
-  steps, 4 000 typed characters, 8 turns; pauses are capped per batch). Text
+- Every budget is capped and **spans the whole action, not one turn** (48
+  steps, 4 000 typed characters, 16 turns; pauses are capped per batch). Text
   typed in turn N stays "unverified" into turn N+1 — the flag carries, and it
   is recomputed from what actually *executed*, so a verify_context that failed
   at runtime never counts as having verified anything.
@@ -460,23 +475,18 @@ than continuing blind.
 
 The structured tree is the navigation source of truth. The controller reasons
 from the same hierarchy/action contract in WhatsApp, a browser, or an app it has
-never seen; no per-app layout recipe participates. Action Mode refuses
-`open_url` because macOS cannot bind the handler activation to an exact
-background process and window.
+never seen; no per-app layout recipe participates.
 
-**Background execution (optional).** When the user has the open-source
-[Cua Driver](https://cua.ai/cua-driver) installed,
-`BackgroundRoutingActionHost` can deliver an action to a background window —
-the user keeps cursor, focus, and keyboard while the action runs "over
-there". Routing is decided once per action at `open_app` and only when the target
-is a *different* app than the one the user is in (by bundle id, failing closed
-when the frontmost app cannot be read), the plan cannot deliver content, the
-target is not a browser, and the driver daemon is healthy — its socket answers
-and it holds a usable Accessibility grant, which a daemon spawned by Velora
-inherits from Velora. A cross-app action refuses when that route is unavailable,
-unhealthy, or unsupported. The classic host remains available only when the
-requested target is already the user's current app; it never becomes a
-cross-app foreground fallback.
+**Background execution (optional) with foreground fallback.** When the user has
+the open-source [Cua Driver](https://cua.ai/cua-driver) installed and background
+actions enabled, `BackgroundRoutingActionHost` can deliver an action to a
+background window — the user keeps cursor, focus, and keyboard while the action
+runs "over there". Routing is decided once per action at `open_app` when the
+target is a *different* app than the one the user is in, the plan cannot deliver
+content, the target is not a browser, and the driver daemon is healthy. When
+background execution is disabled or `cua-driver` is unavailable, `open_app` and
+`open_url` fall back cleanly to the foreground `SystemActionHost` instead of
+refusing cross-app commands.
 
 Web content is refused at the element level rather than by app category: any
 text element under an `AXWebArea` is never a background target, because

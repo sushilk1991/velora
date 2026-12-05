@@ -276,3 +276,103 @@ async def test_a_web_page_command_needs_no_model(engine):
     assert event["done"] is True
     assert eng.cleanup.calls == []
     assert eng.cleanup.decided == []
+
+
+@pytest.mark.parametrize(("transcript", "expected_step"), [
+    ("set volume to 40 percent", {"do": "system_control", "action": "volume_set", "value": "40"}),
+    ("mute volume", {"do": "system_control", "action": "volume_mute"}),
+    ("unmute", {"do": "system_control", "action": "volume_unmute"}),
+    ("volume up", {"do": "system_control", "action": "volume_up"}),
+    ("turn volume down", {"do": "system_control", "action": "volume_down"}),
+    ("increase brightness", {"do": "system_control", "action": "brightness_up"}),
+    ("brightness down", {"do": "system_control", "action": "brightness_down"}),
+    ("turn on dark mode", {"do": "system_control", "action": "dark_mode_on"}),
+    ("switch to light mode", {"do": "system_control", "action": "dark_mode_off"}),
+    ("toggle dark mode", {"do": "system_control", "action": "dark_mode_toggle"}),
+    ("keep screen awake", {"do": "system_control", "action": "stay_awake_on"}),
+    ("allow screen to sleep", {"do": "system_control", "action": "stay_awake_off"}),
+    ("lock my mac", {"do": "system_control", "action": "lock_screen"}),
+    ("next track", {"do": "system_control", "action": "media_next"}),
+    ("previous song", {"do": "system_control", "action": "media_previous"}),
+    ("play jazz on Spotify", {"do": "open_url", "url": "spotify:search:jazz"}),
+    ("tile window left", {"do": "window_control", "action": "tile_left"}),
+    ("snap window right", {"do": "window_control", "action": "tile_right"}),
+    ("maximize window", {"do": "window_control", "action": "tile_maximize"}),
+    ("center window", {"do": "window_control", "action": "tile_center"}),
+    ("minimize window", {"do": "window_control", "action": "minimize"}),
+    ("what's my battery", {"do": "answer", "info": "battery"}),
+    ("what time is it", {"do": "answer", "info": "time"}),
+    ("how much disk space is free", {"do": "answer", "info": "disk"}),
+    ("how much ram is free", {"do": "answer", "info": "memory"}),
+    ("what's playing", {"do": "answer", "info": "now_playing"}),
+    ("what's in my clipboard", {"do": "answer", "info": "clipboard"}),
+    ("open a new tab", {"do": "browser_control", "action": "new_tab"}),
+    ("close this tab", {"do": "browser_control", "action": "close_tab"}),
+    ("next tab", {"do": "browser_control", "action": "next_tab"}),
+    ("previous tab", {"do": "browser_control", "action": "previous_tab"}),
+    ("reload page", {"do": "browser_control", "action": "reload"}),
+    ("list open tabs", {"do": "browser_control", "action": "list_tabs"}),
+    ("switch to github tab", {"do": "browser_control", "action": "switch_tab", "target": "github"}),
+    ("list open windows", {"do": "window_control", "action": "list"}),
+    ("read this page", {"do": "browser_control", "action": "read_page"}),
+    ("show recent downloads", {"do": "browser_control", "action": "recent_downloads"}),
+    ("search bookmarks for velora", {"do": "browser_control", "action": "bookmarks", "target": "velora"}),
+    ("find file invoice pdf", {"do": "find_files", "query": "invoice pdf"}),
+    ("what's my cpu usage", {"do": "answer", "info": "cpu"}),
+    ("what's my ip address", {"do": "answer", "info": "network"}),
+    ("what's my default browser", {"do": "answer", "info": "profile"}),
+])
+def test_direct_native_skills_validate_without_llm(transcript, expected_step):
+    session = session_for(transcript, "Finder")
+    reply = action_skills.reply_for(session)
+    assert reply is not None, transcript
+    accepted = session.accept_reply(json.dumps(reply))
+    assert accepted == {"steps": [expected_step], "done": True}
+    assert session.sends is False
+
+
+def test_new_native_verbs_validate_cleanly():
+    for step in (
+        {"do": "system_control", "action": "notify", "value": "Build done"},
+        {"do": "window_control", "action": "focus", "target": "Safari"},
+        {"do": "window_control", "action": "list"},
+        {"do": "scroll", "direction": "down", "amount": 8},
+        {"do": "clipboard", "action": "write", "text": "hello\nworld"},
+        {"do": "clipboard", "action": "read"},
+        {"do": "answer", "text": "All tests passed"},
+        {"do": "browser_control", "action": "switch_tab", "target": "GitHub", "browser": "Arc"},
+        {"do": "browser_control", "action": "read_page"},
+        {"do": "find_files", "query": "Makefile", "directory": "~/Code/Velora"},
+    ):
+        session = session_for("do task", "Finder")
+        accepted = session.accept_reply(json.dumps({
+            "goal": "do task", "sends": False, "steps": [step], "done": True,
+        }))
+        assert accepted["steps"] == [step]
+        assert accepted["done"] is True
+
+
+def test_browser_control_switch_tab_requires_target():
+    with pytest.raises(actions.PlanError, match="target"):
+        actions.validate_plan(plan({"do": "browser_control", "action": "switch_tab"}))
+
+
+def test_action_context_includes_default_browser_profile_and_recent_history():
+    ctx = actions.ActionContext.from_dict({
+        "frontmost_app": "Notes",
+        "running_apps": ["Notes", "Arc"],
+        "default_browser": "Arc",
+        "system_profile": "browser=Arc; terminal=Ghostty; coding_agents=claude,pi",
+        "shell_access_enabled": True,
+        "brain_backend": "pi",
+        "recent_history": ["mute volume -> Mute volume", "open github.com -> Open github.com"],
+    })
+    assert ctx.default_browser == "Arc"
+    assert ctx.shell_access_enabled is True
+    assert ctx.brain_backend == "pi"
+    assert ctx.recent_history == ["mute volume -> Mute volume", "open github.com -> Open github.com"]
+    prompt = actions.build_action_prompt(ctx)
+    assert "Default browser: Arc" in prompt
+    assert "System profile: browser=Arc; terminal=Ghostty; coding_agents=claude,pi" in prompt
+    assert "Shell access: enabled" in prompt
+    assert "Recent actions: mute volume -> Mute volume | open github.com -> Open github.com" in prompt

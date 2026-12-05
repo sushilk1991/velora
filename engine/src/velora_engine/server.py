@@ -36,8 +36,9 @@ from typing import Any, Callable, TypeVar
 import numpy as np
 
 from . import (
-    __version__, action_fastpath, action_skills, actions, batch_priority,
-    diarization, editing, formatting, models, protocol, text_formatting,
+    __version__, action_brain, action_fastpath, action_skills, actions,
+    batch_priority, diarization, editing, formatting, models, protocol,
+    text_formatting,
 )
 from .audio_store import ActiveAudioSpool, AudioStore
 from .cleanup import (
@@ -5541,10 +5542,7 @@ class Engine:
             direct_goal_check = session.direct_goal_check_pending
             session.direct_goal_check_pending = False
             # The switch the command names already shows the asked-for state
-            # on this fresh observation: that is the whole goal, and no model
-            # call can prove it better (the verifier's evidence is selection,
-            # focus or change). Ends without a controller turn, on the first
-            # turn too when the starting window already shows it.
+            # on this fresh observation: ends without a model call.
             if (turn is None
                     and actions.turn_is_observed_toggle_done(
                         {"done": True}, session)):
@@ -5552,77 +5550,9 @@ class Engine:
                          "state; done without a model call")
                 turn = session.accept_reply(
                     '{"sends":false,"steps":[],"done":true}')
-            if (turn is None and direct_goal_check
-                    and actions.goal_snapshot_can_verify(
-                        session.current_ui_snapshot)
-                    and actions.goal_snapshot_has_evidence(
-                        session.current_ui_snapshot,
-                        session.prior_ui_snapshot)):
-                verifier_prompt = actions.build_goal_verifier_prompt(
-                    session.current_ui_snapshot, session.prior_ui_snapshot)
-                verifier_message = actions.goal_verifier_message(
-                    session.transcript, session.goal)
-                completion = await self.cleanup.cleanup(
-                    verifier_message, verifier_prompt,
-                    timeout_ms=actions.VERIFIER_TIMEOUT_MS,
-                    check_ratio=False,
-                    cancel_event=self._action_cancel,
-                    max_tokens=180,
-                    # This tree changes after every UI action, so retaining its
-                    # verifier prefix only pins a large stale KV snapshot and
-                    # evicts the ordinary dictation prefix. Generate it once
-                    # and let the working cache die with the call.
-                    cache_scope=None,
-                    max_input_tokens=actions.ACTION_MAX_INPUT_TOKENS,
-                )
-                if completion.reason == "context_limit":
-                    raise _ActionContextTooLarge(
-                        "screen context needs "
-                        f"{completion.input_tokens} tokens; the safe local limit is "
-                        f"{actions.ACTION_MAX_INPUT_TOKENS}")
-                if self._action_cancel.is_set():
-                    self._drop_action_session(msg.get("id"))
-                    self._schedule_action_cleanup()
-                    await send_after_planning({
-                        "event": "action_failed", "id": msg.get("id"),
-                        "code": "cancelled", "error": "action: cancelled",
-                    })
-                    return
-                if completion.applied:
-                    try:
-                        goal_verdict = actions.parse_goal_verdict(
-                            completion.text, session.current_ui_snapshot,
-                            session.transcript, session.prior_ui_snapshot)
-                        if goal_verdict.get("safe") is True:
-                            token = uuid.uuid4().hex
-                            session.state.allowed_ui_attestation = token
-                            parsed = actions.attach_verified_goal(
-                                {"done": True}, goal_verdict,
-                                session.current_ui_snapshot, token,
-                                sends=bool(session.sends))
-                            turn = session.accept_reply(json.dumps(
-                                parsed, ensure_ascii=False,
-                                separators=(",", ":")))
-                        else:
-                            log.info(
-                                "direct action completion check fell back: %s",
-                                goal_verdict.get("reason")
-                                or "current UI did not prove completion")
-                    except actions.PlanError as exc:
-                        session.state.allowed_ui_attestation = None
-                        log.info(
-                            "direct action completion check fell back: %s", exc)
-                else:
-                    log.info(
-                        "direct action completion check unavailable; "
-                        "falling back to controller: %s",
-                        completion.reason or "no output")
-                    await wait_for_model_recovery_once()
 
             # System 1: an obvious turn is decided (~0.2 s) instead of
-            # generated (3-10 s). The decided reply takes the same review,
-            # verification and validation below as a controller reply; any
-            # refusal and the controller runs as if it had never been tried.
+            # generated (3-10 s). Any refusal falls through to the controller.
             #
             #   attempts:  [FAST] → 0 → 1 (repair)
             #               └ refused: no repair note, no rejection count
@@ -5645,28 +5575,44 @@ class Engine:
                               else session.system_prompt() + "\n"
                                    + actions.turn_repair_note(last_error))
                     cold_prefix = session.controller_calls == 0
-                    result = await self.cleanup.cleanup(
-                        message, prompt,
-                        # The cold-start budget covers the session's FIRST
-                        # controller call only (turn 2 when turn 1 was
-                        # decided); the repair rides the now-warm prefix.
-                        # Without this the worst case (2×35s) outran the app's
-                        # backstop and a healthy engine got cancelled
-                        # mid-answer (review finding).
-                        timeout_ms=(actions.FIRST_TURN_TIMEOUT_MS
-                                    if cold_prefix
-                                    else actions.PLAN_TIMEOUT_MS),
-                        check_ratio=False,
-                        cancel_event=self._action_cancel,
-                        max_tokens=actions.PLAN_MAX_TOKENS,
-                        # Every turn of a session shares the same system prompt;
-                        # two synthetic user messages make their common token
-                        # prefix exactly that prompt, so turn 2+ skips its ~2k
-                        # tokens of prefill (~1.5s per turn on a 4B).
-                        prefix_candidates=[(prompt, "a"), (prompt, "b")],
-                        cache_scope="action",
-                        max_input_tokens=actions.ACTION_MAX_INPUT_TOKENS,
-                    )
+                    turn_timeout_ms = (actions.FIRST_TURN_TIMEOUT_MS
+                                       if cold_prefix
+                                       else actions.PLAN_TIMEOUT_MS)
+                    brain = session.context.brain_backend
+                    result = None
+                    if brain != "local":
+                        cli_result = await action_brain.plan_with_cli_brain(
+                            brain, message, prompt,
+                            timeout_ms=turn_timeout_ms,
+                            cancel_event=self._action_cancel,
+                        )
+                        if cli_result.applied or self._action_cancel.is_set():
+                            result = cli_result
+                        else:
+                            log.info(
+                                "action brain %s unavailable (%s); falling back to local MLX",
+                                brain, cli_result.reason)
+                    if result is None:
+                        result = await self.cleanup.cleanup(
+                            message, prompt,
+                            # The cold-start budget covers the session's FIRST
+                            # controller call only (turn 2 when turn 1 was
+                            # decided); the repair rides the now-warm prefix.
+                            # Without this the worst case (2×35s) outran the app's
+                            # backstop and a healthy engine got cancelled
+                            # mid-answer (review finding).
+                            timeout_ms=turn_timeout_ms,
+                            check_ratio=False,
+                            cancel_event=self._action_cancel,
+                            max_tokens=actions.PLAN_MAX_TOKENS,
+                            # Every turn of a session shares the same system prompt;
+                            # two synthetic user messages make their common token
+                            # prefix exactly that prompt, so turn 2+ skips its ~2k
+                            # tokens of prefill (~1.5s per turn on a 4B).
+                            prefix_candidates=[(prompt, "a"), (prompt, "b")],
+                            cache_scope="action",
+                            max_input_tokens=actions.ACTION_MAX_INPUT_TOKENS,
+                        )
                     # Count only calls a worker ran. A plain `timeout` still
                     # counts: its worker prefilled the prompt, and a second
                     # cold budget would bring back the 2 x 35 s worst case.
@@ -5714,187 +5660,12 @@ class Engine:
                         parsed = bounded
                         reply_text = json.dumps(
                             parsed, ensure_ascii=False, separators=(",", ":"))
-                    review_refusal_reason = ""
-                    needs_review = actions.turn_requires_ui_action_review(
-                        parsed, session)
-                    if (not needs_review
-                            and await self._press_needs_review(parsed, session)):
-                        # A decided press the check doubts is not an obvious
-                        # turn: the controller reads the screen, rather than
-                        # a reviewer second-guessing the guess.
-                        if attempt == _FAST_ATTEMPT:
-                            raise actions.PlanError(
-                                "press check: not surely navigation")
-                        needs_review = True
-                    if needs_review:
-                        shown = session.current_ui_snapshot or {}
-                        log.info(
-                            "action review: ui complete=%s scope=%s "
-                            "elements=%d window_id=%s",
-                            shown.get("complete"),
-                            (shown.get("scope") or {}).get("kind"),
-                            len(shown.get("elements") or []),
-                            shown.get("window_id"))
-                        review_prompt = actions.build_ui_action_review_prompt(
-                            session.current_ui_snapshot)
-                        review_message = actions.ui_action_review_message(
-                            session.transcript,
-                            str(parsed.get("goal") or session.goal),
-                            parsed.get("steps") or [])
-                        review_result = await self.cleanup.cleanup(
-                            review_message, review_prompt,
-                            timeout_ms=actions.VERIFIER_TIMEOUT_MS,
-                            check_ratio=False,
-                            cancel_event=self._action_cancel,
-                            max_tokens=180,
-                            cache_scope=None,
-                            max_input_tokens=actions.ACTION_MAX_INPUT_TOKENS,
-                        )
-                        if self._action_cancel.is_set():
-                            self._drop_action_session(msg.get("id"))
-                            self._schedule_action_cleanup()
-                            await send_after_planning({
-                                "event": "action_failed", "id": msg.get("id"),
-                                "code": "cancelled", "error": "action: cancelled",
-                            })
-                            return
-                        if not review_result.applied:
-                            if review_result.reason == "context_limit":
-                                raise _ActionContextTooLarge(
-                                    "screen context needs "
-                                    f"{review_result.input_tokens} tokens; "
-                                    "the safe local limit is "
-                                    f"{actions.ACTION_MAX_INPUT_TOKENS}")
-                            raise _ActionModelUnavailable(
-                                "UI action reviewer unavailable ("
-                                + str(review_result.reason or "no output") + ")")
-                        review = actions.parse_ui_action_review(
-                            review_result.text, session.current_ui_snapshot,
-                            session.transcript, session.prior_ui_snapshot)
-                        if review.get("goal_met") is True:
-                            declared_sends = session.sends
-                            if declared_sends is None:
-                                declared_sends = parsed.get("sends")
-                            token = uuid.uuid4().hex
-                            session.state.allowed_ui_attestation = token
-                            parsed = actions.attach_verified_goal(
-                                parsed, review, session.current_ui_snapshot, token,
-                                sends=bool(declared_sends))
-                            reply_text = json.dumps(
-                                parsed, ensure_ascii=False, separators=(",", ":"))
-                        elif review.get("safe") is not True:
-                            declared_sends = session.sends
-                            if declared_sends is None:
-                                declared_sends = parsed.get("sends")
-                            reason = str(review.get("reason") or
-                                         "the selected control is not navigation")
-                            # A refused DECIDED press goes to the controller,
-                            # not to the done-proof path below: nothing has
-                            # asked the controller yet, so no model has
-                            # concluded the command cannot proceed.
-                            # A find_ui result is the one tree that can
-                            # still act but can never carry completion
-                            # proof: converting its refusal into a done
-                            # would end the action with nothing run, so the
-                            # controller repairs instead, as on turn 1.
-                            if (declared_sends is False and session.turns_used > 0
-                                    and attempt != _FAST_ATTEMPT
-                                    and not actions.snapshot_is_find_scoped(
-                                        session.current_ui_snapshot)):
-                                # Do not execute the refused press. Give the
-                                # independent completion verifier the current
-                                # tree; it can replace the press only with
-                                # exact, runtime-rechecked proof that the
-                                # command is already complete.
-                                review_refusal_reason = reason
-                                parsed = {"done": True}
-                                reply_text = '{"done":true}'
-                            else:
-                                raise actions.PlanError(
-                                    "UI action reviewer refused: " + reason)
-                    needs_goal_review = (
-                        bool(review_refusal_reason)
-                        or actions.turn_requires_goal_verifier(parsed, session))
-                    can_review_refusal = (
-                        session.current_ui_snapshot.get("complete") is True
-                        and actions.goal_snapshot_can_verify(
-                            session.current_ui_snapshot))
-                    # A refused action is never executed. When its tree cannot
-                    # support exact completion proof, return an evidence-free
-                    # terminal turn; the Swift runtime then reports prior
-                    # effects as unverified or refuses success when none ran.
-                    if (needs_goal_review
-                            and (not review_refusal_reason
-                                 or can_review_refusal)):
-                        if not session.current_ui_snapshot.get("complete"):
-                            authoritative_ui_refusal = bool(
-                                review_refusal_reason)
-                            raise actions.PlanError(
-                                "goal verifier: structured UI is incomplete")
-                        if not actions.goal_snapshot_can_verify(
-                                session.current_ui_snapshot):
-                            authoritative_ui_refusal = bool(
-                                review_refusal_reason)
-                            raise actions.PlanError(
-                                "goal verifier: runtime-verifiable UI is required")
-                        verifier_prompt = actions.build_goal_verifier_prompt(
-                            session.current_ui_snapshot,
-                            session.prior_ui_snapshot)
-                        verifier_message = actions.goal_verifier_message(
-                            session.transcript,
-                            str(parsed.get("goal") or session.goal))
-                        completion = await self.cleanup.cleanup(
-                            verifier_message, verifier_prompt,
-                            timeout_ms=actions.VERIFIER_TIMEOUT_MS,
-                            check_ratio=False,
-                            cancel_event=self._action_cancel,
-                            max_tokens=180,
-                            cache_scope=None,
-                            max_input_tokens=actions.ACTION_MAX_INPUT_TOKENS,
-                        )
-                        if self._action_cancel.is_set():
-                            self._drop_action_session(msg.get("id"))
-                            self._schedule_action_cleanup()
-                            await send_after_planning({
-                                "event": "action_failed", "id": msg.get("id"),
-                                "code": "cancelled", "error": "action: cancelled",
-                            })
-                            return
-                        if not completion.applied:
-                            if completion.reason == "context_limit":
-                                raise _ActionContextTooLarge(
-                                    "screen context needs "
-                                    f"{completion.input_tokens} tokens; "
-                                    "the safe local limit is "
-                                    f"{actions.ACTION_MAX_INPUT_TOKENS}")
-                            raise _ActionModelUnavailable(
-                                "goal verifier unavailable ("
-                                + str(completion.reason or "no output") + ")")
-                        goal_verdict = actions.parse_goal_verdict(
-                            completion.text, session.current_ui_snapshot,
-                            session.transcript, session.prior_ui_snapshot)
-                        if goal_verdict.get("safe") is True:
-                            declared_sends = session.sends
-                            if declared_sends is None:
-                                declared_sends = parsed.get("sends")
-                            token = uuid.uuid4().hex
-                            session.state.allowed_ui_attestation = token
-                            parsed = actions.attach_verified_goal(
-                                parsed, goal_verdict,
-                                session.current_ui_snapshot, token,
-                                sends=bool(declared_sends))
-                            reply_text = json.dumps(
-                                parsed, ensure_ascii=False, separators=(",", ":"))
-                        elif review_refusal_reason:
-                            raise actions.PlanError(
-                                "UI action reviewer refused: "
-                                + review_refusal_reason)
-                        else:
-                            reason = str(
-                                goal_verdict.get("reason")
-                                or "current UI did not prove completion")
-                            raise actions.PlanError(
-                                "goal verifier refused: " + reason)
+                    # Fast single-pass controller for ordinary UI navigation,
+                    # clicks, toggles, menus, and non-send completion: skip the
+                    # uncached UI-Action Reviewer and Goal Verifier LLM calls
+                    # (saving 2-3 uncached prefills per turn). Retain the
+                    # independent Target Verifier strictly for external sends
+                    # and recipient-addressed content.
                     if actions.turn_requires_target_verifier(parsed, session):
                         authoritative_ui_refusal = True
                         verifier_prompt = actions.build_target_verifier_prompt(
@@ -6120,64 +5891,6 @@ class Engine:
         if reply is None:
             return None
         return json.dumps(reply, ensure_ascii=False, separators=(",", ":"))
-
-    async def _press_needs_review(
-            self, parsed: dict, session: actions.ActionSession) -> bool:
-        """Whether a press the collection exemption waves through must
-        still go to the UI reviewer.
-
-        The exemption passes any list row the command names, and a poll
-        option is one too. On the calibrated model, one decision keeps it
-        only for a confident "goes somewhere"; any doubt or failure sends
-        the press to the reviewer. Other tiers keep the exemption unchanged
-        until the check is measured on them, except in a calling app.
-        """
-        # Only an exempt press is in question: a failure below then costs
-        # that exemption and never sends a plain open or wait to review.
-        if not actions.turn_is_self_evident_collection_navigation(
-                parsed, session):
-            return False
-
-        # A person's row in a calling app may place the call, and the
-        # check's options name no calls: its "navigate" proves nothing
-        # here. A rule, not a decision, so it holds on every tier.
-        if action_fastpath.presses_may_call(session):
-            log.info("action press in a calling app; reviewer runs")
-            return True
-        if actions.turn_opens_named_setting(parsed, session):
-            log.info("action press opens the named switch's page; "
-                     "no press check")
-            return False
-
-        decide = getattr(self.cleanup, "decide", None)
-        model_id = getattr(self.cleanup, "model_id", None)
-        if (decide is None
-                or model_id not in action_fastpath.CALIBRATED_MODEL_IDS):
-            return False
-
-        try:
-            check = action_fastpath.press_check(parsed, session)
-            if check is None:
-                return False
-            result = await decide(
-                check.state, list(check.questions),
-                cancel_event=self._action_cancel,
-                max_input_tokens=actions.ACTION_MAX_INPUT_TOKENS,
-                timeout_ms=action_fastpath.PRESS_CHECK_TIMEOUT_MS,
-            )
-        except Exception:  # noqa: BLE001 — the reviewer is the fallback
-            log.exception("action press check failed; reviewer runs")
-            return True
-        if not result.ok:
-            log.info("action press check unavailable: %s %s; reviewer runs",
-                     result.status, result.reason)
-            return True
-
-        goes_somewhere = action_fastpath.press_goes_somewhere(result.answers)
-        log.info("action press check %s ms=%d %s",
-                 "skips review" if goes_somewhere else "needs review",
-                 result.ms, _verdicts(result.answers))
-        return not goes_somewhere
 
     async def _cmd_reprocess(self, msg: dict[str, Any]) -> None:
         msg = dict(msg)

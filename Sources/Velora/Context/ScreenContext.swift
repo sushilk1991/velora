@@ -319,7 +319,7 @@ enum ScreenContext {
     /// typed, and feeding them back would let the model self-confirm a target.
     static func actionUISnapshot(
         of app: NSRunningApplication?,
-        nodeBudget: Int = 500,
+        nodeBudget: Int = 800,
         depthBudget: Int = actionTreeDepthBudget,
         deadline: TimeInterval = actionSnapshotDeadline
     ) -> ScreenActionUISnapshot? {
@@ -349,7 +349,7 @@ enum ScreenContext {
         windowID: Int,
         windowTitle: String,
         windowBounds: CGRect,
-        nodeBudget: Int = 500,
+        nodeBudget: Int = 800,
         depthBudget: Int = actionTreeDepthBudget,
         deadline: TimeInterval = actionSnapshotDeadline
     ) -> ScreenActionUISnapshot? {

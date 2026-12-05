@@ -137,6 +137,10 @@ def reply_for(session: "ActionSession") -> dict | None:
     if session.finished or session.turns_used != 0:
         return None
 
+    direct = _direct_native_reply(session)
+    if direct is not None:
+        return direct
+
     query = youtube_play_query(session.transcript)
     if query is None:
         return _web_page_reply(session)
@@ -267,3 +271,249 @@ def _web_page_reply(session: "ActionSession") -> dict | None:
         "steps": [{"do": "open_url", "url": url}],
         "done": True,
     }
+
+
+# ---- instant direct native macOS skills (zero LLM latency) ------------------
+
+_VOL_SET = re.compile(
+    rf"^{_POLITE_START}(?:set|change)\s+(?:the\s+)?volume\s+(?:to\s+)?(\d{{1,3}})\s*%?(?:\s+percent)?{_POLITE_END}",
+    re.IGNORECASE | re.VERBOSE)
+_VOL_UP = re.compile(
+    rf"^{_POLITE_START}(?:(?:turn|raise|increase)\s+(?:the\s+)?volume(?:\s+up)?|volume\s+up|louder){_POLITE_END}",
+    re.IGNORECASE | re.VERBOSE)
+_VOL_DOWN = re.compile(
+    rf"^{_POLITE_START}(?:(?:turn|lower|decrease)\s+(?:the\s+)?volume(?:\s+down)?|volume\s+down|quieter){_POLITE_END}",
+    re.IGNORECASE | re.VERBOSE)
+_VOL_MUTE = re.compile(
+    rf"^{_POLITE_START}mute(?:\s+(?:the\s+)?(?:volume|sound|audio|mac))?{_POLITE_END}",
+    re.IGNORECASE | re.VERBOSE)
+_VOL_UNMUTE = re.compile(
+    rf"^{_POLITE_START}unmute(?:\s+(?:the\s+)?(?:volume|sound|audio|mac))?{_POLITE_END}",
+    re.IGNORECASE | re.VERBOSE)
+_BRIGHT_UP = re.compile(
+    rf"^{_POLITE_START}(?:(?:turn|raise|increase)\s+(?:the\s+)?(?:screen\s+)?brightness(?:\s+up)?|brightness\s+up|brighter){_POLITE_END}",
+    re.IGNORECASE | re.VERBOSE)
+_BRIGHT_DOWN = re.compile(
+    rf"^{_POLITE_START}(?:(?:turn|lower|decrease)\s+(?:the\s+)?(?:screen\s+)?brightness(?:\s+down)?|brightness\s+down|dimmer){_POLITE_END}",
+    re.IGNORECASE | re.VERBOSE)
+_DARK_ON = re.compile(
+    rf"^{_POLITE_START}(?:(?:turn|switch)\s+(?:on\s+)?dark\s+mode(?:\s+on)?|enable\s+dark\s+mode|switch\s+to\s+dark\s+mode){_POLITE_END}",
+    re.IGNORECASE | re.VERBOSE)
+_DARK_OFF = re.compile(
+    rf"^{_POLITE_START}(?:(?:turn|switch)\s+(?:off\s+)?dark\s+mode(?:\s+off)?|disable\s+dark\s+mode|switch\s+to\s+light\s+mode|enable\s+light\s+mode){_POLITE_END}",
+    re.IGNORECASE | re.VERBOSE)
+_DARK_TOGGLE = re.compile(
+    rf"^{_POLITE_START}toggle\s+dark\s+mode{_POLITE_END}",
+    re.IGNORECASE | re.VERBOSE)
+_AWAKE_ON = re.compile(
+    rf"^{_POLITE_START}(?:keep\s+(?:the\s+)?(?:mac|screen|display)\s+awake|stay\s+awake|turn\s+on\s+(?:stay\s+awake|caffeinate)){_POLITE_END}",
+    re.IGNORECASE | re.VERBOSE)
+_AWAKE_OFF = re.compile(
+    rf"^{_POLITE_START}(?:allow\s+(?:the\s+)?(?:mac|screen|display)\s+to\s+sleep|turn\s+off\s+(?:stay\s+awake|caffeinate)|stop\s+staying\s+awake){_POLITE_END}",
+    re.IGNORECASE | re.VERBOSE)
+_LOCK_SCREEN = re.compile(
+    rf"^{_POLITE_START}lock\s+(?:the\s+|my\s+)?(?:screen|mac|computer){_POLITE_END}",
+    re.IGNORECASE | re.VERBOSE)
+_MEDIA_NEXT = re.compile(
+    rf"^{_POLITE_START}(?:(?:play\s+)?next\s+(?:song|track)|skip(?:\s+this)?\s+(?:song|track)){_POLITE_END}",
+    re.IGNORECASE | re.VERBOSE)
+_MEDIA_PREV = re.compile(
+    rf"^{_POLITE_START}(?:(?:play\s+)?previous\s+(?:song|track)|go\s+back\s+a\s+(?:song|track)){_POLITE_END}",
+    re.IGNORECASE | re.VERBOSE)
+_SPOTIFY_PLAY = re.compile(
+    rf"^{_POLITE_START}(?:play|search(?:\s+for)?)\s+(?P<q>.+?)\s+on\s+spotify{_POLITE_END}",
+    re.IGNORECASE | re.VERBOSE)
+_TILE_LEFT = re.compile(
+    rf"^{_POLITE_START}(?:tile|snap|move)\s+(?:this\s+|the\s+)?window\s+(?:to\s+(?:the\s+)?)?left{_POLITE_END}",
+    re.IGNORECASE | re.VERBOSE)
+_TILE_RIGHT = re.compile(
+    rf"^{_POLITE_START}(?:tile|snap|move)\s+(?:this\s+|the\s+)?window\s+(?:to\s+(?:the\s+)?)?right{_POLITE_END}",
+    re.IGNORECASE | re.VERBOSE)
+_TILE_MAX = re.compile(
+    rf"^{_POLITE_START}(?:maximize|fill)\s+(?:this\s+|the\s+)?window{_POLITE_END}",
+    re.IGNORECASE | re.VERBOSE)
+_TILE_CENTER = re.compile(
+    rf"^{_POLITE_START}center\s+(?:this\s+|the\s+)?window{_POLITE_END}",
+    re.IGNORECASE | re.VERBOSE)
+_WIN_MIN = re.compile(
+    rf"^{_POLITE_START}minimize\s+(?:this\s+|the\s+)?window{_POLITE_END}",
+    re.IGNORECASE | re.VERBOSE)
+_INFO_BATTERY = re.compile(
+    rf"^{_POLITE_START}(?:what(?:'s| is)\s+(?:my\s+)?battery(?:\s+level|\s+percentage)?|battery\s+(?:level|status)|check\s+battery){_POLITE_END}",
+    re.IGNORECASE | re.VERBOSE)
+_INFO_TIME = re.compile(
+    rf"^{_POLITE_START}(?:what\s+time\s+is\s+it|what(?:'s| is)\s+the\s+time){_POLITE_END}",
+    re.IGNORECASE | re.VERBOSE)
+_INFO_DISK = re.compile(
+    rf"^{_POLITE_START}(?:how\s+much\s+disk\s+space(?:\s+is\s+free|\s+do\s+i\s+have)?|check\s+disk\s+space|disk\s+space){_POLITE_END}",
+    re.IGNORECASE | re.VERBOSE)
+_INFO_MEMORY = re.compile(
+    rf"^{_POLITE_START}(?:how\s+much\s+(?:ram|memory)(?:\s+is\s+free)?|check\s+(?:ram|memory)){_POLITE_END}",
+    re.IGNORECASE | re.VERBOSE)
+_INFO_NOW_PLAYING = re.compile(
+    rf"^{_POLITE_START}(?:what(?:'s| is)\s+(?:currently\s+)?playing|current\s+(?:song|track)){_POLITE_END}",
+    re.IGNORECASE | re.VERBOSE)
+_INFO_CLIPBOARD = re.compile(
+    rf"^{_POLITE_START}(?:what(?:'s| is)\s+(?:in|on)\s+my\s+clipboard|read\s+(?:my\s+)?clipboard){_POLITE_END}",
+    re.IGNORECASE | re.VERBOSE)
+_TAB_NEW = re.compile(
+    rf"^{_POLITE_START}(?:open\s+(?:a\s+)?)?new\s+tab{_IN_BROWSER}{_POLITE_END}",
+    re.IGNORECASE | re.VERBOSE)
+_TAB_CLOSE = re.compile(
+    rf"^{_POLITE_START}close\s+(?:this\s+|the\s+|current\s+)?tab{_IN_BROWSER}{_POLITE_END}",
+    re.IGNORECASE | re.VERBOSE)
+_TAB_NEXT = re.compile(
+    rf"^{_POLITE_START}(?:switch\s+to\s+|go\s+to\s+)?next\s+tab{_POLITE_END}",
+    re.IGNORECASE | re.VERBOSE)
+_TAB_PREV = re.compile(
+    rf"^{_POLITE_START}(?:switch\s+to\s+|go\s+to\s+)?previous\s+tab{_POLITE_END}",
+    re.IGNORECASE | re.VERBOSE)
+_TAB_RELOAD = re.compile(
+    rf"^{_POLITE_START}(?:reload|refresh)\s+(?:this\s+|the\s+|current\s+)?(?:tab|page){_IN_BROWSER}{_POLITE_END}",
+    re.IGNORECASE | re.VERBOSE)
+_TAB_LIST = re.compile(
+    rf"^{_POLITE_START}(?:list|show)\s+(?:my\s+|all\s+)?open\s+tabs{_IN_BROWSER}{_POLITE_END}",
+    re.IGNORECASE | re.VERBOSE)
+_TAB_SWITCH = re.compile(
+    rf"^{_POLITE_START}(?:switch|go)\s+to\s+(?:the\s+)?(?P<q>.+?)\s+tab{_IN_BROWSER}{_POLITE_END}",
+    re.IGNORECASE | re.VERBOSE)
+_WIN_LIST = re.compile(
+    rf"^{_POLITE_START}(?:list|show)\s+(?:my\s+|all\s+)?open\s+windows{_POLITE_END}",
+    re.IGNORECASE | re.VERBOSE)
+_PAGE_READ = re.compile(
+    rf"^{_POLITE_START}(?:read\s+(?:this|the|current)\s+(?:page|tab)|what(?:'s| is)\s+on\s+this\s+(?:page|tab)){_IN_BROWSER}{_POLITE_END}",
+    re.IGNORECASE | re.VERBOSE)
+_RECENT_DOWNLOADS = re.compile(
+    rf"^{_POLITE_START}(?:(?:list|show|check)\s+(?:my\s+)?recent\s+downloads|what\s+did\s+i\s+(?:just\s+)?download){_POLITE_END}",
+    re.IGNORECASE | re.VERBOSE)
+_BOOKMARKS_FIND = re.compile(
+    rf"^{_POLITE_START}(?:search|find)\s+(?:my\s+)?bookmarks?(?:\s+for)?\s+(?P<q>.+?){_POLITE_END}",
+    re.IGNORECASE | re.VERBOSE)
+_FIND_FILES = re.compile(
+    rf"^{_POLITE_START}(?:find|locate|search\s+for)\s+(?:the\s+)?files?(?:\s+(?:named|called|matching|for))?\s+(?P<q>.+?){_POLITE_END}",
+    re.IGNORECASE | re.VERBOSE)
+_INFO_CPU = re.compile(
+    rf"^{_POLITE_START}(?:what(?:'s| is)\s+(?:my\s+)?cpu(?:\s+usage|\s+load)?|check\s+cpu(?:\s+usage)?){_POLITE_END}",
+    re.IGNORECASE | re.VERBOSE)
+_INFO_NETWORK = re.compile(
+    rf"^{_POLITE_START}(?:what(?:'s| is)\s+(?:my\s+)?(?:ip|ip\s+address|network)(?:\s+status)?|check\s+network){_POLITE_END}",
+    re.IGNORECASE | re.VERBOSE)
+_INFO_PROFILE = re.compile(
+    rf"^{_POLITE_START}(?:show\s+(?:my\s+)?system\s+profile|what(?:'s| is)\s+my\s+default\s+browser|what\s+coding\s+agents?\s+(?:do\s+i\s+have|are\s+installed)){_POLITE_END}",
+    re.IGNORECASE | re.VERBOSE)
+_AGENTS_LIST = re.compile(
+    rf"^{_POLITE_START}(?:list|show)\s+(?:my\s+|running\s+)?coding\s+agents?{_POLITE_END}",
+    re.IGNORECASE | re.VERBOSE)
+
+
+def _direct_native_reply(session: "ActionSession") -> dict | None:
+    """Zero-LLM fast skill for unambiguous macOS system, media, window, and
+    live system-info commands."""
+    text = " ".join(session.transcript.split()).rstrip(".!?")
+
+    def done(step: dict) -> dict:
+        return {
+            "goal": session.goal,
+            "sends": False,
+            "steps": [step],
+            "done": True,
+        }
+
+    if (m := _VOL_SET.match(text)) is not None:
+        level = int(m.group(1))
+        if 0 <= level <= 100:
+            return done({"do": "system_control", "action": "volume_set", "value": str(level)})
+    if _VOL_UP.match(text):
+        return done({"do": "system_control", "action": "volume_up"})
+    if _VOL_DOWN.match(text):
+        return done({"do": "system_control", "action": "volume_down"})
+    if _VOL_MUTE.match(text):
+        return done({"do": "system_control", "action": "volume_mute"})
+    if _VOL_UNMUTE.match(text):
+        return done({"do": "system_control", "action": "volume_unmute"})
+    if _BRIGHT_UP.match(text):
+        return done({"do": "system_control", "action": "brightness_up"})
+    if _BRIGHT_DOWN.match(text):
+        return done({"do": "system_control", "action": "brightness_down"})
+    if _DARK_ON.match(text):
+        return done({"do": "system_control", "action": "dark_mode_on"})
+    if _DARK_OFF.match(text):
+        return done({"do": "system_control", "action": "dark_mode_off"})
+    if _DARK_TOGGLE.match(text):
+        return done({"do": "system_control", "action": "dark_mode_toggle"})
+    if _AWAKE_ON.match(text):
+        return done({"do": "system_control", "action": "stay_awake_on"})
+    if _AWAKE_OFF.match(text):
+        return done({"do": "system_control", "action": "stay_awake_off"})
+    if _LOCK_SCREEN.match(text):
+        return done({"do": "system_control", "action": "lock_screen"})
+    if _MEDIA_NEXT.match(text):
+        return done({"do": "system_control", "action": "media_next"})
+    if _MEDIA_PREV.match(text):
+        return done({"do": "system_control", "action": "media_previous"})
+    if (m := _SPOTIFY_PLAY.match(text)) is not None:
+        query = _spoken_query(m.group("q"))
+        if query is not None:
+            from urllib.parse import quote
+            return done({"do": "open_url", "url": f"spotify:search:{quote(query)}"})
+    if _TILE_LEFT.match(text):
+        return done({"do": "window_control", "action": "tile_left"})
+    if _TILE_RIGHT.match(text):
+        return done({"do": "window_control", "action": "tile_right"})
+    if _TILE_MAX.match(text):
+        return done({"do": "window_control", "action": "tile_maximize"})
+    if _TILE_CENTER.match(text):
+        return done({"do": "window_control", "action": "tile_center"})
+    if _WIN_MIN.match(text):
+        return done({"do": "window_control", "action": "minimize"})
+    if _INFO_BATTERY.match(text):
+        return done({"do": "answer", "info": "battery"})
+    if _INFO_TIME.match(text):
+        return done({"do": "answer", "info": "time"})
+    if _INFO_DISK.match(text):
+        return done({"do": "answer", "info": "disk"})
+    if _INFO_MEMORY.match(text):
+        return done({"do": "answer", "info": "memory"})
+    if _INFO_NOW_PLAYING.match(text):
+        return done({"do": "answer", "info": "now_playing"})
+    if _INFO_CLIPBOARD.match(text):
+        return done({"do": "answer", "info": "clipboard"})
+    if _TAB_NEW.match(text):
+        return done({"do": "browser_control", "action": "new_tab"})
+    if _TAB_CLOSE.match(text):
+        return done({"do": "browser_control", "action": "close_tab"})
+    if _TAB_NEXT.match(text):
+        return done({"do": "browser_control", "action": "next_tab"})
+    if _TAB_PREV.match(text):
+        return done({"do": "browser_control", "action": "previous_tab"})
+    if _TAB_RELOAD.match(text):
+        return done({"do": "browser_control", "action": "reload"})
+    if _TAB_LIST.match(text):
+        return done({"do": "browser_control", "action": "list_tabs"})
+    if (m := _TAB_SWITCH.match(text)) is not None:
+        query = _spoken_query(m.group("q"))
+        if query is not None:
+            return done({"do": "browser_control", "action": "switch_tab", "target": query})
+    if _WIN_LIST.match(text):
+        return done({"do": "window_control", "action": "list"})
+    if _PAGE_READ.match(text):
+        return done({"do": "browser_control", "action": "read_page"})
+    if _RECENT_DOWNLOADS.match(text):
+        return done({"do": "browser_control", "action": "recent_downloads"})
+    if (m := _BOOKMARKS_FIND.match(text)) is not None:
+        query = _spoken_query(m.group("q"))
+        if query is not None:
+            return done({"do": "browser_control", "action": "bookmarks", "target": query})
+    if (m := _FIND_FILES.match(text)) is not None:
+        query = _spoken_query(m.group("q"))
+        if query is not None:
+            return done({"do": "find_files", "query": query})
+    if _INFO_CPU.match(text):
+        return done({"do": "answer", "info": "cpu"})
+    if _INFO_NETWORK.match(text):
+        return done({"do": "answer", "info": "network"})
+    if _INFO_PROFILE.match(text):
+        return done({"do": "answer", "info": "profile"})
+    if _AGENTS_LIST.match(text) and session.state.shell_access_enabled:
+        return done({"do": "coding_agent", "action": "list"})
+    return None

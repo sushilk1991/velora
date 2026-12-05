@@ -472,6 +472,8 @@ final class SettingsModel: ObservableObject {
         actionHotkey = config.actionHotkey
         actionsEnabled = config.actionsEnabled
         backgroundActions = config.backgroundActions
+        actionShellAccess = config.actionShellAccess
+        actionBrainBackend = config.actionBrainBackend
         voiceEdit = config.voiceEdit
         secondDictationHotkey = config.secondDictationHotkey
         secondDictationEnabled = config.secondDictationEnabled
@@ -681,6 +683,8 @@ final class SettingsModel: ObservableObject {
         actionHotkey = imported.shortcuts.action
         actionsEnabled = imported.shortcuts.actionsEnabled
         backgroundActions = imported.shortcuts.backgroundActions
+        actionShellAccess = imported.shortcuts.actionShellAccess
+        actionBrainBackend = imported.shortcuts.actionBrainBackend
         voiceEdit = imported.shortcuts.voiceEdit
         secondDictationHotkey = imported.shortcuts.secondDictation
         secondDictationEnabled = imported.shortcuts.secondDictationEnabled
@@ -1509,6 +1513,20 @@ final class SettingsModel: ObservableObject {
         didSet {
             guard !applyingImportedSettings, backgroundActions != oldValue else { return }
             config.backgroundActions = backgroundActions
+        }
+    }
+
+    @Published var actionShellAccess: Bool {
+        didSet {
+            guard !applyingImportedSettings, actionShellAccess != oldValue else { return }
+            config.actionShellAccess = actionShellAccess
+        }
+    }
+
+    @Published var actionBrainBackend: String {
+        didSet {
+            guard !applyingImportedSettings, actionBrainBackend != oldValue else { return }
+            config.actionBrainBackend = actionBrainBackend
         }
     }
 

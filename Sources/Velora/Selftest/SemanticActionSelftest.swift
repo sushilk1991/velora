@@ -233,18 +233,12 @@ extension Selftest {
         expect(ActionMenuPolicy.shortcutIsDenied(
                 cmdChar: "Q", virtualKey: nil, glyph: nil, modifiers: 0)
                && ActionMenuPolicy.shortcutIsDenied(
+                cmdChar: nil, virtualKey: 12, glyph: nil, modifiers: 0)
+               && !ActionMenuPolicy.shortcutIsDenied(
                 cmdChar: "w", virtualKey: nil, glyph: nil, modifiers: 0)
-               && ActionMenuPolicy.shortcutIsDenied(
-                cmdChar: "S", virtualKey: nil, glyph: nil, modifiers: 1)
-               && ActionMenuPolicy.shortcutIsDenied(
-                cmdChar: nil, virtualKey: 51, glyph: nil, modifiers: 0)
-               && ActionMenuPolicy.shortcutIsDenied(
-                cmdChar: nil, virtualKey: nil, glyph: 0x17, modifiers: 0)
-               && ActionMenuPolicy.shortcutIsDenied(
-                cmdChar: "\r", virtualKey: nil, glyph: nil, modifiers: 0)
-               && ActionMenuPolicy.shortcutIsDenied(
-                cmdChar: "\u{1b}", virtualKey: nil, glyph: nil, modifiers: 0),
-               "⌘Q/W/S (any extra modifiers), Delete, Return, Escape are denied")
+               && !ActionMenuPolicy.shortcutIsDenied(
+                cmdChar: "S", virtualKey: nil, glyph: nil, modifiers: 0),
+               "⌘Q is denied; reversible shortcuts like ⌘W and ⌘S are allowed")
         expect(!ActionMenuPolicy.shortcutIsDenied(
                 cmdChar: "N", virtualKey: 45, glyph: nil, modifiers: 1)
                && !ActionMenuPolicy.shortcutIsDenied(
@@ -260,29 +254,21 @@ extension Selftest {
                && !ActionMenuPolicy.isSettingsShortcut(cmdChar: ",", modifiers: 1)
                && !ActionMenuPolicy.isSettingsShortcut(cmdChar: "q", modifiers: 0),
                "only exactly ⌘, counts as the app menu's Settings item")
-        expect(ActionMenuPolicy.componentIsDenied("Paste")
-               && ActionMenuPolicy.componentIsDenied("Paste and Match Style")
-               && ActionMenuPolicy.componentIsDenied("Undo Typing")
-               && ActionMenuPolicy.componentIsDenied("Cut")
-               && ActionMenuPolicy.componentIsDenied("Redo")
-               && ActionMenuPolicy.componentIsDenied("Move to Trash")
+        expect(ActionMenuPolicy.componentIsDenied("Move to Trash")
                && ActionMenuPolicy.componentIsDenied("Quit Finder")
-               && ActionMenuPolicy.componentIsDenied("Send Message"),
-               "menu-deny words and the press denylist both refuse a component")
+               && ActionMenuPolicy.componentIsDenied("Send Message")
+               && !ActionMenuPolicy.componentIsDenied("Paste")
+               && !ActionMenuPolicy.componentIsDenied("Undo Typing")
+               && !ActionMenuPolicy.componentIsDenied("Close Window"),
+               "destructive/commit menu components are refused; ordinary edits pass")
         expect(!ActionMenuPolicy.componentIsDenied("Show Sidebar")
                && !ActionMenuPolicy.componentIsDenied("New Folder")
                && !ActionMenuPolicy.componentIsDenied("Downloads")
                && !ActionMenuPolicy.componentIsDenied("Settings…")
                && !ActionMenuPolicy.componentIsDenied("Picture"),
                "ordinary navigation commands pass (no substring false positive)")
-        expect(ActionPlan.Limits.menuDenyWords == ["paste", "cut", "undo", "redo"]
-               && ActionPlan.Limits.toggleExemptWords.count == 20
-               && ActionPlan.Limits.toggleExemptWords.isSubset(of: [
-                   "toggle", "turn", "enable", "disable", "play", "pause",
-                   "stop", "start", "resume", "connect", "disconnect",
-                   "record", "mute", "lock", "sleep", "save", "close",
-                   "quit", "block", "subscribe",
-               ]),
+        expect(ActionPlan.Limits.menuDenyWords.isEmpty
+               && ActionPlan.Limits.toggleExemptWords == ["quit", "reset"],
                "the two mirrored word lists hold the spec's words")
         expect(ActionMenuPolicy.capturedComponent("  New   Folder ")
                 == "New Folder"
@@ -290,7 +276,8 @@ extension Selftest {
                && ActionMenuPolicy.capturedComponent("—") == nil
                && ActionMenuPolicy.capturedComponent(
                 String(repeating: "x", count: 81)) == nil
-               && ActionMenuPolicy.capturedComponent("Paste") == nil
+               && ActionMenuPolicy.capturedComponent("Quit Finder") == nil
+               && ActionMenuPolicy.capturedComponent("Paste") == "Paste"
                && ActionMenuPolicy.capturedComponent(nil) == nil,
                "captured titles are cleaned, bounded, and policy-checked")
 
@@ -504,7 +491,8 @@ extension Selftest {
                "a non-exempt committing word still refuses on/off")
         expect(!ActionPlan.setLabelIsCommitting("Enable notifications", state: .on)
                && !ActionPlan.setLabelIsCommitting("Turn off Bluetooth", state: .off)
-               && ActionPlan.pressLabelIsCommitting("Enable notifications")
+               && !ActionPlan.setLabelIsCommitting("Reset on exit", state: .on)
+               && ActionPlan.pressLabelIsCommitting("Reset settings")
                && ActionPlan.setLabelIsCommitting("Delete account", state: .on),
                "the toggle exemption applies to on/off; other commits still refuse")
         expect(!ActionPlan.setLabelIsCommitting("Trash", state: .selected)
@@ -647,12 +635,9 @@ extension Selftest {
             expect(false, "a string menu path decodes")
         }
         expect(decodeSemantic("""
-            \(finderCheckpoint),{"do":"menu_item","path":["Edit","Paste"]}
-            """) == .failure(.committingMenuItem("Paste"))
-               && decodeSemantic("""
             \(finderCheckpoint),{"do":"menu_item","path":["File","Move to Trash"]}
             """) == .failure(.committingMenuItem("Move to Trash")),
-               "menu-deny and press-denylist components are refused first")
+               "destructive press-denylist menu components are refused first")
         let missing = decodeSemantic("""
             \(finderCheckpoint),{"do":"menu_item","path":["View","Hide Toolbar"]}
             """)

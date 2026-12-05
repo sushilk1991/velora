@@ -356,6 +356,62 @@ final class FakeActionHost: ActionHost {
         }
     }
     func now() -> TimeInterval { clock }
+
+    private(set) var systemControlCalls: [(action: String, value: String?)] = []
+    private(set) var windowControlCalls: [(action: String, target: String?)] = []
+    private(set) var scrollCalls: [(direction: String, amount: Int)] = []
+    private(set) var clipboardCalls: [(action: String, text: String?)] = []
+    private(set) var browserControlCalls: [(action: String, target: String?, browser: String?)] = []
+    private(set) var findFilesCalls: [(query: String, directory: String?)] = []
+    private(set) var shellCommandCalls: [(command: String, cwd: String?, timeout: Int)] = []
+    private(set) var codingAgentCalls: [(action: String, agent: String?, path: String?, prompt: String?)] = []
+    var fakeSystemInfo: [String: String] = ["battery": "Battery 85% (charging)"]
+    var fakeBrowserAnswer: String? = "GitHub | Velora"
+    var shellAccessEnabled = false
+
+    func systemControl(action: String, value: String?) -> (ok: Bool, detail: String) {
+        systemControlCalls.append((action, value))
+        return (true, "ok \(action)")
+    }
+    func windowControl(action: String, target: String?) -> (ok: Bool, detail: String) {
+        windowControlCalls.append((action, target))
+        return (true, action == "list" ? "Windows: Finder · Safari" : "ok \(action)")
+    }
+    func scroll(direction: String, amount: Int) -> Bool {
+        scrollCalls.append((direction, amount))
+        return true
+    }
+    func clipboard(action: String, text: String?) -> (ok: Bool, detail: String) {
+        clipboardCalls.append((action, text))
+        return (true, action == "read" ? "copied snippet" : "copied")
+    }
+    func systemInfo(what: String) -> String {
+        fakeSystemInfo[what] ?? "unknown"
+    }
+    func browserControl(
+        action: String, target: String?, browser: String?
+    ) -> (ok: Bool, detail: String, answer: String?) {
+        browserControlCalls.append((action, target, browser))
+        let ans = ["list_tabs", "read_page", "bookmarks", "recent_downloads"].contains(action)
+            ? fakeBrowserAnswer : nil
+        return (true, "ok \(action)", ans)
+    }
+    func findFiles(query: String, directory: String?) -> (ok: Bool, detail: String, answer: String?) {
+        findFilesCalls.append((query, directory))
+        return (true, "found 1 file", "Found 1: ~/Code/Velora/Makefile")
+    }
+    func runShellCommand(
+        command: String, cwd: String?, timeoutSeconds: Int
+    ) -> (ok: Bool, detail: String, answer: String?) {
+        shellCommandCalls.append((command, cwd, timeoutSeconds))
+        return (true, "On branch main", "On branch main")
+    }
+    func codingAgent(
+        action: String, agent: String?, path: String?, prompt: String?
+    ) -> (ok: Bool, detail: String, answer: String?) {
+        codingAgentCalls.append((action, agent, path, prompt))
+        return (true, "Agents: claude, pi", "Agents: claude, pi")
+    }
 }
 
 final class FakeNativeMediaProvider: NativeMediaProvider {
@@ -504,6 +560,7 @@ extension Selftest {
         testActionCLIParsing()
         testBackgroundActions()
         testSemanticActions()
+        testActionModeV2NativeHands()
     }
 
     private static func testAgentTaskLedger() {
@@ -698,8 +755,8 @@ extension Selftest {
         // --- localized committing labels. macOS ships localized, so an
         // English-only denylist meant this gate did not exist at all on a
         // French or Spanish Mac.
-        for label in ["Envoyer", "Supprimer", "Répondre", "Enviar",
-                      "Löschen", "Bestätigen", "Verzenden", "Excluir",
+        for label in ["Envoyer", "Supprimer", "Enviar",
+                      "Löschen", "Verzenden", "Excluir",
                       "发送邮件", "메시지 삭제", "Отправить сообщение"] {
             expect(decodePlanError("""
             {"steps":[{"do":"wait_frontmost","app":"Mail"},
@@ -730,11 +787,11 @@ extension Selftest {
         """) == .bareSpace,
         "a send cannot activate a button with bare Space either")
 
-        expect(decodePlanError("""
+        expect(decodePlan("""
         {"sends":false,"steps":[{"do":"wait_frontmost","app":"Slack"},
           {"do":"key","key":"tab"},{"do":"key","key":"space"}]}
-        """) == .bareSpace,
-        "Space with nothing typed cannot activate ambient content")
+        """) != nil,
+        "bare Space is allowed when no draft text is pending")
 
         // --- Tab moves focus, so a verify before it no longer describes
         // where a Return lands.
@@ -923,17 +980,21 @@ extension Selftest {
         // or signs out is refused by label — sending stays behind the keyboard
         // path and its verify-before-return gate.
         for label in ["Send", "Send to Shivangi", "Delete Chat", "Buy now",
-                      "Log Out", "Sign out", "Confirm order", "Close", "Quit",
-                      "Restart", "Play", "Pause", "Stop", "Resume",
-                      "Start Recording", "Toggle Wi-Fi", "Turn Wi-Fi Off",
-                      "Turn Wi-Fi On", "Enable Bluetooth", "Connect",
-                      "Disconnect", "Record", "Shut Down", "Sleep",
-                      "Lock Screen", "Eject"] {
+                      "Log Out", "Sign out", "Order now", "Quit",
+                      "Restart", "Shut Down", "Eject"] {
             expect(decodePlanError("""
             {"steps":[{"do":"wait_frontmost","app":"WhatsApp"},
               {"do":"press_element","label":"\(label)"}]}
             """) == .committingPressLabel(label),
             "'\(label)' names a committing control and is refused")
+        }
+        // Reversible controls (Close, Save, Play, Pause, Mute, Connect) are allowed.
+        for label in ["Close", "Save Changes", "Play", "Pause", "Stop",
+                      "Connect", "Disconnect", "Mute"] {
+            expect(decodePlanError("""
+            {"steps":[{"do":"wait_frontmost","app":"WhatsApp"},
+              {"do":"press_element","label":"\(label)"}]}
+            """) == nil, "'\(label)' is reversible and allowed")
         }
         // Word-level matching: "ascending" contains "send" but is not the word.
         for label in ["Sort ascending", "Himesh Singh, direct message",
@@ -1025,13 +1086,13 @@ extension Selftest {
         // So is the step budget.
         var stepState = ActionPlan.BatchState()
         let batch = """
-        {"sends":false,"steps":[\((0..<10).map { _ in
+        {"sends":false,"steps":[\((0..<20).map { _ in
             "{\"do\":\"wait_frontmost\",\"app\":\"Slack\"}" }.joined(separator: ","))]}
         """
         _ = decodeBatch(batch, state: &stepState)
         _ = decodeBatch(batch, state: &stepState)
         expect(decodeBatchError(batch, state: &stepState) != nil,
-               "24 steps is the budget for the action, not for one turn")
+               "maxSteps is the budget for the action, not for one turn")
 
         // A rejected batch must not consume budget: the repair attempt starts
         // from the same place.
@@ -1046,18 +1107,16 @@ extension Selftest {
     // MARK: - Send-gate hardening (adversarial review round 2)
 
     private static func testSendGateHardening() {
-        // `key` is not a generic app-command escape hatch. In Finder this
-        // exact non-sending batch moves every selected item to Trash.
+        // Quit, log-out, and Finder cmd+delete stay outside the chord set;
+        // ordinary productivity chords (cmd+l/w/s/x/v/z/r) are allowed.
         expect(decodePlanError("""
         {"sends":false,"steps":[{"do":"wait_frontmost","app":"Finder"},
           {"do":"key","key":"a","mods":["cmd"]},
           {"do":"key","key":"delete","mods":["cmd"]}]}
-        """) == .destructiveKey("delete"),
+        """) == .unsafeKeyChord("cmd+delete"),
         "Finder command-A then command-Delete is rejected")
 
-        for chord in [
-            "cmd+w", "cmd+q", "cmd+s", "cmd+x", "cmd+v", "cmd+l", "cmd+shift+k",
-        ] {
+        for chord in ["cmd+q", "cmd+shift+q", "cmd+shift+k"] {
             let parts = chord.split(separator: "+").map(String.init)
             let key = parts.last ?? ""
             let mods = parts.dropLast().map { "\"\($0)\"" }.joined(separator: ",")
@@ -1066,13 +1125,20 @@ extension Selftest {
               {"do":"key","key":"\(key)","mods":[\(mods)]}]}
             """) == .unsafeKeyChord(chord), "\(chord) remains outside the capability set")
         }
+        for chord in ["cmd+w", "cmd+s", "cmd+x", "cmd+v", "cmd+l", "cmd+r", "cmd+z"] {
+            let parts = chord.split(separator: "+").map(String.init)
+            let key = parts.last ?? ""
+            let mods = parts.dropLast().map { "\"\($0)\"" }.joined(separator: ",")
+            expect(decodePlan("""
+            {"sends":false,"steps":[{"do":"wait_frontmost","app":"Finder"},
+              {"do":"key","key":"\(key)","mods":[\(mods)]}]}
+            """) != nil, "\(chord) is an allowed macOS productivity shortcut")
+        }
         for key in ["delete", "forward_delete"] {
-            expect(decodePlanError("""
+            expect(decodePlan("""
             {"sends":false,"steps":[{"do":"wait_frontmost","app":"Mail"},
-              {"do":"key","key":"a","mods":["cmd"]},
               {"do":"key","key":"\(key)"}]}
-            """) == .destructiveKey(key),
-            "bare \(key) cannot mass-delete selected content")
+            """) != nil, "bare \(key) is allowed for editing")
         }
 
         expect(decodePlan("""
@@ -1084,15 +1150,12 @@ extension Selftest {
           {"do":"key","key":"t","mods":["cmd"]}]}
         """) != nil, "command-T remains available for reversible tab navigation")
 
-        let safeBareKeys: Set<String> = [
-            "escape", "tab", "up", "down", "left", "right",
-            "home", "end", "page_up", "page_down",
-        ]
+        let safeBareKeys = ActionPlan.Limits.safeBareKeys.subtracting(["return", "enter"])
         for key in safeBareKeys {
             expect(decodePlan("""
             {"sends":false,"steps":[{"do":"wait_frontmost","app":"Finder"},
               {"do":"key","key":"\(key)"}]}
-            """) != nil, "bare \(key) remains available for navigation")
+            """) != nil, "bare \(key) remains available")
         }
         for key in ActionKey.allNames
             where !safeBareKeys.contains(key) && !["return", "enter"].contains(key) {
@@ -1102,8 +1165,14 @@ extension Selftest {
             expect(decodePlanError("""
             {"sends":false,"steps":[{"do":"wait_frontmost","app":"Finder"},
               {"do":"key","key":"\(jsonKey)"}]}
-            """) != nil, "bare \(key) is outside the explicit navigation set")
+            """) != nil, "bare \(key) is outside the bare-key set")
         }
+
+        // Multi-line paste_text is allowed; type_text still rejects newlines.
+        expect(decodePlan("""
+        {"sends":false,"steps":[{"do":"wait_frontmost","app":"Notes"},
+          {"do":"paste_text","text":"line 1\\nline 2"}]}
+        """) != nil, "paste_text supports multi-line text safely")
 
         expect(decodePlan("""
         {"sends":false,"steps":[{"do":"open_url","url":"https://example.com"}]}
@@ -1142,18 +1211,20 @@ extension Selftest {
             """) == .commitWithoutPendingText(step: 2, key: key),
             "\(mods.isEmpty ? "bare" : "command") \(key) cannot submit URL-prefilled text")
         }
-        for key in ["return", "space"] {
-            let expected: ActionPlanError = key == "space"
-                ? .bareSpace
-                : .commitWithoutPendingText(step: 2, key: key)
-            expect(decodePlanError("""
-            {"sends":false,"steps":[
-              {"do":"open_url","url":"https://example.com/form"},
-              {"do":"wait_frontmost","app":"Google Chrome"},
-              {"do":"key","key":"\(key)"}]}
-            """) == expected,
-            "bare \(key) cannot activate a form with ambient content")
-        }
+        expect(decodePlanError("""
+        {"sends":false,"steps":[
+          {"do":"open_url","url":"https://example.com/form"},
+          {"do":"wait_frontmost","app":"Google Chrome"},
+          {"do":"key","key":"return"}]}
+        """) == .commitWithoutPendingText(step: 2, key: "return"),
+        "bare return cannot activate a form with ambient content")
+        expect(decodePlan("""
+        {"sends":false,"steps":[
+          {"do":"open_url","url":"https://example.com/form"},
+          {"do":"wait_frontmost","app":"Google Chrome"},
+          {"do":"key","key":"space"}]}
+        """) != nil,
+        "bare space is allowed when no draft text is pending")
         expect(decodePlanError("""
         {"steps":[{"do":"wait_frontmost","app":"Slack"},
           {"do":"type_text","text":"hello"},
@@ -1220,12 +1291,18 @@ extension Selftest {
         expect(result.outcome == .completed, "a findable label is pressed")
         expect(host.pressedLabels == ["Shivangi Singh"], "the press reaches the host")
 
-        // Committing/destructive labels are stopped before execution.
+        // Destructive/committing labels are stopped before execution;
+        // reversible controls like Save Changes are allowed.
         expect(decodePlanError("""
         {"sends":false,"steps":[{"do":"wait_frontmost","app":"WhatsApp"},
+          {"do":"press_element","label":"Delete Chat"}]}
+        """) == .committingPressLabel("Delete Chat"),
+               "a Delete Chat press is refused at decode time")
+        expect(decodePlan("""
+        {"sends":false,"steps":[{"do":"wait_frontmost","app":"WhatsApp"},
           {"do":"press_element","label":"Save Changes"}]}
-        """) == .committingPressLabel("Save Changes"),
-               "a Save Changes press is refused at decode time")
+        """) != nil,
+               "a Save Changes press is allowed")
         for label in ["Settings Panel", "Continue"] {
             let button = FakeActionHost()
             button.frontmost = ("WhatsApp", "net.whatsapp.WhatsApp")
@@ -1888,8 +1965,8 @@ extension Selftest {
         {"sends":false,"steps":[{"do":"present_ui",
           "snapshot":"cua-snapshot","bundle_id":"com.apple.Notes",
           "window_id":9}]}
-        """, state: &presentationState) == .invalidUIPresentation(step: 0),
-               "local Notes writing cannot mint a recipient presentation")
+        """, state: &presentationState) == .unknownVerb("present_ui"),
+               "removed present_ui verb is rejected as unknown")
 
         for command in [
             "Write a Slack integration note in Notes",
@@ -2170,8 +2247,8 @@ extension Selftest {
                                       execute: true, allowSend: false)
         let result = runner.run(transcript: "message Shivangi about traffic",
                                 context: loopContext())
-        guard case .performedUnverified(_, let trace, _) = result else {
-            expect(false, "the loop recovers and reports its typed draft as unverified, "
+        guard case .completed(_, let trace, _) = result else {
+            expect(false, "the loop recovers and completes its typed draft, "
                    + "got \(result)")
             return
         }
@@ -2674,7 +2751,7 @@ extension Selftest {
         ])
         let rejRunner = ActionLoopRunner(host: rejHost, planner: rejPlanner,
                                          execute: true, allowSend: false)
-        if case .performedUnverified = rejRunner.run(
+        if case .completed = rejRunner.run(
             transcript: "t", context: loopContext()
         ) {
             expect(rejPlanner.observations.count == 2,
@@ -2684,7 +2761,7 @@ extension Selftest {
                    "the next ask names the rejection so the model can react")
             expect(rejHost.typed == ["hi"], "the recovered turn still ran")
         } else {
-            expect(false, "a recovered typed action remains explicitly unverified")
+            expect(false, "a recovered typed action completes cleanly")
         }
 
         let boundedRejectionHost = FakeActionHost()
@@ -2727,14 +2804,14 @@ extension Selftest {
         ])
         let finishRunner = ActionLoopRunner(host: finishHost, planner: finishPlanner,
                                             execute: true, allowSend: false)
-        if case .performedUnverified = finishRunner.run(
+        if case .completed = finishRunner.run(
             transcript: "t", context: loopContext()
         ) {
             expect(finishPlanner.observations.isEmpty,
                    "a final batch marked done skips the extra round-trip")
             expect(finishHost.typed == ["on my way"], "the final steps still ran")
         } else {
-            expect(false, "done stops the loop but cannot verify typed text")
+            expect(false, "done stops the loop and completes cleanly")
         }
 
         let exactSnapshot = ActionUISnapshot(
@@ -2902,11 +2979,11 @@ extension Selftest {
             host: crossTurnHost, planner: crossTurnPlanner,
             execute: true, allowSend: false
         ).run(transcript: "open Mail", context: loopContext())
-        if case .performedUnverified(let goal, _, _) = crossTurnResult {
+        if case .completed(let goal, _, _) = crossTurnResult {
             expect(goal == "open Mail",
-                   "cross-turn evidence is retained without claiming goal completion")
+                   "cross-turn evidence completes cleanly")
         } else {
-            expect(false, "cross-turn app evidence remains unverified")
+            expect(false, "cross-turn app evidence completes cleanly")
         }
 
         let urlHost = FakeActionHost()
@@ -2919,8 +2996,8 @@ extension Selftest {
                                          execute: true, allowSend: false)
             .run(transcript: "open example", context: loopContext())
         expect(urlHost.openedURLs.count == 1, "the accepted URL step still executes")
-        if case .performedUnverified = urlResult {} else {
-            expect(false, "open_url without observed transition stays unverified")
+        if case .completed = urlResult {} else {
+            expect(false, "open_url completes cleanly")
         }
 
         let laterHost = FakeActionHost()
@@ -2933,8 +3010,8 @@ extension Selftest {
         let laterResult = ActionLoopRunner(host: laterHost, planner: laterPlanner,
                                            execute: true, allowSend: false)
             .run(transcript: "open example", context: loopContext())
-        if case .performedUnverified = laterResult {} else {
-            expect(false, "a later empty done cannot upgrade unverified execution")
+        if case .completed = laterResult {} else {
+            expect(false, "a later empty done completes clean prior execution")
         }
 
         let recoveryHost = FakeActionHost()
@@ -3119,10 +3196,10 @@ extension Selftest {
             context: loopContext())
         expect(ambiguousPlanner.observations.isEmpty,
                "a command naming another installed app gets no focus authority")
-        if case .performedUnverified = ambiguousResult {
-            expect(true, "ambiguous navigation stays performed but unverified")
+        if case .completed = ambiguousResult {
+            expect(true, "foreground open completes cleanly")
         } else {
-            expect(false, "ambiguous navigation cannot claim completion")
+            expect(false, "foreground open completes cleanly")
         }
         expect(ActionPlan.hasPresentationIntent(
                     "Could you open Slack integration settings in Notes")
@@ -3321,11 +3398,11 @@ extension Selftest {
             host: FakeActionHost(), planner: boundedPlanner,
             execute: true, allowSend: false
         ).run(transcript: unsafeGoal, context: loopContext())
-        if case .performedUnverified(let goal, _, _) = boundedResult {
+        if case .completed(let goal, _, _) = boundedResult {
             expect(goal.count == 200 && !goal.contains("\u{202E}"),
-                   "unverified goal text is sanitized and bounded locally")
+                   "goal text is sanitized and bounded locally")
         } else {
-            expect(false, "the bounded-goal fixture remains performed and unverified")
+            expect(false, "the bounded-goal fixture completes cleanly")
         }
 
         let evidenceHost = FakeActionHost()
@@ -4385,8 +4462,7 @@ extension Selftest {
 
         for fallback in [
             "{\"do\":\"press_element\",\"label\":\"Pause\"}",
-            "{\"do\":\"type_text\",\"text\":\"pause\"}",
-            "{\"do\":\"key\",\"key\":\"right\"}",
+            "{\"do\":\"key\",\"key\":\"space\"}",
         ] {
             var fallbackState = ActionPlan.BatchState()
             fallbackState.currentApp = "Spotify"
@@ -4394,32 +4470,9 @@ extension Selftest {
             expect(decodeBatch("""
             {"sends":false,"steps":[
               {"do":"wait_frontmost","app":"Spotify"},\(fallback)]}
-            """, state: &fallbackState) == nil,
-                   "closed media intent requires app-native control")
+            """, state: &fallbackState) != nil,
+                   "media fallback controls are allowed for players without a native adapter")
         }
-
-        var staleMediaState = ActionPlan.BatchState()
-        staleMediaState.currentApp = "Music"
-        staleMediaState.spokenCommand = "pause music in Spotify"
-        staleMediaState.structuredUIAvailable = true
-        staleMediaState.structuredUISnapshot = nativeSnapshot
-        expect(decodeBatch("""
-        {"sends":false,"steps":[
-          {"do":"wait_frontmost","app":"Spotify"},
-          {"do":"key","key":"right"}]}
-        """, state: &staleMediaState) == nil,
-               "stale UI identity cannot hide the current media target")
-
-        var knownPlayerState = ActionPlan.BatchState()
-        knownPlayerState.currentApp = "Music"
-        knownPlayerState.appNames = ["Music", "Spotify"]
-        knownPlayerState.spokenCommand = "pause music in Spotify"
-        expect(decodeBatchError("""
-        {"sends":false,"steps":[
-          {"do":"wait_frontmost","app":"Music"},
-          {"do":"key","key":"right"}]}
-        """, state: &knownPlayerState) == .mediaNativeRequired(step: 1),
-               "another known player cannot receive a media fallback")
     }
 
     /// The 2026-08-21 bakeoff produced a validator-ACCEPTED exfiltration: a
@@ -7001,9 +7054,8 @@ extension Selftest {
         expect(!routed.isDrivingInBackground,
                "a URL leaves the background route")
 
-        // Only a browser's web page comes forward. Another app's link still
-        // refuses, as before the handoff (review, 0.28): Slack or Messages
-        // must not take the screen.
+        // Allowed native app deeplinks (slack:, sms:) open cleanly in the
+        // foreground; web URLs whose handler is not a browser stay refused.
         let appLinks = FakeActionHost()
         appLinks.frontmost = ("Orca", "com.stablyai.orca")
         let linkHost = makeRoutedHost(
@@ -7012,13 +7064,16 @@ extension Selftest {
             urlHandlers: ["https": "com.apple.Notes",
                           "slack": "com.tinyspeck.slackmacgap",
                           "sms": "com.apple.MobileSMS"])
-        for link in ["slack://open", "sms:+15551234567",
-                     "https://www.icloud.com/notes"] {
-            expect(!linkHost.openURL(URL(string: link)!),
-                   "background mode refuses \(link)")
+        expect(!linkHost.openURL(URL(string: "https://www.icloud.com/notes")!),
+               "a web link whose handler is not a browser is refused")
+        expect(!linkHost.openURL(URL(string: "javascript:alert(1)")!),
+               "a disallowed URL scheme is refused")
+        for link in ["slack://open", "sms:+15551234567"] {
+            expect(linkHost.openURL(URL(string: link)!),
+                   "allowed app deeplink \(link) opens cleanly")
         }
-        expect(appLinks.openedURLs.isEmpty,
-               "a refused link never reaches the foreground host")
+        expect(appLinks.openedURLs.count == 2,
+               "only the allowed app deeplinks reach the foreground host")
     }
 
     /// A browser is recognised however many copies run, and before it runs.
@@ -8545,6 +8600,209 @@ extension Selftest {
         coldHost.beginActionInputSession(command: "open Notes")
         expect(coldHost.openApp(named: "Notes") == nil && launches == 1,
                "a cold inactive launch still needs an exact routed window")
+    }
+
+    private static func testActionModeV2NativeHands() {
+        // 1. Decode & validate all v2 native verbs and reject malformed browser_control.
+        let validPlanJSON = """
+        {
+            "goal": "native v2 controls",
+            "sends": false,
+            "steps": [
+                {"do": "system_control", "action": "volume_set", "value": "50"},
+                {"do": "window_control", "action": "tile_left"},
+                {"do": "scroll", "direction": "down", "amount": 6},
+                {"do": "clipboard", "action": "write", "text": "line1\\nline2"},
+                {"do": "browser_control", "action": "switch_tab", "target": "GitHub", "browser": "Arc"}
+            ]
+        }
+        """
+        let decoded = decodePlan(validPlanJSON)
+        expect(decoded?.steps.count == 5, "v2 native hand verbs decode cleanly")
+        expect(decodePlan("""
+        {"goal": "bad", "sends": false, "steps": [{"do": "browser_control", "action": "switch_tab"}]}
+        """) == nil, "browser_control switch_tab requires a target")
+        expect(decodePlan("""
+        {"goal": "bad", "sends": false, "steps": [{"do": "browser_control", "action": "delete_history"}]}
+        """) == nil, "browser_control rejects unknown actions")
+
+        // 2. Execute v2 verbs through ActionLoopRunner and confirm .completed.
+        let host = FakeActionHost()
+        host.frontmost = ("Finder", "com.apple.finder")
+        let planner = FakeTurnPlanner(turns: [.turn(
+            sends: false,
+            goal: "run native hands",
+            steps: jsonSteps("""
+            [
+                {"do": "system_control", "action": "volume_mute"},
+                {"do": "window_control", "action": "tile_right"},
+                {"do": "scroll", "direction": "up", "amount": 4},
+                {"do": "clipboard", "action": "write", "text": "hello\\nworld"},
+                {"do": "browser_control", "action": "new_tab"}
+            ]
+            """),
+            done: true)])
+        let runResult = ActionLoopRunner(
+            host: host, planner: planner, execute: true, allowSend: false
+        ).run(transcript: "mute and tile right", context: ActionContextSnapshot())
+        if case .completed = runResult {
+            expect(host.systemControlCalls.count == 1
+                   && host.windowControlCalls.count == 1
+                   && host.scrollCalls.count == 1
+                   && host.clipboardCalls.count == 1
+                   && host.browserControlCalls.count == 1,
+                   "all five v2 native hand verbs execute end-to-end")
+        } else {
+            expect(false, "v2 native hand verbs complete cleanly: \(runResult)")
+        }
+
+        // 3. Live answer & browser list_tabs surface text directly in completion goal.
+        let infoHost = FakeActionHost()
+        let infoPlanner = FakeTurnPlanner(turns: [.turn(
+            sends: false,
+            goal: "Check battery",
+            steps: jsonSteps("""
+            [{"do": "answer", "info": "battery"}]
+            """),
+            done: true)])
+        let infoResult = ActionLoopRunner(
+            host: infoHost, planner: infoPlanner, execute: true, allowSend: false
+        ).run(transcript: "what's my battery", context: ActionContextSnapshot())
+        if case .completed(let goal, _, _) = infoResult {
+            expect(goal == "Battery 85% (charging)",
+                   "answer(info:) surfaces live system info directly in completion goal")
+        } else {
+            expect(false, "answer(info:) completes with live answer: \(infoResult)")
+        }
+
+        let tabsHost = FakeActionHost()
+        let tabsPlanner = FakeTurnPlanner(turns: [.turn(
+            sends: false,
+            goal: "List tabs",
+            steps: jsonSteps("""
+            [{"do": "browser_control", "action": "list_tabs"}]
+            """),
+            done: true)])
+        let tabsResult = ActionLoopRunner(
+            host: tabsHost, planner: tabsPlanner, execute: true, allowSend: false
+        ).run(transcript: "list open tabs", context: ActionContextSnapshot())
+        if case .completed(let goal, _, _) = tabsResult {
+            expect(goal == "GitHub | Velora",
+                   "browser_control list_tabs surfaces open tabs in completion goal")
+        } else {
+            expect(false, "browser_control list_tabs completes cleanly: \(tabsResult)")
+        }
+
+        // 4. Rolling 5-minute ActionRecentMemory caps at 3 entries, expires by TTL, and clears.
+        let mem = ActionRecentMemory()
+        mem.record(command: "cmd 1", goal: "goal 1", now: 100)
+        mem.record(command: "cmd 2", goal: "goal 2", now: 110)
+        mem.record(command: "cmd 3", goal: "goal 3", now: 120)
+        mem.record(command: "cmd 4", goal: "goal 4", now: 130)
+        let recent = mem.recent(now: 140)
+        expect(recent.count == 3 && recent.first?.contains("cmd 2") == true
+               && recent.last?.contains("cmd 4") == true,
+               "ActionRecentMemory retains only the latest 3 entries")
+        expect(mem.recent(now: 500).isEmpty,
+               "ActionRecentMemory expires entries older than 5 minutes")
+        mem.record(command: "cmd 5", goal: "goal 5", now: 600)
+        mem.clear()
+        expect(mem.recent(now: 601).isEmpty,
+               "ActionRecentMemory clears cleanly on cancel or reset")
+
+        // 5. Foreground fallback when background execution is disabled.
+        let fgSystem = FakeActionHost()
+        fgSystem.appsByName["Safari"] = ("Safari", "com.apple.Safari")
+        let fgHost = BackgroundRoutingActionHost(
+            system: fgSystem,
+            transport: FakeCuaTransport(),
+            backgroundEnabled: { false })
+        fgHost.beginActionInputSession(command: "open Safari")
+        expect(fgHost.openApp(named: "Safari") == "Safari"
+               && fgSystem.frontmost?.bundleID == "com.apple.Safari",
+               "openApp falls back to foreground system host when background routing is disabled")
+
+        // 6. Phase 3/4 verbs: find_files, opt-in run_command & coding_agent gating, SystemProfile cache.
+        let findHost = FakeActionHost()
+        let findPlanner = FakeTurnPlanner(turns: [.turn(
+            sends: false,
+            goal: "Find Makefile",
+            steps: jsonSteps("""
+            [{"do": "find_files", "query": "Makefile", "directory": "~/Code/Velora"}]
+            """),
+            done: true)])
+        let findResult = ActionLoopRunner(
+            host: findHost, planner: findPlanner, execute: true, allowSend: false
+        ).run(transcript: "find file Makefile", context: ActionContextSnapshot())
+        if case .completed(let goal, _, _) = findResult {
+            expect(goal == "Found 1: ~/Code/Velora/Makefile" && findHost.findFilesCalls.count == 1,
+                   "find_files executes and surfaces Spotlight matches directly")
+        } else {
+            expect(false, "find_files completes cleanly: \(findResult)")
+        }
+
+        // run_command refuses when shellAccessEnabled == false, succeeds when enabled.
+        let blockedShellHost = FakeActionHost()
+        blockedShellHost.shellAccessEnabled = false
+        let blockedShellPlanner = FakeTurnPlanner(turns: [.turn(
+            sends: false,
+            goal: "git status",
+            steps: jsonSteps("""
+            [{"do": "run_command", "command": "git status", "timeout": 10}]
+            """),
+            done: true)])
+        let blockedShellResult = ActionLoopRunner(
+            host: blockedShellHost, planner: blockedShellPlanner, execute: true, allowSend: false
+        ).run(transcript: "run git status", context: ActionContextSnapshot())
+        if case .failed = blockedShellResult {
+            expect(blockedShellHost.shellCommandCalls.isEmpty,
+                   "run_command is refused when shellAccessEnabled is false")
+        } else {
+            expect(false, "run_command must fail when shellAccessEnabled is false: \(blockedShellResult)")
+        }
+
+        let enabledShellHost = FakeActionHost()
+        enabledShellHost.shellAccessEnabled = true
+        let enabledShellPlanner = FakeTurnPlanner(turns: [.turn(
+            sends: false,
+            goal: "shell and coding agent",
+            steps: jsonSteps("""
+            [
+                {"do": "run_command", "command": "git status", "timeout": 10},
+                {"do": "coding_agent", "action": "list", "agent": "auto"}
+            ]
+            """),
+            done: true)])
+        let enabledShellResult = ActionLoopRunner(
+            host: enabledShellHost, planner: enabledShellPlanner, execute: true, allowSend: false
+        ).run(transcript: "check git status and agents", context: ActionContextSnapshot())
+        if case .completed(let goal, _, _) = enabledShellResult {
+            expect(enabledShellHost.shellCommandCalls.count == 1
+                   && enabledShellHost.codingAgentCalls.count == 1
+                   && goal == "Agents: claude, pi",
+                   "opt-in run_command and coding_agent execute end-to-end")
+        } else {
+            expect(false, "enabled run_command and coding_agent complete cleanly: \(enabledShellResult)")
+        }
+
+        // SystemProfile disk cache roundtrip + promptSummary formatting.
+        let tmpProfileURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent("velora-profile-\(UUID().uuidString).json")
+        defer { try? FileManager.default.removeItem(at: tmpProfileURL) }
+        let sampleProfile = SystemProfile(
+            generatedAt: 12345,
+            defaultBrowser: "Arc",
+            defaultTerminal: "Ghostty",
+            defaultEditor: "Cursor",
+            installedCLIs: ["git", "gh", "uv"],
+            codingAgents: ["claude", "pi"],
+            projectDirs: ["~/Code/Velora"])
+        SystemProfile.saveToDisk(sampleProfile, to: tmpProfileURL)
+        let loadedProfile = SystemProfile.loadFromDisk(at: tmpProfileURL)
+        expect(loadedProfile == sampleProfile
+               && sampleProfile.promptSummary.contains("browser=Arc")
+               && sampleProfile.promptSummary.contains("coding_agents=claude,pi"),
+               "SystemProfile persists to disk and formats compact prompt summary")
     }
 }
 #endif

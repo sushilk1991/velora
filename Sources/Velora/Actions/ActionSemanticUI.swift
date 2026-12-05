@@ -338,23 +338,13 @@ enum ActionMenuPolicy {
     /// AXMenuItemCmdModifiers bit: set = the shortcut has no ⌘.
     static let noCommandModifierBit = 8
 
-    /// ⌘ with these characters quits, closes, saves, cuts, pastes, undoes,
-    /// hides, deletes, commits, or cancels. Lowercased; control characters
-    /// are AppKit's key equivalents for Delete/Forward Delete/Return/Enter/Esc.
-    static let deniedCommandCharacters: Set<String> = [
-        "q", "w", "s", "x", "v", "z", "h",
-        "\u{8}", "\u{7f}", "\u{f728}", "\r", "\n", "\u{3}", "\u{1b}",
-    ]
-    /// Virtual key codes for the same keys (Q W S X V Z H, Delete, Forward
-    /// Delete, Return, keypad Enter, Enter, Escape).
-    static let deniedVirtualKeys: Set<Int> = [
-        12, 13, 1, 7, 9, 6, 4, 51, 117, 36, 76, 52, 53,
-    ]
-    /// Menu glyphs: Enter, Forward Delete, Return, Return R2L, nonmarking
-    /// Return, Delete, Escape.
-    static let deniedGlyphs: Set<Int> = [
-        0x04, 0x0A, 0x0B, 0x0C, 0x0D, 0x17, 0x1B,
-    ]
+    /// ⌘Q quits the app. Reversible menu shortcuts (Save, Close, Undo, Paste,
+    /// Cut, Hide) are allowed so Action Mode can use real macOS menus.
+    static let deniedCommandCharacters: Set<String> = ["q"]
+    /// Virtual key code for Q (12).
+    static let deniedVirtualKeys: Set<Int> = [12]
+    /// Menu glyphs: none blocked beyond ⌘Q.
+    static let deniedGlyphs: Set<Int> = []
 
     static func usesCommand(modifiers: Int?) -> Bool {
         (modifiers ?? 0) & noCommandModifierBit == 0

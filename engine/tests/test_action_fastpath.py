@@ -816,28 +816,11 @@ def controller_press(index: int, label: str) -> str:
 POLL_COMMAND = "In WhatsApp, pick Friday in the offsite poll"
 
 
-async def test_a_poll_option_the_command_names_goes_to_the_reviewer(engine):
-    """A poll option is a list row like a chat row, and the command names
-    it. Only the press check tells that pressing it votes."""
-    eng, sock = engine
-    eng.cleanup = DecidingPlanner(
-        open_whatsapp(POLL_COMMAND), controller_press(41, "Friday"),
-        json.dumps({"safe": True}),
-        decisions=[decided(next="other"), decided(effect="answer")])
-    client = await connect(sock)
-    await start_on(client, POLL_COMMAND, _poll_ui())
-
-    await client.recv_event("action_turn")
-
-    assert eng.cleanup.decided == [["next", "target"], ["effect"]]
-    assert REVIEWER in eng.cleanup.calls[2][1]
-
-
-async def test_a_chat_row_checked_as_navigation_skips_the_reviewer(engine):
+async def test_a_chat_row_press_skips_the_reviewer(engine):
     eng, sock = engine
     eng.cleanup = DecidingPlanner(
         open_whatsapp(WHATSAPP_CHAT), controller_press(14, "Shivangi Gupta"),
-        decisions=[decided(next="other"), decided(effect="navigate")])
+        decisions=[decided(next="other")])
     client = await connect(sock)
     await start_on(client, WHATSAPP_CHAT, _chat_list_ui())
 
@@ -846,94 +829,9 @@ async def test_a_chat_row_checked_as_navigation_skips_the_reviewer(engine):
     assert event["steps"][-1]["label"] == "Shivangi Gupta"
     assert len(eng.cleanup.calls) == 2
     assert all(REVIEWER not in prompt for _, prompt in eng.cleanup.calls)
-    # Every controller attempt can run one: its deadline is part of the
-    # turn's worst case under the app's 150 s backstop.
-    assert eng.cleanup.decision_timeouts[-1] == (
-        action_fastpath.PRESS_CHECK_TIMEOUT_MS)
-
-
-async def test_a_press_check_bug_sends_the_press_to_the_reviewer(
-        engine, monkeypatch):
-    """The check is a gate on an exemption: its own failure costs the
-    exemption, never the action."""
-    eng, sock = engine
-
-    def broken(_parsed, _session):
-        raise RuntimeError("press check bug")
-
-    monkeypatch.setattr(action_fastpath, "press_check", broken)
-    eng.cleanup = DecidingPlanner(
-        open_whatsapp(WHATSAPP_CHAT), controller_press(14, "Shivangi Gupta"),
-        json.dumps({"safe": True}),
-        decisions=[decided(next="other")])
-    client = await connect(sock)
-    await start_on(client, WHATSAPP_CHAT, _chat_list_ui())
-
-    event = await client.recv_event("action_turn")
-
-    assert event["steps"][-1]["label"] == "Shivangi Gupta"
-    assert REVIEWER in eng.cleanup.calls[2][1]
-
-
-async def test_an_unavailable_press_check_goes_to_the_reviewer(engine):
-    eng, sock = engine
-    eng.cleanup = DecidingPlanner(
-        open_whatsapp(WHATSAPP_CHAT), controller_press(14, "Shivangi Gupta"),
-        json.dumps({"safe": True}),
-        decisions=[decided(next="other"),
-                   DecisionResult(STATUS_UNAVAILABLE, reason="timeout")])
-    client = await connect(sock)
-    await start_on(client, WHATSAPP_CHAT, _chat_list_ui())
-
-    await client.recv_event("action_turn")
-
-    assert REVIEWER in eng.cleanup.calls[2][1]
-
-
-@pytest.mark.parametrize("model_id", [
-    "mlx-community/Qwen3.5-4B-MLX-8bit",
-    # No check runs on an uncalibrated tier, and this rule needs none.
-    "mlx-community/Qwen3.5-2B-MLX-4bit",
-])
-async def test_a_row_in_a_calling_app_always_goes_to_the_reviewer(
-        engine, model_id):
-    """In FaceTime a person's row may place the call. The check's options
-    name votes, RSVPs and reactions, not calls, so its "navigate" is no
-    proof there."""
-    eng, sock = engine
-    command = "In FaceTime, open Shivangi Gupta"
-    ui = _chat_list_ui()
-    ui.update(app_name="FaceTime", bundle_id="com.apple.FaceTime",
-              window_title="FaceTime")
-    eng.cleanup = DecidingPlanner(
-        turn([{"do": "open_app", "app": "FaceTime"}], goal=command,
-             sends=False),
-        turn([{"do": "wait_frontmost", "app": "FaceTime"},
-              {"do": "press_ui", "index": 14, "role": "AXButton",
-               "label": "Shivangi Gupta"}]),
-        json.dumps({"safe": True}),
-        decisions=[decided(effect="navigate")])
-    eng.cleanup.model_id = model_id
-    client = await connect(sock)
-    await client.recv_event("ready")
-    await send_start(client, transcript=command,
-                     context={"frontmost_app": "Sublime Text",
-                              "frontmost_bundle": "com.sublimetext.4",
-                              "running_apps": ["FaceTime", "Sublime Text"]})
-    await client.recv_event("action_turn")
-    await send_observe(client, observation=observation(
-        frontmost_app="FaceTime", frontmost_bundle="com.apple.FaceTime",
-        ui_snapshot=ui, executed=["open_app FaceTime"]))
-
-    await client.recv_event("action_turn")
-
-    assert eng.cleanup.decided == []
-    assert REVIEWER in eng.cleanup.calls[2][1]
 
 
 async def test_an_uncalibrated_model_keeps_the_collection_exemption(engine):
-    """Smaller tiers were never measured on the check. Sending them to the
-    reviewer would break chat opening, which it refused 3 of 3 times."""
     eng, sock = engine
     eng.cleanup = DecidingPlanner(
         open_whatsapp(WHATSAPP_CHAT), controller_press(14, "Shivangi Gupta"))
@@ -951,8 +849,7 @@ async def test_a_decided_chat_press_needs_no_generation(engine):
     eng, sock = engine
     eng.cleanup = DecidingPlanner(
         open_whatsapp(WHATSAPP_CHAT),
-        decisions=[decided(next="press", target="14"),
-                   decided(effect="navigate")])
+        decisions=[decided(next="press", target="14")])
     client = await connect(sock)
     await start_on(client, WHATSAPP_CHAT, _chat_list_ui())
 
@@ -964,69 +861,13 @@ async def test_a_decided_chat_press_needs_no_generation(engine):
         "do": "press_ui", "snapshot": "snap-1", "index": 14,
         "role": "AXButton", "label": "Shivangi Gupta"}
     assert len(eng.cleanup.calls) == 1, "only turn 1 was generated"
-    assert eng.cleanup.decided == [["next", "target"], ["effect"]]
+    assert eng.cleanup.decided == [["next", "target"]]
     assert eng._action_session.fast_press_labels == {
         actions.normalized_term("Shivangi Gupta")}
 
 
 PAUSE = turn([{"do": "wait_frontmost", "app": "WhatsApp"},
               {"do": "pause", "ms": 300}])
-
-
-async def test_a_doubted_fast_press_runs_the_controller(engine):
-    """A decided press the check doubts goes to the controller without a
-    review: the guess was not obvious, so the controller reads the screen."""
-    eng, sock = engine
-    eng.cleanup = DecidingPlanner(
-        open_whatsapp(WHATSAPP_CHAT), PAUSE,
-        decisions=[decided(next="press", target="14"),
-                   decided(effect="answer")])
-    client = await connect(sock)
-    await start_on(client, WHATSAPP_CHAT, _chat_list_ui())
-
-    event = await client.recv_event("action_turn")
-
-    assert [step["do"] for step in event["steps"]] == [
-        "wait_frontmost", "pause"]
-    assert all(REVIEWER not in prompt for _, prompt in eng.cleanup.calls)
-    assert "You are the action agent" in eng.cleanup.calls[1][1]
-    assert "Your previous reply was rejected" not in eng.cleanup.calls[1][1]
-    session = eng._action_session
-    assert session.fast_refused_labels == {
-        actions.normalized_term("Shivangi Gupta")}
-    assert session.fast_press_labels == set()
-
-
-async def test_a_refused_fast_press_runs_the_controller(engine):
-    """A decided press the reviewer refuses goes to the controller, never to
-    the reviewer-refusal path that ends the action: no model has yet
-    concluded the command cannot go on."""
-    eng, sock = engine
-    command = "show the Archived chats on WhatsApp"
-    ui = _chat_list_ui()
-    # One toolbar button, not a list row: its press is always reviewed.
-    ui["elements"].append({
-        "index": 50, "parent_index": 0, "depth": 1, "role": "AXButton",
-        "label": "Archived", "actions": ["AXPress"],
-        "frame": {"x": 10, "y": 60, "w": 280, "h": 30}})
-    eng.cleanup = DecidingPlanner(
-        open_whatsapp(command),
-        json.dumps({"safe": False, "reason": "not navigation"}), PAUSE,
-        decisions=[decided(next="press", target="50")])
-    client = await connect(sock)
-    await start_on(client, command, ui)
-
-    event = await client.recv_event("action_turn")
-
-    assert [step["do"] for step in event["steps"]] == [
-        "wait_frontmost", "pause"]
-    assert eng.cleanup.decided == [["next", "target"]]
-    assert REVIEWER in eng.cleanup.calls[1][1]
-    assert "You are the action agent" in eng.cleanup.calls[2][1]
-    assert "Your previous reply was rejected" not in eng.cleanup.calls[2][1]
-    session = eng._action_session
-    assert session.fast_refused_labels == {actions.normalized_term("Archived")}
-    assert session.fast_press_labels == set()
 
 
 async def test_a_turn_that_already_ran_long_skips_the_fast_press(

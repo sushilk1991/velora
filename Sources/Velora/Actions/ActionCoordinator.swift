@@ -47,6 +47,16 @@ struct ActionContextSnapshot {
     /// need it: the window title alone cannot tell Gmail's inbox from its
     /// compose view.
     var pageURL: String = ""
+    /// User's system default web browser (e.g. "Safari", "Google Chrome", "Arc").
+    var defaultBrowser: String = ""
+    /// Cached compact environment profile (default apps, dev CLIs, coding agents, project dirs).
+    var systemProfile: String = ""
+    /// Whether the user explicitly opted into shell & coding-agent execution.
+    var shellAccessEnabled: Bool = false
+    /// Selected Action Mode planner backend ("local", "claude", "codex", "pi").
+    var brainBackend: String = "local"
+    /// Short rolling memory of recent completed actions (last 5 minutes, max 3).
+    var recentHistory: [String] = []
     var uiSnapshot: ActionUISnapshot?
 
     var payload: [String: Any] {
@@ -59,6 +69,11 @@ struct ActionContextSnapshot {
             "selection": selection,
             "screen_names": screenNames,
             "page_url": pageURL,
+            "default_browser": defaultBrowser,
+            "system_profile": systemProfile,
+            "shell_access_enabled": shellAccessEnabled,
+            "brain_backend": brainBackend,
+            "recent_history": recentHistory,
         ]
         if let uiSnapshot { out["ui_snapshot"] = uiSnapshot.payload }
         return out
@@ -71,7 +86,9 @@ struct ActionContextSnapshot {
         windowTitle: String? = nil,
         selection: String = "",
         screenNames: [String] = [],
-        pageURL: String = ""
+        pageURL: String = "",
+        shellAccessEnabled: Bool = false,
+        brainBackend: String = "local"
     ) -> ActionContextSnapshot {
         var snapshot = ActionContextSnapshot()
         let ownPID = ProcessInfo.processInfo.processIdentifier
@@ -90,7 +107,72 @@ struct ActionContextSnapshot {
         snapshot.selection = String(selection.prefix(400))
         snapshot.screenNames = screenNames
         snapshot.pageURL = String(pageURL.prefix(300))
+        let profile = SystemProfile.current()
+        snapshot.defaultBrowser = profile.defaultBrowser.isEmpty
+            ? NativeSystemHands.defaultBrowserName : profile.defaultBrowser
+        snapshot.systemProfile = String(profile.promptSummary.prefix(240))
+        snapshot.shellAccessEnabled = shellAccessEnabled
+        snapshot.brainBackend = brainBackend
+        snapshot.recentHistory = ActionRecentMemory.shared.recent()
         return snapshot
+    }
+}
+
+/// Lightweight rolling memory of recent completed Action Mode commands.
+///
+/// Gives follow-up voice commands ("now mute it", "close that tab", "scroll down")
+/// immediate conversational continuity without persisting anything to disk or
+/// growing prompt size unboundedly.
+final class ActionRecentMemory {
+    static let shared = ActionRecentMemory()
+
+    static let maxEntries = 3
+    static let ttlSeconds: TimeInterval = 300
+
+    private struct Entry {
+        let timestamp: TimeInterval
+        let summary: String
+    }
+
+    private let lock = NSLock()
+    private var entries: [Entry] = []
+
+    func record(command: String, goal: String, now: TimeInterval = Date().timeIntervalSince1970) {
+        let cleanCmd = ActionPlan.sanitize(command)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleanCmd.isEmpty else { return }
+        let cleanGoal = ActionPlan.sanitize(goal)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let summary: String
+        if cleanGoal.isEmpty || cleanGoal.caseInsensitiveCompare(cleanCmd) == .orderedSame {
+            summary = String(cleanCmd.prefix(120))
+        } else {
+            summary = "\(String(cleanCmd.prefix(65))) -> \(String(cleanGoal.prefix(55)))"
+        }
+        lock.lock()
+        defer { lock.unlock() }
+        pruneLocked(now: now)
+        entries.append(Entry(timestamp: now, summary: summary))
+        if entries.count > Self.maxEntries {
+            entries.removeFirst(entries.count - Self.maxEntries)
+        }
+    }
+
+    func recent(now: TimeInterval = Date().timeIntervalSince1970) -> [String] {
+        lock.lock()
+        defer { lock.unlock() }
+        pruneLocked(now: now)
+        return entries.map(\.summary)
+    }
+
+    func clear() {
+        lock.lock()
+        entries.removeAll()
+        lock.unlock()
+    }
+
+    private func pruneLocked(now: TimeInterval) {
+        entries.removeAll { now - $0.timestamp > Self.ttlSeconds }
     }
 }
 
@@ -267,6 +349,24 @@ extension ActionPlan {
                 return "choose menu \(path.joined(separator: " > "))"
             case .findUI(let text):
                 return "find \"\(text)\" in the window"
+            case .systemControl(let action, let value):
+                return value.map { "\(action) (\($0))" } ?? action
+            case .windowControl(let action, let target):
+                return target.map { "\(action) \($0)" } ?? action
+            case .scroll(let direction, let amount):
+                return "scroll \(direction) \(amount)"
+            case .clipboard(let action, _):
+                return "clipboard \(action)"
+            case .answer(let text, let info):
+                return info.map { "answer live \($0)" } ?? (text ?? "answer")
+            case .browserControl(let action, let target, _):
+                return target.map { "\(action) \($0)" } ?? action
+            case .findFiles(let query, let directory):
+                return directory.map { "find files \"\(query)\" in \($0)" } ?? "find files \"\(query)\""
+            case .runCommand(let command, _, _):
+                return "run `\(String(command.prefix(80)))`"
+            case .codingAgent(let action, let agent, _, _):
+                return "coding agent \(action) \(agent ?? "auto")"
             }
         }
     }
@@ -280,11 +380,9 @@ extension ActionPlan {
 /// Lives for exactly one action: send a command, wait for that action's turn
 /// event, hand it back as a value.
 final class EngineTurnPlanner: ActionTurnPlanner {
-    /// One turn may chain controller, UI reviewer, completion/target verifier,
-    /// and one repair. The previous 65 s backstop predated those calls and
-    /// cancelled a healthy engine mid-review, producing "session already
-    /// finished". The action's 180 s wall remains the outer bound.
-    static let turnTimeout: TimeInterval = 150
+    /// Single-pass controller (+ optional cached target verifier for sends)
+    /// with one repair retry. The action's 180 s wall remains the outer bound.
+    static let turnTimeout: TimeInterval = 75
 
     let id = UUID().uuidString
     private let client: EngineClient
@@ -413,6 +511,7 @@ final class ActionCoordinator {
     private var completion: ((ActionResult) -> Void)?
     private var executing = false
     private var executeRequested = false
+    private var activeTranscript = ""
 
     init(client: EngineClient, host: ActionHost) {
         self.client = client
@@ -457,6 +556,13 @@ final class ActionCoordinator {
         self.completion = completion
         executeRequested = execute
         executing = false
+        activeTranscript = transcript
+        let normalizedTranscript = transcript
+            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if normalizedTranscript.hasPrefix("new task")
+            || normalizedTranscript.hasPrefix("forget") {
+            ActionRecentMemory.shared.clear()
+        }
         // The loop blocks on real UI (activation polling, per-chunk typing)
         // and on the model between batches; it never touches the main thread.
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
@@ -468,6 +574,7 @@ final class ActionCoordinator {
     }
 
     func cancel() {
+        ActionRecentMemory.shared.clear()
         runner?.cancel()
         // Whichever state the loop is in — mid-batch or waiting on the model —
         // one of these two reaches it.
@@ -496,9 +603,15 @@ final class ActionCoordinator {
         case .completed(let goal, let trace, _):
             for line in trace { veloraLog("Velora: action · \(line)") }
             veloraLog("Velora: action completed — \(goal)")
+            if executeRequested {
+                ActionRecentMemory.shared.record(command: activeTranscript, goal: goal)
+            }
         case .ready(let goal, let trace, _):
             for line in trace { veloraLog("Velora: action · \(line)") }
             veloraLog("Velora: action target ready — \(goal)")
+            if executeRequested {
+                ActionRecentMemory.shared.record(command: activeTranscript, goal: goal)
+            }
         case .performedUnverified(let goal, let trace, _):
             for line in trace { veloraLog("Velora: action · \(line)") }
             veloraLog("Velora: action ran without completion evidence — \(goal)")
@@ -513,6 +626,7 @@ final class ActionCoordinator {
         runner = nil
         planner = nil
         executing = false
+        activeTranscript = ""
         // Cleared before the callback: `completion` is nilled first so a
         // callback that starts another action cannot be mistaken for a second
         // completion of this one.

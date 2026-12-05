@@ -564,11 +564,11 @@ def test_checkpoints_in_front_of_a_state_proof_are_dropped():
                           "assert": "on"}], done=True)
 
 
-def test_media_commands_still_require_the_media_capability():
+def test_media_commands_allow_ui_fallback_when_needed():
     session = make_session("pause music", focus_pane())
-    with pytest.raises(actions.PlanError, match="media_control"):
-        accept(session, [wait("Music"),
-                         set_ui(7, "AXCheckBox", "Pause", "on")])
+    out = accept(session, [wait("Music"),
+                           set_ui(7, "AXCheckBox", "Pause", "on")])
+    assert out["steps"][-1]["do"] == "set_ui"
 
 
 # ------------------------------------------------------------- menu_item
@@ -607,18 +607,15 @@ def test_menu_item_not_found_lists_the_real_children_for_the_repair():
     assert len(actions.turn_repair_note("x" * 1_000)) > 400
 
 
-def test_menu_item_refuses_commits_and_content_edits():
+def test_menu_item_refuses_destructive_commits_and_allows_edits():
     session = make_session("tidy up this folder", finder())
-    for path in (("File", "Close Window"), ("Edit", "Paste Item"),
-                 ("Edit", "Undo Move"), ("Edit", "Cut"), ("Edit", "Redo"),
-                 ("File", "Move to Trash")):
+    for path in (("File", "Move to Trash"), ("Finder", "Quit Finder")):
         with pytest.raises(actions.PlanError, match="committing or editing"):
             accept(session, [wait("Finder"), menu(*path)])
-    # A spelling that hides the commit word still matches a listed item
-    # whose words carry it; the listed form is checked too.
-    with pytest.raises(actions.PlanError, match="committing or editing"):
-        accept(session, [wait("Finder"), menu("File", "SaveAs")])
     assert accept(session, [wait("Finder"), menu("Edit", "Copy")])
+    assert accept(session, [wait("Finder"), menu("File", "Close Window")])
+    assert accept(session, [wait("Finder"), menu("Edit", "Paste Item")])
+    assert accept(session, [wait("Finder"), menu("Edit", "Undo Move")])
 
 
 def test_menu_item_shape_checkpoint_source_and_app_rules():
@@ -1034,10 +1031,9 @@ async def test_busy_window_find_then_select(engine):
     assert len(eng.cleanup.calls) == 2
 
 
-async def test_refused_review_on_a_find_result_repairs_instead_of_ending(engine):
-    """A complete find result can act but never proves completion, so the
-    later-turn "refused review → completion check" path would end the action
-    with nothing run. The controller gets the refusal as its repair."""
+async def test_find_result_press_runs_directly_without_reviewer(engine):
+    """A complete find result executes press_ui directly in a single controller
+    pass without a second uncached UI-Action Reviewer call."""
     eng, sock = engine
     details = {"do": "press_ui", "index": 6, "role": "AXButton",
                "label": "general channel details"}
@@ -1045,9 +1041,6 @@ async def test_refused_review_on_a_find_result_repairs_instead_of_ending(engine)
         turn([{"do": "find_ui", "text": "general"}],
              goal="open the general channel details", sends=False),
         turn([wait("Slack"), details]),
-        json.dumps({"safe": False, "reason": "looks selected already"}),
-        turn([wait("Slack"), details]),
-        json.dumps({"safe": True}),
     )
     client = await connect(sock)
     await client.recv_event("ready")
@@ -1063,9 +1056,7 @@ async def test_refused_review_on_a_find_result_repairs_instead_of_ending(engine)
     evt = await client.recv_event("action_turn")
     assert evt["done"] is False
     assert evt["steps"][-1]["do"] == "press_ui"
-    assert "looks selected already" in eng.cleanup.calls[3][1], (
-        "the refusal reached the controller's repair note")
-    assert len(eng.cleanup.calls) == 5
+    assert len(eng.cleanup.calls) == 2
 
 
 def test_a_joined_label_is_named_by_its_spoken_spellings():

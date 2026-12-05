@@ -112,6 +112,24 @@ enum ActionStep: Equatable {
     case menuItem(snapshotID: String, path: [String])
     /// Sticky find scope for later incomplete observations. Not an effect.
     case findUI(String)
+    /// Direct native macOS system/media/path control (instant, no GUI clicks).
+    case systemControl(action: String, value: String?)
+    /// Direct native macOS window management (tile, minimize, close, focus).
+    case windowControl(action: String, target: String?)
+    /// Smooth mouse-wheel scroll on the front window.
+    case scroll(direction: String, amount: Int)
+    /// Read or write the system pasteboard.
+    case clipboard(action: String, text: String?)
+    /// Direct answer / live system-info query shown in the HUD.
+    case answer(text: String?, info: String?)
+    /// Direct native browser tab & navigation control (Safari + Chromium family).
+    case browserControl(action: String, target: String?, browser: String?)
+    /// Instant Spotlight file search via `mdfind`.
+    case findFiles(query: String, directory: String?)
+    /// Opt-in `/bin/zsh -lc` shell command execution (gated by Settings + AST safety).
+    case runCommand(command: String, cwd: String?, timeoutSeconds: Int)
+    /// Opt-in local coding agent orchestration (`claude`, `codex`, `pi`, `opencode`, `tmux`).
+    case codingAgent(action: String, agent: String?, path: String?, prompt: String?)
 
     /// Steps that put characters or keystrokes into another app.
     var isInput: Bool {
@@ -227,7 +245,6 @@ enum ActionPlanError: Error, Equatable {
     case incompleteStructuredUI(step: Int)
     case partialUIUnmentioned(step: Int)
     case invalidStructuredUICapability(step: Int)
-    case invalidUIPresentation(step: Int)
     case stateProofRequired(step: Int)
     case mutationRequiresFreshObservation(step: Int)
     case pressRequiresFreshObservation(step: Int)
@@ -282,8 +299,6 @@ enum ActionPlanError: Error, Equatable {
             return "step \(step) cites a partial UI label absent from the command"
         case .invalidStructuredUICapability(let step):
             return "step \(step) does not cite an exact current UI capability"
-        case .invalidUIPresentation(let step):
-            return "step \(step) does not cite the exact routed UI window"
         case .stateProofRequired(let step):
             return "step \(step) follows an exact text write; verify_state first"
         case .mutationRequiresFreshObservation(let step):
@@ -354,7 +369,7 @@ extension ActionPlan {
     /// guards the machine, and only one of them is holding the Accessibility
     /// grant.
     enum Limits {
-        static let maxSteps = 24
+        static let maxSteps = 48
         static let maxTextChars = 2_000
         static let maxTotalTextChars = 4_000
         static let maxPauseMs = 3_000
@@ -363,20 +378,17 @@ extension ActionPlan {
         static let defaultWaitMs = 8_000
         static let maxKeyRepeat = 12
         static let minVerifyTermCharacters = 3
-        static let mediaFallbackVerbs: Set<String> = [
-            "type_text", "replace_text", "search_text", "paste_text", "key",
-            "press_element", "press_ui",
-        ]
+        static let mediaFallbackVerbs: Set<String> = []
         // A changed exact result may be one character; the engine attests its
         // complete before/after tree and the app rechecks the live label.
         static let minChangedVerifyCharacters = 1
-        /// Deliberately short: every scheme's worst case must be "a window
-        /// opened". App deeplinks (`shortcuts://run-shortcut`, raycast,
-        /// obsidian, things, vscode) are excluded because they reach scripting
-        /// bridges, and a URL step has neither a focus checkpoint nor a
-        /// verification step in front of it.
+        /// Safe URL schemes: web, messaging, and non-scripting native app
+        /// deeplinks. Scripting/code-exec schemes stay blocked.
         static let allowedURLSchemes: Set<String> = [
             "https", "http", "slack", "mailto", "tel", "facetime", "sms",
+            "spotify", "x-apple.systempreferences", "notion",
+            "linear", "discord", "zoommtg", "tg", "whatsapp", "notes",
+            "reminders", "calshow",
         ]
         /// Keys that commit whatever is currently typed — WITH OR WITHOUT
         /// modifiers. ⌘Return is Send in Gmail, Slack (enter-newline mode),
@@ -385,12 +397,14 @@ extension ActionPlan {
         static let committingKeys: Set<String> = ["return", "enter"]
         static let destructiveKeys: Set<String> = ["delete", "forward_delete"]
         /// The complete unmodified-key surface. Text entry uses bounded
-        /// type_text/paste_text; all other bare keys are app command surfaces.
-        /// Return/Enter remain only behind their action-owned-text gate.
-        // safe_bare_keys: down end enter escape home left page_down page_up return right tab up
+        /// type_text/paste_text; bare Space, Delete, function keys, navigation
+        /// keys, and Return/Enter (behind its action-owned-text gate) are allowed.
+        // safe_bare_keys: delete down end enter escape f1 f10 f11 f12 f2 f3 f4 f5 f6 f7 f8 f9 forward_delete home left page_down page_up return right space tab up
         static let safeBareKeys: Set<String> = [
-            "escape", "tab", "up", "down", "left", "right",
+            "escape", "tab", "space", "delete", "forward_delete",
+            "up", "down", "left", "right",
             "home", "end", "page_up", "page_down", "return", "enter",
+            "f1", "f2", "f3", "f4", "f5", "f6", "f7", "f8", "f9", "f10", "f11", "f12",
         ]
         /// press_element label bounds, mirrored from the engine.
         static let minPressLabelCharacters = 3
@@ -398,67 +412,37 @@ extension ActionPlan {
         /// Exact structured labels are already bounded at the AX projection.
         /// Do not apply the shorter fuzzy-search bound to their identity.
         static let maxStructuredUILabelCharacters = 180
-        /// Words that mark a control as committing or state-changing — a
-        /// press may navigate, never change app state. Checked word-by-word
-        /// AND against each
-        /// adjacent pair joined ("Log Out" → "logout"), so "Ascending" never
-        /// trips on the substring "send" but "Send to Priya" is refused.
-        /// Mirrored from `velora_engine/actions.py`; the engine test
-        /// `test_press_denylist_matches_the_swift_mirror` reads the marker
-        /// line below, so keep it in sync with this set.
-        // press_denylist: abmelden abschicken absenden accept acheter afmelden agree antworten apagar approve archivar archive archiver beantwoorden bestaetigen bestatigen betalen bevestigen bezahlen block borrar buy call cancel cancella cerrarsesion checkout close compartilhar compartir comprar connect condividi conferma confirm confirmar confirmer deactivate deconnecter delen delete disable discard disconnect disconnetti donate doorsturen effacer eject elimina eliminar eliminare enable encaminhar enviar envoyer erase excluir forward inoltra invia inviare kaufen kopen leave lock loeschen logoff logout loschen mute order paga pagar pagare partager pause pay payer play post publicar publier publish purchase quit record reenviar remove renew reply repondre report reset responder restart resume rispondi sairdaconta save sedeconnecter send senden share shutdown signout sleep start stop submit subscribe subscription supprimer teilen toggle transfer transferer trash turn tweet uitloggen unfollow unsubscribe verwijderen verzenden weiterleiten withdraw
+        /// Words that mark a control as truly destructive, financial, or
+        /// externally committing. Ordinary reversible UI controls are allowed.
+        /// Mirrored from `velora_engine/actions.py`; contract-tested.
+        // press_denylist: abmelden abschicken absenden acheter afmelden apagar betalen bezahlen borrar buy cancella cerrarsesion checkout comprar deactivate deconnecter delete discard disconnetti donate effacer eject elimina eliminar eliminare enviar envoyer erase excluir invia inviare kaufen kopen loeschen logoff logout loschen order paga pagar pagare pay payer post publicar publier publish purchase quit remove reset restart sairdaconta sedeconnecter send senden shutdown signout submit supprimer transfer trash tweet uitloggen unsubscribe verwijderen verzenden withdraw
         static let pressDenyWords: Set<String> = [
-            "send", "submit", "post", "publish", "reply", "delete", "remove",
-            "discard", "pay", "buy", "purchase", "order", "checkout", "confirm",
-            "accept", "agree", "call", "transfer", "forward", "share", "tweet",
-            "block", "leave", "archive", "unsubscribe", "logout", "signout",
-            "trash", "erase", "reset", "approve", "withdraw", "report", "mute",
-            "unfollow", "subscribe", "close", "quit", "restart",
-            "play", "pause", "stop", "resume", "start", "toggle", "turn",
-            "enable", "connect", "disconnect", "record", "shutdown", "sleep",
-            "lock", "eject",
-            // Web-commit verbs (2026-08-21 review): links are pressable in
-            // browsers now, and billing/settings pages commit through
-            // link-styled controls ("Cancel subscription", "Deactivate
-            // account", "Save changes", "Donate", "Renew", "Log off").
-            "cancel", "subscription", "deactivate", "disable", "donate",
-            "logoff", "save", "renew",
-            // Localized labels for the same controls. macOS ships localized,
-            // and an English-only list meant this gate did not exist at all on
-            // a French or Spanish Mac (audited bypass, 2026-08-04). Diacritics
-            // are folded before matching, so "Répondre" arrives as "repondre"
-            // and "Löschen" as "loschen".
-            "enviar", "eliminar", "borrar", "pagar", "comprar", "confirmar",
-            "publicar", "responder", "reenviar", "compartir", "archivar",
-            "envoyer", "supprimer", "effacer", "payer", "acheter", "confirmer",
-            "publier", "repondre", "transferer", "partager", "archiver",
+            "send", "submit", "post", "publish", "tweet",
+            "delete", "remove", "discard", "trash", "erase", "reset",
+            "pay", "buy", "purchase", "order", "checkout", "transfer", "withdraw",
+            "donate", "unsubscribe", "deactivate",
+            "logout", "signout", "logoff", "quit", "restart", "shutdown", "eject",
+            "enviar", "eliminar", "borrar", "pagar", "comprar", "publicar",
+            "envoyer", "supprimer", "effacer", "payer", "acheter", "publier",
             "senden", "loschen", "loeschen", "bezahlen", "kaufen",
-            "bestatigen", "bestaetigen", "antworten", "weiterleiten", "teilen",
             "abschicken", "absenden",
-            "excluir", "apagar", "encaminhar", "compartilhar",
-            "invia", "inviare", "elimina", "eliminare", "cancella", "paga",
-            "pagare", "conferma", "rispondi", "inoltra", "condividi",
-            "verzenden", "verwijderen", "betalen", "kopen", "bevestigen",
-            "beantwoorden", "doorsturen", "delen",
-            // Sign-out, which the first pass covered only in English.
-            // Two-word forms are caught by the joined-pair check, so the pair
-            // spelling is what goes here.
+            "excluir", "apagar",
+            "invia", "inviare", "elimina", "eliminare", "cancella", "paga", "pagare",
+            "verzenden", "verwijderen", "betalen", "kopen",
             "cerrarsesion", "deconnecter", "sedeconnecter", "abmelden",
             "afmelden", "disconnetti", "sairdaconta", "uitloggen",
         ]
         /// A switch label names a setting, not a commit: `set_ui` on/off
         /// uses the press denylist MINUS these words. Mirrored from the
         /// engine's TOGGLE_EXEMPT_WORDS (contract-tested via this marker).
-        // toggle_exempt: toggle turn enable disable play pause stop start resume connect disconnect record mute lock sleep save close quit block subscribe
+        // toggle_exempt: quit reset
         static let toggleExemptWords: Set<String> = [
-            "toggle", "turn", "enable", "disable", "play", "pause", "stop",
-            "start", "resume", "connect", "disconnect", "record", "mute",
-            "lock", "sleep", "save", "close", "quit", "block", "subscribe",
+            "quit", "reset",
         ]
-        /// Content edits a menu command may never perform, on top of the
-        /// press denylist. Mirrored from the engine's MENU_DENY_WORDS.
-        // menu_deny: paste cut undo redo
-        static let menuDenyWords: Set<String> = ["paste", "cut", "undo", "redo"]
+        /// Menu commands blocked on top of the press denylist. Mirrored from
+        /// the engine's MENU_DENY_WORDS.
+        // menu_deny: 
+        static let menuDenyWords: Set<String> = []
         /// The same controls in scripts the word splitter cannot tokenize —
         /// Japanese and Chinese have no spaces, so a word list can never match
         /// them. Checked as substrings of the folded label. Mirrored from
@@ -485,18 +469,28 @@ extension ActionPlan {
             "tab", "up", "down", "left", "right",
             "home", "end", "page_up", "page_down",
         ]
-        /// A modified key is an app command surface. Keep only Action Mode's
-        /// explicit search, reversible compose/tab, copy,
-        /// selection and navigation capabilities. Save/close/quit/cut/delete
-        /// and unknown chords stay unreachable.
-        // safe_modified_key_chords: cmd+a cmd+c cmd+down cmd+end cmd+enter cmd+f cmd+home cmd+k cmd+left cmd+n cmd+page_down cmd+page_up cmd+return cmd+right cmd+t cmd+up option+down option+end option+home option+left option+page_down option+page_up option+right option+up shift+down shift+end shift+home shift+left shift+page_down shift+page_up shift+right shift+tab shift+up
+        /// Standard macOS productivity shortcuts, browser navigation, tab
+        /// switching, clipboard/editing, selection, and cursor navigation.
+        /// Quit (`cmd+q`) and log-out (`cmd+shift+q`) stay excluded.
+        // safe_modified_key_chords: cmd+0 cmd+1 cmd+2 cmd+3 cmd+4 cmd+5 cmd+6 cmd+7 cmd+8 cmd+9 cmd+a cmd+c cmd+down cmd+end cmd+enter cmd+equal cmd+f cmd+h cmd+home cmd+k cmd+l cmd+left cmd+left_bracket cmd+minus cmd+n cmd+p cmd+page_down cmd+page_up cmd+r cmd+return cmd+right cmd+right_bracket cmd+s cmd+shift+down cmd+shift+end cmd+shift+home cmd+shift+left cmd+shift+left_bracket cmd+shift+n cmd+shift+p cmd+shift+right cmd+shift+right_bracket cmd+shift+t cmd+shift+up cmd+shift+z cmd+space cmd+t cmd+tab cmd+up cmd+v cmd+w cmd+x cmd+z control+shift+tab control+tab option+down option+end option+home option+left option+page_down option+page_up option+right option+up shift+down shift+end shift+home shift+left shift+page_down shift+page_up shift+right shift+tab shift+up
         static let safeModifiedKeyChords: Set<String> = [
-            "cmd+a", "cmd+c", "cmd+f", "cmd+k", "cmd+n", "cmd+t",
-            "shift+tab", "cmd+return", "cmd+enter",
+            "cmd+0", "cmd+1", "cmd+2", "cmd+3", "cmd+4",
+            "cmd+5", "cmd+6", "cmd+7", "cmd+8", "cmd+9",
+            "cmd+a", "cmd+c", "cmd+f", "cmd+h", "cmd+k", "cmd+l",
+            "cmd+n", "cmd+p", "cmd+r", "cmd+s", "cmd+t", "cmd+v",
+            "cmd+w", "cmd+x", "cmd+z",
+            "cmd+minus", "cmd+equal", "cmd+left_bracket", "cmd+right_bracket",
+            "cmd+space", "cmd+tab", "cmd+return", "cmd+enter",
             "cmd+up", "cmd+down", "cmd+left", "cmd+right",
             "cmd+home", "cmd+end", "cmd+page_up", "cmd+page_down",
+            "cmd+shift+p", "cmd+shift+z", "cmd+shift+t", "cmd+shift+n",
+            "cmd+shift+left_bracket", "cmd+shift+right_bracket",
+            "cmd+shift+up", "cmd+shift+down", "cmd+shift+left", "cmd+shift+right",
+            "cmd+shift+home", "cmd+shift+end",
+            "control+tab", "control+shift+tab",
             "option+up", "option+down", "option+left", "option+right",
             "option+home", "option+end", "option+page_up", "option+page_down",
+            "shift+tab",
             "shift+up", "shift+down", "shift+left", "shift+right",
             "shift+home", "shift+end", "shift+page_up", "shift+page_down",
         ]
@@ -527,6 +521,35 @@ extension ActionPlan {
         /// Total URL length, mirroring the engine's `_require_str` bound.
         /// Swift had no equivalent, so a 1,900-character path the engine
         /// refused would have been accepted here (review finding).
+        static let systemControlActions: Set<String> = [
+            "volume_up", "volume_down", "volume_mute", "volume_unmute", "volume_set",
+            "brightness_up", "brightness_down",
+            "dark_mode_on", "dark_mode_off", "dark_mode_toggle",
+            "stay_awake_on", "stay_awake_off", "stay_awake_toggle",
+            "lock_screen",
+            "media_play_pause", "media_play", "media_pause",
+            "media_next", "media_previous",
+            "open_path", "reveal_path", "notify",
+        ]
+        static let windowControlActions: Set<String> = [
+            "tile_left", "tile_right", "tile_maximize", "tile_center",
+            "minimize", "close", "focus", "list",
+        ]
+        static let scrollDirections: Set<String> = ["up", "down", "left", "right"]
+        static let clipboardActions: Set<String> = ["write", "read"]
+        static let systemInfoQueries: Set<String> = [
+            "battery", "time", "disk", "memory", "volume", "now_playing", "clipboard",
+            "cpu", "network", "profile",
+        ]
+        static let browserControlActions: Set<String> = [
+            "new_tab", "close_tab", "next_tab", "previous_tab",
+            "switch_tab", "list_tabs", "reload",
+            "read_page", "bookmarks", "recent_downloads",
+        ]
+        static let codingAgentActions: Set<String> = ["list", "read", "prompt", "start"]
+        static let codingAgentNames: Set<String> = ["auto", "claude", "codex", "pi", "opencode", "aider"]
+        static let maxShellCommandCharacters = 600
+        static let maxShellTimeoutSeconds = 30
         static let maxURLCharacters = 2_000
     }
 
@@ -1485,17 +1508,22 @@ extension ActionPlan {
                 guard focusEstablished else {
                     throw ActionPlanError.inputBeforeFocus(step: index)
                 }
-                guard let text = step["text"] as? String, !text.isEmpty else {
+                guard let rawText = step["text"] as? String, !rawText.isEmpty else {
                     throw ActionPlanError.missingField(step: index, field: "text")
                 }
-                guard !text.contains("\n"), !text.contains("\r") else {
+                let allowNewlines = verb == "paste_text" || verb == "replace_text"
+                if !allowNewlines, (rawText.contains("\n") || rawText.contains("\r")) {
                     throw ActionPlanError.newlineInText(step: index)
                 }
+                let text = allowNewlines
+                    ? rawText.replacingOccurrences(of: "\r\n", with: "\n")
+                        .replacingOccurrences(of: "\r", with: "\n")
+                    : rawText
                 guard text.count <= Limits.maxTextChars else {
                     throw ActionPlanError.textTooLong(text.count)
                 }
-                let cleaned = ActionPlan.sanitize(text)
-                guard !cleaned.trimmingCharacters(in: .whitespaces).isEmpty else {
+                let cleaned = ActionPlan.sanitize(text, allowNewlines: allowNewlines)
+                guard !cleaned.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
                     throw ActionPlanError.missingField(step: index, field: "text")
                 }
                 totalText += cleaned.count
@@ -1597,9 +1625,6 @@ extension ActionPlan {
                 guard ActionKey.keyCode(for: name) != nil else {
                     throw ActionPlanError.unknownKey(name)
                 }
-                guard !Limits.destructiveKeys.contains(name) else {
-                    throw ActionPlanError.destructiveKey(name)
-                }
                 var mods: [String] = []
                 for rawMod in (step["mods"] as? [Any] ?? []) {
                     guard let text = rawMod as? String else {
@@ -1610,9 +1635,6 @@ extension ActionPlan {
                         throw ActionPlanError.unknownModifier(text)
                     }
                     if !mods.contains(canonical) { mods.append(canonical) }
-                }
-                if name == "space", mods.isEmpty {
-                    throw ActionPlanError.bareSpace
                 }
                 if mods.isEmpty, !Limits.safeBareKeys.contains(name) {
                     throw ActionPlanError.unsafeBareKey(name)
@@ -1657,6 +1679,9 @@ extension ActionPlan {
                         // person.
                         throw ActionPlanError.unverifiedSend(step: index)
                     }
+                }
+                if name == "space", mods.isEmpty, pendingText {
+                    throw ActionPlanError.bareSpace
                 }
                 steps.append(.key(name: name, mods: mods, repeatCount: repeatCount))
                 if committing {
@@ -1921,8 +1946,154 @@ extension ActionPlan {
                 }
                 steps.append(.findUI(query))
 
-            case "present_ui":
-                throw ActionPlanError.invalidUIPresentation(step: index)
+            case "system_control":
+                let action = try string("action").lowercased()
+                guard Limits.systemControlActions.contains(action) else {
+                    throw ActionPlanError.unknownVerb("system_control:\(action)")
+                }
+                let rawValue = (step["value"] as? String).map {
+                    ActionPlan.sanitize($0.trimmingCharacters(in: .whitespacesAndNewlines))
+                }.flatMap { $0.isEmpty ? nil : String($0.prefix(400)) }
+                if action == "volume_set" {
+                    guard let v = rawValue.flatMap(Int.init), (0...100).contains(v) else {
+                        throw ActionPlanError.missingField(step: index, field: "value")
+                    }
+                } else if ["open_path", "reveal_path", "notify"].contains(action),
+                          rawValue == nil {
+                    throw ActionPlanError.missingField(step: index, field: "value")
+                }
+                steps.append(.systemControl(action: action, value: rawValue))
+
+            case "window_control":
+                let action = try string("action").lowercased()
+                guard Limits.windowControlActions.contains(action) else {
+                    throw ActionPlanError.unknownVerb("window_control:\(action)")
+                }
+                let target = (step["target"] as? String).map {
+                    ActionPlan.sanitize($0.trimmingCharacters(in: .whitespacesAndNewlines))
+                }.flatMap { $0.isEmpty ? nil : String($0.prefix(120)) }
+                steps.append(.windowControl(action: action, target: target))
+
+            case "scroll":
+                let direction = try string("direction").lowercased()
+                guard Limits.scrollDirections.contains(direction) else {
+                    throw ActionPlanError.missingField(step: index, field: "direction")
+                }
+                let amount = (step["amount"] as? NSNumber).map {
+                    CFNumberIsFloatType($0) || CFGetTypeID($0) == CFBooleanGetTypeID()
+                        ? -1 : $0.intValue
+                } ?? 5
+                guard (1...30).contains(amount) else {
+                    throw ActionPlanError.repeatOutOfRange(amount)
+                }
+                steps.append(.scroll(direction: direction, amount: amount))
+
+            case "clipboard":
+                let action = try string("action").lowercased()
+                guard Limits.clipboardActions.contains(action) else {
+                    throw ActionPlanError.missingField(step: index, field: "action")
+                }
+                var cleanedText: String? = nil
+                if action == "write" {
+                    guard let rawText = step["text"] as? String, !rawText.isEmpty else {
+                        throw ActionPlanError.missingField(step: index, field: "text")
+                    }
+                    let normalized = rawText.replacingOccurrences(of: "\r\n", with: "\n")
+                        .replacingOccurrences(of: "\r", with: "\n")
+                    guard normalized.count <= Limits.maxTextChars else {
+                        throw ActionPlanError.textTooLong(normalized.count)
+                    }
+                    let cleaned = ActionPlan.sanitize(normalized, allowNewlines: true)
+                    guard !cleaned.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+                        throw ActionPlanError.missingField(step: index, field: "text")
+                    }
+                    cleanedText = cleaned
+                }
+                steps.append(.clipboard(action: action, text: cleanedText))
+
+            case "answer":
+                let rawInfo = (step["info"] as? String)?
+                    .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                if let rawInfo, !rawInfo.isEmpty, !Limits.systemInfoQueries.contains(rawInfo) {
+                    throw ActionPlanError.missingField(step: index, field: "info")
+                }
+                let info = (rawInfo?.isEmpty == false) ? rawInfo : nil
+                let text = (step["text"] as? String).map {
+                    ActionPlan.sanitize($0.trimmingCharacters(in: .whitespacesAndNewlines))
+                }.flatMap { $0.isEmpty ? nil : String($0.prefix(400)) }
+                guard info != nil || text != nil else {
+                    throw ActionPlanError.missingField(step: index, field: "text")
+                }
+                steps.append(.answer(text: text, info: info))
+
+            case "browser_control":
+                let action = try string("action").lowercased()
+                guard Limits.browserControlActions.contains(action) else {
+                    throw ActionPlanError.missingField(step: index, field: "action")
+                }
+                let target = (step["target"] as? String).map {
+                    ActionPlan.sanitize($0.trimmingCharacters(in: .whitespacesAndNewlines))
+                }.flatMap { $0.isEmpty ? nil : String($0.prefix(120)) }
+                if action == "switch_tab", target == nil {
+                    throw ActionPlanError.missingField(step: index, field: "target")
+                }
+                let browser = (step["browser"] as? String).map {
+                    ActionPlan.sanitize($0.trimmingCharacters(in: .whitespacesAndNewlines))
+                }.flatMap { $0.isEmpty ? nil : String($0.prefix(80)) }
+                steps.append(.browserControl(action: action, target: target, browser: browser))
+
+            case "find_files":
+                let query = String(ActionPlan.sanitize(try string("query"))
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                    .prefix(160))
+                guard !query.isEmpty else {
+                    throw ActionPlanError.missingField(step: index, field: "query")
+                }
+                let dir = (step["directory"] as? String).map {
+                    ActionPlan.sanitize($0.trimmingCharacters(in: .whitespacesAndNewlines))
+                }.flatMap { $0.isEmpty ? nil : String($0.prefix(240)) }
+                steps.append(.findFiles(query: query, directory: dir))
+
+            case "run_command":
+                let rawCmd = try string("command")
+                let command = ActionPlan.sanitize(rawCmd)
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !command.isEmpty, command.count <= Limits.maxShellCommandCharacters else {
+                    throw ActionPlanError.missingField(step: index, field: "command")
+                }
+                let timeout = (step["timeout"] as? NSNumber).map {
+                    CFNumberIsFloatType($0) || CFGetTypeID($0) == CFBooleanGetTypeID()
+                        ? -1 : $0.intValue
+                } ?? 15
+                guard (1...Limits.maxShellTimeoutSeconds).contains(timeout) else {
+                    throw ActionPlanError.missingField(step: index, field: "timeout")
+                }
+                let cwd = (step["cwd"] as? String).map {
+                    ActionPlan.sanitize($0.trimmingCharacters(in: .whitespacesAndNewlines))
+                }.flatMap { $0.isEmpty ? nil : String($0.prefix(240)) }
+                steps.append(.runCommand(command: command, cwd: cwd, timeoutSeconds: timeout))
+
+            case "coding_agent":
+                let action = try string("action").lowercased()
+                guard Limits.codingAgentActions.contains(action) else {
+                    throw ActionPlanError.missingField(step: index, field: "action")
+                }
+                let rawAgent = (step["agent"] as? String)?
+                    .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                if let rawAgent, !rawAgent.isEmpty, !Limits.codingAgentNames.contains(rawAgent) {
+                    throw ActionPlanError.missingField(step: index, field: "agent")
+                }
+                let agent = (rawAgent?.isEmpty == false) ? rawAgent : nil
+                let path = (step["path"] as? String).map {
+                    ActionPlan.sanitize($0.trimmingCharacters(in: .whitespacesAndNewlines))
+                }.flatMap { $0.isEmpty ? nil : String($0.prefix(240)) }
+                let prompt = (step["prompt"] as? String).map {
+                    ActionPlan.sanitize($0.trimmingCharacters(in: .whitespacesAndNewlines), allowNewlines: true)
+                }.flatMap { $0.isEmpty ? nil : String($0.prefix(800)) }
+                if action == "prompt", prompt == nil {
+                    throw ActionPlanError.missingField(step: index, field: "prompt")
+                }
+                steps.append(.codingAgent(action: action, agent: agent, path: path, prompt: prompt))
 
             default:
                 throw ActionPlanError.unknownVerb(verb)
@@ -2074,9 +2245,9 @@ extension ActionPlan {
     /// Drops control and bidi-override characters. A right-to-left override in
     /// a message would make the confirmation preview read differently from what
     /// actually gets typed.
-    static func sanitize(_ text: String) -> String {
+    static func sanitize(_ text: String, allowNewlines: Bool = false) -> String {
         String(String.UnicodeScalarView(text.unicodeScalars.filter { scalar in
-            if scalar == "\t" { return true }
+            if scalar == "\t" || (allowNewlines && scalar == "\n") { return true }
             switch scalar.properties.generalCategory {
             case .control, .format, .surrogate, .privateUse, .unassigned:
                 return false

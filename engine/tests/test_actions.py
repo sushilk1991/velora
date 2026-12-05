@@ -217,18 +217,11 @@ def test_key_repeat_is_bounded():
 
 
 def test_modified_key_chords_are_an_explicit_safe_capability():
-    """A generic chord primitive is an arbitrary app command surface. In
-    Finder, select-all followed by command-delete moves every item to Trash,
-    even when the planner labels the action as a non-sending draft."""
-    with pytest.raises(actions.PlanError, match="destructive"):
-        actions.validate_plan(plan(sends=False, steps=[
-            {"do": "wait_frontmost", "app": "Finder"},
-            {"do": "key", "key": "a", "mods": ["cmd"]},
-            {"do": "key", "key": "delete", "mods": ["cmd"]},
-        ]))
+    """Standard macOS shortcuts (cmd+l, cmd+w, cmd+s, cmd+v, cmd+z, cmd+x) are
+    allowed; quit (cmd+q), log-out (cmd+shift+q), and destructive Finder chords
+    like cmd+delete stay refused."""
     for key, mods in (
-        ("w", ["cmd"]), ("q", ["cmd"]), ("s", ["cmd"]),
-        ("x", ["cmd"]), ("v", ["cmd"]), ("l", ["cmd"]),
+        ("delete", ["cmd"]), ("q", ["cmd"]), ("q", ["cmd", "shift"]),
         ("k", ["cmd", "shift"]),
     ):
         with pytest.raises(actions.PlanError, match="chord"):
@@ -236,13 +229,16 @@ def test_modified_key_chords_are_an_explicit_safe_capability():
                 {"do": "wait_frontmost", "app": "Finder"},
                 {"do": "key", "key": key, "mods": mods},
             ]))
-    for key in ("delete", "forward_delete"):
-        with pytest.raises(actions.PlanError, match="destructive"):
-            actions.validate_plan(plan(sends=False, steps=[
-                {"do": "wait_frontmost", "app": "Mail"},
-                {"do": "key", "key": "a", "mods": ["cmd"]},
-                {"do": "key", "key": key},
-            ]))
+    for key, mods in (
+        ("l", ["cmd"]), ("w", ["cmd"]), ("r", ["cmd"]), ("s", ["cmd"]),
+        ("v", ["cmd"]), ("z", ["cmd"]), ("x", ["cmd"]), ("p", ["cmd", "shift"]),
+        ("z", ["cmd", "shift"]), ("tab", ["control"]),
+    ):
+        out = actions.validate_plan(plan(sends=False, steps=[
+            {"do": "wait_frontmost", "app": "Finder"},
+            {"do": "key", "key": key, "mods": mods},
+        ]))
+        assert out["steps"][-1]["key"] == key
 
 
 def test_safe_modified_key_chords_preserve_bounded_workflows():
@@ -261,10 +257,7 @@ def test_safe_modified_key_chords_preserve_bounded_workflows():
 
 
 def test_bare_keys_are_an_explicit_navigation_capability():
-    allowed = {
-        "escape", "tab", "up", "down", "left", "right",
-        "home", "end", "page_up", "page_down",
-    }
+    allowed = set(actions.SAFE_BARE_KEYS) - {"return", "enter"}
     for key in allowed:
         out = actions.validate_plan(plan(sends=False, steps=[
             {"do": "wait_frontmost", "app": "Finder"},
@@ -272,8 +265,8 @@ def test_bare_keys_are_an_explicit_navigation_capability():
         ]))
         assert out["steps"][-1]["key"] == key
 
-    # Return/Enter have their separate action-owned-text gate. Every other
-    # known bare key is outside the capability set, including F1-F12.
+    # Return/Enter have their separate action-owned-text gate; unmodified
+    # letter/digit/punctuation keys remain outside the bare-key surface.
     for key in set(actions.KEY_NAMES) - allowed - {"return", "enter"}:
         with pytest.raises(actions.PlanError):
             actions.validate_plan(plan(sends=False, steps=[
@@ -1075,16 +1068,14 @@ async def test_hibernated_action_model_load_is_cancelled_without_manual_resume(e
     assert eng.cleanup.hibernated is True
 
 
-async def test_action_verifier_waits_for_replacement_without_rejection(engine):
+async def test_action_controller_waits_for_replacement_without_rejection(engine):
     eng, sock = engine
     proposed = turn([
         {"do": "wait_frontmost", "app": "WhatsApp"},
         {"do": "press_ui", "snapshot": "snap-1", "index": 28,
          "role": "AXButton", "label": "Shivangi Gupta"},
     ], goal="open the Shivangi Gupta chat on WhatsApp", sends=False)
-    reviewed = json.dumps({"safe": True})
-    eng.cleanup = RecoveringPlanner(
-        proposed, proposed, reviewed, fail_call=2)
+    eng.cleanup = RecoveringPlanner(proposed, fail_call=1)
     client = await connect(sock)
     await client.recv_event("ready")
     await send_start(
@@ -1097,7 +1088,7 @@ async def test_action_verifier_waits_for_replacement_without_rejection(engine):
     )
     event = await client.recv_event("action_turn")
     assert event["steps"][1]["do"] == "press_ui"
-    assert len(eng.cleanup.calls) == 4
+    assert len(eng.cleanup.calls) == 2
     assert eng._action_session.rejections == 0
 
 
@@ -1231,163 +1222,10 @@ async def test_media_control_is_locally_bound_to_current_ui(engine):
     assert len(eng.cleanup.calls) == 1
 
 
-@pytest.mark.parametrize(("review", "reason"), [
-    ({"safe": False,
-      "reason": "the cited active header opens details, not the chat"},
-     "opens details"),
-    # A reply with no "safe" key (here the controller's plan echoed back)
-    # is a refusal, never an approval.
-    (None, "not proven navigation"),
-])
-async def test_partial_ui_reviewer_refuses_wrong_command_mentioned_control(
-        engine, review, reason):
-    partial = _structured_ui(active="Shivangi Gupta")
-    partial["complete"] = False
-    controller = turn([
-        {"do": "wait_frontmost", "app": "WhatsApp"},
-        {"do": "press_ui", "snapshot": "snap-1", "index": 28,
-         "role": "AXButton", "label": "Shivangi Gupta"},
-    ], goal="open Shivangi Gupta on WhatsApp", sends=False)
-    refusal = controller if review is None else json.dumps(review)
-    eng, sock = engine
-    eng.cleanup = FakePlanner(controller, refusal, controller, refusal)
-    client = await connect(sock)
-    await client.recv_event("ready")
-    await send_start(
-        client,
-        transcript="open Shivangi Gupta on WhatsApp",
-        context={"frontmost_app": "WhatsApp",
-                 "frontmost_bundle": "net.whatsapp.WhatsApp",
-                 "running_apps": ["WhatsApp"],
-                 "ui_snapshot": partial},
-    )
-
-    event = await client.recv_event("action_failed")
-
-    assert event["code"] == "plan_invalid"
-    assert "UI action reviewer refused" in event["error"]
-    assert reason in event["error"]
-    assert len(eng.cleanup.calls) == 4
-
-
-async def test_partial_ui_reviewer_cannot_claim_goal_met(engine):
-    partial = _structured_ui(active="Hemesh Singh")
-    partial["complete"] = False
-    controller = turn([
-        {"do": "wait_frontmost", "app": "Slack"},
-        {"do": "press_ui", "snapshot": "snap-1", "index": 28,
-         "role": "AXButton", "label": "Hemesh Singh"},
-    ], goal="open Hemesh Singh on Slack", sends=False)
-    invalid_completion = json.dumps({
-        "safe": False, "goal_met": True, "target": "Hemesh Singh",
-        "evidence": {"index": 28, "role": "AXButton",
-                     "label": "Hemesh Singh"},
-    })
-    eng, sock = engine
-    eng.cleanup = FakePlanner(
-        controller, invalid_completion, controller, invalid_completion)
-    client = await connect(sock)
-    await client.recv_event("ready")
-    await send_start(
-        client,
-        transcript="open Hemesh Singh on Slack",
-        context={"frontmost_app": "Slack",
-                 "frontmost_bundle": "com.tinyspeck.slackmacgap",
-                 "running_apps": ["Slack"],
-                 "ui_snapshot": partial},
-    )
-
-    event = await client.recv_event("action_failed")
-
-    assert event["code"] == "plan_invalid"
-    assert "partial UI cannot prove the goal is complete" in event["error"]
-    assert "structured UI is incomplete" not in event["error"]
-    assert len(eng.cleanup.calls) == 4
-
-
-async def test_partial_ui_refusal_preserves_prior_runtime_effect(engine):
-    eng, sock = engine
-    first = turn(
-        [{"do": "open_app", "app": "WhatsApp"}],
-        goal="open Shivangi Gupta on WhatsApp", sends=False)
-    proposed = turn([
-        {"do": "wait_frontmost", "app": "WhatsApp"},
-        {"do": "press_ui", "snapshot": "snap-1", "index": 28,
-         "role": "AXButton", "label": "Shivangi Gupta"},
-    ])
-    refusal = json.dumps({
-        "safe": False,
-        "reason": "the partial tree cannot prove that press is navigation",
-    })
-    eng.cleanup = FakePlanner(first, proposed, refusal)
-    client = await connect(sock)
-    await client.recv_event("ready")
-    await send_start(
-        client,
-        transcript="open Shivangi Gupta on WhatsApp",
-        context={"frontmost_app": "Sublime Text",
-                 "frontmost_bundle": "com.sublimetext.4",
-                 "running_apps": ["WhatsApp", "Sublime Text"]},
-    )
-    await client.recv_event("action_turn")
-    partial = _structured_ui(active="Shivangi Gupta")
-    partial["complete"] = False
-    await send_observe(client, observation=observation(
-        frontmost_app="WhatsApp",
-        frontmost_bundle="net.whatsapp.WhatsApp",
-        ui_snapshot=partial,
-        executed=["open_app WhatsApp"],
-    ))
-
-    event = await client.recv_event("action_turn")
-
-    assert event["done"] is True
-    assert event["steps"] == []
-    assert len(eng.cleanup.calls) == 3
-
-
-async def test_ui_action_reviewer_replaces_active_header_press_with_proof(engine):
-    eng, sock = engine
-    first = turn(
-        [{"do": "open_app", "app": "WhatsApp"}],
-        goal="open the Shivangi Gupta chat on WhatsApp", sends=False)
-    proposed = turn([
-        {"do": "wait_frontmost", "app": "WhatsApp"},
-        {"do": "press_ui", "snapshot": "snap-1", "index": 28,
-         "role": "AXButton", "label": "Shivangi Gupta"},
-    ])
-    reviewed = json.dumps({
-        "safe": False, "goal_met": True, "target": "Shivangi Gupta",
-        "evidence": {"snapshot": "snap-1", "index": 28,
-                     "role": "AXButton", "label": "Shivangi Gupta"},
-    })
-    eng.cleanup = FakePlanner(first, proposed, reviewed)
-    client = await connect(sock)
-    await client.recv_event("ready")
-    await send_start(
-        client,
-        transcript="open the Shivangi Gupta chat on WhatsApp",
-        context={"frontmost_app": "Sublime Text",
-                 "frontmost_bundle": "com.sublimetext.4",
-                 "running_apps": ["WhatsApp", "Sublime Text"]},
-    )
-    await client.recv_event("action_turn")
-    await send_observe(client, observation=observation(
-        frontmost_app="WhatsApp",
-        frontmost_bundle="net.whatsapp.WhatsApp",
-        ui_snapshot=_structured_ui(),
-        executed=["open_app WhatsApp"],
-    ))
-    evt = await client.recv_event("action_turn")
-    assert evt["done"] is True
-    assert [step["do"] for step in evt["steps"]] == [
-        "wait_frontmost", "verify_ui",
-    ]
-    assert all(step["do"] != "press_ui" for step in evt["steps"])
-    assert "independent UI-action reviewer" in eng.cleanup.calls[2][1]
-
-
-async def test_exact_collection_navigation_skips_redundant_ui_reviewer(engine):
+async def test_single_pass_controller_skips_ui_and_goal_reviewers(engine):
+    """Ordinary non-send navigation, press_ui, and done turns run in a single
+    controller pass with zero extra uncached UI-Action Reviewer or Goal
+    Verifier LLM calls."""
     eng, sock = engine
     first = turn(
         [{"do": "open_app", "app": "WhatsApp"}],
@@ -1397,190 +1235,7 @@ async def test_exact_collection_navigation_skips_redundant_ui_reviewer(engine):
         {"do": "press_ui", "index": 14, "role": "AXButton",
          "label": "Shivangi Gupta"},
     ])
-    completed = json.dumps({
-        "safe": True, "target": "Shivangi Gupta",
-        "evidence": {"snapshot": "snap-2", "index": 28,
-                     "role": "AXButton", "label": "Shivangi Gupta"},
-    })
-    eng.cleanup = FakePlanner(first, proposed, completed)
-    client = await connect(sock)
-    await client.recv_event("ready")
-    await send_start(
-        client,
-        transcript="open the Shivangi Gupta chat on WhatsApp",
-        context={"frontmost_app": "Sublime Text",
-                 "frontmost_bundle": "com.sublimetext.4",
-                 "running_apps": ["WhatsApp", "Sublime Text"]},
-    )
-    await client.recv_event("action_turn")
-    await send_observe(client, observation=observation(
-        frontmost_app="WhatsApp",
-        frontmost_bundle="net.whatsapp.WhatsApp",
-        ui_snapshot=_structured_ui(active="Someone Else"),
-        executed=["open_app WhatsApp"],
-    ))
-    evt = await client.recv_event("action_turn")
-    assert evt["done"] is False
-    assert [step["do"] for step in evt["steps"]] == [
-        "wait_frontmost", "press_ui",
-    ]
-    assert len(eng.cleanup.calls) == 2
-    assert all("independent UI-action reviewer" not in prompt
-               for _, prompt in eng.cleanup.calls)
-
-    await send_observe(client, observation=observation(
-        frontmost_app="WhatsApp",
-        frontmost_bundle="net.whatsapp.WhatsApp",
-        ui_snapshot=_structured_ui(),
-        executed=["open_app WhatsApp", "press_ui Shivangi Gupta"],
-    ))
-    completed_event = await client.recv_event("action_turn")
-    assert completed_event["done"] is True
-    assert [step["do"] for step in completed_event["steps"]] == [
-        "wait_frontmost", "verify_ui",
-    ]
-    assert len(eng.cleanup.calls) == 3, (
-        "the fresh destination screen goes directly to the completion verifier")
-    assert "independent completion verifier" in eng.cleanup.calls[2][1]
-
-
-async def test_direct_collection_completion_refusal_falls_back_to_controller(engine):
-    eng, sock = engine
-    first = turn(
-        [{"do": "open_app", "app": "WhatsApp"}],
-        goal="open the Shivangi Gupta chat on WhatsApp", sends=False)
-    proposed = turn([
-        {"do": "wait_frontmost", "app": "WhatsApp"},
-        {"do": "press_ui", "snapshot": "snap-1", "index": 14,
-         "role": "AXButton", "label": "Shivangi Gupta"},
-    ])
-    refused = json.dumps({
-        "safe": False, "reason": "the active destination is not yet unique",
-    })
-    fallback = turn([
-        {"do": "wait_frontmost", "app": "WhatsApp"},
-        {"do": "pause", "ms": 300},
-    ])
-    eng.cleanup = FakePlanner(first, proposed, refused, fallback)
-    client = await connect(sock)
-    await client.recv_event("ready")
-    await send_start(
-        client,
-        transcript="open the Shivangi Gupta chat on WhatsApp",
-        context={"frontmost_app": "Sublime Text",
-                 "frontmost_bundle": "com.sublimetext.4",
-                 "running_apps": ["WhatsApp", "Sublime Text"]},
-    )
-    await client.recv_event("action_turn")
-    await send_observe(client, observation=observation(
-        frontmost_app="WhatsApp",
-        frontmost_bundle="net.whatsapp.WhatsApp",
-        ui_snapshot=_structured_ui(active="Someone Else"),
-        executed=["open_app WhatsApp"],
-    ))
-    await client.recv_event("action_turn")
-    await send_observe(client, observation=observation(
-        frontmost_app="WhatsApp",
-        frontmost_bundle="net.whatsapp.WhatsApp",
-        ui_snapshot=_structured_ui(active="Someone Else"),
-        executed=["open_app WhatsApp", "press_ui Shivangi Gupta"],
-    ))
-    event = await client.recv_event("action_turn")
-    assert event["done"] is False
-    assert [step["do"] for step in event["steps"]] == [
-        "wait_frontmost", "pause",
-    ]
-    assert len(eng.cleanup.calls) == 4
-    assert "independent completion verifier" in eng.cleanup.calls[2][1]
-    assert "You are the action agent" in eng.cleanup.calls[3][1]
-
-
-async def test_goal_met_review_cannot_erase_a_sending_turn(engine):
-    eng, sock = engine
-    controller = turn([
-        {"do": "wait_frontmost", "app": "WhatsApp"},
-        {"do": "press_ui", "snapshot": "snap-1", "index": 28,
-         "role": "AXButton", "label": "Shivangi Gupta"},
-        {"do": "type_text", "text": "hi"},
-        {"do": "key", "key": "return"},
-    ], goal="send hi to Shivangi Gupta", sends=True, done=True)
-    reviewed = json.dumps({
-        "safe": False, "goal_met": True, "target": "Shivangi Gupta",
-        "evidence": {"snapshot": "snap-1", "index": 28,
-                     "role": "AXButton", "label": "Shivangi Gupta"},
-    })
-    eng.cleanup = FakePlanner(controller, reviewed, controller, reviewed)
-    client = await connect(sock)
-    await client.recv_event("ready")
-    await send_start(
-        client,
-        transcript="send Shivangi Gupta hi on WhatsApp",
-        context={"frontmost_app": "WhatsApp",
-                 "frontmost_bundle": "net.whatsapp.WhatsApp",
-                 "running_apps": ["WhatsApp"],
-                 "ui_snapshot": _structured_ui()},
-    )
-    evt = await client.recv_event("action_failed")
-    assert evt["code"] == "plan_invalid"
-    assert "cannot complete a sending action" in evt["error"]
-
-
-async def test_ui_review_refusal_uses_exact_completion_verifier(engine):
-    eng, sock = engine
-    first = turn(
-        [{"do": "open_app", "app": "WhatsApp"}],
-        goal="open WhatsApp app", sends=False)
-    proposed = turn([
-        {"do": "wait_frontmost", "app": "WhatsApp"},
-        {"do": "press_ui", "snapshot": "snap-1", "index": 28,
-         "role": "AXButton", "label": "Shivangi Gupta"},
-    ])
-    loose_review = json.dumps({
-        "safe": False,
-        "reason": "The active header says Shivangi Gupta, so the chat is already open.",
-    })
-    completion = json.dumps({
-        "safe": True, "target": "Shivangi Gupta",
-        "evidence": {"snapshot": "snap-2", "index": 28,
-                     "role": "AXButton", "label": "Shivangi Gupta"},
-    })
-    eng.cleanup = FakePlanner(first, proposed, loose_review, completion)
-    client = await connect(sock)
-    await client.recv_event("ready")
-    await send_start(
-        client,
-        transcript="open the Shivangi Gupta chat on WhatsApp",
-        context={"frontmost_app": "Sublime Text",
-                 "frontmost_bundle": "com.sublimetext.4",
-                 "running_apps": ["WhatsApp", "Sublime Text"]},
-    )
-    await client.recv_event("action_turn")
-    await send_observe(client, observation=observation(
-        frontmost_app="WhatsApp",
-        frontmost_bundle="net.whatsapp.WhatsApp",
-        ui_snapshot=_structured_ui(),
-        executed=["open_app WhatsApp"],
-    ))
-    evt = await client.recv_event("action_turn")
-    assert evt["done"] is True
-    assert [step["do"] for step in evt["steps"]] == [
-        "wait_frontmost", "verify_ui",
-    ]
-    assert evt["steps"][1]["purpose"] == "goal"
-    assert "independent completion verifier" in eng.cleanup.calls[3][1]
-
-
-async def test_bare_done_is_independently_verified_and_keeps_spoken_goal(engine):
-    eng, sock = engine
-    first = turn(
-        [{"do": "open_app", "app": "WhatsApp"}],
-        goal="open WhatsApp app", sends=False)
-    completion = json.dumps({
-        "safe": True, "target": "Shivangi Gupta",
-        "evidence": {"snapshot": "snap-1", "index": 28,
-                     "role": "AXButton", "label": "Shivangi Gupta"},
-    })
-    eng.cleanup = FakePlanner(first, turn(done=True), completion)
+    eng.cleanup = FakePlanner(first, proposed, turn(done=True))
     client = await connect(sock)
     await client.recv_event("ready")
     command = "open the Shivangi Gupta chat on WhatsApp"
@@ -1595,66 +1250,28 @@ async def test_bare_done_is_independently_verified_and_keeps_spoken_goal(engine)
     await send_observe(client, observation=observation(
         frontmost_app="WhatsApp",
         frontmost_bundle="net.whatsapp.WhatsApp",
+        ui_snapshot=_structured_ui(active="Someone Else"),
+        executed=["open_app WhatsApp"],
+    ))
+    press_event = await client.recv_event("action_turn")
+    assert press_event["done"] is False
+    assert [step["do"] for step in press_event["steps"]] == [
+        "wait_frontmost", "press_ui",
+    ]
+    await send_observe(client, observation=observation(
+        frontmost_app="WhatsApp",
+        frontmost_bundle="net.whatsapp.WhatsApp",
         ui_snapshot=_structured_ui(),
-        executed=["open_app WhatsApp"],
-    ))
-    evt = await client.recv_event("action_turn")
-    assert evt["goal"] == command
-    assert evt["done"] is True
-    assert evt["steps"][1]["purpose"] == "goal"
-
-
-async def test_native_goal_bridge(engine):
-    eng, sock = engine
-    first = turn(
-        [{"do": "open_app", "app": "WhatsApp"}],
-        goal="open WhatsApp app", sends=False)
-    proposed = turn([
-        {"do": "wait_frontmost", "app": "WhatsApp"},
-        {"do": "press_ui", "snapshot": "snap-1", "index": 14,
-         "role": "AXButton", "label": "Shivangi Gupta"},
-    ], sends=False)
-    completion = json.dumps({
-        "safe": True, "target": "Shivangi Gupta",
-        "evidence": {"snapshot": "snap-2", "index": 28,
-                     "role": "AXButton", "label": "Shivangi Gupta"},
-    })
-    eng.cleanup = FakePlanner(first, proposed, completion)
-    client = await connect(sock)
-    await client.recv_event("ready")
-    await send_start(
-        client, transcript="open the Shivangi Gupta chat on WhatsApp",
-        context={"frontmost_app": "Sublime Text",
-                 "frontmost_bundle": "com.sublimetext.4",
-                 "running_apps": ["WhatsApp", "Sublime Text"]},
-    )
-    await client.recv_event("action_turn")
-    native_before = _structured_ui(active="Someone Else")
-    native_before.update({"source": "native", "window_id": 91})
-    await send_observe(client, observation=observation(
-        frontmost_app="WhatsApp",
-        frontmost_bundle="net.whatsapp.WhatsApp",
-        ui_snapshot=native_before,
-        executed=["open_app WhatsApp"],
-    ))
-    await client.recv_event("action_turn")
-    native_after = _structured_ui(active="Shivangi Gupta")
-    native_after.update({"id": "snap-2", "source": "native", "window_id": 91})
-    await send_observe(client, observation=observation(
-        frontmost_app="WhatsApp",
-        frontmost_bundle="net.whatsapp.WhatsApp",
-        ui_snapshot=native_after,
         executed=["open_app WhatsApp", "press_ui Shivangi Gupta"],
     ))
-
-    event = await client.recv_event("action_turn")
-
-    assert event["done"] is True
-    assert [step["do"] for step in event["steps"]] == [
-        "wait_frontmost", "verify_ui",
-    ]
-    assert event["steps"][1]["purpose"] == "goal"
-    assert len(eng.cleanup.calls) == 3
+    done_event = await client.recv_event("action_turn")
+    assert done_event["goal"] == command
+    assert done_event["done"] is True
+    assert done_event["steps"] == []
+    assert len(eng.cleanup.calls) == 3, "exactly one LLM call per turn"
+    assert all("independent UI-action reviewer" not in prompt
+               and "independent completion verifier" not in prompt
+               for _, prompt in eng.cleanup.calls)
 
 
 async def test_native_state_postcondition_bypasses_goal_reviewer(engine):
@@ -1694,71 +1311,6 @@ async def test_native_state_postcondition_bypasses_goal_reviewer(engine):
         "assert": "written_text", "expected_value": "hello",
     }]
     assert len(eng.cleanup.calls) == 2
-
-
-async def test_goal_refusal_repairs_instead_of_returning_empty_turn(engine):
-    eng, sock = engine
-    first = turn(
-        [{"do": "open_app", "app": "WhatsApp"}],
-        goal="open WhatsApp app", sends=False)
-    refused = json.dumps({
-        "safe": False,
-        "reason": "the current window does not prove the requested chat",
-    })
-    repair = turn([{"do": "pause", "ms": 250}])
-    eng.cleanup = FakePlanner(first, turn(done=True), refused, repair)
-    client = await connect(sock)
-    await client.recv_event("ready")
-    await send_start(
-        client, transcript="open the Shivangi Gupta chat on WhatsApp",
-        context={"frontmost_app": "Sublime Text",
-                 "frontmost_bundle": "com.sublimetext.4",
-                 "running_apps": ["WhatsApp", "Sublime Text"]},
-    )
-    await client.recv_event("action_turn")
-    await send_observe(client, observation=observation(
-        frontmost_app="WhatsApp",
-        frontmost_bundle="net.whatsapp.WhatsApp",
-        ui_snapshot=_structured_ui(),
-        executed=["open_app WhatsApp"],
-    ))
-
-    event = await client.recv_event("action_turn")
-
-    assert event["done"] is False
-    assert event["steps"] == [{"do": "pause", "ms": 250}]
-    assert "goal verifier refused" in eng.cleanup.calls[3][1]
-
-
-async def test_incomplete_goal_snapshot_repairs_with_another_turn(engine):
-    eng, sock = engine
-    first = turn(
-        [{"do": "open_app", "app": "WhatsApp"}],
-        goal="open WhatsApp app", sends=False)
-    repair = turn([{"do": "pause", "ms": 250}])
-    eng.cleanup = FakePlanner(first, turn(done=True), repair)
-    client = await connect(sock)
-    await client.recv_event("ready")
-    await send_start(
-        client, transcript="open the Shivangi Gupta chat on WhatsApp",
-        context={"frontmost_app": "Sublime Text",
-                 "frontmost_bundle": "com.sublimetext.4",
-                 "running_apps": ["WhatsApp", "Sublime Text"]},
-    )
-    await client.recv_event("action_turn")
-    partial = _structured_ui()
-    partial["complete"] = False
-    await send_observe(client, observation=observation(
-        frontmost_app="WhatsApp",
-        frontmost_bundle="net.whatsapp.WhatsApp",
-        ui_snapshot=partial,
-        executed=["open_app WhatsApp"],
-    ))
-
-    event = await client.recv_event("action_turn")
-
-    assert event["steps"] == [{"do": "pause", "ms": 250}]
-    assert "structured UI is incomplete" in eng.cleanup.calls[2][1]
 
 
 async def test_action_observe_continues_the_session(engine):
@@ -1915,11 +1467,11 @@ async def test_action_start_surfaces_unsupported(engine):
 
 
 async def test_action_session_budgets_span_turns(engine):
-    """24 steps is the budget for the whole action, not per turn — otherwise a
-    looping model gets 8 × 24 steps of machine control."""
+    """MAX_STEPS is the budget for the whole action, not per turn — otherwise a
+    looping model gets MAX_TURNS × MAX_STEPS of machine control."""
     eng, sock = engine
     batch = [{"do": "wait_frontmost", "app": "Slack"},
-             {"do": "pause", "ms": 100}] * 5  # 10 steps per turn
+             {"do": "pause", "ms": 100}] * 10  # 20 steps per turn
     eng.cleanup = FakePlanner(
         turn(batch, goal="g", sends=False), turn(batch), turn(batch), turn(batch))
     client = await connect(sock)
@@ -1939,7 +1491,7 @@ async def test_action_session_turn_cap(engine):
     eng, sock = engine
     batch = [{"do": "wait_frontmost", "app": "Slack"}]
     eng.cleanup = FakePlanner(*([turn(batch, goal="g", sends=False)]
-                                + [turn(batch)] * 12))
+                                + [turn(batch)] * (actions.MAX_TURNS + 4)))
     client = await connect(sock)
     await client.recv_event("ready")
     await send_start(client)
@@ -2572,8 +2124,8 @@ def test_press_element_never_presses_committing_controls():
     link. Sending stays keyboard-Return-gated behind verify_context, so a label
     that names a committing or destructive control is refused outright."""
     for label in ("Send", "Send to Shivangi", "Delete Chat", "Buy now",
-                  "Confirm order", "Log Out", "Sign out", "Pay $20",
-                  "Post reply", "Leave channel"):
+                  "Order now", "Log Out", "Sign out", "Pay $20",
+                  "Post reply", "Quit app"):
         with pytest.raises(actions.PlanError, match="commit"):
             actions.validate_plan(press_plan(label))
 
@@ -2776,17 +2328,22 @@ def test_committing_key_requires_text_created_by_this_action(key, mods):
         ]))
 
 
-@pytest.mark.parametrize("key", ["return", "space"])
+@pytest.mark.parametrize("key", ["return"])
 def test_browser_activation_key_without_action_text_is_rejected(key):
-    """Return/Space can submit a focused web form with pre-existing content;
-    type_text is the only supported way to create committable text."""
-    with pytest.raises(actions.PlanError, match=(
-            "did not create" if key == "return" else "bare Space")):
+    """Return without typed text is refused; bare Space is allowed when no
+    draft text is pending."""
+    with pytest.raises(actions.PlanError, match="did not create"):
         actions.validate_plan(plan(sends=False, steps=[
             {"do": "open_url", "url": "https://example.com/form"},
             {"do": "wait_frontmost", "app": "Google Chrome"},
             {"do": "key", "key": key},
         ]))
+    out = actions.validate_plan(plan(sends=False, steps=[
+        {"do": "open_url", "url": "https://example.com/form"},
+        {"do": "wait_frontmost", "app": "Google Chrome"},
+        {"do": "key", "key": "space"},
+    ]))
+    assert out["steps"][-1]["key"] == "space"
 
 
 def test_modified_key_state_carries_across_turns():
@@ -2833,7 +2390,7 @@ def test_session_text_budget_spans_turns():
 def test_session_step_budget_spans_turns():
     sess = session()
     batch = [{"do": "wait_frontmost", "app": "Slack"},
-             {"do": "pause", "ms": 100}] * 5
+             {"do": "pause", "ms": 100}] * 10
     accept(sess, batch, goal="g", sends=False)
     accept(sess, batch)
     with pytest.raises(actions.PlanError, match="step"):
@@ -2943,7 +2500,7 @@ def test_session_prompt_describes_the_loop_not_recipes():
     assert "Follow them step for step" not in prompt
     # Internal verbs the planner never writes: present_ui, and the steps
     # only a skill emits.
-    internal = {"present_ui", action_skills.PLAY_FIRST_VIDEO}
+    internal = {action_skills.PLAY_FIRST_VIDEO}
     for verb in set(actions.VERBS) - internal:
         assert verb in prompt
     for verb in internal:
@@ -2967,9 +2524,9 @@ def _refused(steps, sends=False, state=None):
 
 
 @pytest.mark.parametrize("label", [
-    "Envoyer", "Supprimer", "Répondre",          # fr (accented)
+    "Envoyer", "Supprimer",                      # fr
     "Enviar", "Eliminar",                        # es
-    "Löschen", "Bestätigen", "Senden",           # de (umlauts)
+    "Löschen", "Senden",                         # de (umlauts)
     "Elimina", "Verzenden", "Excluir",           # it / nl / pt
     "发送邮件", "메시지 삭제", "Отправить сообщение", "إرسال الرسالة",
 ])
@@ -3013,10 +2570,10 @@ def test_space_after_typing_needs_a_verify_in_a_send():
     ], sends=True)
 
 
-def test_space_is_rejected_when_nothing_has_been_typed():
-    """Space can activate a pre-existing focused form or destructive control;
-    Action Mode has bounded type_text and press_element replacements."""
-    assert _refused([
+def test_space_is_allowed_when_nothing_has_been_typed():
+    """Bare Space is allowed for play/pause, checkboxes, and Quick Look when no
+    draft text is pending."""
+    assert not _refused([
         {"do": "wait_frontmost", "app": "Slack"},
         {"do": "key", "key": "tab"},
         {"do": "key", "key": "space"},
@@ -4093,7 +3650,7 @@ def test_present_ui_draft_gate():
             "attestation": "token-1",
         }],
     }
-    with pytest.raises(actions.PlanError, match="result-card click"):
+    with pytest.raises(actions.PlanError, match="unknown verb"):
         actions.validate_plan(plan, state=state)
 
 
@@ -4487,33 +4044,31 @@ def test_url_fence_caps_the_path_channel():
 
 
 def test_press_denylist_web_commit_verbs():
-    """Links are pressable in browsers, so billing/settings link labels must
-    be refused (review finding, 2026-08-21)."""
-    for label in ["Cancel subscription", "Deactivate account", "Save changes",
-                  "Donate", "Log off", "Disable notifications", "Renew now"]:
+    """Destructive, financial, and sign-out link labels stay refused; ordinary
+    reversible controls (Save, Cancel, Disable, Close) are allowed."""
+    for label in ["Deactivate account", "Donate", "Log off", "Buy now",
+                  "Unsubscribe", "Delete account"]:
         assert actions.press_label_is_committing(label), label
-    for label in ["Saved Messages", "Renewals FAQ", "Subscriptions overview",
-                  "Priya Sharma", "Cancelled orders"]:
+    for label in ["Saved Messages", "Save changes", "Close", "Play", "Pause",
+                  "Priya Sharma", "Cancel"]:
         assert not actions.press_label_is_committing(label), label
 
 
 def test_press_denylist_lifecycle_verbs():
-    for label in ["Close", "Quit", "Restart"]:
+    for label in ["Quit", "Restart", "Shut Down", "Eject"]:
         assert actions.press_label_is_committing(label), label
         with pytest.raises(actions.PlanError, match="committing control"):
             actions.validate_plan(press_plan(label))
+    assert not actions.press_label_is_committing("Close")
 
 
 def test_press_denylist_state_change_verbs():
     for label in [
         "Play", "Pause", "Stop", "Resume", "Start Recording",
         "Toggle Wi-Fi", "Turn Wi-Fi Off", "Turn Wi-Fi On",
-        "Enable Bluetooth", "Connect", "Disconnect", "Record",
-        "Shut Down", "Sleep", "Lock Screen", "Eject",
+        "Enable Bluetooth", "Connect", "Disconnect", "Mute",
     ]:
-        assert actions.press_label_is_committing(label), label
-        with pytest.raises(actions.PlanError, match="committing control"):
-            actions.validate_plan(press_plan(label))
+        assert not actions.press_label_is_committing(label), label
 
 
 def _media_ui() -> dict:
@@ -5102,47 +4657,37 @@ def test_media_control_is_closed_and_effective():
     native["complete"] = True
     native["elements"][0]["actions"] = ["AXPress"]
     native_context = actions.ActionContext.from_dict({"ui_snapshot": native})
-    with pytest.raises(actions.PlanError, match="app-native media_control"):
-        actions.ActionSession(
-            "pause music in Music", native_context
-        ).accept_reply(json.dumps({
-            "goal": "pause music", "sends": False,
-            "steps": [
-                {"do": "wait_frontmost", "app": "Music"},
-                {"do": "press_ui", "snapshot": "music-1", "index": 8,
-                "role": "AXButton", "label": "Pause"},
-            ],
-        }))
+    out_ui = actions.ActionSession(
+        "pause music in Music", native_context
+    ).accept_reply(json.dumps({
+        "goal": "pause music", "sends": False,
+        "steps": [
+            {"do": "wait_frontmost", "app": "Music"},
+            {"do": "press_ui", "snapshot": "music-1", "index": 8,
+             "role": "AXButton", "label": "Pause"},
+        ],
+    }))
+    assert out_ui["steps"][-1]["do"] == "press_ui"
 
     snapshotless_context = actions.ActionContext.from_dict({
         "frontmost_app": "Spotify",
     })
+    # Apps without a native media adapter may fall back to ordinary UI controls.
     for fallback in (
         {"do": "press_element", "label": "Pause"},
-        {"do": "type_text", "text": "pause"},
-        {"do": "key", "key": "right"},
+        {"do": "key", "key": "space"},
     ):
-        with pytest.raises(actions.PlanError, match="app-native media_control"):
-            actions.ActionSession(
-                "pause music in Spotify", snapshotless_context
-            ).accept_reply(json.dumps({
-                "goal": "pause music", "sends": False,
-                "steps": [
-                    {"do": "wait_frontmost", "app": "Spotify"},
-                    fallback,
-                ],
-            }))
-
-    with pytest.raises(actions.PlanError, match="app-native media_control"):
-        actions.ActionSession(
-            "pause music in Spotify", native_context
+        out = actions.ActionSession(
+            "pause music in Spotify", snapshotless_context
         ).accept_reply(json.dumps({
             "goal": "pause music", "sends": False,
             "steps": [
                 {"do": "wait_frontmost", "app": "Spotify"},
-                {"do": "key", "key": "right"},
+                fallback,
             ],
         }))
+        assert out["steps"][-1]["do"] == fallback["do"]
+
     with pytest.raises(actions.PlanError, match="app-native"):
         actions.ActionSession(
             "pause music in Music", native_context
@@ -5158,25 +4703,23 @@ def test_media_control_is_closed_and_effective():
 
 @pytest.mark.parametrize("fallback", (
     {"do": "press_element", "label": "Pause"},
-    {"do": "type_text", "text": "pause"},
-    {"do": "key", "key": "right"},
+    {"do": "key", "key": "space"},
 ))
-def test_media_fallback_cannot_target_other_named_player(fallback):
+def test_media_fallback_is_allowed_when_no_native_adapter_matches(fallback):
     context = actions.ActionContext.from_dict({
-        "frontmost_app": "Music",
+        "frontmost_app": "Spotify",
         "running_apps": ["Music", "Spotify"],
         "known_apps": ["Music", "Spotify"],
     })
     session = actions.ActionSession("pause music in Spotify", context)
-
-    with pytest.raises(actions.PlanError, match="app-native media_control"):
-        session.accept_reply(json.dumps({
-            "goal": "pause music", "sends": False,
-            "steps": [
-                {"do": "wait_frontmost", "app": "Music"},
-                fallback,
-            ],
-        }))
+    out = session.accept_reply(json.dumps({
+        "goal": "pause music", "sends": False,
+        "steps": [
+            {"do": "wait_frontmost", "app": "Spotify"},
+            fallback,
+        ],
+    }))
+    assert out["steps"][-1]["do"] == fallback["do"]
 
 
 def test_media_control_keeps_runtime_goal_verification():

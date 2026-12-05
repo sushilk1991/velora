@@ -97,6 +97,7 @@ final class SystemActionHost: ActionHost {
 
     private let inserter: TextInserter
     private let browserPageOverride: ((Bool) -> BrowserPageCache.Entry?)?
+    private let shellAccessAllowed: () -> Bool
     private var accessibilityEnabledPIDs = Set<pid_t>()
     /// Exact AX field and exact text written by this Action invocation. The
     /// field survives planner turns, but is reset before the next user action.
@@ -118,13 +119,16 @@ final class SystemActionHost: ActionHost {
     private var menuCommandFailure: String?
 
     var actionFailureReason: String? { menuCommandFailure }
+    var shellAccessEnabled: Bool { shellAccessAllowed() }
 
     init(
         inserter: TextInserter,
-        browserPageOverride: ((Bool) -> BrowserPageCache.Entry?)? = nil
+        browserPageOverride: ((Bool) -> BrowserPageCache.Entry?)? = nil,
+        shellAccessAllowed: @escaping () -> Bool = { false }
     ) {
         self.inserter = inserter
         self.browserPageOverride = browserPageOverride
+        self.shellAccessAllowed = shellAccessAllowed
     }
 
     func beginActionInputSession(command _: String) {
@@ -849,9 +853,78 @@ final class SystemActionHost: ActionHost {
     }
 
     func pasteText(_ text: String, expecting bundleID: String?) -> Bool {
-        // Typing is the safer primitive for action plans: it never touches the
-        // user's clipboard, and plan text is short by construction.
-        typeText(text, expecting: bundleID)
+        // Single-line text keeps typing's zero-clipboard path; multi-line text
+        // uses concealed multi-type NSPasteboard paste + Cmd+V so embedded
+        // newlines never trigger premature Return/Send in chat composers.
+        if !text.contains("\n") {
+            return typeText(text, expecting: bundleID)
+        }
+        guard canPostInput, hasFocusedTextTarget,
+              let target = targetState.target,
+              expectedBundle(bundleID, matches: target.bundleID),
+              ScreenContext.keystrokeStreamOwnsDraft(
+                targetState.draft, target: target),
+              let vKeyCode = ActionKey.keyCode(for: "v")
+        else {
+            clearActionTextState()
+            return false
+        }
+        let priorDraft = targetState.draft
+        let resultingDraft = priorDraft + text
+        let concealedType = NSPasteboard.PasteboardType("org.nspasteboard.ConcealedType")
+        let saved: [[(NSPasteboard.PasteboardType, Data)]] = onMain {
+            let pb = NSPasteboard.general
+            let items = (pb.pasteboardItems ?? []).map { item in
+                item.types.compactMap { type in
+                    item.data(forType: type).map { (type, $0) }
+                }
+            }
+            pb.clearContents()
+            pb.setString(text, forType: .string)
+            pb.setData(Data(), forType: concealedType)
+            return items
+        }
+        let changeCountAfterWrite: Int = onMain { NSPasteboard.general.changeCount }
+        guard let down = CGEvent(keyboardEventSource: nil, virtualKey: vKeyCode, keyDown: true),
+              let up = CGEvent(keyboardEventSource: nil, virtualKey: vKeyCode, keyDown: false)
+        else {
+            restorePasteboard(saved, expectedChangeCount: changeCountAfterWrite)
+            clearActionTextState()
+            return false
+        }
+        down.flags = .maskCommand
+        up.flags = .maskCommand
+        down.post(tap: .cgAnnotatedSessionEventTap)
+        up.post(tap: .cgAnnotatedSessionEventTap)
+        let landed = actionDraftIsOwned(resultingDraft, target: target, waitingUpTo: 0.6)
+        restorePasteboard(saved, expectedChangeCount: changeCountAfterWrite)
+        if landed {
+            targetState.updateDraft(resultingDraft)
+            return true
+        }
+        clearActionTextState()
+        return false
+    }
+
+    private func restorePasteboard(
+        _ saved: [[(NSPasteboard.PasteboardType, Data)]],
+        expectedChangeCount: Int
+    ) {
+        onMain {
+            let pb = NSPasteboard.general
+            // Never clobber something the user copied during the paste window.
+            guard pb.changeCount == expectedChangeCount else { return }
+            pb.clearContents()
+            guard !saved.isEmpty else { return }
+            let items: [NSPasteboardItem] = saved.map { pairs in
+                let item = NSPasteboardItem()
+                for (type, data) in pairs {
+                    item.setData(data, forType: type)
+                }
+                return item
+            }
+            pb.writeObjects(items)
+        }
     }
 
     func pressKey(name: String, mods: [String], keyCode: CGKeyCode,

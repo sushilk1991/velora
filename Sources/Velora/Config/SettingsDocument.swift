@@ -316,6 +316,12 @@ extension SettingsDocument {
         /// Run Actions against a background window (via the user-installed
         /// Cua Driver) instead of taking over the screen, when possible.
         var backgroundActions: Bool
+        /// Opt-in: allow Action Mode to execute safe `/bin/zsh` commands and
+        /// orchestrate local coding agents (`claude`, `codex`, `pi`, `opencode`).
+        var actionShellAccess: Bool = false
+        /// Action Mode planner backend: `"local"` (100% on-device MLX, default)
+        /// or opt-in local CLI brain (`"claude"`, `"codex"`, `"pi"`).
+        var actionBrainBackend: String = "local"
 
         static let defaults = Shortcuts(
             dictation: .rightOption,
@@ -330,7 +336,9 @@ extension SettingsDocument {
             actionsEnabled: true,
             backgroundActions: true,
             dictateAndSend: .controlShiftReturn,
-            dictateAndSendEnabled: true)
+            dictateAndSendEnabled: true,
+            actionShellAccess: false,
+            actionBrainBackend: "local")
 
         // Older settings have neither Stream Typing nor Action Mode keys;
         // decoding fills them rather than resetting unrelated preferences.
@@ -342,7 +350,9 @@ extension SettingsDocument {
              dictateAndSend: Hotkey = .controlShiftReturn,
              dictateAndSendEnabled: Bool = true,
              sendWhileRecording: Hotkey = .space,
-             sendWhileRecordingEnabled: Bool = true) {
+             sendWhileRecordingEnabled: Bool = true,
+             actionShellAccess: Bool = false,
+             actionBrainBackend: String = "local") {
             self.dictation = dictation
             self.editSelection = editSelection
             self.voiceEdit = voiceEdit
@@ -358,6 +368,8 @@ extension SettingsDocument {
             self.dictateAndSendEnabled = dictateAndSendEnabled
             self.sendWhileRecording = sendWhileRecording
             self.sendWhileRecordingEnabled = sendWhileRecordingEnabled
+            self.actionShellAccess = actionShellAccess
+            self.actionBrainBackend = actionBrainBackend
         }
 
         init(from decoder: Decoder) throws {
@@ -374,6 +386,12 @@ extension SettingsDocument {
                 Bool.self, forKey: .actionsEnabled) ?? true
             backgroundActions = try container.decodeIfPresent(
                 Bool.self, forKey: .backgroundActions) ?? true
+            actionShellAccess = try container.decodeIfPresent(
+                Bool.self, forKey: .actionShellAccess) ?? false
+            let decodedBrain = (try container.decodeIfPresent(
+                String.self, forKey: .actionBrainBackend) ?? "local").lowercased()
+            actionBrainBackend = ["local", "claude", "codex", "pi"].contains(decodedBrain)
+                ? decodedBrain : "local"
             streamTyping = try container.decodeIfPresent(
                 Hotkey.self, forKey: .streamTyping)
                 ?? Shortcuts.defaultStreamHotkey(

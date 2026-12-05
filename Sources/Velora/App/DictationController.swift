@@ -515,7 +515,9 @@ final class DictationController: NSObject {
         let manager = AgentSessionManager(
             client: supervisor.client,
             host: BackgroundRoutingActionHost(
-                system: SystemActionHost(inserter: inserter),
+                system: SystemActionHost(
+                    inserter: inserter,
+                    shellAccessAllowed: { [config] in config.actionShellAccess }),
                 transport: CuaSocketTransport(),
                 backgroundEnabled: { [config] in
                     config.backgroundActions && CuaDriver.isInstalled
@@ -967,7 +969,9 @@ final class DictationController: NSObject {
             windowTitle: ScreenContext.windowTitle(of: frontmost),
             selection: ScreenContext.selectedText(of: frontmost)?.text ?? "",
             screenNames: ScreenContext.visibleNames(of: frontmost),
-            pageURL: actionPageURL(of: frontmost))
+            pageURL: actionPageURL(of: frontmost),
+            shellAccessEnabled: config.actionShellAccess,
+            brainBackend: config.actionBrainBackend)
 
         actionRequestID = requestID
         let progressHandler: ((ActionProgress) -> Void)? = execute
@@ -1113,7 +1117,9 @@ final class DictationController: NSObject {
             windowTitle: ScreenContext.windowTitle(of: origin),
             selection: ScreenContext.selectedText(of: origin)?.text ?? "",
             screenNames: names,
-            pageURL: actionPageURL(of: origin))
+            pageURL: actionPageURL(of: origin),
+            shellAccessEnabled: config.actionShellAccess,
+            brainBackend: config.actionBrainBackend)
         showActionProgress(.readingScreen)
         NSLog("Velora: voice action — %@", command)
         // allowSend: holding the Action hotkey and speaking the command is the

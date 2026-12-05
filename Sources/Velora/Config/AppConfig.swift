@@ -948,6 +948,20 @@ final class AppConfig {
         set { updateSettings { $0.shortcuts.backgroundActions = newValue } }
     }
 
+    var actionShellAccess: Bool {
+        get { readSetting(\.shortcuts.actionShellAccess) }
+        set { updateSettings { $0.shortcuts.actionShellAccess = newValue } }
+    }
+
+    var actionBrainBackend: String {
+        get { readSetting(\.shortcuts.actionBrainBackend) }
+        set {
+            let clean = newValue.lowercased()
+            let valid = ["local", "claude", "codex", "pi"].contains(clean) ? clean : "local"
+            updateSettings { $0.shortcuts.actionBrainBackend = valid }
+        }
+    }
+
     var activeActionHotkey: Hotkey? { actionsEnabled ? actionHotkey : nil }
 
     /// Dictate & Send: hold to see live words, release to paste and press Return.

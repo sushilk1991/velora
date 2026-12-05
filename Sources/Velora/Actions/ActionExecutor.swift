@@ -249,6 +249,25 @@ protocol ActionHost: AnyObject {
     func sleep(ms: Int)
     /// Monotonic seconds, for wait timeouts.
     func now() -> TimeInterval
+    /// Direct native macOS system/media/path hand (dynamic dispatch so tests
+    /// and routing hosts can override the default `NativeSystemHands` impl).
+    func systemControl(action: String, value: String?) -> (ok: Bool, detail: String)
+    func windowControl(action: String, target: String?) -> (ok: Bool, detail: String)
+    func scroll(direction: String, amount: Int) -> Bool
+    func clipboard(action: String, text: String?) -> (ok: Bool, detail: String)
+    func systemInfo(what: String) -> String
+    func browserControl(
+        action: String, target: String?, browser: String?
+    ) -> (ok: Bool, detail: String, answer: String?)
+    /// True only when the user explicitly opted into shell & coding-agent execution.
+    var shellAccessEnabled: Bool { get }
+    func findFiles(query: String, directory: String?) -> (ok: Bool, detail: String, answer: String?)
+    func runShellCommand(
+        command: String, cwd: String?, timeoutSeconds: Int
+    ) -> (ok: Bool, detail: String, answer: String?)
+    func codingAgent(
+        action: String, agent: String?, path: String?, prompt: String?
+    ) -> (ok: Bool, detail: String, answer: String?)
 }
 
 extension ActionHost {
@@ -310,6 +329,40 @@ extension ActionHost {
     func playFirstVideo(
         from resultsURL: URL, isCancelled: () -> Bool
     ) -> ActionVideoReceipt? { nil }
+    func systemControl(action: String, value: String?) -> (ok: Bool, detail: String) {
+        NativeSystemHands.systemControl(action: action, value: value)
+    }
+    func windowControl(action: String, target: String?) -> (ok: Bool, detail: String) {
+        NativeSystemHands.windowControl(action: action, target: target)
+    }
+    func scroll(direction: String, amount: Int) -> Bool {
+        NativeSystemHands.scroll(direction: direction, amount: amount)
+    }
+    func clipboard(action: String, text: String?) -> (ok: Bool, detail: String) {
+        NativeSystemHands.clipboard(action: action, text: text)
+    }
+    func systemInfo(what: String) -> String {
+        NativeSystemHands.systemInfo(what: what)
+    }
+    func browserControl(
+        action: String, target: String?, browser: String?
+    ) -> (ok: Bool, detail: String, answer: String?) {
+        NativeSystemHands.browserControl(action: action, target: target, browser: browser)
+    }
+    var shellAccessEnabled: Bool { false }
+    func findFiles(query: String, directory: String?) -> (ok: Bool, detail: String, answer: String?) {
+        NativeSystemHands.findFiles(query: query, directory: directory)
+    }
+    func runShellCommand(
+        command: String, cwd: String?, timeoutSeconds: Int
+    ) -> (ok: Bool, detail: String, answer: String?) {
+        NativeSystemHands.runShellCommand(command: command, cwd: cwd, timeoutSeconds: timeoutSeconds)
+    }
+    func codingAgent(
+        action: String, agent: String?, path: String?, prompt: String?
+    ) -> (ok: Bool, detail: String, answer: String?) {
+        NativeSystemHands.codingAgent(action: action, agent: agent, path: path, prompt: prompt)
+    }
 }
 
 enum ActionOutcome: Equatable {
@@ -336,6 +389,7 @@ enum ActionEvidenceEvent: Equatable {
     case stateVerified(ActionStateReceipt, expectedValue: String?)
     case targetResolved(ActionCompletionTarget)
     case unverifiedEffect(ActionEffectKind)
+    case answered(String)
 }
 
 enum ActionEffectKind: Equatable {
@@ -346,6 +400,14 @@ enum ActionEffectKind: Equatable {
     case pressElement
     case setUI
     case menuItem
+    case systemControl
+    case windowControl
+    case scroll
+    case clipboard
+    case browserControl
+    case findFiles
+    case runCommand
+    case codingAgent
 }
 
 struct ActionRunResult: Equatable {
@@ -1085,6 +1147,116 @@ final class ActionExecutor {
                 evidence.append(.localGoalVerified(.video(
                     appName: receipt.appName)))
                 note("play_first_video \(receipt.appName): watch page")
+
+            case .systemControl(let action, let value):
+                let result = host.systemControl(action: action, value: value)
+                guard result.ok else {
+                    note("system_control \(action): \(result.detail)")
+                    return failed(index, result.detail, recoverable: false)
+                }
+                evidence.append(.unverifiedEffect(.systemControl))
+                note("system_control \(action): \(result.detail)")
+
+            case .windowControl(let action, let target):
+                let result = host.windowControl(action: action, target: target)
+                guard result.ok else {
+                    note("window_control \(action): \(result.detail)")
+                    return failed(index, result.detail, recoverable: true)
+                }
+                evidence.append(.unverifiedEffect(.windowControl))
+                if action == "list" {
+                    evidence.append(.answered(Self.evidenceText(result.detail, limit: 240)))
+                }
+                note("window_control \(action): \(result.detail)")
+
+            case .scroll(let direction, let amount):
+                guard host.scroll(direction: direction, amount: amount) else {
+                    note("scroll \(direction): failed")
+                    return failed(index, "could not scroll the window", recoverable: true)
+                }
+                evidence.append(.unverifiedEffect(.scroll))
+                note("scroll \(direction) \(amount)")
+
+            case .clipboard(let action, let text):
+                let result = host.clipboard(action: action, text: text)
+                guard result.ok else {
+                    note("clipboard \(action): \(result.detail)")
+                    return failed(index, result.detail, recoverable: false)
+                }
+                evidence.append(.unverifiedEffect(.clipboard))
+                if action == "read" {
+                    evidence.append(.answered(Self.evidenceText(result.detail, limit: 240)))
+                }
+                note("clipboard \(action): \(action == "write" ? "wrote text" : "read")")
+
+            case .answer(let text, let info):
+                let reply: String
+                if let info {
+                    reply = host.systemInfo(what: info)
+                } else {
+                    reply = text ?? ""
+                }
+                let safeReply = Self.evidenceText(reply, limit: 240)
+                evidence.append(.answered(safeReply))
+                note("answer: \(safeReply)")
+
+            case .browserControl(let action, let target, let browser):
+                let result = host.browserControl(action: action, target: target, browser: browser)
+                guard result.ok else {
+                    note("browser_control \(action): \(result.detail)")
+                    return failed(index, result.detail, recoverable: true)
+                }
+                evidence.append(.unverifiedEffect(.browserControl))
+                if let ans = result.answer, !ans.isEmpty {
+                    evidence.append(.answered(Self.evidenceText(ans, limit: 240)))
+                }
+                note("browser_control \(action): \(result.detail)")
+
+            case .findFiles(let query, let directory):
+                let result = host.findFiles(query: query, directory: directory)
+                guard result.ok else {
+                    note("find_files: \(result.detail)")
+                    return failed(index, result.detail, recoverable: true)
+                }
+                evidence.append(.unverifiedEffect(.findFiles))
+                if let ans = result.answer, !ans.isEmpty {
+                    evidence.append(.answered(Self.evidenceText(ans, limit: 240)))
+                }
+                note("find_files: \(result.detail)")
+
+            case .runCommand(let command, let cwd, let timeoutSeconds):
+                guard host.shellAccessEnabled else {
+                    let msg = "Enable Shell & coding agent access in Settings > Action Mode to run shell commands"
+                    note("run_command: disabled")
+                    return failed(index, msg, recoverable: false)
+                }
+                let result = host.runShellCommand(command: command, cwd: cwd, timeoutSeconds: timeoutSeconds)
+                guard result.ok else {
+                    note("run_command: \(result.detail)")
+                    return failed(index, result.detail, recoverable: true)
+                }
+                evidence.append(.unverifiedEffect(.runCommand))
+                if let ans = result.answer, !ans.isEmpty {
+                    evidence.append(.answered(Self.evidenceText(ans, limit: 240)))
+                }
+                note("run_command: \(Self.evidenceText(result.detail, limit: 120))")
+
+            case .codingAgent(let action, let agent, let path, let prompt):
+                guard host.shellAccessEnabled else {
+                    let msg = "Enable Shell & coding agent access in Settings > Action Mode to control coding agents"
+                    note("coding_agent: disabled")
+                    return failed(index, msg, recoverable: false)
+                }
+                let result = host.codingAgent(action: action, agent: agent, path: path, prompt: prompt)
+                guard result.ok else {
+                    note("coding_agent \(action): \(result.detail)")
+                    return failed(index, result.detail, recoverable: true)
+                }
+                evidence.append(.unverifiedEffect(.codingAgent))
+                if let ans = result.answer, !ans.isEmpty {
+                    evidence.append(.answered(Self.evidenceText(ans, limit: 240)))
+                }
+                note("coding_agent \(action): \(Self.evidenceText(result.detail, limit: 120))")
             }
         }
         return ActionRunResult(outcome: .completed, trace: trace,
@@ -1123,6 +1295,25 @@ final class ActionExecutor {
         case .menuItem(_, let path):
             return "Choosing \(path.last ?? "menu item")"
         case .findUI(let text): return "Finding \(text)"
+        case .systemControl(let action, _):
+            return action.replacingOccurrences(of: "_", with: " ").capitalized
+        case .windowControl(let action, let target):
+            let verb = action.replacingOccurrences(of: "_", with: " ").capitalized
+            return target.map { "\(verb) \($0)" } ?? verb
+        case .scroll(let direction, _): return "Scrolling \(direction)"
+        case .clipboard(let action, _):
+            return action == "write" ? "Copying to clipboard" : "Reading clipboard"
+        case .answer: return "Answering"
+        case .browserControl(let action, let target, _):
+            let verb = action.replacingOccurrences(of: "_", with: " ").capitalized
+            return target.map { "\(verb) \($0)" } ?? verb
+        case .findFiles(let query, _):
+            return "Finding \(String(query.prefix(30)))"
+        case .runCommand(let command, _, _):
+            return "Running \(String(command.prefix(30)))"
+        case .codingAgent(let action, let agent, _, _):
+            let label = agent ?? "coding agent"
+            return "\(action.capitalized) \(label)"
         case .typeTextAt(_, let operation, _):
             switch operation {
             case .replace: return "Replacing text"

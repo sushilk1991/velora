@@ -996,19 +996,16 @@ final class BackgroundRoutingActionHost: ActionHost {
         }
         guard !routed else { return openTargetApp(named: name) }
         guard backgroundEnabled() else {
-            guard let local = localResolve(name),
-                  isCurrentTarget(
-                    local.bundleID, frontmost: system.frontmostApp())
-            else { return nil }
-            return local.name
+            // Foreground fallback when background driving is off or Cua is
+            // not installed: open/activate the requested app directly.
+            unroute()
+            return system.openApp(named: name)
         }
         let frontmost = system.frontmostApp()
         // Pre-gate with Velora's OWN app knowledge before touching the
-        // driver. Starting the daemon is itself a cost — it is a same-user
-        // automation surface with its own telemetry — so an action that was
-        // never going to route (the app the user is in or a browser) must not
-        // bring one up (review finding). The driver's
-        // answer is still authoritative below; this only avoids the spawn.
+        // driver. Starting the daemon is itself a cost — so an action that
+        // won't route (the app the user is already in or a browser) uses the
+        // foreground host directly without spawning the daemon.
         if let local = localResolve(name),
            !BackgroundActionGate.shouldRoute(
             enabled: true,
@@ -1016,28 +1013,34 @@ final class BackgroundRoutingActionHost: ActionHost {
             targetBundleID: local.bundleID,
             frontmostName: frontmost?.name,
             frontmostBundleID: frontmost?.bundleID) {
-            guard isCurrentTarget(local.bundleID, frontmost: frontmost) else {
-                return nil
+            if isCurrentTarget(local.bundleID, frontmost: frontmost) {
+                return local.name
             }
-            return local.name
+            unroute()
+            return system.openApp(named: name)
         }
         // Resolve the target BEFORE deciding, so the gate judges the actual
-        // app (bundle id included), not the spoken words.
+        // app (bundle id included), not the spoken words. If Cua is unhealthy
+        // or unavailable, fall back cleanly to the foreground host.
         guard ensureDaemon(transport),
               let resolved = resolveApp(
                 named: name,
                 expectedBundleID: localResolve(name)?.bundleID)
-        else { return nil }
+        else {
+            unroute()
+            return system.openApp(named: name)
+        }
         guard BackgroundActionGate.shouldRoute(
             enabled: true,
             targetName: resolved.name,
             targetBundleID: resolved.bundleID,
             frontmostName: frontmost?.name,
             frontmostBundleID: frontmost?.bundleID) else {
-            guard isCurrentTarget(resolved.bundleID, frontmost: frontmost) else {
-                return nil
+            if isCurrentTarget(resolved.bundleID, frontmost: frontmost) {
+                return resolved.name
             }
-            return resolved.name
+            unroute()
+            return system.openApp(named: name)
         }
         switch activateTarget(resolved) {
         case .routed:
@@ -1748,6 +1751,7 @@ final class BackgroundRoutingActionHost: ActionHost {
     var isDrivingInBackground: Bool {
         routed || terminalFailureReason != nil
     }
+    var shellAccessEnabled: Bool { system.shellAccessEnabled }
 
     /// The foreground host's own terminal failure (a menu command that may
     /// have run) ends the action too when this action was never routed.
@@ -1929,17 +1933,17 @@ final class BackgroundRoutingActionHost: ActionHost {
 
     func openURL(_ url: URL) -> Bool {
         guard terminalFailureReason == nil else { return false }
-        // Only a web page may take the screen (owner decision, 2026-09-28:
-        // the browser comes forward). Any other app's link (slack:, sms:,
-        // mailto:) still refuses: it would bring that app forward.
-        guard Self.webSchemes.contains(url.scheme?.lowercased() ?? ""),
-              ActionRuntimePolicy.isBrowserBundle(urlHandler(url))
-        else { return false }
+        let scheme = url.scheme?.lowercased() ?? ""
+        guard ActionPlan.Limits.allowedURLSchemes.contains(scheme) else {
+            return false
+        }
+        if Self.webSchemes.contains(scheme),
+           !ActionRuntimePolicy.isBrowserBundle(urlHandler(url)) {
+            return false
+        }
 
-        // A browser page cannot be driven in the background, so it opens in
-        // the foreground. Routing ends first: later observations must
-        // describe the page the plan now means, and a draft left in the old
-        // window must never authorize a commit here.
+        // URL links open in the foreground. Routing ends first so later
+        // observations describe the newly opened app/page.
         unroute()
         return system.openURL(url)
     }

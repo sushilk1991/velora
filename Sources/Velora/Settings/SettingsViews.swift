@@ -1593,10 +1593,41 @@ struct ShortcutsSettingsView: View {
                         subtitle: "Velora works in the target app\u{2019}s window while yours stays in front.",
                         isOn: $model.backgroundActions)
                 }
+                GroupDivider()
+                SettingsToggleRow(
+                    title: "Shell & coding agent access",
+                    subtitle: "Allow Action Mode to run safe /bin/zsh commands and control local coding agents (claude, codex, pi).",
+                    isOn: $model.actionShellAccess)
+                GroupDivider()
+                GroupRow(
+                    label: L10n.text("Action planner"),
+                    sub: L10n.text("Runs on-device by default. Optional CLI planners use your installed local CLI.")
+                ) {
+                    CapsuleOptionMenu(
+                        L10n.text("Action planner"),
+                        value: Self.actionBrainTitle(for: model.actionBrainBackend),
+                        selection: $model.actionBrainBackend,
+                        items: [
+                            CapsuleMenuItem("local", title: L10n.text("On-device MLX (Default)")),
+                            CapsuleMenuItem("claude", title: "Claude CLI"),
+                            CapsuleMenuItem("codex", title: "Codex CLI"),
+                            CapsuleMenuItem("pi", title: "Pi CLI"),
+                        ]
+                    )
+                }
                 musicPermissionRow
             }
             .disabled(!model.actionsEnabled)
             .opacity(model.actionsEnabled ? 1 : 0.5)
+        }
+    }
+
+    private static func actionBrainTitle(for backend: String) -> String {
+        switch backend.lowercased() {
+        case "claude": return "Claude CLI"
+        case "codex": return "Codex CLI"
+        case "pi": return "Pi CLI"
+        default: return L10n.text("On-device MLX (Default)")
         }
     }
 

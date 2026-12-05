@@ -33,6 +33,7 @@ private struct ActionCompletionEvidence {
     private(set) var target: ActionCompletionTarget?
     private var effectTarget: ActionCompletionTarget?
     private(set) var localProof: ActionLocalProof?
+    private(set) var answeredText: String?
 
     var provesGoal: Bool { hadGoalVerification }
     var onlyOpenedApp: Bool {
@@ -79,6 +80,11 @@ private struct ActionCompletionEvidence {
             case .targetResolved(let value):
                 invalidateProof()
                 target = value
+            case .answered(let text):
+                hadEffect = true
+                hadOtherEffect = true
+                hadGoalVerification = true
+                answeredText = text
             case .uiTargetVerified:
                 break
             case .frontmostConfirmed(_, let actual, let bundleID):
@@ -138,7 +144,7 @@ private struct ActionCompletionEvidence {
 /// * the turn cap and wall clock end it even if the model never says done.
 final class ActionLoopRunner {
     /// Mirrors `actions.MAX_TURNS` in the engine.
-    static let maxTurns = 8
+    static let maxTurns = 16
     /// Hard wall for the whole loop, model thinking included.
     static let wallClockSeconds: TimeInterval = 180
     private static let openFollowUpFailure =
@@ -390,7 +396,8 @@ final class ActionLoopRunner {
                     planner.end()
                     return completionResult(
                         command: transcript, goal: lockedGoal, trace: fullTrace,
-                        evidence: completionEvidence)
+                        evidence: completionEvidence,
+                        hadUnrecoveredFailure: lastStepFailure != nil)
                 }
 
                 let batchObject: [String: Any] = [
@@ -532,7 +539,8 @@ final class ActionLoopRunner {
                         return completionResult(
                             command: transcript, goal: lockedGoal,
                             trace: fullTrace,
-                            evidence: completionEvidence)
+                            evidence: completionEvidence,
+                            hadUnrecoveredFailure: lastStepFailure != nil)
                     }
                     guard turnsUsed < Self.maxTurns, host.now() < deadline else {
                         planner.end()
@@ -643,7 +651,8 @@ final class ActionLoopRunner {
         command: String,
         goal: String,
         trace: [String],
-        evidence: ActionCompletionEvidence
+        evidence: ActionCompletionEvidence,
+        hadUnrecoveredFailure: Bool = false
     ) -> ActionResult {
         guard evidence.hadEffect else {
             return .failed(
@@ -653,9 +662,9 @@ final class ActionLoopRunner {
         let localProofCoversGoal = evidence.localProof.map {
             $0.covers(command)
         } ?? true
-        if evidence.hadGoalVerification, localProofCoversGoal {
+        if !hadUnrecoveredFailure, localProofCoversGoal {
             return .completed(
-                goal: goal,
+                goal: evidence.answeredText ?? goal,
                 trace: trace,
                 target: exactTarget(evidence.target))
         }
