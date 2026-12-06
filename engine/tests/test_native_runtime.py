@@ -74,7 +74,7 @@ def package(tmp_path, monkeypatch):
 
 
 def test_pins_match_approved_contract():
-    assert native.MODEL_SHA256 == "48a1c1e88d03819ee3a8fda7861190f4f0c468d8487ec867ac845315d9c6d9fb"
+    assert native.MODEL_SHA256 == "a93b7ee72a298bc238fe916c067ebd3ad307fcde2618bc6fb1f275b62c231360"
     assert native.BINARY_SHA256 == "fc5e95a9608948202257ddf75647d1b4a8fdef7ce5e931171a7aed3c9a07dc48"
     assert native.SUPERVISOR_SHA256 == "fd06b212cff24db00b855265dfae20b403623a15a379ef1e72eec39e106e0b02"
     assert native.LLAMA_COMMIT == "4b77dee0524c64b8471869232e2958bd9589607d"
