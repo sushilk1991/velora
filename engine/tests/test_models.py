@@ -294,6 +294,33 @@ def _legacy_weights(path, payload=b"x"):
     path.write_bytes(struct.pack("<Q", len(header)) + header + payload)
 
 
+@pytest.mark.parametrize("missing", ["vocab.json", "merges.txt", "preprocessor_config.json", "model.safetensors"])
+def test_qwen_cache_requires_audio_processor_bpe_and_weights(tmp_path, missing):
+    (tmp_path / "config.json").write_text('{"model_type":"qwen3_asr"}')
+    for name in ("tokenizer_config.json", "preprocessor_config.json", "vocab.json"):
+        (tmp_path / name).write_text('{}')
+    (tmp_path / "merges.txt").write_text('#version: 0.2\na b\n')
+    _legacy_weights(tmp_path / "model.safetensors")
+    assert models._legacy_valid(models.QWEN_ASR_MODEL, str(tmp_path))
+    assert models._legacy_valid("custom/qwen-asr", str(tmp_path))
+    (tmp_path / missing).unlink()
+    assert not models._legacy_valid(models.QWEN_ASR_MODEL, str(tmp_path))
+
+
+def test_qwen_acquisition_uses_verified_worker(tmp_path, monkeypatch):
+    from velora_engine import download_worker
+
+    calls = []
+
+    def acquire(model_id, root, restart, emit):
+        calls.append((model_id, restart))
+        return str(tmp_path / "verified-snapshot"), "a" * 40
+
+    monkeypatch.setattr(download_worker, "_run", acquire)
+    assert models.ensure_downloaded(models.QWEN_ASR_MODEL) == str(tmp_path / "verified-snapshot")
+    assert calls == [(models.QWEN_ASR_MODEL, False)]
+
+
 @pytest.mark.parametrize("model_id", ["mlx-community/whisper-large-v3-turbo", "custom/whisper-tiny"])
 def test_legacy_whisper_offline(tmp_path, monkeypatch, model_id):
     import mlx.core as mx

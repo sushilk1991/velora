@@ -415,7 +415,7 @@ struct DictationSettingsView: View {
     @State private var screenRecordingGranted = Permissions.screenRecordingGranted
     @State private var requestedScreenRecording = false
 
-    /// Whisper language codes, weighted toward the most-spoken languages.
+    /// ISO language hints shared by Qwen3-ASR and Whisper.
     private static let languages: [(String, String)] = [
         ("auto", "Auto-detect"), ("en", "English"), ("hi", "Hindi"),
         ("es", "Spanish"), ("zh", "Mandarin Chinese"), ("ar", "Arabic"),
@@ -692,7 +692,7 @@ struct ModelSettingsView: View {
 
     private var speechChoices: [Choice] {
         let engine = model.sttEngineModels
-        let recommended = model.recommendedSTTModel
+        let recommended = model.speechRecommendation
         let base: [Choice]
         if !engine.isEmpty {
             base = engine.map {
@@ -706,7 +706,7 @@ struct ModelSettingsView: View {
                 Choice(
                     id: $0.id, name: $0.displayName,
                     detail: $0.languages, size: $0.size,
-                    isRecommended: $0.id == recommended || ($0.id == model.sttModel && (recommended ?? "").isEmpty))
+                    isRecommended: $0.id == recommended)
             }
         }
         return sortChoices(base, selected: model.sttModel)
@@ -1792,7 +1792,7 @@ struct AboutSettingsView: View {
 
             Spacer()
 
-            Text(L10n.text("Built with parakeet-mlx, mlx-whisper, and mlx-lm."))
+            Text(L10n.text("Built with mlx-audio, parakeet-mlx, mlx-whisper, and mlx-lm."))
                 .font(.caption)
                 .foregroundStyle(.tertiary)
                 .padding(.bottom, VeloraSpacing.l)

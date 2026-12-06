@@ -32,11 +32,26 @@ struct STTModel: Identifiable, Equatable {
     let speed: String
     let languages: String
 
-    // Fallback catalog + source of the default model (`all[0]`). The live
+    // Fallback catalog. The live
     // picker is driven by the engine's registry (status.models); this list
-    // must stay ordered to match it — turbo is the default. See
+    // must stay ordered to match it — Qwen3-ASR is the default. See
     // engine/src/velora_engine/models.py and docs/research/stt-multilingual-decision.md.
     static let all: [STTModel] = [
+        STTModel(
+            id: "mlx-community/Qwen3-ASR-1.7B-4bit",
+            displayName: "Qwen3-ASR", size: "1.6 GB", speed: "Fast",
+            languages: "30 languages and bilingual code-switching. For Macs with 16 GB or more"
+        ),
+        STTModel(
+            id: "mlx-community/Qwen3-ASR-0.6B-8bit",
+            displayName: "Qwen3-ASR Fast", size: "1.0 GB", speed: "Faster",
+            languages: "30 languages and bilingual code-switching. Fits Macs with 8 GB"
+        ),
+        STTModel(
+            id: "mlx-community/Qwen3-ASR-1.7B-8bit",
+            displayName: "Qwen3-ASR Max Accuracy", size: "2.5 GB", speed: "Fast",
+            languages: "Highest Qwen3-ASR accuracy. 30 languages and bilingual code-switching"
+        ),
         STTModel(
             id: "mlx-community/whisper-large-v3-turbo",
             displayName: "Whisper Turbo",
@@ -56,6 +71,11 @@ struct STTModel: Identifiable, Equatable {
             id: "knownsense/whisper-hindi-apex-mlx",
             displayName: "Whisper Hinglish",
             size: "1.6 GB", speed: "Fast", languages: "Hindi and Hinglish, in English letters"
+        ),
+        STTModel(
+            id: "mlx-community/parakeet-tdt-0.6b-v3:int8",
+            displayName: "Parakeet v3 Fast (8-bit)",
+            size: "0.7 GB", speed: "Fast", languages: "English and 24 European languages"
         ),
         STTModel(
             id: "mlx-community/parakeet-tdt-0.6b-v3",
@@ -119,12 +139,17 @@ struct STTModel: Identifiable, Equatable {
         let scope = ["english", "multilingual"].contains(languageScope) ? languageScope : "multilingual"
         switch scope {
         case "english":
-            return "ConwayResearch/Underdog-Bark-3.0"
+            return "mlx-community/Qwen3-ASR-0.6B-8bit"
         default:
-            return ramGB >= 10
-                ? "mlx-community/whisper-large-v3-turbo"
-                : "mlx-community/whisper-large-v3-turbo-q4"
+            return ramGB >= 16
+                ? "mlx-community/Qwen3-ASR-1.7B-4bit"
+                : "mlx-community/Qwen3-ASR-0.6B-8bit"
         }
+    }
+
+    static var defaultID: String {
+        recommended(languageScope: "multilingual",
+                    ramGB: Double(ProcessInfo.processInfo.physicalMemory) / 1_073_741_824)
     }
 }
 
@@ -352,7 +377,7 @@ final class AppConfig {
                 Key.appearance: "system",
                 Key.language: "auto",
                 Key.autoPunctuation: true,
-                Key.sttModel: STTModel.all[0].id,
+                Key.sttModel: STTModel.defaultID,
                 Key.saveAudio: true,
                 Key.romanizeOutput: false,
                 Key.learnFromEdits: true,
@@ -529,11 +554,11 @@ final class AppConfig {
         document.settings.dictation.typingWordsPerMinute =
             max(1, defaults.integer(forKey: Key.typingWPM))
 
-        let speechModel = defaults.string(forKey: Key.sttModel) ?? STTModel.all[0].id
+        let speechModel = defaults.string(forKey: Key.sttModel) ?? STTModel.defaultID
         document.settings.models.speech = speechModel.isEmpty || speechModel.count > 512
             || speechModel.unicodeScalars.contains(where: {
                 CharacterSet.controlCharacters.contains($0)
-            }) ? STTModel.all[0].id : speechModel
+            }) ? STTModel.defaultID : speechModel
         if let data = try? Data(contentsOf: engineConfigURL),
            let payload = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
             if let enabled = payload["cleanup_enabled"] as? Bool {

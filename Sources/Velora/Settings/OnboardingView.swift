@@ -281,7 +281,7 @@ private enum OnboardingLayout {
 /// it. 640×520, dot page indicator, push transitions, Skip on every step
 /// after welcome. The languages step asks whether the user dictates English
 /// only, or English and other languages: the answer picks the default speech
-/// model (small and fast for English, multilingual Whisper otherwise).
+/// Qwen3-ASR model (fast for English, fitted to RAM for multilingual use).
 struct OnboardingView: View {
     @ObservedObject private var interfaceLocale = InterfaceLocale.shared
     @ObservedObject var model: OnboardingModel
@@ -398,8 +398,8 @@ struct OnboardingView: View {
     }
 
     /// The languages step asks the one question that decides the default
-    /// model. English-only users get the smallest, fastest tier and never
-    /// download a multilingual model; everyone else keeps Whisper Turbo.
+    /// model. English favors Qwen3-ASR Fast; multilingual chooses by RAM.
+    /// Both tiers recognize the same 30 languages.
     /// A radio-style pair of cards — the only choice control in onboarding —
     /// because the answer changes what downloads next, and that consequence
     /// deserves more than a dropdown.
@@ -407,13 +407,13 @@ struct OnboardingView: View {
         stepLayout(title: L10n.text("Choose your dictation languages")) {
             LanguageChoiceCard(
                 title: L10n.text("English only"),
-                detail: L10n.text("Use a compact English model. Add other languages later."),
+                detail: L10n.text("Use Qwen3-ASR Fast for a smaller download and fast dictation."),
                 selected: model.languageScope == "english") {
                     model.languageScope = "english"
                 }
             LanguageChoiceCard(
                 title: L10n.text("English and other languages"),
-                detail: L10n.text("Download support for 99 languages, including Hindi. Choose this if you mix languages."),
+                detail: L10n.text("Mix languages in the same dictation. Supports 30 languages, including Hindi."),
                 selected: model.languageScope == "multilingual") {
                     model.languageScope = "multilingual"
                 }

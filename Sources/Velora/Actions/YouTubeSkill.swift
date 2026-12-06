@@ -36,10 +36,10 @@ enum YouTubeSkill {
         (?:(?:can|could|would|will)\s+you\s+)?
         (?:please\s+)?
         (?:
-            (?:open|launch|start|go\s+to)\s+youtube\s*,?\s+
+            (?:open|launch|start|go\s+to)\s+youtube(?:\s+music)?\s*,?\s+
                 (?:and\s+)?(?:then\s+)?play\s+(.+?)
-          | play\s+(.+?)\s+(?:on|in|from)\s+youtube
-          | youtube\s*,?\s+play\s+(.+?)
+          | play\s+(.+?)\s+(?:on|in|from)\s+youtube(?:\s+music)?
+          | youtube(?:\s+music)?\s*,?\s+play\s+(.+?)
         )
         (?:\s+for\s+me)?(?:\s+please)?$
         """#,

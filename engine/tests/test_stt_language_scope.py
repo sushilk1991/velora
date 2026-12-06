@@ -16,6 +16,10 @@ from velora_engine import quant_cache
 from velora_engine.config import Config
 from velora_engine.models import (
     LANGUAGE_SCOPES,
+    QWEN_ASR_MODEL,
+    QWEN_ASR_FAST_MODEL,
+    QWEN_ASR_ACCURACY_MODEL,
+    QWEN_ASR_LANGUAGES,
     WHISPER_CPP_BASE,
     WHISPER_CPP_BASE_EN,
     WHISPER_CPP_SMALL_EN,
@@ -38,22 +42,31 @@ def _mlx_importable() -> bool:
 # ---- language-scope defaults -----------------------------------------------
 
 
-def test_recommended_stt_english_is_bundled_bark_at_every_ram():
+def test_recommended_stt_english_uses_fast_qwen_at_every_ram():
     for ram in (4, 8, 16, 36, 128):
-        assert recommended_stt_model("english", ram) == "ConwayResearch/Underdog-Bark-3.0"
+        assert recommended_stt_model("english", ram) == QWEN_ASR_FAST_MODEL
 
 
 def test_recommended_stt_multilingual_tiers_by_ram():
-    assert recommended_stt_model("multilingual", 36) == "mlx-community/whisper-large-v3-turbo"
-    assert recommended_stt_model("multilingual", 10) == "mlx-community/whisper-large-v3-turbo"
-    # Below 10 GB the Q4 build halves the download for the same languages.
-    assert recommended_stt_model("multilingual", 8) == "mlx-community/whisper-large-v3-turbo-q4"
-    assert recommended_stt_model("multilingual", 4) == "mlx-community/whisper-large-v3-turbo-q4"
+    assert recommended_stt_model("multilingual", 36) == QWEN_ASR_MODEL
+    assert recommended_stt_model("multilingual", 16) == QWEN_ASR_MODEL
+    assert recommended_stt_model("multilingual", 15.9) == QWEN_ASR_FAST_MODEL
+    assert recommended_stt_model("multilingual", 8) == QWEN_ASR_FAST_MODEL
+    assert recommended_stt_model("multilingual", 4) == QWEN_ASR_FAST_MODEL
 
 
 def test_recommended_stt_unknown_scope_falls_back_to_multilingual():
-    assert recommended_stt_model("martian", 32) == "mlx-community/whisper-large-v3-turbo"
-    assert recommended_stt_model("", 32) == "mlx-community/whisper-large-v3-turbo"
+    assert recommended_stt_model("martian", 32) == QWEN_ASR_MODEL
+    assert recommended_stt_model("", 32) == QWEN_ASR_MODEL
+
+
+def test_qwen_catalog_and_auto_language_default(home):
+    for model_id, size in ((QWEN_ASR_MODEL, "1.6 GB"), (QWEN_ASR_FAST_MODEL, "1.0 GB"),
+                           (QWEN_ASR_ACCURACY_MODEL, "2.5 GB")):
+        assert lookup(model_id).backend == "qwen3_asr"
+        assert lookup(model_id).size == size
+    assert len(QWEN_ASR_LANGUAGES) == 30
+    assert Config().language == "auto"
 
 
 def test_language_scopes_constant():
@@ -159,7 +172,7 @@ def test_first_config_write_adopts_scope_fitted_stt(home, monkeypatch):
 
     cfg = Config()  # first-run: no config.json exists
     on_disk = json.loads(cfg.config_path.read_text())
-    assert on_disk["stt_model"] == "mlx-community/whisper-large-v3-turbo-q4"
+    assert on_disk["stt_model"] == QWEN_ASR_FAST_MODEL
     assert on_disk["language_scope"] == "multilingual"
 
     # An explicit choice survives a reload untouched.

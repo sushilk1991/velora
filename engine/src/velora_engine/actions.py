@@ -2519,6 +2519,17 @@ def turn_repair_note(reason: str) -> str:
     reason = " ".join(str(reason).split())
     if not reason:
         return REPAIR_NOTE
+    if "target verifier" in reason and any(detail in reason for detail in (
+        "evidence element is absent", "evidence is not the exact focused editable",
+    )):
+        return (
+            f"Your previous reply was rejected: {reason[:400]}. "
+            "The requested recipient's conversation is NOT active yet. "
+            "Do NOT type_text yet — first navigate to the recipient by pressing "
+            "their row in STRUCTURED UI, using find_ui, or opening the app's "
+            "switcher (e.g. cmd+k + search_text). Observe the conversation again "
+            "before requesting target verification. Reply with only the JSON object."
+        )
     # 400, not 200: a refused menu path carries the real children of its
     # deepest match, and that list is the whole value of the retry.
     return (f"Your previous reply was rejected: {reason[:400]}. "

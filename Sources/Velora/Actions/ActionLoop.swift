@@ -301,6 +301,14 @@ final class ActionLoopRunner {
                 if code == "no_session", let lastStepFailure {
                     return .failed(reason: lastStepFailure, trace: fullTrace)
                 }
+                if reason.contains("target verifier"),
+                   reason.contains("evidence element is absent")
+                    || reason.contains("evidence is not the exact focused editable") {
+                    return .failed(
+                        reason: "The requested conversation could not be verified. "
+                            + "Open the recipient's chat and try again.",
+                        trace: fullTrace)
+                }
                 return .failed(reason: reason, trace: fullTrace)
 
             case .turn(let sends, _, let stepsJSON, let done, let observed):

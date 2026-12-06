@@ -20,7 +20,7 @@ from typing import Any
 
 log = logging.getLogger("velora.config")
 
-DEFAULT_STT_MODEL = "mlx-community/whisper-large-v3-turbo"
+DEFAULT_STT_MODEL = "mlx-community/Qwen3-ASR-1.7B-4bit"
 # Qwen3.5-4B (8-bit MLX): newer generation than Qwen3-4B, higher precision than
 # the old 4-bit build. Verified to load via stock mlx-lm and clean well
 # (~0.3-0.5s/paragraph); ~4.8 GiB / more RAM is the accepted tradeoff.
@@ -411,7 +411,7 @@ class Config:
     # ---- properties ----
     @property
     def stt_model(self) -> str:
-        return str(self.data.get("stt_model") or DEFAULT_STT_MODEL)
+        return str(self.data.get("stt_model") or self._auto_stt_model())
 
     @property
     def language_scope(self) -> str:
@@ -449,7 +449,7 @@ class Config:
 
     @property
     def language(self) -> str:
-        """Dictation language ("auto" = autodetect; only whisper honors it)."""
+        """Dictation language ("auto" = autodetect for multilingual backends)."""
         return str(self.data.get("language") or "auto").strip() or "auto"
 
     @property

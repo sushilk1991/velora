@@ -985,6 +985,14 @@ final class BackgroundRoutingActionHost: ActionHost {
 
     func openApp(named name: String) -> String? {
         guard terminalFailureReason == nil else { return nil }
+        // Explicitly opening a conversation app to compose is a presentation
+        // request. Keep it visible even if a later recipient check refuses.
+        if ActionPlan.hasPresentationIntent(sessionCommand),
+           let local = localResolve(name) ?? installedResolve(name),
+           ActionPlan.isRecipientContent(sessionCommand, bundleID: local.bundleID) {
+            unroute()
+            return system.openApp(named: name)
+        }
         // Browsers have no background path (see `openURL`). Bring the browser
         // forward exactly as the classic host would, rather than reporting an
         // installed browser as "not found" (field failure, 2026-09-28). A

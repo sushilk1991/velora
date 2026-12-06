@@ -102,8 +102,8 @@ enum DictationE2E {
                 try check(launched && supervisor.isReady, "fresh bundled engine reaches speech-ready")
                 supervisor.send(["cmd": "status"])
                 try check(await wait(10) { self.status["stt_model"] != nil }, "real engine reports serving model")
-                try check(status["stt_model"] as? String == "ConwayResearch/Underdog-Bark-3.0",
-                          "included Bark English is the serving backend")
+                try check(status["stt_model"] as? String == "mlx-community/Qwen3-ASR-0.6B-8bit",
+                          "Qwen3-ASR Fast is the serving backend")
                 try check(status["cleanup_loaded"] as? Bool == false,
                           "declining smart writing does not load the writing model")
                 let engine = ResourceLocator.applicationSupportDirectory.appendingPathComponent("engine")

@@ -22,7 +22,7 @@ extension Notification.Name {
 /// History reprocess menu.
 struct EngineModel: Identifiable, Equatable {
     let id: String
-    /// Short title from the engine ("Whisper Turbo"); empty from engines
+    /// Short title from the engine ("Qwen3-ASR"); empty from engines
     /// older than the `name` field.
     let name: String
     /// "stt" | "cleanup"
@@ -405,6 +405,12 @@ final class SettingsModel: ObservableObject {
 
     /// STT models the engine offers, in advertised order.
     var sttEngineModels: [EngineModel] { engineModels.filter { $0.kind == "stt" } }
+
+    var speechRecommendation: String {
+        recommendedSTTModel ?? STTModel.recommended(
+            languageScope: languageScope,
+            ramGB: Double(ProcessInfo.processInfo.physicalMemory) / 1_073_741_824)
+    }
     /// Cleanup/formatting LLMs the engine offers, smallest first.
     var cleanupEngineModels: [EngineModel] { engineModels.filter { $0.kind == "cleanup" } }
 

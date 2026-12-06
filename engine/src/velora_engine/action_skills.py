@@ -58,10 +58,10 @@ _YOUTUBE_PLAY = re.compile(
         (?:(?:can|could|would|will)\s+you\s+)?
         (?:please\s+)?
         (?:
-            (?:open|launch|start|go\s+to)\s+youtube\s*,?\s+
+            (?:open|launch|start|go\s+to)\s+youtube(?:\s+music)?\s*,?\s+
                 (?:and\s+)?(?:then\s+)?play\s+(?P<after_open>.+?)
-          | play\s+(?P<before_site>.+?)\s+(?:on|in|from)\s+youtube
-          | youtube\s*,?\s+play\s+(?P<after_site>.+?)
+          | play\s+(?P<before_site>.+?)\s+(?:on|in|from)\s+youtube(?:\s+music)?
+          | youtube(?:\s+music)?\s*,?\s+play\s+(?P<after_site>.+?)
         )
         (?:\s+for\s+me)?(?:\s+please)?$""",
     re.IGNORECASE | re.VERBOSE)
@@ -145,6 +145,8 @@ def reply_for(session: "ActionSession") -> dict | None:
     if query is None:
         return _web_page_reply(session)
 
+    # YouTube Music requests use the same proven /results -> /watch executor;
+    # a music.youtube.com search alone does not prove playback.
     # Playing a video delivers nothing to anyone, and the whole command is
     # this one shape, so `sends: false` and `done` are both right.
     return {

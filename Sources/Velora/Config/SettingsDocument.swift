@@ -193,13 +193,13 @@ extension SettingsDocument {
         var speech: String
         /// Which languages the user dictates — picked at onboarding, drives
         /// the recommended speech model ("english" → the small fast English
-        /// tier; "multilingual" → Whisper Turbo).
+        /// tier; "multilingual" → Qwen3-ASR fitted to RAM).
         var languageScope: String
         var followKeyboardLanguage: Bool = false
         var keyboardRoutes: [String: KeyboardSpeechRoute] = [:]
 
         static let defaults = Models(
-            speech: STTModel.all[0].id, languageScope: "multilingual")
+            speech: STTModel.defaultID, languageScope: "multilingual")
 
         // `languageScope` arrived after 0.30 — older files decode as
         // "multilingual", which is the behavior they were written with.

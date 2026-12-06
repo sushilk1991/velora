@@ -607,6 +607,18 @@ def test_menu_item_not_found_lists_the_real_children_for_the_repair():
     assert len(actions.turn_repair_note("x" * 1_000)) > 400
 
 
+@pytest.mark.parametrize("reason", [
+    "target verifier: evidence element is absent",
+    "target verifier: evidence is not the exact focused editable",
+])
+def test_recipient_verification_repair_navigates_before_typing(reason):
+    note = actions.turn_repair_note(reason)
+    assert reason in note
+    assert "conversation is NOT active yet" in note
+    assert "Do NOT type_text yet" in note
+    assert "STRUCTURED UI" in note and "find_ui" in note and "cmd+k + search_text" in note
+
+
 def test_menu_item_refuses_destructive_commits_and_allows_edits():
     session = make_session("tidy up this folder", finder())
     for path in (("File", "Move to Trash"), ("Finder", "Quit Finder")):

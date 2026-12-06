@@ -227,7 +227,6 @@ async def test_startup_falls_back_to_mlx_when_transcribe_cpp_cannot_load(
     home, monkeypatch
 ):
     from velora_engine import models
-    from velora_engine.config import DEFAULT_STT_MODEL
     from velora_engine.stt import TranscribeCppWhisperBackend, WhisperBackend
 
     monkeypatch.delenv("VELORA_FAKE_STT", raising=False)
@@ -258,8 +257,10 @@ async def test_startup_falls_back_to_mlx_when_transcribe_cpp_cannot_load(
 
     assert eng.stt_ready.is_set()
     assert eng.shutdown.is_set() is False
-    assert eng.stt.model_id == DEFAULT_STT_MODEL
-    assert Config(home).stt_model == DEFAULT_STT_MODEL
+    # The native Whisper adapter retains its format-compatible MLX fallback;
+    # this is independent of the default model for a fresh install.
+    assert eng.stt.model_id == TranscribeCppWhisperBackend.fallback_model_id
+    assert Config(home).stt_model == TranscribeCppWhisperBackend.fallback_model_id
     assert Config(home).language == "hi"
     assert eng.config.language == "hi"
     assert eng.stt.language == "hi"
@@ -324,8 +325,8 @@ async def test_second_pre_ready_client_cannot_displace_setup_owner(home, fake_st
 
 @pytest.mark.parametrize(
     "engine,expected_model",
-    [(8.0, "mlx-community/whisper-large-v3-turbo-q4"),
-     (36.0, "mlx-community/whisper-large-v3-turbo")],
+    [(8.0, "mlx-community/Qwen3-ASR-0.6B-8bit"),
+     (36.0, "mlx-community/Qwen3-ASR-1.7B-4bit")],
     indirect=["engine"],
 )
 async def test_full_dictation_flow(engine, expected_model):

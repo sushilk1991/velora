@@ -13665,19 +13665,24 @@ enum Selftest {
 /// copy serves onboarding, which runs before the first status reply.
 private static func testLanguageScopeAndSTTDefaults() {
     expect(STTModel.recommended(languageScope: "english", ramGB: 8)
-           == "ConwayResearch/Underdog-Bark-3.0",
+           == "mlx-community/Qwen3-ASR-0.6B-8bit",
            "the english scope picks the fast English tier at every RAM size")
     expect(STTModel.recommended(languageScope: "english", ramGB: 128)
-           == "ConwayResearch/Underdog-Bark-3.0",
-           "the english scope has no smaller RAM tier below parakeet")
+           == "mlx-community/Qwen3-ASR-0.6B-8bit",
+           "the english scope favors fast Qwen at every RAM size")
     expect(STTModel.recommended(languageScope: "multilingual", ramGB: 36)
-           == "mlx-community/whisper-large-v3-turbo",
-           "the multilingual scope keeps Whisper Turbo on roomy Macs")
+           == "mlx-community/Qwen3-ASR-1.7B-4bit",
+           "the multilingual scope uses Qwen3-ASR on roomy Macs")
     expect(STTModel.recommended(languageScope: "multilingual", ramGB: 8)
-           == "mlx-community/whisper-large-v3-turbo-q4",
-           "a small-RAM multilingual install drops to the 0.5 GB Q4 download")
+           == "mlx-community/Qwen3-ASR-0.6B-8bit",
+           "a small-RAM multilingual install uses Qwen3-ASR Fast")
+    expect(STTModel.recommended(languageScope: "multilingual", ramGB: 16)
+           == "mlx-community/Qwen3-ASR-1.7B-4bit"
+           && STTModel.recommended(languageScope: "multilingual", ramGB: 15.9)
+           == "mlx-community/Qwen3-ASR-0.6B-8bit",
+           "the Qwen RAM boundary is 16 GB")
     expect(STTModel.recommended(languageScope: "martian", ramGB: 36)
-           == "mlx-community/whisper-large-v3-turbo",
+           == "mlx-community/Qwen3-ASR-1.7B-4bit",
            "an unknown scope falls back to the multilingual default")
 
     do {
@@ -13762,7 +13767,7 @@ private static func testLanguageScopeAndSTTDefaults() {
         englishModel.commitLanguageChoice()
         expect(!config.cleanupEnabled, "declining smart writing persists the no-writing-model startup path")
         expect(config.languageScope == "english"
-               && config.sttModel == "ConwayResearch/Underdog-Bark-3.0",
+               && config.sttModel == "mlx-community/Qwen3-ASR-0.6B-8bit",
                "answering english switches to the recommended English model")
 
         // A portable settings document on a new Mac has no local onboarding
@@ -13819,13 +13824,13 @@ private static func testScopeSelectionUsesNewAnswer() {
                                     identityURL: fixture.directory.appendingPathComponent("identity"))
     let settings = SettingsModel(supervisor: supervisor, dictionary: repository, dictionarySync: sync)
     supervisor.engineClient(supervisor.client, didReceive: .status([
-        "recommended_stt_model": "mlx-community/whisper-large-v3-turbo",
+        "recommended_stt_model": "mlx-community/Qwen3-ASR-1.7B-4bit",
         "language_scope": "multilingual",
     ]))
     settings.languageScope = "english"
     expect(commands.contains {
         $0["cmd"] as? String == "set_model"
-            && $0["model"] as? String == "ConwayResearch/Underdog-Bark-3.0"
+            && $0["model"] as? String == "mlx-community/Qwen3-ASR-0.6B-8bit"
     }, "a new English answer ignores the previous multilingual recommendation")
 }
 

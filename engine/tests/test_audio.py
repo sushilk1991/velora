@@ -556,7 +556,7 @@ async def test_reprocess_lease_is_correlated_and_outlives_ui_and_decoder_release
     activities = []
 
     async def controlled(function, *arguments):
-        if function.__name__ == "transcribe_clip":
+        if function.__name__ == "_transcribe_file_piece":
             decoding.set()
             await allow_decode.wait()
         if function.__name__ == "_release_stt_memory":
@@ -609,7 +609,7 @@ async def test_ready_replays_reprocessing_lease_across_socket_reconnect(engine):
     original = eng._stt_call
 
     async def controlled(function, *arguments):
-        if getattr(function, "__name__", "") == "transcribe_clip":
+        if getattr(function, "__name__", "") == "_transcribe_file_piece":
             entered.set()
             await release.wait()
         return await original(function, *arguments)

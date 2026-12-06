@@ -86,10 +86,7 @@ def is_english_only_whisper_cpp(model_id: str) -> bool:
         return True
     return Path(model_id).name.lower().endswith(".en.bin")
 
-# Dictation language scopes. "multilingual" keeps the historical default
-# (Whisper Turbo: 99 languages). "english" is the lightweight tier: the
-# smallest, fastest models, chosen at onboarding — most users dictate one
-# language, and they should not download a multilingual model to get it.
+# Dictation language scopes select accuracy or latency within Qwen3-ASR.
 LANGUAGE_SCOPES = ("multilingual", "english")
 
 BARK_MODEL = "ConwayResearch/Underdog-Bark-3.0"
@@ -99,6 +96,20 @@ PARAKEET_V3_MODEL = "mlx-community/parakeet-tdt-0.6b-v3"
 PARAKEET_V3_INT8_MODEL = PARAKEET_V3_MODEL + ":int8"
 PARAKEET_V2_MODEL = "mlx-community/parakeet-tdt-0.6b-v2"
 PARAKEET_V2_INT8_MODEL = PARAKEET_V2_MODEL + ":int8"
+QWEN_ASR_MODEL = "mlx-community/Qwen3-ASR-1.7B-4bit"
+QWEN_ASR_FAST_MODEL = "mlx-community/Qwen3-ASR-0.6B-8bit"
+QWEN_ASR_ACCURACY_MODEL = "mlx-community/Qwen3-ASR-1.7B-8bit"
+# Qwen3-ASR's explicit language hints (auto leaves decoding unconstrained).
+QWEN_ASR_LANGUAGES = {
+    "zh": "Chinese", "en": "English", "yue": "Cantonese", "ar": "Arabic",
+    "de": "German", "fr": "French", "es": "Spanish", "pt": "Portuguese",
+    "id": "Indonesian", "it": "Italian", "ko": "Korean", "ru": "Russian",
+    "th": "Thai", "vi": "Vietnamese", "ja": "Japanese", "tr": "Turkish",
+    "hi": "Hindi", "ms": "Malay", "nl": "Dutch", "sv": "Swedish",
+    "da": "Danish", "fi": "Finnish", "pl": "Polish", "cs": "Czech",
+    "fil": "Filipino", "fa": "Persian", "el": "Greek", "ro": "Romanian",
+    "hu": "Hungarian", "mk": "Macedonian",
+}
 _PARAKEET_QUANT_PARENTS = {
     PARAKEET_V3_INT8_MODEL: (PARAKEET_V3_MODEL, 8),
     PARAKEET_V2_INT8_MODEL: (PARAKEET_V2_MODEL, 8),
@@ -123,12 +134,27 @@ class ModelInfo:
     id: str
     name: str  # short title for the Models pane ("Whisper Turbo")
     kind: str  # "stt" | "cleanup"
-    backend: str  # parakeet | whisper | transcribe-cpp | bark | bark-coreml | mlx-lm
+    backend: str  # qwen3_asr | parakeet | whisper | transcribe-cpp | bark | bark-coreml | mlx-lm
     size: str  # human-readable download size
     description: str
 
 
 REGISTRY: list[ModelInfo] = [
+    ModelInfo(
+        id=QWEN_ASR_MODEL, name="Qwen3-ASR", kind="stt", backend="qwen3_asr",
+        size="1.6 GB",
+        description="Accurate local dictation for Macs with 16 GB or more. 30 languages, including English, Spanish, Hindi, French, German, Chinese, Japanese and Arabic. Supports bilingual code-switching.",
+    ),
+    ModelInfo(
+        id=QWEN_ASR_FAST_MODEL, name="Qwen3-ASR Fast", kind="stt", backend="qwen3_asr",
+        size="1.0 GB",
+        description="Fast dictation for English and Macs with 8 GB of memory. Also supports 30 languages and bilingual code-switching.",
+    ),
+    ModelInfo(
+        id=QWEN_ASR_ACCURACY_MODEL, name="Qwen3-ASR Max Accuracy", kind="stt", backend="qwen3_asr",
+        size="2.5 GB",
+        description="Highest Qwen3-ASR accuracy, with a larger download and memory footprint. 30 languages and bilingual code-switching.",
+    ),
     ModelInfo(
         id="mlx-community/whisper-large-v3-turbo",
         name="Whisper Turbo",
@@ -306,7 +332,6 @@ REGISTRY: list[ModelInfo] = [
 _BY_ID = {m.id: m for m in REGISTRY}
 
 # Cleanup-model tiers by physical RAM (GB), largest that fits first.
-# STT default stays whisper-turbo regardless — it's the same 1.5 GB everywhere.
 _CLEANUP_TIERS: list[tuple[int, str]] = [
     (24, "mlx-community/Qwen3.5-4B-MLX-8bit"),
     (14, "mlx-community/Qwen3.5-4B-MLX-4bit"),
@@ -350,15 +375,13 @@ def recommended_cleanup_model(ram_gb: float | None = None) -> str:
 
 
 # STT defaults by language scope, tiered by RAM (GB), best-that-fits first.
-# "english" uses the included compact Bark model; its derived precision
-# (4/8/16 bits) fits RAM without downloading a second source artifact.
-# "multilingual" keeps Whisper Turbo, dropping to
-# its Q4 build on small-RAM Macs (0.5 GB download instead of 1.6 GB).
+# English favors latency; multilingual favors accuracy at 16 GB and above.
+# Both tiers support the same 30 languages and bilingual code-switching.
 _STT_TIERS: dict[str, list[tuple[int, str]]] = {
-    "english": [(0, BARK_MODEL)],
+    "english": [(0, QWEN_ASR_FAST_MODEL)],
     "multilingual": [
-        (10, "mlx-community/whisper-large-v3-turbo"),
-        (0, "mlx-community/whisper-large-v3-turbo-q4"),
+        (16, QWEN_ASR_MODEL),
+        (0, QWEN_ASR_FAST_MODEL),
     ],
 }
 
@@ -525,6 +548,8 @@ def _json_valid(path: Path) -> bool:
 
 
 def _infer_backend(config: dict) -> str:
+    if config.get("model_type") == "qwen3_asr":
+        return "qwen3_asr"
     if all(key in config for key in _WHISPER_DIMENSIONS):
         return "whisper"
     target = config.get("target", "")
@@ -561,9 +586,14 @@ def _legacy_valid(model_id: str, path: str) -> bool:
             return False
         if not _json_valid(root / "tokenizer_config.json"):
             return False
+        if backend == "qwen3_asr" and not _json_valid(root / "preprocessor_config.json"):
+            return False
         tokenizer = root / "tokenizer.json"
         if tokenizer.exists():
             if not _json_valid(tokenizer):
+                return False
+        elif backend == "qwen3_asr":
+            if not (_json_valid(root / "vocab.json") and _blob_valid(root / "merges.txt")):
                 return False
         elif not _blob_valid(root / "tokenizer.model"):
             return False
@@ -683,9 +713,11 @@ def ensure_downloaded(model_id: str) -> str:
             raise FileNotFoundError("The selected speech model is not installed")
         return cached
 
-    if bark_spec(model_id) is not None:
+    info = lookup(model_id)
+    if bark_spec(model_id) is not None or (info is not None and info.backend == "qwen3_asr"):
         # Reuse the pinned, bounded worker pipeline instead of fetching the
-        # entire repository (which contains other runtimes and large weights).
+        # repository through a loader. Qwen's BPE/audio artifacts and weights
+        # must share the same verified immutable snapshot.
         from .download_worker import _run
         from .download_cache import _cache_root
         return _run(model_id, _cache_root(), False, lambda _: None)[0]

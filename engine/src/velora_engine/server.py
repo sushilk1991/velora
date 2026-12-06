@@ -2520,7 +2520,7 @@ class Engine:
         previous = self._backend_session_owners.get(id(backend))
         if previous is not None and previous.admission_cancel.is_set():
             self._finish_session_backend(previous, rollback=True, reset=True)
-        fields = ("language", "initial_prompt", "windowed_finalize", "preview_enabled")
+        fields = ("language", "initial_prompt", "hotwords", "windowed_finalize", "preview_enabled")
         session.previous_backend_settings = {key: getattr(backend, key) for key in fields if hasattr(backend, key)}
         session.backend_released = False
         self._backend_session_owners[id(backend)] = session
@@ -2530,6 +2530,8 @@ class Engine:
             if hasattr(backend, "windowed_finalize"):
                 backend.windowed_finalize = True
             backend.initial_prompt = session.admission_glossary
+            if hasattr(backend, "set_vocabulary"):
+                backend.set_vocabulary(self._session_config(session).user_vocabulary)
             if hasattr(backend, "preview_enabled"):
                 backend.preview_enabled = (session.context.get("stream_typing") is True
                                            or session.context.get("preview_only") is True)
@@ -5995,7 +5997,8 @@ class Engine:
                     backend = await self._stt_for_reprocess(model_id, language)
                     # Reprocess biases from the LIVE config vocab, same as a fresh
                     # session (there is no screen context for an archived clip).
-                    backend.initial_prompt = self._glossary()
+                    prompt = self._glossary()
+                    vocabulary = self.config.user_vocabulary
                     # Plan from small seam probes, then decode only one span
                     # at a time. A live start waits for the active span and
                     # restarts this recovery from its durable clip later.
@@ -6009,7 +6012,9 @@ class Engine:
                         pcm = await asyncio.to_thread(clip.read_span, start, end)
                         self._reprocess_window_bound_s = self._stt_stall_s(end - start)
                         try:
-                            piece = await self._stt_call(transcribe_clip, backend, pcm)
+                            piece = await self._stt_call(
+                                self._transcribe_file_piece, backend, pcm,
+                                prompt, language, vocabulary)
                         finally:
                             self._reprocess_window_bound_s = None
                         if piece.strip():
@@ -6126,12 +6131,16 @@ class Engine:
         await self._send({"event": "transcribe_accepted", "id": msg.get("id")})
 
     @staticmethod
-    def _transcribe_file_piece(backend: STTBackend, chunk: Any, prompt: str | None, language: str) -> str:
+    def _transcribe_file_piece(backend: STTBackend, chunk: Any, prompt: str | None, language: str,
+                               vocabulary: list[str] | None = None) -> str:
         """Keep file hints and language inside the serialized decode operation."""
         old_prompt = getattr(backend, "initial_prompt", None)
         old_language = getattr(backend, "language", None)
+        old_hotwords = getattr(backend, "hotwords", None)
         try:
             backend.initial_prompt = prompt
+            if hasattr(backend, "set_vocabulary"):
+                backend.set_vocabulary(vocabulary or [])
             if hasattr(backend, "language"):
                 backend.language = language
             return transcribe_clip(backend, chunk)
@@ -6139,6 +6148,8 @@ class Engine:
             backend.initial_prompt = old_prompt
             if hasattr(backend, "language"):
                 backend.language = old_language
+            if old_hotwords is not None:
+                backend.hotwords = old_hotwords
 
     async def _run_transcribe_file(self, msg: dict[str, Any]) -> None:
         path = str(msg.get("path"))
@@ -6195,7 +6206,8 @@ class Engine:
                 # Re-set per chunk: a dictation in between overwrites the prompt.
                 prompt = self._glossary() if private_context else None
                 language = snapshot.language if snapshot is not None else self.config.language
-                piece = await self._stt_call(self._transcribe_file_piece, self.stt, chunk, prompt, language)
+                vocabulary = self.config.user_vocabulary if private_context else []
+                piece = await self._stt_call(self._transcribe_file_piece, self.stt, chunk, prompt, language, vocabulary)
                 if self.shutdown.is_set():
                     await fail("engine shutting down")
                     return
@@ -6793,11 +6805,14 @@ class Engine:
                 # loop above), and pick up a respawned cleanup child.
                 self._refresh_batch_priority()
                 sample_a, sample_b, chunk_speaker = spans[index]
-                self.stt.initial_prompt = self._meeting_glossary()
+                prompt = self._meeting_glossary()
+                vocabulary = self.config.user_vocabulary
                 decode_started = time.perf_counter()
                 audio = await asyncio.to_thread(
                     pcm.read, sample_a, sample_b, cancel=cancelled)
-                text = await self._stt_call(transcribe_clip, self.stt, audio)
+                text = await self._stt_call(
+                    self._transcribe_file_piece, self.stt, audio,
+                    prompt, self.config.language, vocabulary)
                 decode_ms += int((time.perf_counter() - decode_started) * 1000)
                 cleaned_text = (text or "").strip()
                 nonempty_chunks += bool(cleaned_text)

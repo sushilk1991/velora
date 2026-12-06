@@ -29,6 +29,10 @@ LOFI_URL = ("https://www.youtube.com/results"
 
 @pytest.mark.parametrize(("transcript", "query"), [
     (LOFI, "Bollywood Lo-Fi music"),
+    ("Can you play some Bollywood music on YouTube music for me?", "some Bollywood music"),
+    ("open YouTube Music and play lofi", "lofi"),
+    ("YouTube Music, play Arijit Singh", "Arijit Singh"),
+    ("play Despacito on YouTube Music", "Despacito"),
     ("Play Arijit Singh songs on YouTube", "Arijit Singh songs"),
     ("play lofi beats on youtube please", "lofi beats"),
     ("YouTube, play Despacito", "Despacito"),
@@ -54,8 +58,8 @@ def test_a_youtube_play_command_yields_its_query(transcript, query):
     # Compound commands deliver something: the controller's.
     "play Despacito on YouTube and send it to Priya",
     "open YouTube and play Despacito and share it with Rahul",
+    "play lofi on YouTube Music and send it to Priya",
     # Another app.
-    "play Despacito on YouTube Music",
     "play Despacito",
     "pause YouTube",
     # Deictic: the user means what is already on screen.
@@ -82,14 +86,19 @@ def test_anything_else_is_left_to_the_planner(transcript):
 
 # ---- the skill's turn ------------------------------------------------------
 
-def test_the_skill_opens_the_results_and_plays_the_first_video():
-    session = session_for(LOFI, "Google Chrome")
+@pytest.mark.parametrize("transcript,expected_url", [
+    (LOFI, LOFI_URL),
+    ("Can you play some Bollywood music on YouTube music for me?",
+     "https://www.youtube.com/results?search_query=some+Bollywood+music"),
+])
+def test_the_skill_opens_the_results_and_plays_the_first_video(transcript, expected_url):
+    session = session_for(transcript, "Google Chrome")
 
     reply = action_skills.reply_for(session)
     accepted = session.accept_reply(json.dumps(reply))
 
     assert accepted == {"steps": [
-        {"do": "open_url", "url": LOFI_URL},
+        {"do": "open_url", "url": expected_url},
         {"do": "play_first_video"},
     ], "done": True}
     assert session.sends is False

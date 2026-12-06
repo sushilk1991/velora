@@ -1,5 +1,7 @@
 """STT backends behind one interface.
 
+- Qwen3ASRBackend: mlx-audio — multilingual native PCM recognition with
+  hotword biasing, shared pause segments and LocalAgreement previews.
 - ParakeetBackend: parakeet-mlx — each pause-bounded segment is decoded whole
   DURING recording, so stop→transcript only decodes the tail.
 - WhisperBackend: mlx-whisper — accumulates PCM, batch-transcribes on stop,
@@ -72,6 +74,7 @@ _HARD_CUT_QUIET_S = 0.2
 # clips), so a 10 s open span costs about 0.1 s.
 _PARAKEET_PREVIEW_INTERVAL_S = 0.25
 _PARAKEET_PREVIEW_WINDOW_S = 10.0
+_QWEN_ASR_PREVIEW_INTERVAL_S = 0.35
 PARAKEET_SPAN_CAP_S = 90.0
 _PARAKEET_SEAM_SEARCH_S = 15.0
 
@@ -1391,6 +1394,8 @@ class WhisperBackend:
     segmenting: pause-aligned spans are decoded DURING recording so the server
     can clean them concurrently (and the HUD finally gets whisper partials)."""
 
+    preview_interval_s = PREVIEW_BASE_INTERVAL_S
+
     def __init__(self, model_id: str, language: str = "auto") -> None:
         self.model_id = model_id
         self.language = language
@@ -1428,7 +1433,7 @@ class WhisperBackend:
         self.preview_enabled = False
         self._last_preview_samples = 0
         self._preview_had_new_speech = False
-        self._preview_interval_s = PREVIEW_BASE_INTERVAL_S
+        self._preview_interval_s = self.preview_interval_s
         self._pending_preview: WhisperPreviewRequest | None = None
         # Word agreement for the open span; commits restart the gate.
         self._preview_agreement = StreamingLocalAgreement()
@@ -1871,7 +1876,7 @@ class WhisperBackend:
             elapsed = time.perf_counter() - started
             self._preview_interval_s = min(
                 PREVIEW_MAX_INTERVAL_S,
-                max(PREVIEW_BASE_INTERVAL_S, elapsed * PREVIEW_BACKOFF),
+                max(self.preview_interval_s, elapsed * PREVIEW_BACKOFF),
             )
         log.debug(
             "whisper preview emitted decode_ms=%d window_ms=%d next_interval_ms=%d",
@@ -1997,7 +2002,7 @@ class WhisperBackend:
         self._retry_at_samples = 0
         self._last_preview_samples = 0
         self._preview_had_new_speech = False
-        self._preview_interval_s = PREVIEW_BASE_INTERVAL_S
+        self._preview_interval_s = self.preview_interval_s
         self._pending_preview = None
         self._preview_agreement.reset()
         self._preview_agreement_committed = ()
@@ -2013,6 +2018,84 @@ class WhisperBackend:
     def _release_decode_cache(self) -> None:
         """Release unused decode scratch while retaining the loaded weights."""
         _clear_mlx_cache()
+
+
+class Qwen3ASRBackend(WhisperBackend):
+    """Native MLX Qwen3-ASR with the shared pause/preview lifecycle.
+
+    Only audio evidence gates decoding; Whisper-specific prompt stripping and
+    text heuristics are deliberately bypassed for this model.
+    """
+
+    preview_interval_s = _QWEN_ASR_PREVIEW_INTERVAL_S
+
+    def __init__(self, model_id: str, language: str = "auto") -> None:
+        super().__init__(model_id, language)
+        self._model: Any = None
+        self.hotwords: list[str] = []
+
+    def load(self) -> None:
+        if fake_stt_enabled():
+            return
+        from mlx_audio.stt.utils import load_model
+        from .models import ensure_downloaded
+
+        # Resolve first: the loader must never choose a remote revision itself.
+        self._model_path = ensure_downloaded(self.model_id)
+        self._model = load_model(Path(self._model_path))
+        self._loaded = True
+
+    def set_vocabulary(self, terms: list[str]) -> None:
+        seen: set[str] = set()
+        hotwords: list[str] = []
+        for term in terms:
+            term = str(term).strip()
+            if term and len(term) <= 100 and term.casefold() not in seen:
+                seen.add(term.casefold())
+                hotwords.append(term)
+            if len(hotwords) == 24:
+                break
+        self.hotwords = hotwords
+
+    def _decode(
+        self, audio: np.ndarray, *, had_speech: bool | None = None,
+        ignore_stop_tail: bool = False,
+    ) -> str:
+        if had_speech is None:
+            had_speech = self._span_had_speech
+        evidence = (audio[:-_STOP_NOISE_SAMPLES]
+                    if ignore_stop_tail and len(audio) > _STOP_NOISE_SAMPLES else audio)
+        if (not had_speech or len(audio) < MIN_FINAL_AUDIO_S * SAMPLE_RATE
+                or not _reaches_speech_level(evidence, self._speech_reference())
+                or _is_room_tone(evidence, self._noise_floor())):
+            return ""
+        if self._model is None:
+            raise RuntimeError("Qwen3-ASR is not loaded")
+        from .models import QWEN_ASR_LANGUAGES
+
+        hint = self.language.strip().lower()
+        language = QWEN_ASR_LANGUAGES.get(hint)
+        if language is None:
+            language = next((name for name in QWEN_ASR_LANGUAGES.values()
+                             if name.lower() == hint), None)
+        result = self._model.generate(
+            np.asarray(audio, dtype=np.float32), language=language,
+            hotwords=list(self.hotwords),
+            max_tokens=min(8192, max(64, int(len(audio) / SAMPLE_RATE * 32))),
+        )
+        return (result.text or "").strip()
+
+    def _strip_final_prompt_echo(self, text: str) -> str:
+        return text.strip()
+
+    def transcribe_audio(self, audio: np.ndarray) -> str:
+        return transcribe_clip(self, np.asarray(audio, dtype=np.float32))
+
+    def close(self) -> None:
+        self.reset()
+        self._model = None
+        self._loaded = False
+        self._release_decode_cache()
 
 
 class BarkBackend(ParakeetBackend):
@@ -2255,14 +2338,15 @@ def fake_stt_enabled() -> bool:
 def create_backend(model_id: str, language: str = "auto") -> STTBackend:
     """Backend selection from config (and VELORA_FAKE_STT for tests).
 
-    `language` is honored by whisper only ("auto" → autodetect); parakeet is
-    English-only, so it ignores the setting.
+    Qwen3-ASR and Whisper honor `language` ("auto" → autodetect).
     """
     if fake_stt_enabled():
         return FakeBackend(model_id, language)
     from .models import lookup
 
     info = lookup(model_id)
+    if info is not None and info.backend == "qwen3_asr":
+        return Qwen3ASRBackend(model_id, language)
     if info is not None and info.backend in ("bark", "bark-coreml"):
         return BarkBackend(model_id, coreml=info.backend == "bark-coreml")
     if info is not None and info.backend == "transcribe-cpp":

@@ -7010,6 +7010,41 @@ extension Selftest {
         // something else "in the background" of it.
         expect(!route("com.apple.notes", front: nil, frontBundle: nil),
                "an unreadable frontmost app blocks routing")
+
+        let system = FakeActionHost()
+        system.frontmost = ("Ghostty", "com.mitchellh.ghostty")
+        system.appsByName["Slack"] = ("Slack", "com.tinyspeck.slackmacgap")
+        let starter = FakeDaemonStarter()
+        let host = makeRoutedHost(
+            system: system, transport: FakeCuaTransport(), starter: starter,
+            localApps: ["Slack": "com.tinyspeck.slackmacgap"])
+        host.beginActionInputSession(command:
+            "Can you open Slack and draft a message to Hemesh saying that the new build is live")
+        expect(host.openApp(named: "Slack") == "Slack"
+               && system.frontmost?.bundleID == "com.tinyspeck.slackmacgap"
+               && !host.isDrivingInBackground && starter.starts == 0,
+               "an explicit open-and-draft brings Slack forward before recipient navigation")
+        host.endActionInputSession()
+        expect(system.frontmost?.bundleID == "com.tinyspeck.slackmacgap",
+               "ending a refused draft does not hide the explicitly opened app")
+
+        let planner = FakeTurnPlanner(turns: [
+            .turn(sends: false, goal: "draft", steps: jsonSteps("""
+            [{"do":"open_app","app":"Slack"}]
+            """), done: false),
+            .failure(reason: "target verifier: evidence element is absent", code: "plan_invalid"),
+            .failure(reason: "target verifier: evidence element is absent", code: "plan_invalid"),
+        ])
+        let result = ActionLoopRunner(
+            host: system, planner: planner, execute: true, allowSend: false
+        ).run(transcript: "Open Slack and draft a message to Hemesh", context: loopContext())
+        if case .failed(let reason, _) = result {
+            expect(reason.contains("conversation could not be verified")
+                   && reason.contains("Open the recipient's chat"),
+                   "an exhausted recipient retry gives a useful next step")
+        } else {
+            expect(false, "an unverified recipient must still fail closed")
+        }
     }
 
     /// Web commands leave the background route. A browser page cannot be
@@ -7205,6 +7240,10 @@ extension Selftest {
         // Which commands are "play X on YouTube" (same table as the engine).
         let queries: [(String, String)] = [
             (lofi, "Bollywood Lo-Fi music"),
+            ("Can you play some Bollywood music on YouTube music for me?", "some Bollywood music"),
+            ("open YouTube Music and play lofi", "lofi"),
+            ("YouTube Music, play Arijit Singh", "Arijit Singh"),
+            ("play Despacito on YouTube Music", "Despacito"),
             ("Play Arijit Singh songs on YouTube", "Arijit Singh songs"),
             ("play lofi beats on youtube please", "lofi beats"),
             ("YouTube, play Despacito", "Despacito"),
@@ -7227,7 +7266,7 @@ extension Selftest {
             "Open YouTube", "search YouTube for cat videos",
             "play Despacito on YouTube and send it to Priya",
             "open YouTube and play Despacito and share it with Rahul",
-            "play Despacito on YouTube Music", "play Despacito",
+            "play lofi on YouTube Music and send it to Priya", "play Despacito",
             "pause YouTube", "play this video on YouTube",
             "play it on YouTube", "open YouTube and play the first video",
             "open YouTube and then play it",
@@ -7281,6 +7320,10 @@ extension Selftest {
         expect(decodeBatch(skillPlan, state: &accepted)?.steps
                == [.openURL(lofiURL), .playFirstVideo(resultsURL: lofiURL)],
                "the skill's plan decodes")
+        var music = state("Can you play some Bollywood music on YouTube music for me?")
+        expect(decodeBatch(skillPlan, state: &music)?.steps
+               == [.openURL(lofiURL), .playFirstVideo(resultsURL: lofiURL)],
+               "YouTube Music accepts the same playback executor with its URL fence")
         let misplaced = [
             """
             {"goal":"g","sends":false,"steps":[{"do":"play_first_video"}]}
