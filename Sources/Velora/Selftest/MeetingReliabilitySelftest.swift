@@ -21,6 +21,9 @@ enum MeetingReliabilitySelftest {
         testSidecarPendingDiscovery(expect: expect)
         testSidecarReconcileIdempotent(expect: expect)
         testMergeAudioSegments(expect: expect)
+        testAdaptiveWaveformAndDualMeetingBars(expect: expect)
+        testBluetoothStereoHFPHelpers(expect: expect)
+        testPostCallPageFilteringAndPromotion(expect: expect)
     }
 
     // MARK: - V-23 SystemAudioWatchdog
@@ -390,6 +393,75 @@ enum MeetingReliabilitySelftest {
             let length = (try? AVAudioFile(forReading: first))?.length
             expect(merged && length == 7_200,
                    "watchdog take segments merge into one continuous track")
+        }
+    }
+
+    private static func testAdaptiveWaveformAndDualMeetingBars(
+        expect: (Bool, String) -> Void
+    ) {
+        let store = WaveformLevelStore()
+        // Quiet speaker signal should be lifted expressively by adaptive gain.
+        for _ in 0..<10 {
+            store.push([Float](repeating: 0.14, count: WaveformLevelStore.halfCount))
+        }
+        let heights = store.displayHeights(settle: false, time: 10.0)
+        expect(heights.count == WaveformLevelStore.halfCount && heights[0] > 8,
+               "adaptive waveform normalizer lifts quiet speech smoothly")
+        // Dual-channel meeting bars separate mic and system tracks.
+        store.pushMeetingLevel(mic: 0.6, system: 0.05)
+        let dual = store.displayMeetingBars(time: 10.1, maxHeight: 18)
+        expect(dual.mic.count == WaveformLevelStore.meetingBarCount
+               && dual.system.count == WaveformLevelStore.meetingBarCount
+               && (dual.mic.max() ?? 0) > (dual.system.max() ?? 0),
+               "dual-channel meeting waveform tracks mic and system energy separately")
+    }
+
+    private static func testBluetoothStereoHFPHelpers(
+        expect: (Bool, String) -> Void
+    ) {
+        let airpods = MicrophoneDevice(
+            uid: "ap-1", name: "Sushil's AirPods Pro", isBuiltIn: false, isBluetooth: true)
+        let builtIn = MicrophoneDevice(
+            uid: "mac-1", name: "MacBook Pro Microphone", isBuiltIn: true, isBluetooth: false)
+        expect(BluetoothBadgeLabel.label(for: airpods, stereoHFPActive: true) == "AirPods HD",
+               "AirPods with Stereo HFP active shows AirPods HD badge")
+        expect(BluetoothBadgeLabel.label(for: airpods, stereoHFPActive: false) == "AirPods",
+               "AirPods without Stereo HFP shows AirPods badge")
+        expect(BluetoothBadgeLabel.label(for: builtIn, stereoHFPActive: true) == nil,
+               "built-in mic never shows Bluetooth badge")
+        let rampDown = StereoHFPVolumeRamp.steps(from: 0.8, to: 0.0, count: 5)
+        expect(rampDown.count == 5 && rampDown.first! < 0.8 && rampDown.last! == 0.0,
+               "Stereo HFP volume ramp eases smoothly down to zero")
+    }
+
+    private static func testPostCallPageFilteringAndPromotion(
+        expect: (Bool, String) -> Void
+    ) {
+        expect(MeetingDetector.titleIndicatesPostCallPage("you left the meeting - google meet"),
+               "post-call Meet tab is detected as left")
+        expect(!MeetingDetector.titleIndicatesBrowserMeeting("you left the meeting - google meet"),
+               "post-call Meet tab no longer counts as an active browser meeting")
+        expect(MeetingDetector.titleIndicatesBrowserMeeting("meet – abc-defg-hij"),
+               "live Meet tab still counts as an active browser meeting")
+
+        withTempDirectory { dir in
+            let dbURL = dir.appendingPathComponent("meetings.sqlite")
+            let store = MeetingStore(url: dbURL, filesRoot: dir)
+            let id = UUID().uuidString
+            let now = Date()
+            store.insertProcessing(MeetingRecord(
+                id: id, title: "Design Sync", startedAt: now.addingTimeInterval(-60),
+                endedAt: now, sourceApp: "Google Meet", calendarEventID: nil,
+                status: .processing, micPath: "\(id)/me.caf", systemPath: "\(id)/them.caf"))
+            let passages = [
+                MeetingLivePassage(key: "me:0", speaker: "me", startMs: 0, endMs: 5_000, text: "Let's ship the new HUD."),
+                MeetingLivePassage(key: "them:0", speaker: "them", startMs: 5_200, endMs: 10_000, text: "Sounds great, let's release today."),
+            ]
+            MeetingCoordinator.commitPromotedPassages(passages, meetingID: id, in: store)
+            store.markProcessing(meetingID: id, notesPending: true)
+            let saved = store.record(id: id)
+            expect(saved?.segments.count == 2 && store.canRetryNotes(meetingID: id),
+                   "promoted live passages commit cleanly and enable instant notes-only stage")
         }
     }
 

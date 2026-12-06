@@ -155,15 +155,21 @@ struct HUDView: View {
     private var capsule: some View {
         ZStack {
             background
+                .clipShape(HUDGeometry.surface)
+            HUDAuroraOverlay(active: model.state == .transcribing)
+                .frame(width: width, height: height)
+                .clipShape(HUDGeometry.surface)
             content
                 .frame(width: width, height: height)
                 .clipShape(HUDGeometry.surface)
+            topSpecularRim
             border
             listeningRing
         }
         .frame(width: width, height: height)
         .compositingGroup()
-        .shadow(color: .black.opacity(0.25), radius: 20, x: 0, y: 6)
+        .shadow(color: .black.opacity(0.46), radius: 24, x: 0, y: 10)
+        .shadow(color: .black.opacity(0.24), radius: 6, x: 0, y: 2)
         .scaleEffect(scale)
         .offset(y: yOffset)
         .opacity(opacity)
@@ -182,11 +188,25 @@ struct HUDView: View {
         } else {
             HUDGeometry.surface.fill(.ultraThinMaterial)
         }
-        // A HUD is a control surface, not ambient content. Keep one stable,
-        // dark contrast contract regardless of the app underneath it.
-        HUDGeometry.surface.fill(Color.black.opacity(reduceTransparency ? 0.96 : 0.72))
-        HUDGeometry.surface.fill(VeloraBrand.skyDeep.color.opacity(0.16))
-        HUDGeometry.surface.fill(Color.white.opacity(hovering ? 0.07 : 0))
+        // Obsidian Glass surface: deep neutral graphite without muddy blue cast,
+        // keeping a crisp dark contrast contract over both light and dark apps.
+        HUDGeometry.surface.fill(HUDPalette.obsidian.opacity(reduceTransparency ? 0.97 : 0.88))
+        HUDGeometry.surface.fill(Color.white.opacity(hovering ? 0.045 : 0))
+    }
+
+    private var topSpecularRim: some View {
+        VStack(spacing: 0) {
+            LinearGradient(
+                colors: [.clear, HUDPalette.specularHighlight, .clear],
+                startPoint: .leading,
+                endPoint: .trailing)
+                .frame(height: 1)
+                .padding(.horizontal, 18)
+            Spacer(minLength: 0)
+        }
+        .frame(width: width, height: height)
+        .clipShape(HUDGeometry.surface)
+        .allowsHitTesting(false)
     }
 
     private var isAutoSendArmed: Bool {
@@ -198,30 +218,34 @@ struct HUDView: View {
     private var border: some View {
         HUDGeometry.surface.strokeBorder(
             isAutoSendArmed
-                ? VeloraBrand.sky.color.opacity(0.68)
-                : Color.white.opacity(hovering ? 0.34 : 0.20),
-            lineWidth: isAutoSendArmed ? 1.5 : 1)
+                ? VeloraBrand.sky.color.opacity(0.62)
+                : (hovering ? HUDPalette.hairlineHover : HUDPalette.hairline),
+            lineWidth: isAutoSendArmed ? 1.25 : 1)
     }
 
-    /// A restrained four-second rotation while listening. The timeline pauses
-    /// as soon as listening ends.
+    /// Subtle orbiting perimeter light while listening or finalizing at native
+    /// display refresh. Pauses immediately when inactive.
     private var listeningRing: some View {
-        TimelineView(.animation(minimumInterval: 1.0 / 30.0, paused: !isListening)) { timeline in
+        let active = isListening || model.state == .transcribing
+        return TimelineView(.animation(paused: !active)) { timeline in
             let time = timeline.date.timeIntervalSinceReferenceDate
-            let angle = Angle.degrees(time.truncatingRemainder(dividingBy: 4) / 4 * 360)
+            let angle = Angle.degrees(time.truncatingRemainder(dividingBy: 5.5) / 5.5 * 360)
             HUDGeometry.surface.strokeBorder(
                 AngularGradient(
                     gradient: Gradient(colors: [
-                        VeloraBrand.skyDeep.color,
-                        VeloraBrand.sky.color,
-                        VeloraBrand.skyDeep.color,
+                        .clear,
+                        .clear,
+                        VeloraBrand.sky.color.opacity(0.45),
+                        HUDPalette.auroraMid.opacity(0.55),
+                        .clear,
+                        .clear,
                     ]),
                     center: .center,
                     angle: angle),
-                lineWidth: 1.5)
+                lineWidth: 1.25)
         }
-        .opacity(isListening ? (isAutoSendArmed ? 0.42 : 0.25) : 0)
-        .animation(VeloraMotion.standard, value: isListening)
+        .opacity(active ? (isAutoSendArmed ? 0.65 : (model.state == .transcribing ? 0.72 : 0.36)) : 0)
+        .animation(VeloraMotion.standard, value: active)
     }
 
     private var content: some View {
@@ -304,35 +328,66 @@ struct HUDView: View {
         let autoSend = context?.autoSend == true
         let autoSendGuarded = context?.autoSendGuarded == true
         return VStack(alignment: .leading, spacing: 0) {
-            HStack(alignment: .top, spacing: VeloraSpacing.s) {
-                Text(model.liveTranscript.isEmpty ? L10n.text("Listening…") : model.liveTranscript)
-                    .font(.system(size: 13, weight: .medium))
-                    .foregroundStyle(
-                        model.liveTranscript.isEmpty
-                            ? hudSecondaryText : hudPrimaryText)
-                    .lineLimit(3)
-                    .truncationMode(.head)
-                    .frame(maxWidth: .infinity, alignment: .topLeading)
-                InlineLiveWaveform(levels: model.levels, active: isListening)
+            HStack(alignment: .top, spacing: VeloraSpacing.m) {
+                LiveStreamingTranscriptView(
+                    text: model.liveTranscript,
+                    placeholder: L10n.text("Listening…"),
+                    isListening: isListening,
+                    primaryColor: hudPrimaryText,
+                    secondaryColor: hudSecondaryText)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+                CompactLiveWaveformView(
+                    levels: model.levels,
+                    active: isListening,
+                    settling: model.state == .transcribing)
                     .padding(.top, 2)
             }
             .padding(.horizontal, HUDGeometry.contentInsetH)
-            .padding(.top, 12)
-            .padding(.bottom, 8)
+            .padding(.top, 14)
+            .padding(.bottom, 10)
             .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
 
             Rectangle()
-                .fill(Color.white.opacity(0.10))
+                .fill(Color.white.opacity(0.075))
                 .frame(height: 1)
 
             HStack(spacing: VeloraSpacing.s) {
                 liveCardDot(armed: autoSend && !autoSendGuarded)
                 contextChip
                     .help(model.routeStatus)
-                    .frame(maxWidth: 130, alignment: .leading)
+                    .padding(.horizontal, 7)
+                    .padding(.vertical, 3)
+                    .background(
+                        RoundedRectangle(cornerRadius: 7, style: .continuous)
+                            .fill(Color.white.opacity(0.065))
+                    )
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 7, style: .continuous)
+                            .strokeBorder(Color.white.opacity(0.09), lineWidth: 0.75)
+                    )
+                    .frame(maxWidth: 126, alignment: .leading)
+                if let badge = model.activeInputBadge, !badge.isEmpty {
+                    HStack(spacing: 4) {
+                        Circle()
+                            .fill(VeloraStatus.success)
+                            .frame(width: 5, height: 5)
+                        Text(badge)
+                            .font(.system(size: 10, weight: .medium))
+                            .foregroundStyle(hudSecondaryText)
+                            .lineLimit(1)
+                    }
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 2.5)
+                    .background(
+                        Capsule().fill(Color.white.opacity(0.06))
+                    )
+                    .overlay(
+                        Capsule().strokeBorder(Color.white.opacity(0.09), lineWidth: 0.75)
+                    )
+                }
+                Spacer(minLength: 0)
                 timerText
                     .opacity(isListening ? 1 : 0)
-                Spacer(minLength: 0)
                 if autoSend && !autoSendGuarded {
                     Text(L10n.text(model.state == .transcribing ? "Sending ↵…" : "Release to Send ↵"))
                         .font(.system(size: 10.5, weight: .semibold))
@@ -343,7 +398,7 @@ struct HUDView: View {
                             Capsule().fill(VeloraBrand.sky.color.opacity(0.18))
                         )
                         .overlay(
-                            Capsule().strokeBorder(VeloraBrand.sky.color.opacity(0.42), lineWidth: 1)
+                            Capsule().strokeBorder(VeloraBrand.sky.color.opacity(0.38), lineWidth: 1)
                         )
                 } else if autoSend && autoSendGuarded {
                     Text(L10n.text("Paste only"))
@@ -355,42 +410,48 @@ struct HUDView: View {
                             Capsule().fill(VeloraStatus.warning.opacity(0.16))
                         )
                 } else if isListening, let sendLabel = context?.sendShortcutLabel, !sendLabel.isEmpty {
-                    HStack(spacing: 4) {
+                    HStack(spacing: 5) {
                         Text(L10n.text("Send"))
-                            .font(.system(size: 10.5, weight: .medium))
+                            .font(.system(size: 11, weight: .semibold))
                             .foregroundStyle(VeloraBrand.skyLink.color)
                         Text(sendLabel)
                             .font(.system(size: 9.5, weight: .semibold, design: .rounded))
                             .foregroundStyle(hudPrimaryText)
                             .padding(.horizontal, 5)
-                            .padding(.vertical, 2)
+                            .padding(.vertical, 1.5)
                             .background(
                                 RoundedRectangle(cornerRadius: 4, style: .continuous)
-                                    .fill(VeloraBrand.sky.color.opacity(0.24))
-                            )
-                            .overlay(
-                                RoundedRectangle(cornerRadius: 4, style: .continuous)
-                                    .strokeBorder(VeloraBrand.sky.color.opacity(0.42), lineWidth: 1)
+                                    .fill(Color.white.opacity(0.14))
                             )
                     }
-                }
-                Text(L10n.text("esc"))
-                    .font(.system(size: 9.5, weight: .semibold, design: .rounded))
-                    .foregroundStyle(hudSecondaryText)
-                    .padding(.horizontal, 5)
-                    .padding(.vertical, 2)
+                    .padding(.horizontal, 7)
+                    .padding(.vertical, 3)
                     .background(
-                        RoundedRectangle(cornerRadius: 4, style: .continuous)
-                            .fill(Color.white.opacity(0.10))
+                        RoundedRectangle(cornerRadius: 7, style: .continuous)
+                            .fill(VeloraBrand.sky.color.opacity(0.16))
                     )
                     .overlay(
-                        RoundedRectangle(cornerRadius: 4, style: .continuous)
-                            .strokeBorder(Color.white.opacity(0.16), lineWidth: 1)
+                        RoundedRectangle(cornerRadius: 7, style: .continuous)
+                            .strokeBorder(VeloraBrand.sky.color.opacity(0.34), lineWidth: 0.75)
+                    )
+                }
+                Text(L10n.text("Esc"))
+                    .font(.system(size: 10, weight: .medium, design: .rounded))
+                    .foregroundStyle(hudSecondaryText)
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 3)
+                    .background(
+                        RoundedRectangle(cornerRadius: 6, style: .continuous)
+                            .fill(Color.white.opacity(0.06))
+                    )
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 6, style: .continuous)
+                            .strokeBorder(Color.white.opacity(0.11), lineWidth: 0.75)
                     )
             }
-            .padding(.horizontal, HUDGeometry.contentInsetH)
-            .frame(height: 32)
-            .background(Color.white.opacity(0.025))
+            .padding(.horizontal, 14)
+            .frame(height: 38)
+            .background(HUDPalette.footerWash)
         }
         .frame(
             width: HUDGeometry.maxListeningWidth,
@@ -398,15 +459,24 @@ struct HUDView: View {
     }
 
     private func liveCardDot(armed: Bool) -> some View {
-        TimelineView(.animation(minimumInterval: 1.0 / 30.0, paused: !isListening)) { timeline in
+        TimelineView(.animation(paused: !isListening)) { timeline in
             let phase = timeline.date.timeIntervalSinceReferenceDate
-                .truncatingRemainder(dividingBy: 2) / 2
-            let dotOpacity = 0.55 + 0.45 * (0.5 + 0.5 * cos(phase * 2 * .pi))
-            Circle()
-                .fill(armed ? VeloraBrand.sky.color : Color(nsColor: .systemRed))
-                .opacity(isListening ? dotOpacity : 0)
+                .truncatingRemainder(dividingBy: 1.8) / 1.8
+            let ringScale = 0.8 + 0.65 * phase
+            let ringOpacity = (1 - phase) * 0.45
+            let coreColor = armed ? VeloraBrand.sky.color : HUDPalette.meetingMic
+            ZStack {
+                Circle()
+                    .fill(coreColor.opacity(isListening ? ringOpacity : 0))
+                    .scaleEffect(ringScale)
+                Circle()
+                    .fill(coreColor)
+                    .shadow(color: coreColor.opacity(0.55), radius: 4)
+                    .frame(width: 6.5, height: 6.5)
+                    .opacity(isListening ? 1 : 0.35)
+            }
         }
-        .frame(width: 7, height: 7)
+        .frame(width: 12, height: 12)
     }
 
     private var recordingControls: some View {
@@ -510,10 +580,12 @@ struct HUDView: View {
     }
 
     private var meetingContent: some View {
-        HStack(spacing: VeloraSpacing.s) {
-            Circle()
-                .fill(Color(nsColor: .systemRed))
-                .frame(width: HUDGeometry.dotDiameter, height: HUDGeometry.dotDiameter)
+        let hasSystem = meetingValue?.systemAudio ?? true
+        return HStack(spacing: VeloraSpacing.s) {
+            MeetingDualWaveformView(
+                levels: model.levels,
+                active: isMeetingRecording,
+                showsSystem: hasSystem)
             VStack(alignment: .leading, spacing: 1) {
                 Text(meetingValue?.title ?? L10n.text("Meeting"))
                     .font(.system(size: 12, weight: .semibold))
@@ -525,23 +597,26 @@ struct HUDView: View {
                         .foregroundStyle(VeloraStatus.warning)
                 }
             }
-            .frame(width: HUDGeometry.meetingTitleWidth, alignment: .leading)
-            Spacer(minLength: 0)
+            .frame(maxWidth: .infinity, alignment: .leading)
             timerText
-                .frame(width: HUDGeometry.meetingTimerWidth, alignment: .trailing)
+                .frame(width: 46, alignment: .trailing)
             Button { model.onMeetingStop?() } label: {
                 Image(systemName: "stop.fill")
-                    .font(.system(size: 10, weight: .bold))
-                    .frame(
-                        width: HUDGeometry.meetingStopButtonSide,
-                        height: HUDGeometry.meetingStopButtonSide)
+                    .font(.system(size: 9.5, weight: .bold))
+                    .foregroundStyle(HUDPalette.meetingMic)
+                    .frame(width: 26, height: 26)
+                    .background(
+                        Circle().fill(HUDPalette.meetingMic.opacity(0.18))
+                    )
+                    .overlay(
+                        Circle().strokeBorder(HUDPalette.meetingMic.opacity(0.36), lineWidth: 1)
+                    )
             }
-            .buttonStyle(.borderless)
-            .foregroundStyle(hudPrimaryText)
+            .buttonStyle(.plain)
             .help(L10n.text("Stop meeting recording"))
             .accessibilityLabel(L10n.text("Stop meeting recording"))
         }
-        .padding(.horizontal, HUDGeometry.contentInsetH)
+        .padding(.horizontal, 14)
         .padding(.vertical, HUDGeometry.contentInsetV)
         .frame(width: HUDGeometry.meetingWidth)
     }
@@ -552,46 +627,75 @@ struct HUDView: View {
     }
 
     private var meetingEndContent: some View {
-        HStack(spacing: VeloraSpacing.s) {
-            Image(systemName: "questionmark.circle.fill")
-                .font(.system(size: 14, weight: .semibold))
-                .foregroundStyle(VeloraStatus.warning)
-                .frame(
-                    width: HUDGeometry.meetingPromptIconSide,
-                    height: HUDGeometry.meetingPromptIconSide)
-            VStack(alignment: .leading, spacing: 1) {
-                Text(L10n.text("Meeting ended?"))
-                    .font(.system(size: 12, weight: .semibold))
-                    .foregroundStyle(hudPrimaryText)
-                Text(meetingEndTitle)
-                    .font(.system(size: 10, weight: .medium))
+        let remaining = model.meetingEndCountdownRemaining
+        let total = max(1, model.meetingEndCountdownTotal)
+        let fraction = remaining.map { CGFloat(max(0, min(total, $0))) / CGFloat(total) }
+        return ZStack(alignment: .bottomLeading) {
+            HStack(spacing: VeloraSpacing.s) {
+                Image(systemName: remaining != nil ? "phone.down.circle.fill" : "questionmark.circle.fill")
+                    .font(.system(size: 15, weight: .semibold))
+                    .foregroundStyle(VeloraStatus.warning)
+                    .frame(
+                        width: HUDGeometry.meetingPromptIconSide,
+                        height: HUDGeometry.meetingPromptIconSide)
+                VStack(alignment: .leading, spacing: 1) {
+                    Text(remaining != nil ? L10n.text("Meeting ended") : L10n.text("Meeting ended?"))
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundStyle(hudPrimaryText)
+                    if let remaining {
+                        Text(String(format: L10n.text("Finishing in %ds"), remaining))
+                            .font(.system(size: 10, weight: .medium).monospacedDigit())
+                            .foregroundStyle(hudSecondaryText)
+                            .lineLimit(1)
+                    } else {
+                        Text(meetingEndTitle)
+                            .font(.system(size: 10, weight: .medium))
+                            .foregroundStyle(hudSecondaryText)
+                            .lineLimit(1)
+                            .truncationMode(.tail)
+                    }
+                }
+                .frame(width: 128, alignment: .leading)
+                Button(L10n.text("Keep Recording")) { model.onMeetingEndKeep?() }
+                    .buttonStyle(.borderless)
+                    .font(.system(size: 11, weight: .semibold))
                     .foregroundStyle(hudSecondaryText)
-                    .lineLimit(1)
-                    .truncationMode(.tail)
-            }
-            .frame(width: 130, alignment: .leading)
-            Button(L10n.text("Keep Recording")) { model.onMeetingEndKeep?() }
-                .buttonStyle(.borderless)
-                .font(.system(size: 11, weight: .semibold))
+                    .accessibilityLabel(L10n.text("Keep recording meeting"))
+                meetingPrimaryButton(remaining != nil ? "End Now" : "Finish Notes") {
+                    model.onMeetingEndConfirm?()
+                }
+                    .accessibilityLabel(L10n.text("Stop meeting and create notes"))
+                Button { model.onMeetingEndDiscard?() } label: {
+                    Image(systemName: "trash")
+                        .font(.system(size: 10, weight: .semibold))
+                        .frame(width: 18, height: 20)
+                }
+                .buttonStyle(.plain)
                 .foregroundStyle(hudSecondaryText)
-                .accessibilityLabel(L10n.text("Keep recording meeting"))
-            meetingPrimaryButton("Finish Notes") {
-                model.onMeetingEndConfirm?()
+                .help(L10n.text("Discard meeting recording…"))
+                .accessibilityLabel(L10n.text("Discard meeting recording"))
             }
-                .accessibilityLabel(L10n.text("Stop meeting and create notes"))
-            Button { model.onMeetingEndDiscard?() } label: {
-                Image(systemName: "trash")
-                    .font(.system(size: 10, weight: .semibold))
-                    .frame(width: 18, height: 20)
+            .padding(.horizontal, HUDGeometry.contentInsetH)
+            .padding(.vertical, HUDGeometry.contentInsetV)
+            .frame(width: HUDGeometry.meetingPromptWidth)
+
+            if let fraction {
+                GeometryReader { proxy in
+                    Rectangle()
+                        .fill(
+                            LinearGradient(
+                                colors: [VeloraStatus.warning, HUDPalette.meetingMic],
+                                startPoint: .leading,
+                                endPoint: .trailing)
+                        )
+                        .frame(width: proxy.size.width * fraction, height: 2.5)
+                        .animation(.linear(duration: 0.95), value: fraction)
+                }
+                .frame(height: 2.5)
+                .allowsHitTesting(false)
             }
-            .buttonStyle(.plain)
-            .foregroundStyle(hudSecondaryText)
-            .help(L10n.text("Discard meeting recording…"))
-            .accessibilityLabel(L10n.text("Discard meeting recording"))
         }
-        .padding(.horizontal, HUDGeometry.contentInsetH)
-        .padding(.vertical, HUDGeometry.contentInsetV)
-        .frame(width: HUDGeometry.meetingPromptWidth)
+        .frame(width: HUDGeometry.meetingPromptWidth, height: HUDGeometry.height)
     }
 
     private func meetingPrimaryButton(
@@ -613,12 +717,13 @@ struct HUDView: View {
     }
 
     private var recordingDot: some View {
-        TimelineView(.animation(minimumInterval: 1.0 / 30.0, paused: !isListening)) { timeline in
+        TimelineView(.animation(paused: !isListening)) { timeline in
             let phase = timeline.date.timeIntervalSinceReferenceDate
-                .truncatingRemainder(dividingBy: 2) / 2
+                .truncatingRemainder(dividingBy: 1.8) / 1.8
             let dotOpacity = 0.55 + 0.45 * (0.5 + 0.5 * cos(phase * 2 * .pi))
             Circle()
-                .fill(Color(nsColor: .systemRed))
+                .fill(HUDPalette.meetingMic)
+                .shadow(color: HUDPalette.meetingMic.opacity(0.45), radius: 3)
                 .opacity(isListening ? dotOpacity : 0)
         }
         .frame(width: HUDGeometry.dotDiameter, height: HUDGeometry.dotDiameter)
@@ -1423,30 +1528,103 @@ struct HUDView: View {
     }
 }
 
-/// Compact 4-bar Sky-tinted live waveform shown in the Live Transcript Card
-/// beside the streaming words. Polls `WaveformLevelStore` at 30 fps only while
-/// actively listening so idle/transcribing frames cost nothing.
-private struct InlineLiveWaveform: View {
-    let levels: WaveformLevelStore
-    let active: Bool
+/// Smooth per-word streaming text display for the Live View Card. Splits
+/// incoming text into settled prefix words and newly arrived words so fresh
+/// words glide & de-blur in organically instead of popping whole lines, with a
+/// soft top fade mask for multi-line transcripts.
+private struct LiveStreamingTranscriptView: View {
+    let text: String
+    let placeholder: String
+    let isListening: Bool
+    let primaryColor: Color
+    let secondaryColor: Color
+
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var settledPrefix: String = ""
+    @State private var freshTail: String = ""
+    @State private var freshReveal: Bool = true
+    @State private var lastText: String = ""
 
     var body: some View {
-        TimelineView(.animation(minimumInterval: 1.0 / 30.0, paused: !active)) { timeline in
-            let heights = levels.displayHeights(
-                settle: !active,
-                time: timeline.date.timeIntervalSinceReferenceDate)
-            let samples = [heights[0], heights[2], heights[4], heights[6]]
-            HStack(alignment: .center, spacing: 2.5) {
-                ForEach(Array(samples.enumerated()), id: \.offset) { idx, raw in
-                    let normalized = min(1, max(0, (raw - 4) / max(1, HUDGeometry.waveformSize.height - 4)))
-                    let barHeight = active ? (4 + normalized * 12) : 4
-                    Capsule()
-                        .fill(VeloraBrand.barColor(fraction: Double(idx) / 3.0, darkMode: true))
-                        .frame(width: 2.5, height: barHeight)
-                }
+        Group {
+            if text.isEmpty {
+                Text(placeholder)
+                    .font(.system(size: 13.5, weight: .medium))
+                    .foregroundStyle(secondaryColor)
+                    .lineLimit(3)
+                    .frame(maxWidth: .infinity, alignment: .topLeading)
+            } else {
+                let isMultiLineScroll = text.count > 75
+                displayText
+                    .font(.system(size: 14, weight: .medium))
+                    .lineSpacing(3)
+                    .lineLimit(3)
+                    .truncationMode(.head)
+                    .frame(maxWidth: .infinity, alignment: .topLeading)
+                    .mask(
+                        LinearGradient(
+                            stops: [
+                                .init(color: .white.opacity(isMultiLineScroll ? 0.50 : 1.0), location: 0.0),
+                                .init(color: .white, location: 0.24),
+                                .init(color: .white, location: 1.0),
+                            ],
+                            startPoint: .top,
+                            endPoint: .bottom)
+                    )
             }
-            .frame(width: 18, height: 16, alignment: .center)
         }
-        .accessibilityHidden(true)
+        .onAppear {
+            syncText(text, animate: false)
+        }
+        .onChange(of: text) { _, updated in
+            syncText(updated, animate: !reduceMotion)
+        }
+    }
+
+    private var displayText: Text {
+        if freshTail.isEmpty {
+            return Text(settledPrefix)
+                .foregroundColor(primaryColor)
+                + liveTrailingDot
+        }
+        let prefixText = settledPrefix.isEmpty
+            ? Text("")
+            : Text(settledPrefix + " ").foregroundColor(primaryColor)
+        let tailText = Text(freshTail)
+            .foregroundColor(primaryColor.opacity(freshReveal ? 1.0 : 0.35))
+        return prefixText + tailText + liveTrailingDot
+    }
+
+    private var liveTrailingDot: Text {
+        guard isListening else { return Text("") }
+        return Text(" ●")
+            .font(.system(size: 7, weight: .bold))
+            .foregroundColor(VeloraBrand.sky.color)
+    }
+
+    private func syncText(_ updated: String, animate: Bool) {
+        guard updated != lastText else { return }
+        let previous = lastText
+        lastText = updated
+        guard animate, !previous.isEmpty, updated.hasPrefix(previous) else {
+            settledPrefix = updated
+            freshTail = ""
+            freshReveal = true
+            return
+        }
+        let added = String(updated.dropFirst(previous.count))
+            .trimmingCharacters(in: .whitespaces)
+        guard !added.isEmpty else {
+            settledPrefix = updated
+            freshTail = ""
+            freshReveal = true
+            return
+        }
+        settledPrefix = previous.trimmingCharacters(in: .whitespaces)
+        freshTail = added
+        freshReveal = false
+        withAnimation(.easeOut(duration: 0.22)) {
+            freshReveal = true
+        }
     }
 }

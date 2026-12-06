@@ -83,6 +83,7 @@ final class SystemAudioFileWriter {
     private let stateLock = NSLock()
     private let maxPendingBytes: Int
     private let onWritten: (UInt32) -> Void
+    private let onLevel: (Float) -> Void
     private let onFailure: (String) -> Void
     private var file: AVAudioFile?
     private let livePreview: MeetingLiveWindowWriter?
@@ -106,6 +107,7 @@ final class SystemAudioFileWriter {
         maxPendingBytes: Int = 32 * 1_024 * 1_024,
         bufferFrameCapacity: AVAudioFrameCount = 32_768,
         onWritten: @escaping (UInt32) -> Void = { _ in },
+        onLevel: @escaping (Float) -> Void = { _ in },
         onFailure: @escaping (String) -> Void = { _ in }
     ) throws {
         let stream = format.streamDescription.pointee
@@ -123,6 +125,7 @@ final class SystemAudioFileWriter {
         self.livePreview = livePreview
         self.maxPendingBytes = maxPendingBytes
         self.onWritten = onWritten
+        self.onLevel = onLevel
         self.onFailure = onFailure
         file = try AVAudioFile(
             forWriting: url,
@@ -294,6 +297,8 @@ final class SystemAudioFileWriter {
                 guard let file else { throw WriterError.unsupportedFormat }
                 try file.write(from: slot.buffer)
                 livePreview?.append(slot.buffer)
+                let peak = MeetingPCMLevel.peak(slot.buffer)
+                onLevel(peak)
                 onWritten(slot.frames)
             } catch {
                 stateLock.lock()
@@ -362,6 +367,7 @@ final class CoreAudioSystemAudioCapture {
     }
 
     var onFrames: ((Int) -> Void)?
+    var onLevel: ((Float) -> Void)?
     var onFailure: ((String) -> Void)?
 
     /// The tap's sample rate once started (0 before), so the supervising
@@ -433,6 +439,13 @@ final class CoreAudioSystemAudioCapture {
                     let stopping = self.stopping
                     self.healthLock.unlock()
                     if !stopping { self.onFrames?(Int(written)) }
+                },
+                onLevel: { [weak self] peak in
+                    guard let self else { return }
+                    self.healthLock.lock()
+                    let stopping = self.stopping
+                    self.healthLock.unlock()
+                    if !stopping { self.onLevel?(peak) }
                 },
                 onFailure: { [weak self] message in self?.reportFailure(message) })
 

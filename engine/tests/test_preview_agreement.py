@@ -226,9 +226,9 @@ def test_backend_reset_clears_preview_agreement(monkeypatch):
 
 
 def test_preview_cadence_constants():
-    assert stt_mod._PARAKEET_PREVIEW_INTERVAL_S == 0.5  # noqa: SLF001
+    assert stt_mod._PARAKEET_PREVIEW_INTERVAL_S == 0.3  # noqa: SLF001
     assert stt_mod._PARAKEET_PREVIEW_BACKOFF_INTERVAL_S == 0.8  # noqa: SLF001
-    assert stt_mod.PREVIEW_BASE_INTERVAL_S == 1.5
+    assert stt_mod.PREVIEW_BASE_INTERVAL_S == 0.8
 
 
 def test_parakeet_cpu_budget_backs_off_the_floor_and_reset_restores(monkeypatch):
@@ -236,19 +236,19 @@ def test_parakeet_cpu_budget_backs_off_the_floor_and_reset_restores(monkeypatch)
     backend = ParakeetBackend("unused")
     backend._transcribe = sequence_decoder(["hello world"])  # noqa: SLF001
     backend._samples = 4 * SAMPLE_RATE  # noqa: SLF001 — 4 s take, budget 0.6 s
-    # Three 0.25 s decodes, then one cheap 0.01 s decode. 0.25 keeps the
-    # per-decode adaptation (elapsed * 1.5) below either floor, isolating
-    # the cumulative-budget effect.
-    times = iter([0.0, 0.25, 0.25, 0.5, 0.5, 0.75, 0.75, 0.76])
+    # Four 0.18 s decodes (0.18 * 1.5 = 0.27 < 0.30 floor), then one cheap
+    # 0.01 s decode, isolating the cumulative-budget effect.
+    times = iter([0.0, 0.18, 0.18, 0.36, 0.36, 0.54, 0.54, 0.72, 0.72, 0.73])
     monkeypatch.setattr(stt_mod.time, "perf_counter", lambda: next(times))
 
     backend.decode_preview(request())
     backend.decode_preview(request())
-    assert backend._preview_decode_total_s == pytest.approx(0.5)  # noqa: SLF001
+    backend.decode_preview(request())
+    assert backend._preview_decode_total_s == pytest.approx(0.54)  # noqa: SLF001
     assert backend._preview_backed_off is False  # noqa: SLF001
     assert backend._preview_interval_s == stt_mod._PARAKEET_PREVIEW_INTERVAL_S  # noqa: SLF001
 
-    backend.decode_preview(request())  # cumulative 0.75 s > 15% of 4 s
+    backend.decode_preview(request())  # cumulative 0.72 s > 15% of 4 s
     assert backend._preview_backed_off is True  # noqa: SLF001
     assert backend._preview_interval_s == stt_mod._PARAKEET_PREVIEW_BACKOFF_INTERVAL_S  # noqa: SLF001
 
@@ -267,10 +267,10 @@ def test_parakeet_cpu_budget_is_not_judged_before_a_two_second_take(monkeypatch)
     backend = ParakeetBackend("unused")
     backend._transcribe = sequence_decoder(["hello world"])  # noqa: SLF001
     backend._samples = SAMPLE_RATE  # noqa: SLF001 — 1 s take: ratio not judged yet
-    times = iter([0.0, 0.25])
+    times = iter([0.0, 0.18])
     monkeypatch.setattr(stt_mod.time, "perf_counter", lambda: next(times))
 
-    backend.decode_preview(request())  # 0.25 s > 15% of 1 s, but take < 2 s
+    backend.decode_preview(request())  # 0.18 s > 15% of 1 s, but take < 2 s
 
     assert backend._preview_backed_off is False  # noqa: SLF001
     assert backend._preview_interval_s == stt_mod._PARAKEET_PREVIEW_INTERVAL_S  # noqa: SLF001
@@ -303,7 +303,7 @@ def test_parakeet_backed_off_floor_gates_the_next_preview_request(parakeet, monk
     monkeypatch.setattr(stt_mod.time, "perf_counter", lambda: clock[0])
 
     def slow_decoder(_audio):
-        clock[0] += 0.25  # each preview decode burns 0.25 s of wall time
+        clock[0] += 0.18  # each preview decode burns 0.18 s (1.5x = 0.27 < 0.30 floor)
         return tokens("hello brave world")
 
     backend = parakeet(slow_decoder)
@@ -317,17 +317,17 @@ def test_parakeet_backed_off_floor_gates_the_next_preview_request(parakeet, monk
                 backend.decode_preview(pending)
                 decoded_at_s.append(backend._samples / SAMPLE_RATE)  # noqa: SLF001
 
-    feed(2.0)
-    # Fast 0.5 s cadence up to the 2 s mark; the 4th decode takes cumulative
-    # preview time to 1.0 s, past 15% of the 2 s taken so far.
-    assert decoded_at_s == [0.5, 1.0, 1.5, 2.0]
+    feed(2.1)
+    # Fast 0.3 s cadence up to the 2.1 s mark; the 7th decode takes cumulative
+    # preview time to 1.26 s, past 15% of the 2.1 s taken so far.
+    assert decoded_at_s == [0.3, 0.6, 0.9, 1.2, 1.5, 1.8, 2.1]
     assert backend._preview_backed_off is True  # noqa: SLF001
     assert backend._preview_interval_s == stt_mod._PARAKEET_PREVIEW_BACKOFF_INTERVAL_S  # noqa: SLF001
 
     feed(0.7)  # 0.7 s of new audio: not due under the 0.8 s floor
-    assert decoded_at_s == [0.5, 1.0, 1.5, 2.0]
+    assert decoded_at_s == [0.3, 0.6, 0.9, 1.2, 1.5, 1.8, 2.1]
     feed(0.1)  # 0.8 s of new audio: due again
-    assert decoded_at_s == [0.5, 1.0, 1.5, 2.0, 2.8]
+    assert decoded_at_s == [0.3, 0.6, 0.9, 1.2, 1.5, 1.8, 2.1, 2.9]
 
 
 def test_whisper_cadence_floor_stays_at_base_interval(monkeypatch):
@@ -337,8 +337,8 @@ def test_whisper_cadence_floor_stays_at_base_interval(monkeypatch):
     assert backend._preview_interval_s == stt_mod.PREVIEW_BASE_INTERVAL_S  # noqa: SLF001
 
     # Several slow-ish decodes: Whisper has no Parakeet CPU budget, and the
-    # per-decode adaptation stays under the 1.5 s floor here.
-    times = iter([0.0, 0.9, 0.9, 1.8, 1.8, 2.7])
+    # per-decode adaptation stays under the 0.8 s floor here (0.4 * 1.5 = 0.6).
+    times = iter([0.0, 0.4, 0.4, 0.8, 0.8, 1.2])
     monkeypatch.setattr(stt_mod.time, "perf_counter", lambda: next(times))
     for _ in range(3):
         backend.decode_preview(request())

@@ -307,6 +307,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         meetingCoordinator.onRecordingEnded = { [weak self] outcome in
             self?.meetingEndOutcome = outcome
         }
+        meetingCoordinator.onAudioLevels = { [weak self] mic, system in
+            self?.hud.model.levels.pushMeetingLevel(mic: mic, system: system)
+        }
+        meetingCoordinator.onEndCountdownChange = { [weak self] remaining in
+            self?.hud.model.meetingEndCountdownTotal = MeetingCoordinator.autoCloseCountdownSeconds
+            self?.hud.model.meetingEndCountdownRemaining = remaining
+        }
         meetingCoordinator.onMicrophoneSilence = { [weak self] silent in
             // A silent mic records a meeting with no "Me" lines. Interrupt
             // the meeting pill briefly, then give it back unless another
@@ -966,6 +973,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         // it should not outlive the app that needed it.
         CuaDriverDaemon.stopIfVeloraStarted()
         dictation?.cancelForTermination()
+        BluetoothInputKeeper.shared.releaseAll()
         transcriber?.cancelForTermination()
         meetingCoordinator?.stop()
         controlServer?.stop()

@@ -8010,9 +8010,9 @@ enum Selftest {
                "an attributable native microphone may stop without another question")
 
         // Streak lengths: native apps hold titles and mic through mutes and
-        // device switches; browser calls need a full minute at the 5s watch
-        // cadence before asking because a browser may release the mic on mute.
-        expect(slackScope.endThreshold == 2 && browserScope.endThreshold == 12
+        // device switches; browser calls pair a responsive 4-poll streak (~20s)
+        // with the 15-second visible auto-close countdown in the HUD.
+        expect(slackScope.endThreshold == 2 && browserScope.endThreshold == 4
                && manual.endThreshold == 4,
                "native, browser, and manual absence streaks match evidence quality")
     }

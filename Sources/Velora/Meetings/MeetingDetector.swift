@@ -558,8 +558,20 @@ final class MeetingDetector {
         "com.operasoftware.Opera", "org.mozilla.firefox",
     ]
 
+    /// Post-call browser tabs (e.g. "You left the meeting - Google Meet") must
+    /// not count as an active call; clearing them lets auto-close arm promptly.
+    static func titleIndicatesPostCallPage(_ lower: String) -> Bool {
+        lower.contains("you left the meeting")
+            || lower.contains("left the meeting")
+            || lower.contains("call ended")
+            || lower.contains("meeting ended")
+            || lower.contains("return to home screen")
+            || lower.contains("rejoin")
+    }
+
     static func titleIndicatesBrowserMeeting(_ lower: String) -> Bool {
-        lower.contains("google meet") || lower.contains("meet.google")
+        guard !titleIndicatesPostCallPage(lower) else { return false }
+        return lower.contains("google meet") || lower.contains("meet.google")
             || lower.contains("zoom meeting") || lower.contains("microsoft teams")
             || lower.contains("webex meeting")
             || hasMeetTabPrefix(lower)

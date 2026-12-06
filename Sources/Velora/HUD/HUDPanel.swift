@@ -18,7 +18,7 @@ extension Notification.Name {
 /// the transparent panel margins stay click-through.
 final class HUDPanel: NSObject {
     /// Widest capsule plus room for the shadow and entrance offset.
-    static let panelSize = NSSize(width: 480, height: 160)
+    static let panelSize = NSSize(width: 500, height: 184)
 
     /// Everything the HUD's click/menu surface needs from the app. Wired by
     /// AppDelegate once the modules exist.

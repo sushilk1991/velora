@@ -66,6 +66,8 @@ final class AudioCapture {
     private let source: any MicrophoneStreamCapturing
     private let scheduleStartupCheck: (TimeInterval, DispatchWorkItem) -> Void
     private(set) var isRunning = false
+    /// The microphone the active capture session resolved to, when known.
+    var currentDevice: MicrophoneDevice? { source.currentDevice }
     private var isStarting = false
     private var startupTimeout: DispatchWorkItem?
     /// Identifies the start that owns the handlers currently installed below.
@@ -400,7 +402,10 @@ final class AudioCapture {
                 zeroRunSeconds += Double(chunk.count) / Self.sampleRate
             } else {
                 zeroRunSeconds = 0
-                heardSound = true
+                if !heardSound {
+                    heardSound = true
+                    BluetoothStereoHFPController.shared.notifyLiveInputArrived()
+                }
             }
             let data = chunk.withUnsafeBufferPointer { Data(buffer: $0) }
             chunkHandler?(data)

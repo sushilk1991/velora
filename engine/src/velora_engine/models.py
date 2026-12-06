@@ -95,6 +95,14 @@ LANGUAGE_SCOPES = ("multilingual", "english")
 BARK_MODEL = "ConwayResearch/Underdog-Bark-3.0"
 BARK_CLEAN_MODEL = "ConwayResearch/Underdog-Bark-3.0-Clean"
 BARK_ANE_MODEL = BARK_MODEL + ":coreml-ane"
+PARAKEET_V3_MODEL = "mlx-community/parakeet-tdt-0.6b-v3"
+PARAKEET_V3_INT8_MODEL = PARAKEET_V3_MODEL + ":int8"
+PARAKEET_V2_MODEL = "mlx-community/parakeet-tdt-0.6b-v2"
+PARAKEET_V2_INT8_MODEL = PARAKEET_V2_MODEL + ":int8"
+_PARAKEET_QUANT_PARENTS = {
+    PARAKEET_V3_INT8_MODEL: (PARAKEET_V3_MODEL, 8),
+    PARAKEET_V2_INT8_MODEL: (PARAKEET_V2_MODEL, 8),
+}
 _BARK_KEYS = {
     BARK_MODEL: "bark-3.0",
     BARK_CLEAN_MODEL: "bark-3.0-clean",
@@ -166,7 +174,18 @@ REGISTRY: list[ModelInfo] = [
         ),
     ),
     ModelInfo(
-        id="mlx-community/parakeet-tdt-0.6b-v3",
+        id=PARAKEET_V3_INT8_MODEL,
+        name="Parakeet v3 Fast (8-bit)",
+        kind="stt",
+        backend="parakeet",
+        size="0.7 GB",
+        description=(
+            "Ultra-fast 8-bit quantized Parakeet v3 (~730 MB runtime footprint). "
+            "English and 24 European languages with minimal latency."
+        ),
+    ),
+    ModelInfo(
+        id=PARAKEET_V3_MODEL,
         name="Parakeet v3",
         kind="stt",
         backend="parakeet",
@@ -177,7 +196,7 @@ REGISTRY: list[ModelInfo] = [
         ),
     ),
     ModelInfo(
-        id="mlx-community/parakeet-tdt-0.6b-v2",
+        id=PARAKEET_V2_MODEL,
         name="Parakeet v2",
         kind="stt",
         backend="parakeet",
@@ -382,6 +401,19 @@ def parakeet_quant_bits(ram_gb: float | None = None) -> int | None:
     return 4
 
 
+def parakeet_requested_bits(
+    model_id: str, ram_gb: float | None = None
+) -> int | None:
+    """Explicit quantization override for `:int8` fast Parakeet aliases, falling
+    back to the RAM-tier policy for standard Parakeet IDs."""
+    explicit = _PARAKEET_QUANT_PARENTS.get(model_id)
+    if explicit is not None:
+        tier = parakeet_quant_bits(ram_gb)
+        # On 8 GB Macs keep int4 floor; on 12+ GB Macs honor explicit 8-bit.
+        return min(explicit[1], tier) if tier is not None else explicit[1]
+    return parakeet_quant_bits(ram_gb)
+
+
 def registry_payload() -> list[dict[str, str]]:
     return [asdict(m) for m in REGISTRY]
 
@@ -398,6 +430,8 @@ def hub_repo(model_id: str) -> str:
     """
     if model_id == BARK_ANE_MODEL:
         return BARK_MODEL
+    if model_id in _PARAKEET_QUANT_PARENTS:
+        return _PARAKEET_QUANT_PARENTS[model_id][0]
     return _SINGLE_FILE_REPOS.get(model_id, model_id)
 
 

@@ -133,18 +133,42 @@ enum VeloraMotion {
     /// State changes inside a view (toggle, swap, fade).
     static let standard: Animation = .easeOut(duration: 0.25)
     /// Capsule/geometry changes in the HUD and page transitions.
-    static let spring: Animation = .spring(response: 0.35, dampingFraction: 0.8)
+    static let spring: Animation = .spring(response: 0.28, dampingFraction: 0.82)
     /// Larger repositioning (HUD morph, onboarding step).
-    static let springSlow: Animation = .spring(response: 0.4, dampingFraction: 0.85)
+    static let springSlow: Animation = .spring(response: 0.36, dampingFraction: 0.84)
+}
+
+/// Obsidian Glass HUD surface & semantic waveform tokens. Replaces the flat
+/// navy wash with a neutral high-contrast graphite material, hairline top
+/// specular edge, dual-channel meeting colors, and Aurora finalizing accents.
+enum HUDPalette {
+    /// Deep neutral obsidian graphite (#101218) — crisp over both light and
+    /// dark macOS desktops without casting a muddy blue tint.
+    static let obsidian = Color(.sRGB, red: 16 / 255, green: 18 / 255, blue: 24 / 255, opacity: 1)
+    /// Subtle tonal footer ground inside the Live View Card.
+    static let footerWash = Color.white.opacity(0.032)
+    /// Hairline border stroke around the floating capsule.
+    static let hairline = Color.white.opacity(0.14)
+    static let hairlineHover = Color.white.opacity(0.24)
+    /// Top specular highlight simulating a machined glass rim.
+    static let specularHighlight = Color.white.opacity(0.28)
+    /// Dual-channel meeting waveform colors: warm coral for your mic, cool
+    /// sky-cyan for Mac/remote audio.
+    static let meetingMic = Color(.sRGB, red: 1.0, green: 118 / 255, blue: 102 / 255, opacity: 1)
+    static let meetingSystem = Color(.sRGB, red: 84 / 255, green: 204 / 255, blue: 242 / 255, opacity: 1)
+    /// Aurora finalizing ribbon palette (inner sky, mid violet, outer cyan).
+    static let auroraInner = Color(.sRGB, red: 92 / 255, green: 158 / 255, blue: 1.0, opacity: 1)
+    static let auroraMid = Color(.sRGB, red: 155 / 255, green: 130 / 255, blue: 1.0, opacity: 1)
+    static let auroraOuter = Color(.sRGB, red: 61 / 255, green: 217 / 255, blue: 214 / 255, opacity: 1)
 }
 
 /// HUD capsule geometry. Recording stays a single row; only deliberate state
 /// changes (success, error, notice) alter the width.
 enum HUDGeometry {
     static let height: CGFloat = 56
-    /// Live Transcript Card height: up to 3 lines of live words over a compact
-    /// app/timer/status footer, fitting comfortably inside HUDPanel.panelSize (480×160).
-    static let liveCardHeight: CGFloat = 104
+    /// Live Transcript Card height: up to 3 gliding lines of live words with a
+    /// soft top fade mask over a unified mode/AirPods/timer/action footer.
+    static let liveCardHeight: CGFloat = 124
     static let minListeningWidth: CGFloat = 280
     static let maxListeningWidth: CGFloat = 420
     static let insertedDiameter: CGFloat = height

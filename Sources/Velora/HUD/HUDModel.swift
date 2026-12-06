@@ -170,6 +170,13 @@ final class HUDModel: ObservableObject {
     /// Completed engine steps shown while the one dictation is finalizing.
     @Published var transcribeProgress = "Transcribing…"
     @Published var showsMultiStepProgress = false
+    /// Optional hardware badge shown in the live HUD when recording on AirPods
+    /// or Bluetooth Stereo HFP (e.g. "AirPods HD").
+    @Published var activeInputBadge: String?
+    /// Active auto-close countdown (seconds remaining) when a meeting end is
+    /// detected, driving the draining bar and live label in `meetingEnd`.
+    @Published var meetingEndCountdownRemaining: Int?
+    @Published var meetingEndCountdownTotal: Int = 15
     /// Waveform levels (not @Published — the Canvas polls it every frame via
     /// TimelineView; publishing per audio buffer would churn SwiftUI).
     let levels = WaveformLevelStore()
@@ -198,6 +205,7 @@ final class HUDModel: ObservableObject {
         routeStatus = ""
         transcribeProgress = "Transcribing…"
         showsMultiStepProgress = false
+        activeInputBadge = nil
     }
 
     private func resetElapsedTimer() {
@@ -244,6 +252,25 @@ final class WaveformLevelStore {
     private var targets = [Float](repeating: 0, count: WaveformLevelStore.halfCount)
     private var display = [CGFloat](repeating: 4, count: WaveformLevelStore.halfCount)
     private var latestLevel: Float = 0
+    /// Rolling peak history + adaptive gain (modeled after Superwhisper's
+    /// WaveFormNormalizer) so soft speech reads expressively and loud syllables
+    /// never flatten into random clipping.
+    private var recentPeaks: [Float] = []
+    private static let peakHistorySize = 48
+    private var adaptiveGain: Float = 1.4
+    private var speechHoldCounter = 0
+    private var lastFrameTime: TimeInterval?
+
+    /// Dual-channel meeting levels (your mic vs. Mac/remote audio) for the
+    /// live meeting pill's dual-channel waveform.
+    static let meetingBarCount = 8
+    private var meetingMicTarget: Float = 0
+    private var meetingSystemTarget: Float = 0
+    private var meetingMicEnvelope: CGFloat = 0
+    private var meetingSystemEnvelope: CGFloat = 0
+    private var meetingMicBars = [CGFloat](repeating: 3, count: WaveformLevelStore.meetingBarCount)
+    private var meetingSystemBars = [CGFloat](repeating: 3, count: WaveformLevelStore.meetingBarCount)
+    private var lastMeetingFrameTime: TimeInterval?
 
     /// Sets the target bar heights from a frequency spectrum: `bands[0]` (low)
     /// maps to the center bars, the highest band to the outer edges. Each value
@@ -264,6 +291,33 @@ final class WaveformLevelStore {
             peak = max(peak, v)
         }
         latestLevel = peak
+        if peak > 0.045 {
+            recentPeaks.append(peak)
+            if recentPeaks.count > Self.peakHistorySize {
+                recentPeaks.removeFirst(recentPeaks.count - Self.peakHistorySize)
+            }
+            speechHoldCounter = 12
+        } else if speechHoldCounter > 0 {
+            speechHoldCounter -= 1
+        }
+        if !recentPeaks.isEmpty {
+            let sorted = recentPeaks.sorted()
+            let p88 = sorted[min(sorted.count - 1, Int(Double(sorted.count) * 0.88))]
+            let desired = min(3.0, max(0.9, 0.82 / max(p88, 0.16)))
+            adaptiveGain += (desired - adaptiveGain) * 0.14
+        }
+        lock.unlock()
+    }
+
+    /// Updates live meeting RMS levels (0…1) from the mic or system track.
+    func pushMeetingLevel(mic: Float? = nil, system: Float? = nil) {
+        lock.lock()
+        if let mic {
+            meetingMicTarget = max(0, min(1, mic))
+        }
+        if let system {
+            meetingSystemTarget = max(0, min(1, system))
+        }
         lock.unlock()
     }
 
@@ -273,43 +327,89 @@ final class WaveformLevelStore {
         targets = [Float](repeating: 0, count: Self.halfCount)
         display = [CGFloat](repeating: 4, count: Self.halfCount)
         latestLevel = 0
+        recentPeaks.removeAll(keepingCapacity: true)
+        adaptiveGain = 1.4
+        speechHoldCounter = 0
+        lastFrameTime = nil
+        meetingMicTarget = 0
+        meetingSystemTarget = 0
+        meetingMicEnvelope = 0
+        meetingSystemEnvelope = 0
+        meetingMicBars = [CGFloat](repeating: 3, count: Self.meetingBarCount)
+        meetingSystemBars = [CGFloat](repeating: 3, count: Self.meetingBarCount)
+        lastMeetingFrameTime = nil
         lock.unlock()
     }
 
     /// Computes this frame's bar heights (center→edge, `halfCount` values),
-    /// advancing the smoothing state.
-    ///
-    /// - `settle == false` (listening): bars chase `4 + level*28` pt with fast
-    ///   attack (k=0.55) / slow decay (k=0.12). Near-silence (< 0.03) drives a
-    ///   gentle standing wave so the HUD still reads "listening".
-    /// - `settle == true` (transcribing): all bars ease to the 4 pt floor.
+    /// advancing frame-rate-independent smoothing state (smooth at 60Hz & 120Hz).
     func displayHeights(settle: Bool, time: TimeInterval) -> [CGFloat] {
         lock.lock()
         defer { lock.unlock() }
 
-        let idle = latestLevel < 0.04
+        let rawDt = lastFrameTime.map { time - $0 } ?? (1.0 / 60.0)
+        lastFrameTime = time
+        let dt = min(max(rawDt, 1.0 / 240.0), 1.0 / 20.0)
+
+        let idle = latestLevel < 0.035 && speechHoldCounter == 0
         let maxH = HUDGeometry.waveformSize.height
+        let attackK = CGFloat(1.0 - exp(-24.0 * dt))
+        let decayRate = speechHoldCounter > 0 ? 7.5 : 11.5
+        let decayK = CGFloat(1.0 - exp(-decayRate * dt))
+        let gain = CGFloat(adaptiveGain)
+
         for i in 0..<Self.halfCount {
             let target: CGFloat
             if settle {
                 target = 4
             } else if idle {
-                // Breathing standing wave: two rippling components so the idle
-                // state still feels alive without looking mechanical.
-                let a = sin(time * 2 * .pi * 0.9 + Double(i) * 0.55)
-                let b = sin(time * 2 * .pi * 0.37 - Double(i) * 0.3)
-                target = 5 + 2.2 * CGFloat(a) + 1.2 * CGFloat(b)
+                let bell = cos(Double(i) / Double(Self.halfCount) * .pi * 0.48)
+                let a = sin(time * 2 * .pi * 0.72 + Double(i) * 0.52)
+                let b = sin(time * 2 * .pi * 0.34 - Double(i) * 0.28)
+                target = 4.2 + CGFloat(bell * (1.8 * a + 0.9 * b + 1.4))
             } else {
-                // Slight expansion curve gives quiet consonants visible motion
-                // while loud vowels still peak near the top of the strip.
-                let shaped = pow(CGFloat(targets[i]), 0.82)
+                let normalized = min(1, CGFloat(targets[i]) * gain)
+                // Gentle center-weighted bell envelope keeps outer high-freq
+                // bands organic instead of spiky.
+                let bell = CGFloat(0.68 + 0.32 * cos(Double(i) / Double(Self.halfCount) * .pi * 0.5))
+                let shaped = pow(normalized, 0.78) * bell
                 target = 4 + shaped * (maxH - 4)
             }
-            // Snappy attack so the bars track speech onsets; a springier decay
-            // lets them fall back with a lively bounce instead of a slow sag.
-            let k: CGFloat = target > display[i] ? 0.6 : 0.22
+            let k = target > display[i] ? attackK : decayK
             display[i] += (target - display[i]) * k
         }
         return display
+    }
+
+    /// Computes dual-channel meeting waveform bars (`mic`, `system`) at native
+    /// refresh rate for the persistent meeting pill.
+    func displayMeetingBars(time: TimeInterval, maxHeight: CGFloat) -> (mic: [CGFloat], system: [CGFloat]) {
+        lock.lock()
+        defer { lock.unlock() }
+
+        let rawDt = lastMeetingFrameTime.map { time - $0 } ?? (1.0 / 60.0)
+        lastMeetingFrameTime = time
+        let dt = min(max(rawDt, 1.0 / 240.0), 1.0 / 20.0)
+
+        let attackK = CGFloat(1.0 - exp(-20.0 * dt))
+        let decayK = CGFloat(1.0 - exp(-8.5 * dt))
+
+        let micScaled = min(1, CGFloat(meetingMicTarget) * 2.4)
+        let sysScaled = min(1, CGFloat(meetingSystemTarget) * 2.4)
+        meetingMicEnvelope += (micScaled - meetingMicEnvelope) * (micScaled > meetingMicEnvelope ? attackK : decayK)
+        meetingSystemEnvelope += (sysScaled - meetingSystemEnvelope) * (sysScaled > meetingSystemEnvelope ? attackK : decayK)
+
+        let mid = Double(Self.meetingBarCount - 1) / 2.0
+        for i in 0..<Self.meetingBarCount {
+            let dist = abs(Double(i) - mid) / max(mid, 1)
+            let bell = cos(dist * .pi * 0.45)
+            let micWave = 0.58 + 0.25 * sin(time * 9.0 + Double(i) * 0.95) + 0.17 * cos(time * 13.5 - Double(i) * 1.3)
+            let sysWave = 0.58 + 0.25 * sin(time * 8.2 + Double(i) * 1.1 + 1.4) + 0.17 * cos(time * 12.1 - Double(i) * 1.1)
+            let micTarget = max(3, min(maxHeight, 3 + meetingMicEnvelope * CGFloat(bell * micWave) * (maxHeight - 3)))
+            let sysTarget = max(3, min(maxHeight, 3 + meetingSystemEnvelope * CGFloat(bell * sysWave) * (maxHeight - 3)))
+            meetingMicBars[i] += (micTarget - meetingMicBars[i]) * (micTarget > meetingMicBars[i] ? attackK : decayK)
+            meetingSystemBars[i] += (sysTarget - meetingSystemBars[i]) * (sysTarget > meetingSystemBars[i] ? attackK : decayK)
+        }
+        return (meetingMicBars, meetingSystemBars)
     }
 }

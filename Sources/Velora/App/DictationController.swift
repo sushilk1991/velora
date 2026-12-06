@@ -2712,6 +2712,9 @@ final class DictationController: NSObject {
                 self.recordingStart = Date()
                 self.hud.model.levels.reset()
                 self.hud.model.recordingStart = self.recordingStart
+                self.hud.model.activeInputBadge = BluetoothBadgeLabel.label(
+                    for: self.capture.currentDevice,
+                    stereoHFPActive: BluetoothStereoHFPController.shared.isStereoHFPActive)
                 self.hud.transition(to: .listening)
                 self.sounds.play(.start)
                 self.phase = .recording(locked: currentLocked)

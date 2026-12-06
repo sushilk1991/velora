@@ -12,7 +12,7 @@ struct HUDPreviewView: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
-            TimelineView(.animation(minimumInterval: 1.0 / 20, paused: reducedMotion)) { timeline in
+            TimelineView(.animation(paused: reducedMotion)) { timeline in
                 HStack(spacing: 12) {
                     Image(systemName: "mic.fill")
                     if words {

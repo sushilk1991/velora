@@ -65,12 +65,13 @@ enum MeetingWatchScope: Equatable {
     }
 
     /// Native apps keep their window titles and their input stream through
-    /// mutes and device switches — fast streak. Browser calls hide titles
-    /// behind tabs and some web apps release the mic on mute; manual
-    /// recordings have nothing attributable — both need the long streak.
+    /// mutes and device switches — fast streak (2 polls). Browser calls release
+    /// the mic promptly when a call ends and are protected by the 15-second
+    /// visible auto-close countdown, so 4 consecutive absent polls (~20s) is
+    /// both responsive and safe against brief switches.
     var endThreshold: Int {
         if case .native = self { return 2 }
-        if case .browser = self { return 12 }
+        if case .browser = self { return 4 }
         return 4
     }
 

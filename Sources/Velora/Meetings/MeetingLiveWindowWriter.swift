@@ -41,7 +41,7 @@ final class MeetingLiveWindowWriter {
     var onSealed: (() -> Void)?
 
     init(directory: URL, meetingID: String, speaker: MeetingSpeaker,
-         windowSeconds: Double = 30, maxPendingWindows: Int = 4) {
+         windowSeconds: Double = 15, maxPendingWindows: Int = 4) {
         self.directory = directory
         self.meetingID = meetingID
         self.speaker = speaker
@@ -152,6 +152,20 @@ final class MeetingLiveWindowWriter {
 
     private func checkpointCursor() {
         try? Self.write(Cursor(totalFrames: totalFrames, skippedFrames: skippedFrames), to: cursorURL)
+    }
+
+    /// True when any track cursor in `directory` recorded skipped preview
+    /// frames — callers fall back to full-track transcription if so.
+    static func hasSkippedFrames(in directory: URL) -> Bool {
+        for speaker in [MeetingSpeaker.me, MeetingSpeaker.them] {
+            let cursorURL = directory.appendingPathComponent(speaker.rawValue + "-cursor.json")
+            guard let data = readData(at: cursorURL, maxBytes: 1_024) else { continue }
+            guard let cursor = try? JSONDecoder().decode(Cursor.self, from: data) else {
+                return true
+            }
+            if cursor.skippedFrames > 0 { return true }
+        }
+        return false
     }
 
     static func pending(in directory: URL) -> [MeetingLiveWindow] {

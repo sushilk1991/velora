@@ -89,6 +89,18 @@ final class MeetingCoordinator: ObservableObject {
     private var silenceAlert = MeetingSilenceAlert()
     var onStateChange: ((State) -> Void)?
     var onRecordingEnded: ((RecordingEndOutcome) -> Void)?
+    /// Visible countdown duration (seconds) before a detected browser/uncertain
+    /// meeting end automatically stops, saves, and generates notes unless the
+    /// user clicks "Keep Recording" or the call resumes.
+    static let autoCloseCountdownSeconds = 15
+    private var endCountdownTimer: Timer?
+    private var endCountdownRemaining: Int?
+
+    /// Fires on main when the visible meeting-end auto-close countdown ticks
+    /// (`15…1`) or clears (`nil`).
+    var onEndCountdownChange: ((Int?) -> Void)?
+    /// Live mic and system audio peaks (0…1) for the meeting HUD dual waveform.
+    var onAudioLevels: ((Float?, Float?) -> Void)?
     /// Fires when the recording's microphone goes silent (true) or delivers
     /// sound again (false), after `state` already shows the recording.
     var onMicrophoneSilence: ((Bool) -> Void)?
@@ -125,6 +137,9 @@ final class MeetingCoordinator: ObservableObject {
         }
         capture.onMicrophoneSilenceChange = { [weak self] change in
             self?.microphoneSilenceDidChange(change)
+        }
+        capture.onAudioLevels = { [weak self] mic, system in
+            self?.onAudioLevels?(mic, system)
         }
     }
 
@@ -273,7 +288,7 @@ final class MeetingCoordinator: ObservableObject {
         state = .preparing(title: "Saving \(title)…")
         capture.stop(cancelled: false) { [weak self] files in
             guard let self else { return }
-            self.livePreview.stopAndDrain { [weak self] in
+            let finalize: ([MeetingLivePassage]?) -> Void = { [weak self] promotedPassages in
                 guard let self else { return }
                 let metadata = self.pendingMetadata
                 self.pendingMetadata = nil
@@ -303,6 +318,13 @@ final class MeetingCoordinator: ObservableObject {
                     systemPath: files.systemRelativePath,
                     endReason: reason)
                 self.store.insertProcessing(record)
+                if let promotedPassages, !promotedPassages.isEmpty, enqueue && !self.terminating {
+                    Self.commitPromotedPassages(promotedPassages, meetingID: id, in: self.store)
+                    self.store.markProcessing(meetingID: id, notesPending: true)
+                    veloraLog(
+                        "Velora: meeting \(id) promoted \(promotedPassages.count) live "
+                        + "rolling segment(s) — jumping straight to notes")
+                }
                 veloraLog(
                     "Velora: meeting \(id) recording stopped after "
                     + "\(Int(files.endedAt.timeIntervalSince(files.startedAt))) s "
@@ -314,6 +336,11 @@ final class MeetingCoordinator: ObservableObject {
                 if enqueue && !self.terminating { self.processor.enqueue(meetingID: id) }
                 self.onRecordingEnded?(.saved)
                 self.state = .idle
+            }
+            if enqueue && !self.terminating {
+                self.livePreview.finishAndPromoteIfComplete(completion: finalize)
+            } else {
+                self.livePreview.stopAndDrain { finalize(nil) }
             }
         }
     }
@@ -481,7 +508,8 @@ final class MeetingCoordinator: ObservableObject {
             if endDetected {
                 if present {
                     // The call is back (rejoined, or a flaky poll) — withdraw
-                    // the HUD question rather than let it stop a live meeting.
+                    // the HUD countdown rather than let it stop a live meeting.
+                    cancelEndCountdown()
                     _ = endWatch.observe(presence: .present(
                         callID: relevant.first
                             .flatMap(MeetingWatchScope.callKey(for:))))
@@ -489,6 +517,7 @@ final class MeetingCoordinator: ObservableObject {
                         id: id, title: title, startedAt: startedAt,
                         systemAudio: systemAudio, endDetected: false)
                 } else if let otherCall {
+                    cancelEndCountdown()
                     rebindWatch(to: otherCall)
                     state = .recording(
                         id: id, title: title, startedAt: startedAt,
@@ -534,14 +563,74 @@ final class MeetingCoordinator: ObservableObject {
             stopRecording(reason: .mic)
             return
         }
-        veloraLog("Velora: meeting end is not attributable enough to auto-stop — asking in HUD")
+        veloraLog("Velora: meeting end detected — starting \(Self.autoCloseCountdownSeconds)s auto-close countdown in HUD")
         state = .recording(
             id: id, title: title, startedAt: startedAt,
             systemAudio: systemAudio, endDetected: true)
+        startEndCountdown()
+    }
+
+    private func startEndCountdown() {
+        cancelEndCountdown()
+        var remaining = Self.autoCloseCountdownSeconds
+        endCountdownRemaining = remaining
+        onEndCountdownChange?(remaining)
+        let timer = Timer(timeInterval: 1.0, repeats: true) { [weak self] _ in
+            guard let self else { return }
+            guard case .recording(_, _, _, _, true) = self.state,
+                  self.discardConfirmToken == nil else {
+                self.cancelEndCountdown()
+                return
+            }
+            remaining -= 1
+            if remaining <= 0 {
+                self.cancelEndCountdown()
+                veloraLog("Velora: meeting auto-close countdown elapsed — stopping and creating notes")
+                self.stopRecording(reason: .mic)
+            } else {
+                self.endCountdownRemaining = remaining
+                self.onEndCountdownChange?(remaining)
+            }
+        }
+        RunLoop.main.add(timer, forMode: .common)
+        endCountdownTimer = timer
+    }
+
+    private func cancelEndCountdown() {
+        endCountdownTimer?.invalidate()
+        endCountdownTimer = nil
+        if endCountdownRemaining != nil {
+            endCountdownRemaining = nil
+            onEndCountdownChange?(nil)
+        }
+    }
+
+    /// Commits completed live rolling passages into durable meeting segments,
+    /// indexing per-speaker chunks in chronological order so `MeetingProcessor`
+    /// can proceed directly to notes generation.
+    static func commitPromotedPassages(
+        _ passages: [MeetingLivePassage],
+        meetingID: String,
+        in store: MeetingStore
+    ) {
+        var chunkBySpeaker: [MeetingSpeaker: Int] = [:]
+        for passage in passages.sorted(by: { ($0.startMs, $0.key) < ($1.startMs, $1.key) }) {
+            let speaker: MeetingSpeaker = passage.speaker == "me" ? .me : .them
+            let idx = chunkBySpeaker[speaker, default: 0]
+            chunkBySpeaker[speaker] = idx + 1
+            store.appendSegment(MeetingSegment(
+                meetingID: meetingID,
+                speaker: speaker,
+                chunkIndex: idx,
+                startMs: passage.startMs,
+                endMs: passage.endMs,
+                text: passage.text))
+        }
     }
 
     func confirmMeetingEnded() {
         guard case .recording(_, _, _, _, true) = state else { return }
+        cancelEndCountdown()
         // The user affirmed the detected end in the HUD: a user stop, and
         // like every user stop it does not wait for any hold.
         stopRecording(reason: .user)
@@ -551,6 +640,7 @@ final class MeetingCoordinator: ObservableObject {
         guard case .recording(
             let id, let title, let startedAt, let systemAudio, true
         ) = state else { return }
+        cancelEndCountdown()
         state = .recording(
             id: id, title: title, startedAt: startedAt,
             systemAudio: systemAudio, endDetected: false)
@@ -594,6 +684,7 @@ final class MeetingCoordinator: ObservableObject {
 
     /// Disarms watching and withdraws any open destructive confirmation.
     private func settleEndWatch() {
+        cancelEndCountdown()
         detector.setEndWatch(false)
         endWatch = MeetingEndWatch()
         recordingMicEvidence = false

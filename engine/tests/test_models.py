@@ -411,3 +411,12 @@ def test_registered_kind_retained(tmp_path, monkeypatch):
     _legacy_weights(tmp_path / "weights.safetensors")
     monkeypatch.setattr(huggingface_hub, "snapshot_download", lambda **_: str(tmp_path))
     assert not models.is_cached("mlx-community/Qwen3.5-2B-MLX-4bit")
+
+
+def test_parakeet_fast_int8_alias_resolution_and_bits():
+    assert models.lookup(models.PARAKEET_V3_INT8_MODEL) is not None
+    assert models.hub_repo(models.PARAKEET_V3_INT8_MODEL) == models.PARAKEET_V3_MODEL
+    assert models.parakeet_requested_bits(models.PARAKEET_V3_INT8_MODEL, ram_gb=36) == 8
+    assert models.parakeet_requested_bits(models.PARAKEET_V3_INT8_MODEL, ram_gb=16) == 8
+    assert models.parakeet_requested_bits(models.PARAKEET_V3_INT8_MODEL, ram_gb=8) == 4
+    assert models.parakeet_requested_bits(models.PARAKEET_V3_MODEL, ram_gb=36) is None

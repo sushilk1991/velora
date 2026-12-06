@@ -214,6 +214,9 @@ final class MeetingAudioCapture {
     /// `MeetingMicrophoneLevelWatch.silentAlertSeconds`, and sound arriving
     /// after zeros. Delivered on the main queue.
     var onMicrophoneSilenceChange: ((MeetingMicrophoneSilence) -> Void)?
+    /// Live mic and system peak levels (0…1) for the meeting HUD dual waveform.
+    /// Delivered on background audio/writer queues (thread-safe store consumes).
+    var onAudioLevels: ((Float?, Float?) -> Void)?
 
     static let silentMicrophoneWarning =
         "Your microphone is recording silence. Check the input device (a closed MacBook lid disconnects the built-in mic)."
@@ -432,6 +435,9 @@ final class MeetingAudioCapture {
             self?.watchdogRecordFrame()
             guard readiness.recordSystemAudio(frames: frames) else { return }
             DispatchQueue.main.async { self?.finishStartupIfReady() }
+        }
+        capture.onLevel = { [weak self] peak in
+            self?.onAudioLevels?(nil, peak)
         }
         capture.onFailure = { [weak self] message in
             self?.systemCaptureDidFail(message)
@@ -684,6 +690,7 @@ final class MeetingAudioCapture {
             let frames = Int(buffer.frameLength)
             addMicFrames(frames, sampleRate: buffer.format.sampleRate)
             let peak = MeetingPCMLevel.peak(buffer)
+            onAudioLevels?(peak, nil)
             if readiness.recordMicrophone(frames: frames, peak: peak) {
                 DispatchQueue.main.async { [weak self] in self?.finishStartupIfReady() }
             }

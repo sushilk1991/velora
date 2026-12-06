@@ -110,13 +110,19 @@ final class MicrophoneStreamCapture: NSObject, AVCaptureAudioDataOutputSampleBuf
                 // the switch records the wrong device or digital silence.
                 let resolveCandidate = { Self.resolveCandidate(chosenUID: persistedUID) }
                 guard let initial = resolveCandidate() else { throw CaptureError.noDevice }
+                let initialDesc = Self.describe(initial.device)
+                let alreadyWarm = initialDesc.isBluetooth
+                    && BluetoothInputKeeper.shared.isHoldingWarm(uid: initialDesc.uid)
                 let plan = MicrophoneRouteSettle.plan(
-                    isBluetooth: Self.describe(initial.device).isBluetooth,
+                    isBluetooth: initialDesc.isBluetooth && !alreadyWarm,
                     // The process-wide listener, not a per-session one: a
                     // headset connected while idle has to count too, and the
                     // session observers do not exist between dictations.
                     deviceListChangedAt: AudioInputDevices.lastDeviceListChangeUptime,
                     now: ProcessInfo.processInfo.systemUptime)
+                if initialDesc.isBluetooth {
+                    BluetoothInputKeeper.shared.beginRecording(device: initialDesc)
+                }
                 guard let chosen = self.settleRoute(
                     plan: plan, initial: initial,
                     generation: requestedGeneration, resolve: resolveCandidate)
@@ -214,7 +220,11 @@ final class MicrophoneStreamCapture: NSObject, AVCaptureAudioDataOutputSampleBuf
                 DispatchQueue.main.async(execute: completion)
                 return
             }
+            self.stateLock.lock()
+            let lastDevice = self.resolvedDevice
+            self.stateLock.unlock()
             self.teardownSession()
+            BluetoothInputKeeper.shared.endRecordingAndLinger(device: lastDevice)
             self.stateLock.lock()
             if self.generation == stoppedGeneration {
                 self.selectedUID = nil

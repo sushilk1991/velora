@@ -70,7 +70,7 @@ _HARD_CUT_QUIET_S = 0.2
 # Stream Typing previews decode the open span this often (then back off with
 # decode time). Parakeet runs about 110x real time (p50 over the owner's
 # clips), so a 10 s open span costs about 0.1 s.
-_PARAKEET_PREVIEW_INTERVAL_S = 0.5
+_PARAKEET_PREVIEW_INTERVAL_S = 0.3
 # CPU budget for the preview lane: previews are display-only, so once their
 # cumulative decode time passes this share of the take's audio duration the
 # cadence floor backs off for the rest of the take. The share is only judged
@@ -91,12 +91,12 @@ HARD_SEGMENT_S = 25.0  # close even mid-speech past this much un-decoded audio
 # Optional display-only preview lane used by Stream Typing. Ordinary dictation
 # leaves it disabled because the extra decodes compete with authoritative
 # Whisper and Qwen work even though they never feed final stitching.
-PREVIEW_FIRST_S = 2.0
-PREVIEW_MIN_SPAN_S = 1.2
+PREVIEW_FIRST_S = 1.0
+PREVIEW_MIN_SPAN_S = 0.7
 PREVIEW_PAUSE_S = 0.3
-PREVIEW_BASE_INTERVAL_S = 1.5
+PREVIEW_BASE_INTERVAL_S = 0.8
 PREVIEW_MAX_INTERVAL_S = 4.0
-PREVIEW_MIN_NEW_S = 0.8
+PREVIEW_MIN_NEW_S = 0.5
 # A preview decodes at most the last PREVIEW_WINDOW_S of the uncommitted span.
 # Whisper closes a segment at HARD_SEGMENT_S even mid-speech, so its whole
 # open span fits and no provisional word drops out of view. Parakeet closes
@@ -619,13 +619,13 @@ class ParakeetBackend:
     def load(self) -> None:
         from parakeet_mlx import from_pretrained
 
-        from .models import ensure_downloaded, parakeet_quant_bits
+        from .models import ensure_downloaded, hub_repo, parakeet_requested_bits
 
         t0 = time.perf_counter()
         # Resolve to the local snapshot so a cached model loads with zero
-        # network requests (local-first).
-        source = ensure_downloaded(self.model_id)
-        bits = parakeet_quant_bits()
+        # network requests (local-first). `:int8` aliases share the parent repo.
+        source = ensure_downloaded(hub_repo(self.model_id))
+        bits = parakeet_requested_bits(self.model_id)
         if bits is not None:
             # Keep the RAM contract even if a derived cache fails: surface a
             # recoverable load error, never silently allocate the fp16 model.

@@ -52,6 +52,10 @@ final class MeetingLivePreview: ObservableObject {
     private var timer: Timer?
     private var notBefore: TimeInterval = 0
     private var stopping = false
+    private var promotingTail = false
+    private var promoteTimeoutItem: DispatchWorkItem?
+    private var promoteCompletion: (([MeetingLivePassage]?) -> Void)?
+    private var passagesDroppedByBound = false
     private var drainCallbacks: [() -> Void] = []
     private var windowsSinceChapters = 0
     private var chapterFailures = 0
@@ -61,7 +65,15 @@ final class MeetingLivePreview: ObservableObject {
          now: @escaping () -> TimeInterval = { ProcessInfo.processInfo.systemUptime }) {
         self.store = store; self.engineReady = engineReady; self.send = send
         self.defaults = defaults; self.now = now
-        enabled = defaults?.bool(forKey: "experimentalLiveMeetingPreview") ?? false
+        if let defaults {
+            if defaults.object(forKey: "experimentalLiveMeetingPreview") == nil {
+                enabled = true
+            } else {
+                enabled = defaults.bool(forKey: "experimentalLiveMeetingPreview")
+            }
+        } else {
+            enabled = false
+        }
     }
 
     func begin(meetingID: String) {
@@ -69,7 +81,9 @@ final class MeetingLivePreview: ObservableObject {
         guard enabled, self.meetingID == nil,
               let directory = store.acquireLivePreview(meetingID: meetingID) else { return }
         self.meetingID = meetingID; self.directory = directory
-        stopping = false; chapterFailures = 0; windowsSinceChapters = 0; notBefore = 0
+        stopping = false; promotingTail = false; passagesDroppedByBound = false
+        promoteTimeoutItem?.cancel(); promoteTimeoutItem = nil; promoteCompletion = nil
+        chapterFailures = 0; windowsSinceChapters = 0; notBefore = 0
         let url = directory.appendingPathComponent("preview.json")
         if let data = MeetingLiveWindowWriter.readData(at: url, maxBytes: 256_000),
            let saved = try? JSONDecoder().decode(Checkpoint.self, from: data) {
@@ -83,11 +97,81 @@ final class MeetingLivePreview: ObservableObject {
         pump()
     }
 
+    /// Capture has already closed its writers and sealed any final tail window.
+    /// When rolling live transcription kept up with zero skipped frames and at
+    /// most 2 tiny tail windows remain, finishes those tail windows within
+    /// `timeout` seconds and returns the complete sorted passages so
+    /// `MeetingProcessor` can jump straight to notes generation without
+    /// re-transcribing the entire meeting. Otherwise falls back cleanly to
+    /// `stopAndDrain` and returns `nil`.
+    func finishAndPromoteIfComplete(
+        timeout: TimeInterval = 8.0,
+        completion: @escaping ([MeetingLivePassage]?) -> Void
+    ) {
+        dispatchPrecondition(condition: .onQueue(.main))
+        guard enabled, let directory, let meetingID,
+              !passagesDroppedByBound,
+              !MeetingLiveWindowWriter.hasSkippedFrames(in: directory),
+              engineReady(), !needsFence else {
+            stopAndDrain { completion(nil) }
+            return
+        }
+        let pending = MeetingLiveWindowWriter.pending(in: directory).filter {
+            $0.meetingID == meetingID && !checkpoint.completedWindows.contains($0.id)
+        }
+        // If we fell more than 2 tail windows behind, fall back to the full
+        // batch pipeline rather than delaying stop.
+        guard pending.count <= 2 else {
+            stopAndDrain { completion(nil) }
+            return
+        }
+        if active == nil && pending.isEmpty {
+            let promoted = checkpoint.passages.isEmpty ? nil : checkpoint.passages
+            stopAndDrain { completion(promoted) }
+            return
+        }
+        // If a chapter job is running, cancel it so only tail transcription runs.
+        if let active, case .chapters = active.job {
+            send(["cmd": "meeting_notes_cancel", "id": active.id])
+        }
+        promotingTail = true
+        promoteCompletion = completion
+        let timeoutWork = DispatchWorkItem { [weak self] in
+            guard let self, self.promotingTail else { return }
+            self.abortPromotionAndDrain()
+        }
+        promoteTimeoutItem = timeoutWork
+        DispatchQueue.main.asyncAfter(deadline: .now() + timeout, execute: timeoutWork)
+        pump()
+    }
+
+    private func abortPromotionAndDrain() {
+        promoteTimeoutItem?.cancel(); promoteTimeoutItem = nil
+        promotingTail = false
+        let completion = promoteCompletion; promoteCompletion = nil
+        stopAndDrain { completion?(nil) }
+    }
+
+    private func completePromotionAndDrain() {
+        promoteTimeoutItem?.cancel(); promoteTimeoutItem = nil
+        promotingTail = false
+        let promoted = (!passagesDroppedByBound && !checkpoint.passages.isEmpty)
+            ? checkpoint.passages : nil
+        let completion = promoteCompletion; promoteCompletion = nil
+        stopAndDrain { completion?(promoted) }
+    }
+
     /// Capture has already closed its writers. Cancel by exact job ID, wait
     /// for the terminal event (or confirmed engine exit), then remove files.
     /// A transport disconnect alone never authorizes deleting in-use audio.
     func stopAndDrain(completion: @escaping () -> Void) {
         dispatchPrecondition(condition: .onQueue(.main))
+        promoteTimeoutItem?.cancel(); promoteTimeoutItem = nil
+        promotingTail = false
+        if let pendingPromote = promoteCompletion {
+            promoteCompletion = nil
+            pendingPromote(nil)
+        }
         guard meetingID != nil else { completion(); return }
         stopping = true
         drainCallbacks.append(completion)
@@ -196,14 +280,16 @@ final class MeetingLivePreview: ObservableObject {
         dispatchPrecondition(condition: .onQueue(.main))
         guard active == nil, let meetingID, let directory else { return }
         if stopping && !needsFence { finishDrain(); return }
-        if !stopping && store.recordMetadata(id: meetingID)?.status != .recording {
+        if !stopping && !promotingTail && store.recordMetadata(id: meetingID)?.status != .recording {
             stopAndDrain(completion: {}); return
         }
         guard engineReady() else {
+            if promotingTail { abortPromotionAndDrain(); return }
             status = "Preview is waiting for the speech engine. Recording continues."; return
         }
         guard now() >= notBefore else { return }
         if needsFence, let fenceJob {
+            if promotingTail { abortPromotionAndDrain(); return }
             // A fresh scoped request either fences a lost terminal reply or
             // receives busy and backs off. Only one engine job is accepted;
             // retain at most four cancellation identities across repeated EOFs.
@@ -220,6 +306,14 @@ final class MeetingLivePreview: ObservableObject {
             MeetingLiveWindowWriter.retire(window, in: directory)
         }
         pending.removeAll { checkpoint.completedWindows.contains($0.id) }
+        if promotingTail {
+            if let window = pending.first {
+                beginTranscription(window)
+            } else {
+                completePromotionAndDrain()
+            }
+            return
+        }
         let newPassages = checkpoint.passages.filter { !checkpoint.chapteredKeys.contains($0.key) }
         if chapterFailures < 3, windowsSinceChapters >= 2, !newPassages.isEmpty {
             var input: [MeetingLivePassage] = []; var chars = 0
@@ -263,6 +357,17 @@ final class MeetingLivePreview: ObservableObject {
             else { notBefore = now() + 4 }
             return
         }
+        if promotingTail {
+            if case .transcription(let window) = job.job,
+               ["too_short", "unsupported_audio"].contains(code ?? "") {
+                checkpoint.completedWindows.append(window.id); boundCheckpoint()
+                if save(), let directory { MeetingLiveWindowWriter.retire(window, in: directory) }
+                pump()
+                return
+            }
+            abortPromotionAndDrain()
+            return
+        }
         if needsFence {
             notBefore = now() + 4
             status = "Preview is reconnecting. Recording continues."
@@ -294,14 +399,18 @@ final class MeetingLivePreview: ObservableObject {
 
     private func boundCheckpoint() {
         var seen: Set<String> = []
-        checkpoint.passages = checkpoint.passages.prefix(240).filter {
+        let validPassages = checkpoint.passages.filter {
             $0.key.count <= 80 && ["me", "them"].contains($0.speaker)
                 && $0.startMs >= 0 && $0.endMs > $0.startMs && $0.text.utf8.count <= 16_000
                 && seen.insert($0.key).inserted
         }
-        checkpoint.passages.sort { ($0.startMs, $0.key) < ($1.startMs, $1.key) }
-        checkpoint.passages = Array(checkpoint.passages.suffix(120))
-        while checkpoint.passages.reduce(0, { $0 + $1.text.utf8.count }) > 96_000 {
+        checkpoint.passages = validPassages.sorted { ($0.startMs, $0.key) < ($1.startMs, $1.key) }
+        if checkpoint.passages.count > 400 {
+            passagesDroppedByBound = true
+            checkpoint.passages = Array(checkpoint.passages.suffix(400))
+        }
+        while checkpoint.passages.reduce(0, { $0 + $1.text.utf8.count }) > 220_000 {
+            passagesDroppedByBound = true
             checkpoint.passages.removeFirst()
         }
         let keys = Set(checkpoint.passages.map(\.key))
@@ -309,7 +418,7 @@ final class MeetingLivePreview: ObservableObject {
             keys.contains($0.startKey) && keys.contains($0.endKey)
                 && !$0.title.isEmpty && $0.title.count <= 160
         }.suffix(40))
-        checkpoint.completedWindows = Array(checkpoint.completedWindows.suffix(64))
+        checkpoint.completedWindows = Array(checkpoint.completedWindows.suffix(512))
         checkpoint.chapteredKeys = Array(Set(checkpoint.chapteredKeys).intersection(keys)).sorted()
         // Chapters repeat their exact boundary text; bound their encoded
         // checkpoint too, rather than only counting displayed rows.
