@@ -37,7 +37,7 @@ enum EngineEvent {
 
     /// Display-only streaming transcript used by the fixed live HUD.
     case sessionRoute(session: String, model: String, language: String, fallback: String?)
-    case partial(session: String, text: String)
+    case partial(session: String, text: String, confirmed: String, tentative: String)
 
     /// Raw transcript available (before LLM cleanup).
     case transcript(session: String, raw: String, ms: Int)
@@ -197,9 +197,12 @@ enum EngineEvent {
                 model: object["model"] as? String ?? "", language: object["language"] as? String ?? "",
                 fallback: object["fallback"] as? String)
         case "partial":
+            let text = object["text"] as? String ?? ""
             return .partial(
                 session: object["session"] as? String ?? "",
-                text: object["text"] as? String ?? "")
+                text: text,
+                confirmed: object["confirmed"] as? String ?? text,
+                tentative: object["tentative"] as? String ?? "")
         case "transcript":
             return .transcript(
                 session: object["session"] as? String ?? "",

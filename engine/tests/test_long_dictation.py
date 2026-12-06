@@ -660,10 +660,8 @@ async def test_long_cleanup_pieces(engine, monkeypatch):
     import velora_engine.formatting as formatting
     postprocess = formatting.postprocess
     replace = formatting.apply_replacements
-    tag = formatting.apply_tags
     calls = []
     replacements = []
-    tags = []
 
     def once(text, gate):
         calls.append(text)
@@ -673,13 +671,8 @@ async def test_long_cleanup_pieces(engine, monkeypatch):
         replacements.append(text)
         return replace(text, rules)
 
-    def tag_once(text, entities, category):
-        tags.append(text)
-        return tag(text, entities, category)
-
     monkeypatch.setattr(formatting, "postprocess", once)
     monkeypatch.setattr(formatting, "apply_replacements", replace_once)
-    monkeypatch.setattr(formatting, "apply_tags", tag_once)
     text, _, _, applied, reason = await eng._apply_formatting(raw, None, None, None)
     assert applied
     assert reason == "chunked"
@@ -689,10 +682,9 @@ async def test_long_cleanup_pieces(engine, monkeypatch):
     assert all("Previous text" in call[1] for call in cleanup.calls[1:])
     assert len(calls) == 1
     assert len(replacements) == 1
-    assert len(tags) == 1
 
 
-async def test_piece_gate_once(engine, monkeypatch):
+async def test_piece_gate_preserves_fillers_for_model(engine, monkeypatch):
     eng, _ = engine
     eng.cleanup = BudgetCleanup()
     import velora_engine.formatting as formatting
@@ -704,8 +696,9 @@ async def test_piece_gate_once(engine, monkeypatch):
         return scrub(text)
 
     monkeypatch.setattr(formatting, "scrub_fillers", count_scrub)
-    await eng._apply_formatting(words(250), None, None, None)
-    assert len(calls) == 2  # gate and final postprocess, never each piece
+    await eng._apply_formatting("UM, " + words(250), None, None, None)
+    assert calls == []  # no linguistic pre-pass before the model
+    assert eng.cleanup.calls[0][0].startswith("UM, ")
 
 
 async def test_short_prompt_unchanged(engine):
@@ -751,71 +744,8 @@ async def test_email_prompt(engine):
     assert all(call[1].startswith(gate.system_prompt) for call in cleanup.calls)
     assert all("repeating its greeting or sign-off" in call[1]
                for call in cleanup.calls[1:])
-    assert text.count("Dear Team,") == 1
-    assert text.count("Best regards,") == 1
-
-
-async def test_email_envelope_once(engine):
-    eng, _ = engine
-
-    class VariedEmail(BudgetCleanup):
-        async def cleanup(self, raw, prompt, **kwargs):
-            result = await super().cleanup(raw, prompt, **kwargs)
-            index = len(self.calls) - 1
-            greetings = ["Dear Team,", "Hello Team,", "Hi Team,"]
-            signoffs = ["Best regards,", "Sincerely,", "Regards,"]
-            return CleanupResult(
-                f"{greetings[index]}\n{result.text}\n{signoffs[index]}",
-                result.applied, result.ms,
-            )
-
-    cleanup = VariedEmail()
-    eng.cleanup = cleanup
-    raw = words(CLEANUP_PIECE_WORDS * 2 + 25)
-    text, _, _, applied, _ = await eng._apply_formatting(raw, None, None, "Email")
-    assert applied
-    assert sum(text.count(value) for value in [
-        "Dear Team,", "Hello Team,", "Hi Team,",
-    ]) == 1
-    assert sum(text.count(value) for value in [
-        "Best regards,", "Sincerely,", "Regards,",
-    ]) == 1
-    assert_words_once(text, CLEANUP_PIECE_WORDS * 2 + 25)
-
-
-async def test_email_break_envelope(engine):
-    eng, _ = engine
-
-    class BreakEmail(BudgetCleanup):
-        async def cleanup(self, raw, prompt, **kwargs):
-            result = await super().cleanup(raw, prompt, **kwargs)
-            return CleanupResult(
-                f"Dear Team,⏎{result.text}⏎Best regards,⏎Alex",
-                result.applied, result.ms)
-
-    eng.cleanup = BreakEmail()
-    text, _, _, _, _ = await eng._apply_formatting(
-        words(CLEANUP_PIECE_WORDS * 2 + 25), None, None, "Email")
-    assert text.count("Dear Team,") == 1
-    assert text.count("Best regards,") == 1
-    assert text.count("Alex") == 1
-
-
-async def test_email_signoff_with_name(engine):
-    eng, _ = engine
-
-    class SignedCleanup(BudgetCleanup):
-        async def cleanup(self, raw, prompt, **kwargs):
-            result = await super().cleanup(raw, prompt, **kwargs)
-            return CleanupResult(
-                f"Dear Team,\n{result.text}\nBest regards,\nAlex",
-                result.applied, result.ms)
-
-    eng.cleanup = SignedCleanup()
-    text, _, _, _, _ = await eng._apply_formatting(
-        words(CLEANUP_PIECE_WORDS * 2 + 10), None, None, "Email")
-    assert text.count("Best regards,") == 1
-    assert text.count("\nAlex") == 1
+    assert text.count("Dear Team,") == len(cleanup.calls)
+    assert text.count("Best regards,") == len(cleanup.calls)
 
 
 async def test_cancel_between_pieces(engine):
@@ -1924,3 +1854,22 @@ async def test_auto_final_keeps_frame(engine):
         assert final["session"] == "limit" and final["auto_stopped"]
     finally:
         client.close()
+
+
+async def test_email_piece_text_is_not_regex_stripped(engine):
+    eng, _ = engine
+
+    class QuotedEmail(BudgetCleanup):
+        async def cleanup(self, raw, prompt, **kwargs):
+            result = await super().cleanup(raw, prompt, **kwargs)
+            return CleanupResult(f"Dear Team,\n{result.text}\nBest regards,\nAlex", result.applied, result.ms)
+
+    cleanup = QuotedEmail()
+    eng.cleanup = cleanup
+    text, _, _, applied, _ = await eng._apply_formatting(
+        words(CLEANUP_PIECE_WORDS * 2 + 25), None, None, "Email")
+    assert applied
+    assert text.count("Dear Team,") == len(cleanup.calls)
+    assert text.count("Best regards,") == len(cleanup.calls)
+    assert text.count("Alex") == len(cleanup.calls)
+    assert_words_once(text, CLEANUP_PIECE_WORDS * 2 + 25)

@@ -330,7 +330,9 @@ struct HUDView: View {
         return VStack(alignment: .leading, spacing: 0) {
             HStack(alignment: .top, spacing: VeloraSpacing.m) {
                 LiveStreamingTranscriptView(
-                    text: model.liveTranscript,
+                    confirmed: model.liveConfirmed.isEmpty && model.liveTentative.isEmpty
+                        ? model.liveTranscript : model.liveConfirmed,
+                    tentative: model.liveTentative,
                     placeholder: L10n.text("Listening…"),
                     isListening: isListening,
                     primaryColor: hudPrimaryText,
@@ -1528,22 +1530,83 @@ struct HUDView: View {
     }
 }
 
-/// Smooth per-word streaming text display for the Live View Card. Splits
-/// incoming text into settled prefix words and newly arrived words so fresh
-/// words glide & de-blur in organically instead of popping whole lines, with a
-/// soft top fade mask for multi-line transcripts.
+/// Keeps visible word identities across surface edits, while a stockpile of
+/// appended confirmed words locks into primary ink one word at a time.
+struct LiveTranscriptPacer {
+    private(set) var words: [String] = []
+    private(set) var visibleCount = 0
+
+    static func wordKey(_ word: String) -> String {
+        let lowered = word.lowercased()
+        let key = lowered.trimmingCharacters(in: .punctuationCharacters.union(.symbols))
+        return key.isEmpty ? lowered : key
+    }
+
+    var pendingCount: Int { words.count - visibleCount }
+    var delay: TimeInterval { pendingCount > 5 ? 0.02 : 0.04 }
+    var visibleText: String { words.prefix(visibleCount).joined(separator: " ") }
+    var pendingText: String { words.dropFirst(visibleCount).joined(separator: " ") }
+
+    mutating func update(_ text: String, flush: Bool) {
+        let updated = text.split(whereSeparator: \.isWhitespace).map(String.init)
+        if flush {
+            visibleCount = updated.count
+        } else if !words.isEmpty {
+            let oldKeys = words.map(Self.wordKey)
+            let newKeys = updated.map(Self.wordKey)
+            // CollectionDifference aligns word identities rather than bytes.
+            // Re-casing/punctuation updates keep their revealed positions;
+            // contractions inside a revealed prefix retain the following words.
+            let diff = newKeys.difference(from: oldKeys)
+            var removed = Set<Int>()
+            var inserted = Set<Int>()
+            for change in diff {
+                switch change {
+                case .remove(let offset, _, _): removed.insert(offset)
+                case .insert(let offset, _, _): inserted.insert(offset)
+                }
+            }
+            let oldMatches = oldKeys.indices.filter { !removed.contains($0) }
+            let newMatches = newKeys.indices.filter { !inserted.contains($0) }
+            var boundary = 0
+            var lastMatchedOld: Int?
+            for (old, new) in zip(oldMatches, newMatches) where old < visibleCount {
+                boundary = new + 1
+                lastMatchedOld = old
+            }
+            // A corrected trailing word still occupies an already shown slot.
+            if lastMatchedOld != visibleCount - 1 && !removed.isEmpty {
+                boundary = min(visibleCount, updated.count)
+            }
+            visibleCount = min(boundary, updated.count)
+        }
+        words = updated
+    }
+
+    mutating func advance() {
+        visibleCount = min(words.count, visibleCount + 1)
+    }
+}
+
 private struct LiveStreamingTranscriptView: View {
-    let text: String
+    let confirmed: String
+    let tentative: String
     let placeholder: String
     let isListening: Bool
     let primaryColor: Color
     let secondaryColor: Color
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @State private var settledPrefix: String = ""
-    @State private var freshTail: String = ""
-    @State private var freshReveal: Bool = true
-    @State private var lastText: String = ""
+    @State private var pacer = LiveTranscriptPacer()
+
+    private struct Input: Equatable {
+        let confirmed: String
+        let flush: Bool
+    }
+
+    private var text: String {
+        [confirmed, tentative].filter { !$0.isEmpty }.joined(separator: " ")
+    }
 
     var body: some View {
         Group {
@@ -1574,25 +1637,29 @@ private struct LiveStreamingTranscriptView: View {
             }
         }
         .onAppear {
-            syncText(text, animate: false)
+            // Preserve existing snapshot/initial-value rendering.
+            pacer.update(confirmed, flush: true)
         }
-        .onChange(of: text) { _, updated in
-            syncText(updated, animate: !reduceMotion)
+        .task(id: Input(confirmed: confirmed, flush: reduceMotion || !isListening)) {
+            pacer.update(confirmed, flush: reduceMotion || !isListening)
+            while pacer.pendingCount > 0 {
+                do {
+                    try await Task.sleep(for: .seconds(pacer.delay))
+                } catch {
+                    return
+                }
+                guard !Task.isCancelled else { return }
+                pacer.advance()
+            }
         }
     }
 
     private var displayText: Text {
-        if freshTail.isEmpty {
-            return Text(settledPrefix)
-                .foregroundColor(primaryColor)
-                + liveTrailingDot
-        }
-        let prefixText = settledPrefix.isEmpty
-            ? Text("")
-            : Text(settledPrefix + " ").foregroundColor(primaryColor)
-        let tailText = Text(freshTail)
-            .foregroundColor(primaryColor.opacity(freshReveal ? 1.0 : 0.35))
-        return prefixText + tailText + liveTrailingDot
+        let secondary = [pacer.pendingText, tentative].filter { !$0.isEmpty }.joined(separator: " ")
+        let separator = pacer.visibleText.isEmpty || secondary.isEmpty ? "" : " "
+        return Text(pacer.visibleText).foregroundColor(primaryColor)
+            + Text(separator + secondary).foregroundColor(secondaryColor.opacity(0.68))
+            + liveTrailingDot
     }
 
     private var liveTrailingDot: Text {
@@ -1600,31 +1667,5 @@ private struct LiveStreamingTranscriptView: View {
         return Text(" ●")
             .font(.system(size: 7, weight: .bold))
             .foregroundColor(VeloraBrand.sky.color)
-    }
-
-    private func syncText(_ updated: String, animate: Bool) {
-        guard updated != lastText else { return }
-        let previous = lastText
-        lastText = updated
-        guard animate, !previous.isEmpty, updated.hasPrefix(previous) else {
-            settledPrefix = updated
-            freshTail = ""
-            freshReveal = true
-            return
-        }
-        let added = String(updated.dropFirst(previous.count))
-            .trimmingCharacters(in: .whitespaces)
-        guard !added.isEmpty else {
-            settledPrefix = updated
-            freshTail = ""
-            freshReveal = true
-            return
-        }
-        settledPrefix = previous.trimmingCharacters(in: .whitespaces)
-        freshTail = added
-        freshReveal = false
-        withAnimation(.easeOut(duration: 0.22)) {
-            freshReveal = true
-        }
     }
 }

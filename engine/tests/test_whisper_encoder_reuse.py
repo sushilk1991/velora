@@ -249,3 +249,26 @@ def test_a_fixed_language_skips_the_prior(windows, monkeypatch):
 
     assert result["language"] == "de"
     assert calls == []
+
+
+@pytest.mark.parametrize("confidence,expected_calls", [(0.7, 1), (0.69, 2)])
+def test_session_language_cache_requires_confidence_and_resets(windows, monkeypatch, confidence, expected_calls):
+    calls = scripted_detection(monkeypatch, *([{"de": confidence, "en": 1 - confidence}] * 3))
+    whisper = backend("auto")
+    for _ in range(2):
+        assert whisper._transcribe(seconds(.5), None, temperature=0.0)["language"] == "de"
+    assert len(calls) == expected_calls
+    assert whisper._session_language == ("de" if confidence >= .7 else None)
+    whisper.reset()
+    assert whisper._session_language is None
+    whisper._transcribe(seconds(.5), None, temperature=0.0)
+    assert len(calls) == expected_calls + 1
+
+
+def test_language_prior_does_not_cache_a_low_confidence_replacement(windows, monkeypatch):
+    calls = scripted_detection(monkeypatch, *([{"is": .93, "en": .05, "de": .02}] * 2))
+    whisper = backend("auto")
+    for _ in range(2):
+        assert whisper._transcribe(seconds(.5), None, temperature=0.0)["language"] == "en"
+    assert len(calls) == 2
+    assert whisper._session_language is None

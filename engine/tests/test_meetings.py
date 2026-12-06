@@ -1885,6 +1885,8 @@ async def test_meeting_notes_rejects_non_string_prompt(engine):
 async def test_live_dictation_preempts_and_then_resumes_meeting_notes(engine, monkeypatch):
     monkeypatch.setenv("VELORA_FAKE_STT_TEXT", "foreground dictation")
     eng, sock = engine
+    from velora_engine.cleanup import CleanupResult
+
     generation_started = asyncio.Event()
 
     class PreemptibleCleanup:
@@ -1899,11 +1901,11 @@ async def test_live_dictation_preempts_and_then_resumes_meeting_notes(engine, mo
                 cancel = kwargs["cancel_event"]
                 while not cancel.is_set():
                     await asyncio.sleep(0.01)
-                return SimpleNamespace(applied=False, text=raw)
-            return SimpleNamespace(
-                applied=True,
-                text='{"summary":"Resumed notes","decisions":[],"action_items":[]}',
-            )
+                return CleanupResult(raw, False, 0, "cancelled")
+            if raw == "foreground dictation":
+                return CleanupResult(raw, True, 1)
+            return CleanupResult(
+                '{"summary":"Resumed notes","decisions":[],"action_items":[]}', True, 1)
 
     cleanup = PreemptibleCleanup()
     eng.cleanup = cleanup
@@ -1925,7 +1927,7 @@ async def test_live_dictation_preempts_and_then_resumes_meeting_notes(engine, mo
     await client.recv_event("meeting_notes_progress", timeout=10)
     ready = await client.recv_event("meeting_notes_ready", timeout=10)
     assert ready["summary"] == "Resumed notes"
-    assert cleanup.calls >= 2
+    assert cleanup.calls >= 3
 
 
 def test_meeting_note_helpers_bound_and_validate_generation():

@@ -19,7 +19,7 @@ from test_actions import (  # noqa: F401 — fixture + helper reuse
     send_start, turn,
 )
 
-from velora_engine import action_fastpath, actions
+from velora_engine import actions
 
 
 # ---------------------------------------------------------------- fixtures
@@ -774,9 +774,6 @@ def test_selecting_a_named_collection_row_is_self_evident_navigation():
         wait("System Settings"), set_ui(3, "AXRow", "Bluetooth", "selected")]}
     assert actions.turn_is_self_evident_collection_navigation(parsed, session)
     assert not actions.turn_requires_ui_action_review(parsed, session)
-    # The decided-model press check reads the same row through set_ui.
-    check = action_fastpath.press_check(parsed, session)
-    assert check is not None and "Bluetooth" in check.state
 
     unnamed = make_session("open my network settings", settings_sidebar())
     other = {"sends": False, "steps": [
@@ -820,7 +817,6 @@ def test_selecting_a_named_row_in_a_find_result_is_self_evident():
         wait("Slack"), set_ui(3, "AXRow", "general", "selected")]}
     assert actions.turn_is_self_evident_collection_navigation(parsed, session)
     assert not actions.turn_requires_ui_action_review(parsed, session)
-    assert action_fastpath.press_check(parsed, session) is not None
     unnamed = make_session("open the random channel", found_general())
     assert actions.turn_requires_ui_action_review(parsed, unnamed)
     # Off a find result, a lone row still needs to be a collection member.

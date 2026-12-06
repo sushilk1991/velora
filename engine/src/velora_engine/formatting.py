@@ -1,14 +1,4 @@
-"""Smart formatting policy: deterministic gate + LLM prompt assembly.
-
-Per docs/ARCHITECTURE.md "Smart formatting policy":
-
-1. Deterministic gate (no LLM): mode resolution (explicit > per-app bundle-id
-   match > default), formatting strength off/light/full, short-utterance
-   punctuation-only path, spoken "new line"/"new paragraph" commands.
-2. LLM pass: single system prompt assembled from static anti-over-editing
-   rules + mode prompt + strength + vocabulary + app context. Replacements
-   are applied deterministically post-LLM.
-"""
+"""Mode resolution, static cleanup prompt assembly, and explicit user transforms."""
 
 from __future__ import annotations
 
@@ -18,8 +8,6 @@ import unicodedata
 from dataclasses import dataclass, field
 
 from .config import Config, Mode, normalize_site_slug
-from .phonetic_glossary import apply_phonetic_glossary
-from .prepasses import spoken_numbers_to_digits, undo_title_case
 from .prompts import CORE_SYSTEM_PREFIX, CompiledPrompt, compile_prompt
 from .snippets import expansion as snippet_expansion
 
@@ -106,12 +94,6 @@ CATEGORY_DESCRIPTIONS = {
     "terminal": "a terminal",
     "browser": "a web browser",
 }
-
-# A short phrase skips the cleanup LLM and takes the deterministic path. That
-# path now also normalizes dictated punctuation ("how are you full stop" →
-# "How are you."), so the "full stop leaks as text" bug is fixed here without
-# paying LLM latency on every quick phrase. Longer utterances still get the LLM.
-SHORT_UTTERANCE_WORDS = 6  # < 6 words → punctuation-only, never restructured
 
 # Terminals host both shells and AI chats (Claude Code, codex). Long utterances
 # are prose in practice; shorter utterances need a conservative shape check so
@@ -390,11 +372,7 @@ _FILLER_RE = re.compile(r"(?<!\w)(?:u+m+|u+h+|uhm+|erm+)(?!\w),?\s*", re.IGNOREC
 
 
 def scrub_fillers(text: str) -> str:
-    """Remove standalone hesitation fillers (um/uh/erm) in any casing.
-
-    STT often capitalizes a filler into its own sentence ("Hi UM.", "UM, so"),
-    which small LLMs then preserve — scrub deterministically before they see it.
-    """
+    """Remove hesitation sounds for explicit recipes and model-free fallback."""
     out = _FILLER_RE.sub("", text)
     out = re.sub(r"\s+([.!?,;:])", r"\1", out)  # "Hi ." → "Hi."
     out = re.sub(r"^[.!?,;:]+\s*", "", out)  # leading orphan punctuation
@@ -418,35 +396,8 @@ _SENTENCE_END_RE = re.compile(r"[.!?…](?:['\")\]]*)$")
 _INTERNAL_TERMINATOR_RE = re.compile(r"[.!?…]\s+\S")
 
 
-def _protected_title_terms(
-    config: Config,
-    mode: Mode,
-    entities: list[dict[str, str]] | None,
-    replacements: dict[str, str],
-) -> list[str]:
-    terms: list[str] = []
-    terms.extend(config.global_vocabulary)
-    terms.extend(mode.vocabulary)
-    terms.extend(replacements.values())
-    for entity in entities or ():
-        if isinstance(entity, dict):
-            value = entity.get("value")
-            if isinstance(value, str) and value.strip():
-                terms.append(value.strip())
-    return terms
 
 
-def _prepare_prose(
-    text: str,
-    config: Config,
-    mode: Mode,
-    entities: list[dict[str, str]] | None,
-    replacements: dict[str, str],
-) -> str:
-    """Deterministic pre-passes applied before short-utterance or LLM cleanup."""
-    protected = _protected_title_terms(config, mode, entities, replacements)
-    text = undo_title_case(text, protected_terms=protected)
-    return spoken_numbers_to_digits(text)
 
 
 def _punctuation_only(text: str, chat_style: bool, auto_punctuation: bool = True) -> str:
@@ -689,7 +640,7 @@ def compile_system_prompt(
     task_prompt: str | None = None,
     transcript: str | None = None,
 ) -> CompiledPrompt:
-    """Compile a KV-cache-safe prompt + matched few-shot turns for one take."""
+    """Assemble static rules, session context, and sanitized screen data."""
     stable_parts = [STATIC_SYSTEM_PROMPT]
     stable_parts.append(
         _STRENGTH_INSTRUCTIONS.get(mode.formatting, _STRENGTH_INSTRUCTIONS["full"])
@@ -794,36 +745,6 @@ class GateResult:
     vocabulary: tuple[str, ...] = ()
 
 
-# --- voice @-tagging (Cursor/Windsurf file tags, Slack @-mentions) ----------
-
-# Source-file extensions we recognize for tagging. Kept to real code/doc types
-# so "back in the dot com days" or "polka dot top" are NOT rewritten (only a
-# spoken extension in this set converts).
-_CODE_EXTS = frozenset(
-    "py ts tsx js jsx mjs cjs go rs rb java kt kts c cc cpp h hpp cs php swift m mm "
-    "md mdx json yaml yml toml txt sh bash zsh sql css scss html vue svelte xml "
-    "gradle lock cfg ini env proto graphql".split()
-)
-
-# "main dot py" → "main.py", but ONLY when the extension is a known code/doc
-# type (so ordinary "... dot com ..." prose is untouched).
-_SPOKEN_DOT = re.compile(
-    r"\b([A-Za-z0-9_-]+)\s+dot\s+(" + "|".join(sorted(_CODE_EXTS)) + r")\b",
-    re.IGNORECASE,
-)
-
-# Trigger phrases. The captured target excludes trailing punctuation. Whether a
-# match actually becomes a tag is decided in `_tag_replacer` — the regex only
-# finds candidates, it never commits.
-_TAG_TRIGGER = re.compile(
-    r"(?<![\w@])(tag(?:ged)?|mention|at)\s+@?([A-Za-z0-9][A-Za-z0-9._/-]*[A-Za-z0-9]|[A-Za-z0-9])",
-    re.IGNORECASE,
-)
-
-# Categories where @-tagging is meaningful (Cursor/editors, chat @-mentions,
-# @path mentions to a terminal AI assistant).
-_TAGGABLE = {"code", "chat", "terminal"}
-
 # Browser web-app site slug (from ScreenContext) → category, then category →
 # built-in mode name (lowercased mode-file key).
 # github/gitlab omitted on purpose: their surfaces are mostly prose (issues,
@@ -860,77 +781,10 @@ def _site_mode(config: Config, entities: list[dict[str, str]] | None) -> tuple[M
     return (mode, category) if mode else None
 
 
-def _filename_like(target: str) -> bool:
-    """True when the token clearly names a file: a known code/doc extension.
-    Excludes times/numbers ("5.30") — the extension must be alphabetic."""
-    if "." not in target:
-        return False
-    ext = target.rsplit(".", 1)[1].lower()
-    return ext in _CODE_EXTS
 
 
-def _identifier_like(target: str) -> bool:
-    """camelCase / snake_case identifier — reads as a name, not prose. Requires
-    a letter (so pure numbers/times like '3pm', '5' never qualify) plus an
-    uppercase letter or underscore."""
-    return any(c.isalpha() for c in target) and (
-        any(c.isupper() for c in target) or "_" in target
-    )
 
 
-def apply_tags(text: str, entities: list[dict[str, str]] | None, category: str | None) -> str:
-    """Turn spoken tag phrases into '@name' tokens the app understands.
-
-    Mirrors Wispr Flow: "tag/tagged/mention/at <name>" → "@<name>", filenames
-    resolved against the on-screen candidates (longest match first) so "tag auth"
-    becomes "@authCheck.ts" when that file is open. Conservative by design — a
-    match only becomes a tag when the target resolves to a known entity or is
-    unmistakably a filename/identifier, so ordinary prose ("don't mention it",
-    "meet at 3pm", "in the dot com days") is left untouched.
-    """
-    if category not in _TAGGABLE or not text:
-        return text
-    # Convert spoken code extensions anywhere ("main dot py" → "main.py"); the
-    # extension whitelist keeps this off ordinary "dot com/net/org" prose.
-    text = _SPOKEN_DOT.sub(r"\1.\2", text)
-
-    candidates = [
-        str(e.get("value", ""))
-        for e in (entities or [])
-        if isinstance(e, dict) and e.get("type") in {"file", "person", "channel"} and e.get("value")
-    ]
-    candidates.sort(key=len, reverse=True)  # longest first: "authCheck.ts" > "auth"
-
-    def resolve(target: str) -> str | None:
-        """Exact / basename / prefix match against a known candidate. No bare
-        substring matching (that turned 'it' into '@Keith')."""
-        low = target.lower().lstrip("@")
-        if len(low) < 2:
-            return None
-        for cand in candidates:
-            cl = cand.lower()
-            base = cl.rsplit(".", 1)[0]
-            if low in (cl, base) or (len(low) >= 3 and cl.startswith(low)):
-                return cand
-        return None
-
-    def replace(match: re.Match[str]) -> str:
-        trigger, target = match.group(1).lower(), match.group(2).lstrip("@")
-        resolved = resolve(target)
-        if resolved is not None:
-            # A prefix match under bare "at" is too weak (turns "at test" into a
-            # file); "at" needs an exact/basename hit or an unambiguous token.
-            if trigger == "at" and resolved.lower() not in (
-                target.lower(), resolved.lower().rsplit(".", 1)[0]
-            ) and not (_filename_like(target) or _identifier_like(target)):
-                return match.group(0)
-            return "@" + resolved
-        # No known candidate: only commit when the token is unmistakably a name.
-        if _filename_like(target) or _identifier_like(target):
-            return "@" + target
-        return match.group(0)
-
-    return _TAG_TRIGGER.sub(replace, text)
 
 
 def run_gate(
@@ -1027,7 +881,7 @@ def run_gate(
             _TERMINAL_SHELL_SYNTAX_RE.search(text) is not None
             or any(c.isascii() and c.isalpha() for c in first_token))
         if not command_shaped:
-            cleaned = _tidy_whitespace(apply_spoken_commands(scrub_fillers(text)))
+            cleaned = _tidy_whitespace(apply_spoken_commands(text))
             system_prompt = build_romanize_system_prompt(
                 mode, config, app_name, category, entities
             )
@@ -1050,12 +904,7 @@ def run_gate(
                 or _short_terminal_is_prose(text)
             )
         ):
-            prepared = _tidy_whitespace(
-                _prepare_prose(
-                    apply_spoken_commands(scrub_fillers(text)),
-                    config, mode, entities, replacements,
-                )
-            )
+            prepared = _tidy_whitespace(apply_spoken_commands(text))
             compiled = compile_system_prompt(
                 Mode(
                     name=mode.name,
@@ -1095,7 +944,6 @@ def run_gate(
         # Regex-level tidy only: spacing + spoken newline commands + replacements.
         out = _tidy_whitespace(apply_spoken_commands(text))
         out = apply_replacements(out, replacements)
-        out = apply_tags(out, entities, category)
         if mode.name.lower() == "code" or category in ("code", "terminal"):
             # A trailing period breaks shell commands; STT adds one reflexively.
             out = re.sub(r"(?<!\.)\.$", "", out)
@@ -1108,35 +956,13 @@ def run_gate(
     # unspaced CJK text must not look like a one-word short utterance and bypass
     # the model entirely.
     vocab_terms = tuple(dict.fromkeys(config.global_vocabulary + mode.vocabulary))
-    if len(text.split()) < SHORT_UTTERANCE_WORDS and not is_mostly_non_latin(text):
-        out = normalize_spoken_punctuation(
-            _prepare_prose(
-                scrub_fillers(apply_spoken_commands(text)),
-                config, mode, entities, replacements,
-            )
-        )
-        out = _punctuation_only(out, chat_style, config.auto_punctuation)
-        out = apply_replacements(out, replacements)
-        out = apply_phonetic_glossary(out, vocab_terms)
-        out = apply_tags(out, entities, category)
-        return GateResult(
-            mode, category, False, "short_utterance", out, None,
-            replacements, entities=entities or [],
-            auto_punctuation=config.auto_punctuation,
-            vocabulary=vocab_terms)
-
     # Structural spoken commands ('new line'/'new paragraph') are converted
     # deterministically even for the LLM path: the small model handles the
     # literal words poorly (it turns "new line thanks" into ". Thanks"), whereas
     # a real break it's told to preserve survives cleanly. Spoken punctuation
     # ('full stop', etc.) is left for the LLM — it needs sentence context to
     # tell a command from a word.
-    prepared = _tidy_whitespace(
-        _prepare_prose(
-            apply_spoken_commands(scrub_fillers(text)),
-            config, mode, entities, replacements,
-        )
-    )
+    prepared = _tidy_whitespace(apply_spoken_commands(text))
     compiled = compile_system_prompt(
         mode, config, app_name, category, entities, transcript=prepared
     )
@@ -1213,47 +1039,10 @@ def build_prefill_prompt_candidates(
     return [(stable, "alpha"), (dynamic, "zulu")]
 
 
-# Safety net for the LLM path: even with the prompt rule, the small model
-# sometimes keeps the spoken word AND adds the symbol ("the project full stop."
-# instead of "the project."). Strip the command word ONLY when (a) it sits
-# directly in front of the exact punctuation it names AND (b) it is NOT a noun
-# ("came to a full stop." keeps the words — see _PUNCT_NOUN_LEADINS). Restricted
-# to the unambiguous multi-word phrases; 'period'/'comma' are excluded (a
-# sentence can legitimately end in the word "period").
-# Singular forms only (see _SPOKEN_PUNCT_MAP) so plural nouns ("sentences end in
-# full stops.") aren't touched; the phrase must be glued to the punctuation it
-# names.
-_LEAKED_PUNCT_RE = re.compile(
-    r"(\s*)\b(full stop|question mark|exclamation (?:mark|point))\b\s*([.!?])",
-    re.IGNORECASE,
-)
-# The symbol each command phrase produces, so we only strip when the glued
-# punctuation actually MATCHES the phrase ("full stop." yes; "question mark."
-# no — that's an instruction "use a question mark." ending in a period).
-_LEAKED_SYMBOL = {
-    "full stop": ".", "question mark": "?", "exclamation mark": "!", "exclamation point": "!",
-}
-
-
-def strip_leaked_punct_commands(text: str) -> str:
-    def repl(m: "re.Match[str]") -> str:
-        phrase, punct = m.group(2).lower(), m.group(3)
-        if _LEAKED_SYMBOL.get(phrase) != punct:
-            return m.group(0)  # mismatched mark → not a leak, leave it
-        if _noun_leadin(text, m.start()):
-            return m.group(0)  # "came to a sudden full stop." — real noun
-        return punct  # drop the leading space + phrase, keep just the mark
-
-    return _LEAKED_PUNCT_RE.sub(repl, text)
-
-
 def postprocess(text: str, gate: GateResult) -> str:
     """Deterministic pass over LLM output and its punctuation contract."""
-    out = strip_leaked_punct_commands(_tidy_whitespace(decode_breaks(text)))
+    out = _tidy_whitespace(decode_breaks(text))
     out = apply_replacements(out, gate.replacements)
-    if gate.vocabulary and not gate.romanize:
-        out = apply_phonetic_glossary(out, gate.vocabulary)
-    out = apply_tags(out, gate.entities, gate.category)
     mode_name = gate.mode.name.lower()
     if mode_name == "code":
         # Code mode now runs the LLM (light), so the shell-safety strip that used

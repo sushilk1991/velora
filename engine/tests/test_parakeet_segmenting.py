@@ -25,7 +25,7 @@ from velora_engine.stt import (
 
 pytestmark = pytest.mark.usefixtures("fake_stt")
 
-CHUNK = SAMPLE_RATE // 10  # 100ms feed chunks, like the app sends
+CHUNK = SAMPLE_RATE // 20  # 50 ms capture chunks
 WORD_S = 0.5  # fake token duration
 
 
@@ -78,7 +78,7 @@ def parakeet(monkeypatch):
 def feed(backend, seconds, chunk) -> list[str]:
     """Feed `seconds` of one chunk kind; returns the segments it produced."""
     segments = []
-    for _ in range(round(seconds * 10)):
+    for _ in range(round(seconds * SAMPLE_RATE / CHUNK)):
         backend.feed_chunk(chunk())
         segments += backend.take_new_segments()
     return segments
@@ -232,21 +232,24 @@ def test_empty_speech_span_retries_back_off_to_a_bounded_count(parakeet):
 
 
 def test_a_decoded_span_resets_the_retry_backoff(parakeet):
-    # Two empty decodes grow the wait to 12 s; words from the span reset it,
-    # so the next empty speech span is retried 3 s later again.
     decoder = FakeDecoder(["", "", "words at last", ""])
     backend = parakeet(decoder)
-
-    segments = []
-    for _ in range(4):  # decodes at 11.7 (empty), 17.7 (empty), 23.7 (words)
-        segments += feed(backend, 5, loud)
-        segments += feed(backend, 1, quiet)
-    assert segments == ["words at last"]
-
-    for _ in range(3):  # empty at 35.7, retried 3 s later at the 41.7 pause
-        feed(backend, 5, loud)
-        feed(backend, 1, quiet)
-    assert len(decoder.calls) == 5
+    feed(backend, MIN_SEGMENT_S + 1, loud)
+    feed(backend, SEGMENT_SILENCE_S, quiet)  # first empty span
+    assert backend._retry_wait_s == 6.0
+    feed(backend, 3, quiet)  # second empty span
+    assert backend._retry_wait_s == 12.0
+    feed(backend, 6, quiet)  # successful retry resets the wait
+    assert backend.take_new_segments() == []  # feed() consumed the words
+    assert backend._segments == ["words at last"]
+    assert backend._retry_wait_s == stt_mod._EMPTY_SPAN_RETRY_S
+    feed(backend, MIN_SEGMENT_S + 1, loud)
+    feed(backend, SEGMENT_SILENCE_S, quiet)
+    retry_at = backend._retry_at_samples
+    assert retry_at - backend._samples == 3 * SAMPLE_RATE
+    calls = len(decoder.calls)
+    feed(backend, 3, quiet)
+    assert len(decoder.calls) == calls + 1
 
 
 def test_empty_tail_with_speech_falls_back_to_whole_clip(parakeet):
@@ -423,7 +426,7 @@ def test_decoded_spans_are_disjoint_and_cover_the_clip(parakeet):
     fed = []
     plan = [(MIN_SEGMENT_S + 2, 0.1), (1, 0.0), (HARD_SEGMENT_S + 1, 0.1), (0.2, 0.0), (2, 0.1)]
     for seconds, level in plan:
-        for _ in range(round(seconds * 10)):
+        for _ in range(round(seconds * SAMPLE_RATE / CHUNK)):
             chunk = np.full(CHUNK, level + 1e-5 * len(fed), dtype=np.float32)
             fed.append(chunk)
             backend.feed_chunk(chunk)
@@ -651,7 +654,7 @@ def run_with_previews(backend, plan) -> list[str]:
     preview request if there is one. Returns the partials shown."""
     partials = []
     for seconds, chunk in plan:
-        for _ in range(round(seconds * 10)):
+        for _ in range(round(seconds * SAMPLE_RATE / CHUNK)):
             backend.feed_chunk(chunk())
             request = backend.take_preview_request()
             if request is not None:
@@ -683,7 +686,7 @@ def test_preview_audio_is_capped_to_the_preview_window(parakeet):
 
     run_with_previews(backend, [(40, loud)])
 
-    window = round(stt_mod.PREVIEW_WINDOW_S * SAMPLE_RATE)
+    window = round(stt_mod._PARAKEET_PREVIEW_WINDOW_S * SAMPLE_RATE)
     assert max(calls) == window
     assert calls[-1] == window
 

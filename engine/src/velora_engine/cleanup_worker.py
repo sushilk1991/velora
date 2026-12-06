@@ -25,7 +25,6 @@ from .cleanup_ipc import (
     encode_cleanup_ipc_message,
     unpack_prefix_candidates,
 )
-from .decisions import DECISION_SYSTEM_PROMPT, DECISION_TIMEOUT_MS, Question
 
 log = logging.getLogger("velora.cleanup_worker")
 
@@ -136,19 +135,6 @@ class Worker:
                     examples=examples or None,
                 )
                 await self._respond(request_id, ok=True, result=asdict(result))
-                return
-            if operation == "decide":
-                result = await self.engine.decide(
-                    str(message.get("state") or ""),
-                    [Question.from_dict(item)
-                     for item in (message.get("questions") or [])],
-                    system_prompt=str(
-                        message.get("system_prompt") or DECISION_SYSTEM_PROMPT),
-                    timeout_ms=int(message.get("timeout_ms") or DECISION_TIMEOUT_MS),
-                    cancel_event=cancel_event,
-                    max_input_tokens=message.get("max_input_tokens"),
-                )
-                await self._respond(request_id, ok=True, result=result.to_dict())
                 return
             if operation == "prepare_prefix":
                 raw_candidates = message.get("candidates")

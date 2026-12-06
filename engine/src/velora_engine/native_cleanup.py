@@ -23,8 +23,7 @@ from .cleanup import (
     restore_control_tokens,
 )
 from .cleanup_process import CleanupProcess
-from .decisions import DecisionResult, STATUS_UNAVAILABLE
-from .native_runtime import MAX_OUTPUT_TOKENS, MODEL_SHA256, NativePackage, NativeRuntime, validate_request
+from .native_runtime import CONTEXT_TOKENS, MAX_OUTPUT_TOKENS, MODEL_SHA256, NativePackage, NativeRuntime, validate_request
 
 
 log = logging.getLogger("velora.native_cleanup")
@@ -304,6 +303,10 @@ class NativeCleanupRouter:
             self.native_enabled = enabled
             self.native_error = None
 
+    @property
+    def max_context_tokens(self) -> int | None:
+        return self.runtime.ready.get("context_tokens", CONTEXT_TOKENS) if self.native_enabled else None
+
     async def cleanup(self, raw: str, system_prompt: str, **kwargs) -> TrialCleanupResult:
         async with self._lock:
             if self.native_enabled:
@@ -324,18 +327,6 @@ class NativeCleanupRouter:
         result = await self.standard.cleanup(raw, system_prompt, **kwargs)
         return _result(result, "standard", self.model_id)
 
-    async def decide(self, *args, **kwargs):
-        async with self._lock:
-            if self.native_enabled:
-                # The pinned native protocol does not expose option logits.
-                # Callers may use their existing validated generative path on
-                # this same backend; never invent probability mass or wake MLX.
-                return DecisionResult(STATUS_UNAVAILABLE, reason="native_decisions_unavailable")
-            try:
-                await self._activate_standard(kwargs.get("cancel_event"))
-            except Exception:
-                return DecisionResult(STATUS_UNAVAILABLE, reason="native_retirement_failed")
-            return await self.standard.decide(*args, **kwargs)
 
     async def cleanup_dictation(self, raw: str, system_prompt: str, context: dict,
                                 **kwargs) -> TrialCleanupResult:
@@ -394,7 +385,8 @@ class NativeCleanupRouter:
             elapsed = int((time.perf_counter() - started) * 1000)
             metrics = {
                 "wall_ms": elapsed,
-                "input_tokens": _token_count(response.get("prompt_tokens")),
+                "input_tokens": (_token_count(response.get("prompt_tokens"))
+                                 or _token_count(response.get("prompt_token_count"))),
                 "output_tokens": _token_count(response.get("output_tokens")),
             }
             inference_ms = response.get("elapsed_ms", elapsed)

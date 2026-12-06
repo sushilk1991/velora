@@ -140,7 +140,7 @@ def whisper(monkeypatch):
         # language and skip the encoder memo (test_whisper_encoder_reuse).
         monkeypatch.setattr(
             stt_mod, "_encoding_once",
-            lambda _path, _audio, language: contextlib.nullcontext(language))
+            lambda _path, _audio, language, _detected=None: contextlib.nullcontext(language))
         backend = WhisperBackend("mlx-community/whisper-large-v3-turbo", "auto")
         backend._loaded = True  # noqa: SLF001 — skip load(); decode is faked
         backend._model_path = "/fake/model"  # noqa: SLF001
@@ -234,8 +234,10 @@ def test_whisper_load_populates_transcribe_model_holder(monkeypatch):
 
 def feed_seconds(backend, seconds, chunk=None):
     partials = []
-    for _ in range(int(seconds * 10)):
-        p = backend.feed_chunk(loud() if chunk is None else chunk)
+    samples = round(seconds * SAMPLE_RATE)
+    data = loud() if chunk is None else chunk
+    for start in range(0, samples, len(data)):
+        p = backend.feed_chunk(data[:min(len(data), samples - start)])
         if p is not None:
             partials.append(p)
     return partials
@@ -384,27 +386,24 @@ def test_early_pause_preview_does_not_commit_segment_state(whisper):
     assert backend._decoded_samples == 0
     assert backend._segments == []
     assert backend.take_new_segments() == []
-    assert len(request.audio) == int((PREVIEW_MIN_SPAN_S + PREVIEW_PAUSE_S) * SAMPLE_RATE)
+    assert int(PREVIEW_MIN_SPAN_S * SAMPLE_RATE) <= len(request.audio) <= int(
+        (PREVIEW_MIN_SPAN_S + PREVIEW_PAUSE_S) * SAMPLE_RATE)
 
 
-def test_pending_preview_keeps_the_full_uncommitted_span_until_hard_commit(whisper):
+def test_pending_preview_window_is_bounded_independently_of_hard_commit(whisper):
     backend, fake = whisper(["latest"], previews=True)
     feed_seconds(backend, PREVIEW_FIRST_S)
     first = backend.take_preview_request()
     assert first is not None
 
-    # Stay just below the hard commit. A shorter rolling window would make
-    # words already shown in the Stream draft disappear until commit.
+    # Stay below the authoritative hard commit; preview work stays bounded.
     span_s = HARD_SEGMENT_S - 0.1
     feed_seconds(backend, span_s - PREVIEW_FIRST_S)
     latest = backend.take_preview_request()
 
     assert latest is not None
-    assert PREVIEW_WINDOW_S == HARD_SEGMENT_S
-    assert len(latest.audio) >= int(
-        (span_s - stt_mod.PREVIEW_BASE_INTERVAL_S) * SAMPLE_RATE
-    )
-    assert len(latest.audio) <= int(span_s * SAMPLE_RATE)
+    assert PREVIEW_WINDOW_S == 12.0 < HARD_SEGMENT_S
+    assert len(latest.audio) == int(PREVIEW_WINDOW_S * SAMPLE_RATE)
     assert fake.calls == []
 
 
@@ -417,7 +416,7 @@ def test_preview_decode_duration_adapts_and_reset_restores_cadence(whisper, monk
     monkeypatch.setattr(stt_mod.time, "perf_counter", lambda: next(times))
 
     assert backend.decode_preview(request) == "adaptive"
-    assert backend._preview_interval_s == 3.0
+    assert backend._preview_interval_s == 2.0
 
     backend.reset()
     assert backend._preview_interval_s == stt_mod.PREVIEW_BASE_INTERVAL_S
@@ -494,26 +493,27 @@ def test_short_dictation_finalize_redecodes_whole_clip(whisper):
     backend, fake = whisper(["seg one", "whole clip text"])
     feed_seconds(backend, MIN_SEGMENT_S)
     feed_seconds(backend, SEGMENT_SILENCE_S, chunk=quiet())  # one segment closed
-    feed_seconds(backend, 5)  # total ≈ 15.7s < LONG_DICTATION_S
+    feed_seconds(backend, 5)  # below LONG_DICTATION_S
     text = backend.finalize()
     # Segments were preview-only: the final text is a whole-clip decode.
     assert text == "whole clip text"
     assert backend.segments_used_for_final is False
-    assert fake.calls[-1][0] == int(15.7 * SAMPLE_RATE)  # the WHOLE clip
+    assert fake.calls[-1][0] == round((MIN_SEGMENT_S + SEGMENT_SILENCE_S + 5) * SAMPLE_RATE)  # the WHOLE clip
 
 
 def test_long_dictation_finalize_stitches_segments(whisper):
     backend, fake = whisper(["seg one", "seg two", "the tail"])
     feed_seconds(backend, MIN_SEGMENT_S)
-    feed_seconds(backend, SEGMENT_SILENCE_S, chunk=quiet())  # seg one at 10.7s
-    feed_seconds(backend, HARD_SEGMENT_S)  # seg two via hard cap at 35.7s
-    feed_seconds(backend, 11)  # total 46.7s > LONG_DICTATION_S; 11s un-decoded
+    feed_seconds(backend, SEGMENT_SILENCE_S, chunk=quiet())  # first committed span
+    feed_seconds(backend, HARD_SEGMENT_S)  # second span via hard cap
+    tail_s = LONG_DICTATION_S + 1 - MIN_SEGMENT_S - SEGMENT_SILENCE_S - HARD_SEGMENT_S
+    feed_seconds(backend, tail_s)  # over the whole-clip re-decode threshold
     assert backend.take_new_segments() == ["seg one", "seg two"]
     text = backend.finalize()
     assert text == "seg one seg two the tail"
     assert backend.segments_used_for_final is True
     assert backend.final_tail == "the tail"
-    assert fake.calls[-1][0] == int(11 * SAMPLE_RATE)  # only the tail decoded
+    assert fake.calls[-1][0] == round(tail_s * SAMPLE_RATE)  # only the tail decoded
     # state fully reset for the next session
     backend.start_session()
     assert backend.segments_used_for_final is False and backend.final_tail == ""

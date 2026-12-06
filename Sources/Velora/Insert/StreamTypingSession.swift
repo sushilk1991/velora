@@ -46,6 +46,27 @@ struct KeystrokeStreamRevision: Equatable {
     }
 }
 
+/// AX ranges use UTF-16, while physical Backspace revisions use graphemes.
+struct AXStreamRevision {
+    let revision: KeystrokeStreamRevision
+    let commonUTF16Count: Int
+    let deleteUTF16Count: Int
+
+    init(from previous: String, to delivery: String) {
+        revision = KeystrokeStreamRevision.delta(from: previous, to: delivery)
+        let common = previous.prefix(previous.count - revision.deleteCount)
+        commonUTF16Count = common.utf16.count
+        deleteUTF16Count = previous.utf16.count - commonUTF16Count
+    }
+
+    func suffixTarget(_ target: ScreenStreamTarget, previous: String) -> ScreenStreamTarget {
+        ScreenStreamTarget(
+            bundleID: target.bundleID, element: target.element,
+            location: target.location + commonUTF16Count,
+            originalText: String(previous.suffix(revision.deleteCount)), boundary: nil)
+    }
+}
+
 enum KeystrokeStreamDraftPolicy {
     static let maxProvisionalCharacters = 500
 
@@ -351,12 +372,24 @@ final class StreamTypingSession {
                 target: target,
                 request: request)
         case .replace(let previous, _):
+            let delta = AXStreamRevision(from: previous, to: delivery)
+            let suffixTarget = delta.suffixTarget(target, previous: previous)
+            if delta.revision.deleteCount == 0 {
+                // Ownership above proved the full draft and end caret. The
+                // insertion's empty selection is rechecked just before typing.
+                typeRevision(
+                    delivery, replacing: "", selectionIsOurs: false,
+                    target: target, request: request,
+                    insertion: delta.revision.insertion, selectionTarget: suffixTarget,
+                    unchangedDraft: previous)
+                return
+            }
             // Confirming the selection can take a beat on a Chromium-backed
             // target, so this is asynchronous — which means a cancel or a newer
             // partial can now arrive mid-flight. Hold the queue with `busy`
             // exactly as a running revision would.
             busy = true
-            ScreenContext.selectStreamDraft(previous, target: target) {
+            ScreenContext.selectStreamDraft(suffixTarget.originalText, target: suffixTarget) {
                 [weak self] selected in
                 guard let self else { return }
                 self.busy = false
@@ -390,7 +423,9 @@ final class StreamTypingSession {
                     replacing: previous,
                     selectionIsOurs: true,
                     target: target,
-                    request: request)
+                    request: request,
+                    insertion: delta.revision.insertion,
+                    selectionTarget: suffixTarget)
             }
         }
     }
@@ -400,26 +435,20 @@ final class StreamTypingSession {
         replacing selectedText: String,
         selectionIsOurs: Bool,
         target: ScreenStreamTarget,
-        request: Request
+        request: Request,
+        insertion: String? = nil,
+        selectionTarget: ScreenStreamTarget? = nil,
+        unchangedDraft: String? = nil
     ) {
+        let selectedTarget = selectionTarget ?? target
+        let selectedText = selectionTarget?.originalText ?? selectedText
+        let typedText = insertion ?? delivery
         busy = true
-        inserter.insertViaTypingDetailed(
-            delivery,
-            targetBundleID: target.bundleID,
-            targetElement: target.element,
-            initialDeliveryCheck: { [weak self] in
-                guard let self, self.inputIsUnchanged else { return false }
-                return ScreenContext.streamSelectionIsCurrent(
-                    selectedText, target: target)
-            },
-            continuationDeliveryCheck: { [weak self] in
-                self?.inputIsUnchanged == true
-            }
-        ) { [weak self] outcome in
+        let completed: (TextInserter.TypingOutcome) -> Void = { [weak self] outcome in
             guard let self else { return }
             // Give the target's event loop one beat to apply the last Unicode
             // event, then prove the exact draft and caret before claiming it.
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.06) {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.02) {
                 // Settle rather than read once: the same asynchronous
                 // Chromium/Electron accessibility that delays a selection also
                 // delays the typed text and caret becoming readable. A
@@ -446,12 +475,12 @@ final class StreamTypingSession {
                 } else {
                     let ownershipStillValid = self.inputIsUnchanged
                         && ScreenContext.streamSelectionIsCurrent(
-                            selectedText, target: target)
+                            selectedText, target: selectedTarget)
                     NSLog("Velora: stream draft abandoned in %@ — typed=%@ "
                           + "posted=%ld/%ld userInputUnchanged=%@ ownsDraft=%@",
                           target.bundleID,
                           outcome.completed ? "yes" : "no",
-                          outcome.postedUTF16Units, delivery.utf16.count,
+                          outcome.postedUTF16Units, typedText.utf16.count,
                           self.inputIsUnchanged ? "yes" : "no",
                           ScreenContext.streamOwnsDraft(delivery, target: target)
                               ? "yes" : "no")
@@ -469,7 +498,7 @@ final class StreamTypingSession {
                         // if the input generation moved — this path is reached
                         // precisely when it may have.
                         ScreenContext.collapseStreamDraftSelection(
-                            selectedText, target: target,
+                            selectedText, target: selectedTarget,
                             ownedAtGeneration: self.inputGeneration
                         ) { [weak self] in
                             self?.drain()
@@ -480,6 +509,38 @@ final class StreamTypingSession {
                 self.drain()
                 }
             }
+        }
+        if typedText.isEmpty && selectionIsOurs && !selectedText.isEmpty {
+            // Typing an empty string posts no event. One guarded Backspace
+            // removes the selected suffix, including multi-grapheme deletions.
+            inserter.applyKeystrokeRevisionDetailed(
+                KeystrokeStreamRevision(deleteCount: 1, insertion: ""),
+                targetBundleID: target.bundleID, targetElement: target.element,
+                deliveryCheck: { [weak self] in
+                    self?.inputIsUnchanged == true && (
+                        ScreenContext.streamSelectionIsCurrent(selectedText, target: selectedTarget)
+                            || ScreenContext.streamOwnsDraft(delivery, target: target))
+                },
+                deletionProgressCheck: { _ in
+                    ScreenContext.streamOwnsDraft(delivery, target: target)
+                }
+            ) { outcome in
+                completed(TextInserter.TypingOutcome(
+                    completed: outcome.completed,
+                    // Any posted deletion counts as mutation for failure recovery.
+                    postedUTF16Units: outcome.postedDeleteCount))
+            }
+        } else {
+            inserter.insertViaTypingDetailed(
+                typedText,
+                targetBundleID: target.bundleID, targetElement: target.element,
+                initialDeliveryCheck: { [weak self] in
+                    self?.inputIsUnchanged == true
+                        && (unchangedDraft.map { ScreenContext.streamOwnsDraft($0, target: target) }
+                            ?? ScreenContext.streamSelectionIsCurrent(selectedText, target: selectedTarget))
+                },
+                continuationDeliveryCheck: { [weak self] in self?.inputIsUnchanged == true },
+                completion: completed)
         }
     }
 

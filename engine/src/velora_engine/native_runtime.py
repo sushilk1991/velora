@@ -22,13 +22,14 @@ import time
 from typing import Any
 
 
-MODEL_SHA256 = "ec3710cf3bc12c0fbdfcf24587e5f87a2bf197f4c3129d390052af67e3d1a666"
-BINARY_SHA256 = "6b5ab148f586b881d27577f5a61a5dafa551d1a24edb140213c29321ec044a3c"
+MODEL_SHA256 = "48a1c1e88d03819ee3a8fda7861190f4f0c468d8487ec867ac845315d9c6d9fb"
+BINARY_SHA256 = "fc5e95a9608948202257ddf75647d1b4a8fdef7ce5e931171a7aed3c9a07dc48"
 SUPERVISOR_SHA256 = "fd06b212cff24db00b855265dfae20b403623a15a379ef1e72eec39e106e0b02"
 LLAMA_COMMIT = "4b77dee0524c64b8471869232e2958bd9589607d"
-CONTEXT_TOKENS = 4096
+CONTEXT_TOKENS = 16384
+PREFILL_BATCH_TOKENS = 512
 DRAFT_TOKENS = 8
-MAX_OUTPUT_TOKENS = 512
+MAX_OUTPUT_TOKENS = 2048
 MAX_FRAME = 1024 * 1024
 MAX_MANIFEST_BYTES = 64 * 1024
 LOAD_TIMEOUT_S = 120.0
@@ -45,7 +46,7 @@ POLL_S = .025
 
 def validate_request(system, user, max_tokens, deadline_ms, draft_text) -> None:
     for key, value, limit, empty in (
-        ("system", system, 16384, False), ("user", user, 65536, False),
+        ("system", system, 65536, False), ("user", user, 131072, False),
         ("draft_text", draft_text, 65536, True),
     ):
         if not isinstance(value, str) or (not empty and not value) or len(value.encode("utf-8")) > limit:
@@ -292,10 +293,10 @@ class NativeRuntime:
             "llama_commit": LLAMA_COMMIT, "architecture": "lfm3",
             "context_tokens": CONTEXT_TOKENS, "copy_draft": True,
             "copy_draft_max": DRAFT_TOKENS, "prefix_reuse": True,
-            "prefill_batch_tokens": 128, "max_output_tokens": MAX_OUTPUT_TOKENS,
-            "batch_tokens": 128, "ubatch_tokens": 128, "swa_full": True,
+            "prefill_batch_tokens": PREFILL_BATCH_TOKENS, "max_output_tokens": MAX_OUTPUT_TOKENS,
+            "batch_tokens": PREFILL_BATCH_TOKENS, "ubatch_tokens": PREFILL_BATCH_TOKENS, "swa_full": True,
             "max_rss_mb": 8192,
-            "student_prefix_cache": False, "research_long_context": False,
+            "student_prefix_cache": False, "research_long_context": True,
             "recurrent_rollback": False, "recurrent_snapshots": 0,
             "bounded_swa": False, "backend_token_only": False,
             "sampling": "upstream_cpu_greedy", "trace_runtime": False,
@@ -332,9 +333,9 @@ class NativeRuntime:
             command = [
                 sys.executable, str(self.package.supervisor_path),
                 str(self.package.binary_path), str(self.package.model_path), MODEL_SHA256,
-                "--context", str(CONTEXT_TOKENS), "--max-rss-mb", "8192",
+                "--research-long-context", "--context", str(CONTEXT_TOKENS), "--max-rss-mb", "8192",
                 "--copy-draft", "--draft-max", str(DRAFT_TOKENS), "--prefix-cache",
-                "--prefill-batch", "128", "--max-output-tokens", str(MAX_OUTPUT_TOKENS),
+                "--prefill-batch", str(PREFILL_BATCH_TOKENS), "--max-output-tokens", str(MAX_OUTPUT_TOKENS),
                 "--startup-deadline-ms", str(max(1, min(120000, int(LOAD_TIMEOUT_S * 1000)))),
                 "--hard-grace-ms", str(max(0, min(10000, int(HARD_GRACE_S * 1000)))),
             ]

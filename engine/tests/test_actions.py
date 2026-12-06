@@ -953,7 +953,7 @@ async def test_app_only_cua_window_stays_background(engine):
     assert event["done"] is True
     assert event["sends"] is False
     assert event["steps"] == []
-    assert len(eng.cleanup.calls) == 1
+    assert eng.cleanup.calls == []
 
 
 async def test_action_controller_waits_for_replacement_without_rejection(engine):
@@ -1389,7 +1389,8 @@ async def test_action_repair_carries_the_rejection_reason(engine):
     await send_start(client)
     evt = await client.recv_event("action_turn")
     assert evt["steps"][0]["do"] == "wait_frontmost"
-    repair_prompt = eng.cleanup.calls[1][1]
+    assert eng.cleanup.calls[0][1] == eng.cleanup.calls[1][1]
+    repair_prompt = eng.cleanup.calls[1][0]
     assert "rejected" in repair_prompt
     assert "focus checkpoint" in repair_prompt, (
         "the repair must quote the actual rule that was violated")
@@ -2906,7 +2907,7 @@ def test_visual_goal_never_proves_completion():
             verdict, after, "calculate 17 plus 25", before)
 
 
-def test_model_projection_omits_inert_leaves_but_preserves_their_ancestors():
+def test_model_projection_collapses_inert_wrappers_without_mutating_snapshot():
     raw = _structured_ui()
     raw["elements"].extend([
         {"index": 40, "parent_index": 0, "depth": 1, "role": "AXGroup"},
@@ -2915,13 +2916,15 @@ def test_model_projection_omits_inert_leaves_but_preserves_their_ancestors():
         {"index": 42, "parent_index": 0, "depth": 1, "role": "AXStaticText"},
     ])
 
-    prompt = "\n".join(actions.ui_snapshot_lines(
-        actions.normalize_ui_snapshot(raw)))
+    snapshot = actions.normalize_ui_snapshot(raw)
+    original = json.dumps(snapshot, sort_keys=True)
+    prompt = "\n".join(actions.ui_snapshot_lines(snapshot))
 
-    assert "[40] parent=0 AXGroup" in prompt
-    assert '[41] parent=40 AXStaticText label="Useful status"' in prompt
+    assert json.dumps(snapshot, sort_keys=True) == original
+    assert "[40]" not in prompt
+    assert '[41] parent=0 AXStaticText label="Useful status"' in prompt
     assert "[42]" not in prompt
-    assert "semantic_elements=12/13" in prompt
+    assert "semantic_elements=11/13" in prompt
 
 
 def test_snapshot_limit_matches_swift_and_engine_truncation_fails_closed():
@@ -3737,7 +3740,7 @@ def test_verifier_attestation_binds_content_before_commit():
     state = actions.SessionState(
         current_app="WhatsApp", ui_snapshot_id="snap-1",
         ui_elements={item["index"]: item for item in snapshot["elements"]},
-        ui_snapshot_complete=True, allowed_ui_attestation="token-1",
+        ui_snapshot_complete=True, ui_snapshot_window_id=91, allowed_ui_attestation="token-1",
         spoken_command="send hi to Shivangi Gupta",
         require_ui_target_verification=True)
     with pytest.raises(actions.PlanError, match="fresh screen"):

@@ -419,6 +419,13 @@ def _direct_native_reply(session: "ActionSession") -> dict | None:
             "done": True,
         }
 
+    if text.casefold().startswith("open "):
+        requested = text[5:].casefold()
+        matches = {name for name in session.state.app_names
+                   if name.casefold() == requested}
+        if len(matches) == 1:
+            return done({"do": "open_app", "app": matches.pop()})
+
     if (m := _VOL_SET.match(text)) is not None:
         level = int(m.group(1))
         if 0 <= level <= 100:

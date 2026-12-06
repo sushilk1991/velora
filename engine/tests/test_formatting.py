@@ -138,80 +138,6 @@ def test_terminal_long_prose_uses_smart_llm(config):
     assert "VERBATIM" in (gate.system_prompt or "")
 
 
-def test_cleanup_prompt_executes_unambiguous_meta_edit_commands(config):
-    raw = "let's meet at 3pm 6pm not 3pm can you change the previous line and make it 6pm"
-    gate = run_gate(raw, config)
-    prompt = gate.system_prompt or ""
-    assert "meta_edit" in gate.active_rules
-    assert "meta-edit" in prompt.lower()
-    assert "previous line" in prompt.lower()
-    assert any("6pm not 3pm" in ex_user for ex_user, _ in gate.examples)
-    # Ordinary prose must not pay prompt tokens for meta-edit rules.
-    plain = run_gate(LONG, config)
-    assert "meta_edit" not in plain.active_rules
-
-
-def test_terminal_issue_report_activates_lists_rule_on_markers(config):
-    raw = (
-        "there are a few issues with this app the first is that saving is slow "
-        "also the toolbar is confusing and the last problem is that errors give no recovery step"
-    )
-    gate = run_gate(raw, config, bundle_id="com.mitchellh.ghostty")
-    prompt = gate.system_prompt or ""
-
-    assert gate.reason == "smart_terminal"
-    assert "Formatting strength: FULL" in prompt
-    assert "lists" in gate.active_rules
-    assert "prose" not in gate.active_rules
-    assert "numbered list" in prompt.lower()
-
-
-def test_default_prompt_requires_counted_ordinal_items_without_a_format_command(config):
-    raw = (
-        "today the priority is three items first is i need to buy books second is i need "
-        "to buy apples third is i need to buy eggs basically a dozen of eggs"
-    )
-    gate = run_gate(raw, config, bundle_id="com.sublimetext.4")
-    prompt = gate.system_prompt or ""
-
-    assert gate.use_llm is True
-    assert "lists" in gate.active_rules
-    assert "counted collection" in prompt.lower()
-    assert "trailing clarifying fragment" in prompt.lower()
-
-
-def test_default_prompt_handles_misspoken_ordinal_labels_without_inventing_items(config):
-    raw = (
-        "i need to buy three items today first is the books second is three apples "
-        "and fourth is one dozen of eggs"
-    )
-    gate = run_gate(raw, config, bundle_id="com.sublimetext.4")
-    prompt = gate.system_prompt or ""
-
-    assert gate.use_llm is True
-    assert "lists" in gate.active_rules
-    assert "skips a label" in prompt.lower()
-    assert "number sequentially" in prompt.lower()
-    assert "without inventing" in prompt.lower()
-
-
-def test_markers_only_list_policy_keeps_unmarked_prose_as_prose(config):
-    # V-10 option (a): without spoken list markers or an explicit count,
-    # the compiled prompt activates the `prose` rule instead of `lists`.
-    raw = (
-        "for friday's launch sam owns the release maya will send the notes before lunch "
-        "and i will check metrics after we ship"
-    )
-    gate = run_gate(raw, config, bundle_id="com.apple.Notes")
-    prompt = gate.system_prompt or ""
-
-    assert gate.use_llm is True
-    assert gate.mode.name == "Note"
-    assert "prose" in gate.active_rules
-    assert "lists" not in gate.active_rules
-    assert "Keep prose as prose" in prompt
-
-
 def test_terminal_long_prose_keeps_sentence_period_after_cleanup(config):
     gate = run_gate(LONG, config, bundle_id="com.apple.Terminal")
     assert gate.reason == "smart_terminal"
@@ -492,20 +418,21 @@ def test_terminal_mode_applies_spoken_newlines_without_llm(config):
     assert gate.text == "first line\nsecond line"
 
 
-# ---- short utterance → punctuation-only ----
+# ---- all prose uses the model ----
 
 
-def test_short_utterance_never_uses_llm(config):
+def test_short_utterance_uses_llm(config):
     gate = run_gate("send the report", config)
-    assert gate.use_llm is False
-    assert gate.reason == "short_utterance"
-    assert gate.text == "Send the report."
+    assert gate.use_llm is True
+    assert gate.reason == "llm"
+    assert gate.text == "send the report"
 
 
 def test_short_utterance_chat_no_trailing_period(config):
     gate = run_gate("sounds good to me", config, bundle_id="com.tinyspeck.slackmacgap")
-    assert gate.use_llm is False
-    assert gate.text == "Sounds good to me"
+    assert gate.use_llm is True
+    assert gate.text == "sounds good to me"
+    assert formatting.postprocess("Sounds good to me.", gate) == "Sounds good to me"
 
 
 def test_long_utterance_uses_llm(config):
@@ -550,7 +477,7 @@ def test_replacements_applied_in_gate_paths(config):
     )
     config.reload()
     gate = run_gate("open vs code now", config)
-    assert gate.text == "Open VS Code now."
+    assert formatting.postprocess("Open vs code now.", gate) == "Open VS Code now."
 
 
 # ---- spoken commands ----
@@ -634,7 +561,7 @@ def test_postprocess_chat(config):
     assert formatting.postprocess("Got it, will do.", gate) == "Got it, will do"
 
 
-# ---- filler scrub (deterministic, pre-LLM) ----
+# ---- filler scrub for explicit recipes and model-free fallback ----
 
 
 def test_scrub_fillers_any_casing():
@@ -648,15 +575,10 @@ def test_scrub_fillers_any_casing():
     assert scrub_fillers("the umbrella and the uhlan") == "the umbrella and the uhlan"
 
 
-def test_short_utterance_scrubs_fillers(config):
-    gate = run_gate("um send the report", config)
-    assert gate.text == "Send the report."
-
-
-def test_llm_path_prescrubbed(config):
+def test_llm_path_preserves_fillers_for_model(config):
     gate = run_gate("UM, so I think we should probably move the quarterly planning meeting", config)
     assert gate.use_llm is True
-    assert gate.text.startswith("so I think")
+    assert gate.text.startswith("UM, so I think")
 
 
 # ---- auto_punctuation config key ----
@@ -665,20 +587,15 @@ def test_llm_path_prescrubbed(config):
 def test_auto_punctuation_default_on(config):
     assert config.auto_punctuation is True
     gate = run_gate("send the report", config)
-    assert gate.text == "Send the report."
+    assert formatting.postprocess("Send the report", gate) == "Send the report."
 
 
 def test_auto_punctuation_off_short_utterance_left_as_dictated(config):
     config.data["auto_punctuation"] = False
     gate = run_gate("send the report", config)
-    assert gate.use_llm is False
-    assert gate.text == "send the report"  # no capitalization, no period
-
-
-def test_auto_punctuation_off_chat_short_utterance(config):
-    config.data["auto_punctuation"] = False
-    gate = run_gate("sounds good to me", config, bundle_id="com.tinyspeck.slackmacgap")
-    assert gate.text == "sounds good to me"
+    assert gate.use_llm is True
+    assert gate.text == "send the report"
+    assert formatting.postprocess("send the report", gate) == "send the report"
 
 
 def test_auto_punctuation_off_adds_llm_prompt_line(config):
@@ -751,65 +668,12 @@ def test_normalize_lone_command_survives():
     assert n("question mark") == "?"
 
 
-def test_strip_leaked_punct_preserves_noun_usage():
-    from velora_engine.formatting import strip_leaked_punct_commands as s
-
-    # Sentence-final noun usage must survive the safety net (the review's bug).
-    assert s("The car came to a full stop.") == "The car came to a full stop."
-    assert s("The car came to a sudden full stop.") == "The car came to a sudden full stop."
-    assert s("Don't end with an exclamation point!") == "Don't end with an exclamation point!"
-    assert s("Is that a question mark?") == "Is that a question mark?"
-    # Bare plural noun, no determiner — must not be stripped.
-    assert s("Sentences end in full stops.") == "Sentences end in full stops."
-    # A real leak (no determiner, command-shaped) still gets cleaned.
-    assert s("we should ship full stop.") == "we should ship."
-    # Mismatched mark → an instruction, not a leak: "use a question mark." (period)
-    # must NOT lose the words.
-    assert s("Use a question mark.") == "Use a question mark."
-    assert s("End it with an exclamation mark.") == "End it with an exclamation mark."
-
-
 def test_normalize_no_doubled_terminator():
     from velora_engine.formatting import normalize_spoken_punctuation as n
 
     # STT already wrote a period before the spoken command → no "..".
     assert n("we should ship full stop.") == "we should ship."
     assert n("is it ready question mark?") == "is it ready?"
-
-
-def test_short_utterance_converts_spoken_punctuation(config):
-    # The core bug report: "full stop" must not survive as literal text.
-    gate = run_gate("how are you full stop", config)
-    assert gate.use_llm is False
-    assert "full stop" not in gate.text
-    assert gate.text == "How are you."
-
-
-def test_short_utterance_question_mark(config):
-    gate = run_gate("did it ship question mark", config)
-    assert "question mark" not in gate.text
-    assert gate.text.endswith("?")
-
-
-def test_strip_leaked_punct_commands():
-    from velora_engine.formatting import strip_leaked_punct_commands as s
-
-    # LLM kept the word AND added the symbol → drop the word (no determiner near
-    # the phrase, so it reads as a command).
-    assert s("we should ship full stop.") == "we should ship."
-    assert s("really question mark?") == "really?"
-    assert s("wow exclamation mark!") == "wow!"
-    # legitimate prose (no glued punctuation) is untouched
-    assert s("we waited a full stop then moved") == "we waited a full stop then moved"
-    assert s("a period of time.") == "a period of time."
-
-
-def test_postprocess_strips_leaked_command(config):
-    gate = run_gate(LONG, config)
-    # A command word glued to the punctuation it produced is dropped.
-    assert formatting.postprocess("we should ship full stop.", gate) == "we should ship."
-    # A real trailing word "period" is preserved (not in the strip set).
-    assert formatting.postprocess("that ends the trial period.", gate) == "that ends the trial period."
 
 
 # ---- adaptive cleanup timeout ----
@@ -993,38 +857,6 @@ def test_entities_dedup_and_blank_skipped(config):
 # ---- voice @-tagging ----
 
 
-def test_tag_trigger_resolves_open_file():
-    from velora_engine.formatting import apply_tags
-    files = [{"type": "file", "value": "authCheck.ts"}]
-    assert apply_tags("fix the bug in tag authCheck", files, "code") == "fix the bug in @authCheck.ts"
-
-
-def test_tag_spoken_dot_extension():
-    from velora_engine.formatting import apply_tags
-    assert apply_tags("open main dot py now", [], "code") == "open main.py now"
-
-
-def test_tag_at_needs_strong_target():
-    from velora_engine.formatting import apply_tags
-    files = [{"type": "file", "value": "main.py"}]
-    # ordinary "at" prose is untouched
-    assert apply_tags("meet me at main street", files, "code") == "meet me at main street"
-    # identifier-like / dotted target tags
-    assert apply_tags("edit at main.py please", files, "code") == "edit @main.py please"
-
-
-def test_tag_mention_person_in_chat():
-    from velora_engine.formatting import apply_tags
-    people = [{"type": "person", "value": "Priya Sharma"}]
-    assert "@Priya Sharma" in apply_tags("mention Priya about this", people, "chat")
-
-
-def test_tag_only_in_taggable_categories():
-    from velora_engine.formatting import apply_tags
-    files = [{"type": "file", "value": "main.py"}]
-    assert apply_tags("tag main.py here", files, "email") == "tag main.py here"
-
-
 # ---- browser site → mode refinement ----
 
 
@@ -1043,29 +875,6 @@ def test_browser_site_yields_to_explicit_mode(config):
 
 
 # ---- @-tagging false-positive guards (regression: adversarial review) ----
-
-
-def test_tag_no_false_positive_on_prose():
-    from velora_engine.formatting import apply_tags
-    files = [{"type": "file", "value": "test_utils.py"}]
-    people = [{"type": "person", "value": "Keith"}]
-    for t, ents, cat in [
-        ("don't mention it to anyone", people, "chat"),
-        ("i tagged him in the photo", people, "chat"),
-        ("let's meet at 3pm today", files, "chat"),
-        ("we wrapped at 5 in the evening", files, "chat"),
-        ("back in the dot com days", files, "chat"),
-        ("polka dot top looks nice", files, "chat"),
-        ("look at test results please", files, "code"),   # test_utils.py open
-        ("call me at 5.30 sharp", files, "chat"),
-    ]:
-        assert apply_tags(t, ents, cat) == t, f"false-positive tag on: {t!r} -> {apply_tags(t, ents, cat)!r}"
-
-
-def test_tag_spoken_dot_only_known_extension():
-    from velora_engine.formatting import apply_tags
-    assert apply_tags("open main dot py", [], "code") == "open main.py"       # known ext
-    assert apply_tags("in the dot com days", [], "chat") == "in the dot com days"  # not an ext
 
 
 def test_browser_site_respects_user_binding(config):
@@ -1117,8 +926,8 @@ def test_manual_dictionary_wins_and_applies_to_short_utterance(tmp_path):
     assert c.global_replacements["air learn"] == "Airlearn"
     assert c.global_vocabulary == ["Airlearn", "LearnedTerm", "AutoTerm"]
     gate = run_gate("air learn", c)
-    assert gate.reason == "short_utterance"
-    assert gate.text == "Airlearn."
+    assert gate.reason == "llm"
+    assert formatting.postprocess("air learn", gate) == "Airlearn."
     prompt = formatting.build_system_prompt(c.default_mode(), c, None, None)
     assert "Airlearn" in prompt
 
@@ -1129,7 +938,7 @@ def test_manual_dictionary_wins_over_conflicting_mode_replacement(config):
         config.modes[mode_name].replacements["air learn"] = "ModeWrong"
 
     short = run_gate("air learn", config, explicit_mode="Default")
-    assert short.text == "Airlearn."
+    assert formatting.postprocess("air learn", short) == "Airlearn."
 
     formatting_off = run_gate("air learn", config, explicit_mode="Raw")
     assert formatting_off.text == "Airlearn"
@@ -1472,3 +1281,33 @@ def test_site_chip_table_matches_the_engine_categories():
         f"engine-only: {set(formatting._SITE_CATEGORY) - set(swift)}, "
         f"swift-only: {set(swift) - set(formatting._SITE_CATEGORY)}, "
         f"value-mismatch: { {k for k in swift if formatting._SITE_CATEGORY.get(k) not in (None, swift[k])} }")
+
+
+def test_static_prompt_is_identical_for_warmup_and_transcripts(config):
+    from velora_engine.prompts import CORE_SYSTEM_PREFIX
+    mode = config.default_mode()
+    prompts = [formatting.compile_system_prompt(mode, config, None, None, transcript=raw)
+               for raw in (None, "hello", "um no wait call Maya rocket emoji", "first a second b new line c")]
+    assert len({prompt.system_prompt for prompt in prompts}) == 1
+    assert prompts[0].system_prompt.startswith(CORE_SYSTEM_PREFIX)
+    assert all(not prompt.examples and not prompt.active_rules for prompt in prompts)
+
+
+def test_prompt_assembly_keeps_volatile_data_after_session_prefix(config):
+    mode = config.mode_by_name("Message")
+    config.data["vocabulary"] = ["Velora"]
+    stable = formatting.compile_system_prompt(mode, config, "Slack", "chat")
+    changing = formatting.compile_system_prompt(mode, config, "Slack", "chat",
+        [{"type": "person", "value": "Asha"}], transcript="hi Asha")
+    assert changing.system_prompt.startswith(stable.system_prompt + "\n\n")
+    assert "dictating into Slack" in stable.system_prompt and "Velora" in stable.system_prompt
+    assert "Asha" not in stable.system_prompt and "Asha" in changing.system_prompt
+
+
+def test_llm_source_retains_titles_numbers_and_misheard_vocabulary(config):
+    config.data["vocabulary"] = ["Airlearn"]
+    raw = "UM, Title Case with twenty three air learn users"
+    gate = run_gate(raw, config)
+    assert gate.use_llm and gate.text == raw
+    assert formatting.postprocess("Title Case with twenty three air learn users.", gate) == (
+        "Title Case with twenty three air learn users.")

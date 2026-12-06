@@ -718,6 +718,9 @@ def _semantic_ui_elements(
             or item.get("set")
             or item.get("selected") is True
             or item.get("focused") is True
+            or item.get("toggle") in TOGGLE_STATES
+            or isinstance(item.get("expanded"), bool)
+            or item.get("enabled") is False
         ):
             retained.add(index)
 
@@ -733,13 +736,23 @@ def _semantic_ui_elements(
             ancestor = by_index.get(parent)
             if ancestor is None:
                 break
-            retained.add(parent)
+            if ancestor.get("role") not in {
+                "AXGroup", "AXScrollArea", "AXLayoutArea", "AXSplitGroup"
+            }:
+                retained.add(parent)
             parent = ancestor.get("parent_index")
 
-    return [
-        item for item in elements
-        if item["index"] in retained and item["index"] not in excluded
-    ]
+    projected = []
+    for item in elements:
+        if item["index"] not in retained or item["index"] in excluded:
+            continue
+        parent = item.get("parent_index")
+        visited = {item["index"]}
+        while parent is not None and parent not in retained and parent not in visited:
+            visited.add(parent)
+            parent = by_index.get(parent, {}).get("parent_index")
+        projected.append({**item, "parent_index": parent if parent in retained else None})
+    return projected
 
 
 def ui_snapshot_lines(snapshot: dict, *, evidence_only: bool = False) -> list[str]:
@@ -832,6 +845,7 @@ def ui_snapshot_lines(snapshot: dict, *, evidence_only: bool = False) -> list[st
 def native_input_lines(snapshot: dict) -> list[str]:
     """Place the current indexed-input contract beside the current tree."""
     if (snapshot.get("source") != _UI_SOURCE_NATIVE
+            or snapshot.get("window_id") is None
             or snapshot.get("complete") is not True
             or snapshot_is_find_scoped(snapshot)):
         return []
@@ -1291,7 +1305,8 @@ The server binds evidence to this call's current tree; do not copy its snapshot 
 """
 
 
-def build_target_verifier_prompt(snapshot: dict) -> str:
+def build_target_verifier_prompt(snapshot: dict | None = None) -> str:
+    snapshot = snapshot or {}
     evidence_only = bool(snapshot.get("complete"))
     return "\n".join([TARGET_VERIFIER_RULES, "", CONTEXT_FENCE_NOTE, "",
                       *ui_snapshot_lines(snapshot, evidence_only=evidence_only), "",
@@ -1323,7 +1338,8 @@ def build_goal_verifier_prompt(
                       "Reply with the JSON object only."])
 
 
-def target_verifier_message(transcript: str, goal: str, steps: list[dict]) -> str:
+def target_verifier_message(transcript: str, goal: str, steps: list[dict],
+                            snapshot: dict | None = None) -> str:
     safe_steps = [
         {key: value for key, value in step.items()
          if key in {"do", "app", "key", "mods", "label", "index", "role"}}
@@ -1332,7 +1348,9 @@ def target_verifier_message(transcript: str, goal: str, steps: list[dict]) -> st
     return (f'COMMAND (spoken): "{_clip(transcript, MAX_TRANSCRIPT_CHARS)}"\n'
             f'GOAL: "{_clip(goal or transcript, MAX_GOAL_CHARS)}"\n'
             "PROPOSED ACTION SHAPE (message text omitted): "
-            + json.dumps(safe_steps, ensure_ascii=False, separators=(",", ":")))
+            + json.dumps(safe_steps, ensure_ascii=False, separators=(",", ":"))
+            + "\n\n" + "\n".join(ui_snapshot_lines(
+                snapshot or {}, evidence_only=bool((snapshot or {}).get("complete")))))
 
 
 def ui_action_review_message(transcript: str, goal: str,
@@ -3438,14 +3456,18 @@ def _validate_answer(step: dict) -> dict:
     return out
 
 
-def _validate_browser_control(step: dict) -> dict:
+def _validate_browser_control(step: dict, state: "SessionState | None" = None) -> dict:
     action = _require_str(step, "action", "browser_control", 24).lower()
     if action not in BROWSER_CONTROL_ACTIONS:
         raise PlanError(f"browser_control: unsupported action '{action}'")
     out: dict[str, object] = {"do": "browser_control", "action": action}
     raw_target = step.get("target")
     if isinstance(raw_target, str) and raw_target.strip():
-        target = _sanitize_text(raw_target.strip()[:300])
+        if action == "new_tab":
+            target = _validate_url({"url": raw_target.strip()})
+            _validate_url_fence(target, state.url_token_pool if state else None)
+        else:
+            target = _sanitize_text(raw_target.strip()[:300])
         if target:
             out["target"] = target
     raw_browser = step.get("browser")
@@ -3834,7 +3856,8 @@ def validate_plan(plan: dict, state: SessionState | None = None) -> dict:
                     f"step {index}: '{verb}' would type message content before "
                     "the independent target verifier confirmed the active recipient")
             if (state is not None and state.ui_snapshot_id
-                    and state.ui_snapshot_source == _UI_SOURCE_NATIVE):
+                    and state.ui_snapshot_source == _UI_SOURCE_NATIVE
+                    and state.ui_snapshot_window_id is not None):
                 if (verb == "replace_text"
                         and not command_requests_replace(
                             state.spoken_command)):
@@ -4032,7 +4055,7 @@ def validate_plan(plan: dict, state: SessionState | None = None) -> dict:
         elif verb == "answer":
             steps.append(_validate_answer(raw))
         elif verb == "browser_control":
-            steps.append(_validate_browser_control(raw))
+            steps.append(_validate_browser_control(raw, state))
         elif verb == "find_files":
             steps.append(_validate_find_files(raw))
         elif verb == "run_command":
@@ -4434,7 +4457,7 @@ class ActionSession:
             lines.append(f"  highlighted: {selection}")
         names = [str(n) for n in (obs.get("screen_names") or [])
                  if isinstance(n, (str, int))]
-        if names:
+        if names and not ui_snapshot_lines(self.current_ui_snapshot):
             lines.append("  labels visible (rows, links, people, channels): "
                          + ", ".join(_clip(n, 60)
                                      for n in names[:_MAX_SCREEN_NAMES]))

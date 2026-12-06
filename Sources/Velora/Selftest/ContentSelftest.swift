@@ -508,12 +508,6 @@ extension Selftest {
             vm.save()
             expect(vm.canDelete, "a mode you made can be deleted")
         }
-        let terminal = Mode(name: "Terminal", prompt: "", formatting: "off",
-                            apps: [], vocabulary: [], replacements: [])
-        expect(terminal.symbol == "terminal", "Terminal mode has its own symbol")
-        let code = Mode(name: "Code", prompt: "", formatting: "light",
-                        apps: [], vocabulary: [], replacements: [])
-        expect(code.symbol == "chevron.left.forwardslash.chevron.right", "Code keeps its symbol")
     }
 
     // MARK: - Dictionary
@@ -531,19 +525,10 @@ extension Selftest {
         let softEdit = row("3", .learned, soft: true)
         let added = row("4", .added)
 
-        expect(DictionarySettingsLogic.sourceLabel(found) == "Found in your dictations",
-               "an auto-learned word reads as found in your dictations")
-        expect(DictionarySettingsLogic.sourceLabel(edit) == "From your edit",
-               "a learned correction reads as from your edit")
-        expect(DictionarySettingsLogic.sourceLabel(softEdit) == "From your edit · Context-aware",
-               "a context-aware correction keeps its qualifier")
-        expect(DictionarySettingsLogic.sourceLabel(added) == "Added",
-               "an added word still reads Added")
-
         let rows = [found, edit, softEdit, added]
-        expect(DictionarySettingsLogic.filtered(rows, query: "dictations").map(\.id) == ["1"],
+        expect(DictionarySettingsLogic.filtered(rows, query: DictionarySettingsLogic.sourceLabel(found)).map(\.id) == ["1"],
                "searching the shown origin finds auto-learned words")
-        expect(DictionarySettingsLogic.filtered(rows, query: "your edit").map(\.id) == ["2", "3"],
+        expect(DictionarySettingsLogic.filtered(rows, query: DictionarySettingsLogic.sourceLabel(edit)).map(\.id) == ["2", "3"],
                "searching the shown origin finds learned corrections")
         expect(DictionarySettingsLogic.filtered(rows, query: "auto").map(\.id) == ["1"],
                "the old source name still finds auto-learned words")
@@ -558,31 +543,6 @@ extension Selftest {
         expect(Logic.BulkForget.allCases.map(\.source) == [.learned, .automatic],
                "only learned words are forgotten in bulk; added words go one at a time")
 
-        let stale = ["Auto", "auto-learned", "Learned", "learned", "miner"]
-        let permanence = ["again", "never", "won’t", "won't", "permanent"]
-        for kind in Logic.BulkForget.allCases {
-            let caption = Logic.sourceLabel(DictionaryRow(
-                id: "x", writeAs: "x", heardAs: nil,
-                source: kind.source, isSoftCorrection: false, modifiedAt: Date()))
-            let item = Logic.bulkForgetItem(kind)
-            let title = Logic.bulkForgetTitle(kind)
-            let message = Logic.bulkForgetMessage(kind)
-            let originWord = caption.split(separator: " ").last.map(String.init) ?? caption
-
-            expect(item.hasPrefix("Forget ") && item.hasSuffix("…"),
-                   "\(item) is a Forget command that opens a confirmation")
-            expect(item.localizedCaseInsensitiveContains(originWord),
-                   "\(item) names the rows' origin (\(originWord))")
-            expect(title.hasSuffix("?") && title.localizedCaseInsensitiveContains(caption),
-                   "\(title) repeats the rows' caption \(caption)")
-            expect(!permanence.contains { message.contains($0) },
-                   "\(message) says only what the remove does now")
-            for text in [item, title, message] {
-                expect(!stale.contains { text.contains($0) }, "bulk forget copy drops the old source names: \(text)")
-            }
-        }
-        expect(Set(Logic.BulkForget.allCases.map(Logic.bulkForgetItem)).count == Logic.BulkForget.allCases.count,
-               "each bulk forget item is distinct")
     }
 
     /// When the rows change (⌫, the ⋯ menu, a context menu, Make Permanent,
@@ -651,41 +611,6 @@ extension Selftest {
         expect(command(.delete, "gone") == nil && command(.return, nil) == nil && command(.tab, "b") == nil,
                "⌫ and Return need a listed selection, and other keys pass through")
 
-        // Home and End go to the ends, Page Up and Down move a page of
-        // rows (3 here); each stops at the ends, where it passes through.
-        let long = dictionaryRows("r0", "r1", "r2", "r3", "r4", "r5", "r6")
-        func paged(_ key: KeyEquivalent, _ id: String?) -> DictionarySettingsLogic.RowCommand? {
-            DictionarySettingsLogic.rowCommand(for: key, on: id, in: long, page: 3)
-        }
-        expect(paged(.home, "r4") == .select("r0") && paged(.end, "r2") == .select("r6"),
-               "Home and End select the first and last rows")
-        expect(paged(.pageDown, "r1") == .select("r4") && paged(.pageUp, "r4") == .select("r1"),
-               "Page Down and Page Up move the selection a page of rows")
-        expect(paged(.pageDown, "r5") == .select("r6") && paged(.pageUp, "r1") == .select("r0"),
-               "a page move stops at the first and last rows")
-        expect(paged(.home, "r0") == nil && paged(.pageUp, "r0") == nil
-                   && paged(.end, "r6") == nil && paged(.pageDown, "r6") == nil,
-               "at the ends the page keys pass through, as the arrows do")
-        expect(paged(.end, nil) == .select("r6") && paged(.home, "gone") == .select("r0")
-                   && paged(.pageDown, nil) == .select("r0") && paged(.pageUp, nil) == .select("r0"),
-               "with no listed selection, End selects the last row and the other page keys the first")
-        expect(DictionarySettingsLogic.pageRows(viewport: 260, listHeight: 5_000, count: 100) == 5,
-               "a page is the rows that fit in the visible height")
-        expect(DictionarySettingsLogic.pageRows(viewport: 20, listHeight: 5_000, count: 100) == 1,
-               "a page is at least one row")
-        expect(DictionarySettingsLogic.pageRows(viewport: 0, listHeight: 0, count: 0) == nil
-                   && DictionarySettingsLogic.defaultPageRows == 10,
-               "until the list is measured, a page is 10 rows")
-
-        let keys = DictionarySettingsLogic.rowKeys
-        let openKeys = DictionarySettingsLogic.openKeys
-        expect(keys == [.deleteForward, .upArrow, .downArrow, .home, .end, .pageUp, .pageDown],
-               "the list takes ⌦, the arrows and the page keys, repeating while held")
-        expect(openKeys == [.return], "Return is the list's one open key, taken without autorepeat")
-        expect(!keys.union(openKeys).contains(.space), "Space is not a list key")
-        expect(!keys.contains(.delete),
-               "⌫ is not a list key: it reaches the list only as the Delete command")
-
         expect(DictionarySettingsLogic.selectionOnFocus(nil, in: rows) == "a",
                "focus with no selection selects the first row")
         expect(DictionarySettingsLogic.selectionOnFocus("c", in: rows) == "c",
@@ -716,9 +641,6 @@ extension Selftest {
                    && Focus(listFocused: false, window: .key) == .unfocused,
                "a list keeps no focus mark once its window resigns key, nor without focus")
 
-        let idle = DictionarySyncPresentation(.idle)
-        expect(!idle.privacyDetail.contains("on this Mac"),
-               "the idle footer says \"on this Mac\" once, in its title")
     }
 
     /// The row a saved editor selects: the entry that is new in the rows

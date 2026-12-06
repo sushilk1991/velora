@@ -7,11 +7,18 @@ from __future__ import annotations
 import json
 
 import pytest
-from test_action_fastpath import DecidingPlanner, session_for
+from test_actions import FakePlanner
 from test_actions import send_start
 from test_server import connect, engine  # noqa: F401 — fixture reuse
 
 from velora_engine import action_skills, actions
+
+
+def session_for(transcript: str, *apps: str) -> actions.ActionSession:
+    return actions.ActionSession(transcript, actions.ActionContext.from_dict({
+        "frontmost_app": "Sublime Text",
+        "running_apps": [*apps, "Sublime Text"],
+    }))
 
 LOFI = "Can you open YouTube and play Bollywood Lo-Fi music for me?"
 LOFI_URL = ("https://www.youtube.com/results"
@@ -95,9 +102,6 @@ def test_the_skill_takes_only_the_first_turn():
     assert action_skills.reply_for(session) is None
 
 
-def test_a_non_skill_command_gets_no_skill_turn():
-    assert action_skills.reply_for(
-        session_for("Open Calculator", "Calculator")) is None
 
 
 # ---- the validator: play_first_video only right after its results page ----
@@ -146,7 +150,7 @@ def test_play_first_video_needs_a_spoken_youtube_play_command():
 
 async def test_a_youtube_play_command_needs_no_model(engine):
     eng, sock = engine
-    eng.cleanup = DecidingPlanner()
+    eng.cleanup = FakePlanner()
     # Skills are rules, not calibrated probabilities: any tier gets them.
     eng.cleanup.model_id = "mlx-community/Qwen3.5-2B-MLX-4bit"
     client = await connect(sock)
@@ -164,28 +168,8 @@ async def test_a_youtube_play_command_needs_no_model(engine):
     assert event["done"] is True
     assert event["sends"] is False
     assert eng.cleanup.calls == []
-    assert eng.cleanup.decided == []
 
 
-async def test_a_turn_that_already_ran_long_still_takes_the_skill(
-        engine, monkeypatch):
-    """The elapsed gate bounds the DECISION's cost. A skill costs nothing,
-    and the controller cannot play the first video: a reload that took
-    over the gate (a hibernated model) must not fail the command."""
-    from velora_engine import server
-    monkeypatch.setattr(server, "_FAST_ATTEMPT_MAX_ELAPSED_S", 0.0)
-    eng, sock = engine
-    eng.cleanup = DecidingPlanner()
-    client = await connect(sock)
-    await client.recv_event("ready")
-    await send_start(client, transcript=LOFI,
-                     context={"frontmost_app": "Orca",
-                              "running_apps": ["Google Chrome", "Orca"]})
-
-    event = await client.recv_event("action_turn")
-
-    assert event["steps"][-1] == {"do": "play_first_video"}
-    assert eng.cleanup.calls == []
 
 
 # ---- which commands open one web page --------------------------------------
@@ -263,7 +247,7 @@ def test_a_google_search_passes_the_url_data_fence():
 
 async def test_a_web_page_command_needs_no_model(engine):
     eng, sock = engine
-    eng.cleanup = DecidingPlanner()
+    eng.cleanup = FakePlanner()
     client = await connect(sock)
     await client.recv_event("ready")
     await send_start(client, transcript="Open YouTube",
@@ -275,7 +259,6 @@ async def test_a_web_page_command_needs_no_model(engine):
     assert event["steps"] == [{"do": "open_url", "url": "https://www.youtube.com"}]
     assert event["done"] is True
     assert eng.cleanup.calls == []
-    assert eng.cleanup.decided == []
 
 
 @pytest.mark.parametrize(("transcript", "expected_step"), [
@@ -376,3 +359,29 @@ def test_action_context_includes_default_browser_profile_and_recent_history():
     assert "System profile: browser=Arc; terminal=Ghostty; coding_agents=claude,pi" in prompt
     assert "Shell access: enabled" in prompt
     assert "Recent actions: mute volume -> Mute volume | open github.com -> Open github.com" in prompt
+
+@pytest.mark.parametrize("key", ["running_apps", "known_apps"])
+def test_exact_app_open_uses_observed_app_name(key):
+    session = actions.ActionSession("open Calculator", actions.ActionContext.from_dict({key: ["Calculator"]}))
+    accepted = session.accept_reply(json.dumps(action_skills.reply_for(session)))
+    assert accepted == {"steps": [{"do": "open_app", "app": "Calculator"}], "done": True}
+    assert session.sends is False
+
+
+@pytest.mark.parametrize("raw", ["open Unknown", "open Calculator and send hello", "open Calculator for my meeting"])
+def test_non_exact_app_open_defers_to_controller(raw):
+    assert action_skills.reply_for(session_for(raw, "Calculator")) is None
+
+
+@pytest.mark.parametrize("absent", [False, True])
+async def test_exact_app_open_needs_no_model(engine, absent):
+    eng, sock = engine
+    planner = FakePlanner()
+    eng.cleanup = None if absent else planner
+    client = await connect(sock)
+    await client.recv_event("ready")
+    await send_start(client, transcript="open Calculator", context={"known_apps": ["Calculator"]})
+    event = await client.recv_event("action_turn")
+    assert event["steps"] == [{"do": "open_app", "app": "Calculator"}]
+    assert event["done"] and not event["sends"] and not planner.calls
+    client.close()

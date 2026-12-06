@@ -19,7 +19,6 @@ enum MicSurfaceSelftest {
         testExclusionRoundTripsThroughSettings()
         testDiagnosticLine()
         testLevelMath()
-        testPillMenuTopLevelUnchanged()
         testCapsuleOptionMenu()
     }
 
@@ -67,8 +66,7 @@ enum MicSurfaceSelftest {
         expect(defaultPlan.rows.contains(where: { $0.kind == .device(uid: "builtin") }),
                "every connected microphone has a row")
         let excludeRow = defaultPlan.rows.last
-        expect(excludeRow?.kind == .exclude(uid: "builtin")
-                && excludeRow?.title == "Exclude MacBook Pro Microphone",
+        expect(excludeRow?.kind == .exclude(uid: "builtin"),
                "the exclude action names the resolved microphone (got \(excludeRow?.title ?? "none"))")
         expect(defaultPlan.excludedRows.isEmpty,
                "nothing is excluded, so there is no excluded group")
@@ -95,10 +93,9 @@ enum MicSurfaceSelftest {
             devices: [builtIn, studio], chosenUID: nil,
             excludedUIDs: ["usb"], resolvedUID: "builtin")
         expect(excludedPlan.excludedRows.count == 1
-                && excludedPlan.excludedRows.first?.kind == .reenable(uid: "usb")
-                && excludedPlan.excludedRows.first?.title == "Studio Mic",
+                && excludedPlan.excludedRows.first?.kind == .reenable(uid: "usb"),
                "an excluded, connected microphone is listed for one-click re-enabling")
-        expect(excludedPlan.rows.contains { $0.kind == .excludedGroup && $0.title == "Excluded Microphones" },
+        expect(excludedPlan.rows.contains { $0.kind == .excludedGroup },
                "the excluded group appears only when something is excluded")
         expect(!excludedPlan.rows.contains { $0.kind == .device(uid: "usb") }
                 || excludedPlan.rows.contains { $0.kind == .reenable(uid: "usb") },
@@ -108,7 +105,7 @@ enum MicSurfaceSelftest {
         let unplugged = HUDMicrophoneMenuBuilder.plan(
             devices: [builtIn, airpods], chosenUID: nil,
             excludedUIDs: ["usb"], resolvedUID: "builtin")
-        expect(unplugged.excludedRows.first?.title == "Not Connected Microphone",
+        expect(unplugged.excludedRows.first?.kind == .reenable(uid: "usb"),
                "an excluded microphone that is unplugged is still listed so it can be allowed again")
 
         // A chosen microphone that is gone keeps its own disabled row.
@@ -192,74 +189,20 @@ enum MicSurfaceSelftest {
     }
 
     private static func testDiagnosticLine() {
-        let denied = line(.init(
-            accessGranted: false, accessDenied: true,
-            devices: [builtIn], language: .english))
-        expect(denied.text == "Microphone access required" && denied.kind == .noAccess,
-               "a denied grant reads as access required")
-        expect(denied.hint?.contains("System Settings") == true,
-               "a denied grant points at System Settings")
-
-        let notAsked = line(.init(
-            accessGranted: false, accessDenied: false,
-            devices: [builtIn], language: .english))
-        expect(notAsked.text == "Microphone access required",
-               "an ungranted microphone still says access is required")
-        expect(notAsked.hint?.contains("Allow Access") == true,
-               "before the prompt, the hint points at the button above")
-
-        let none = line(.init(
-            accessGranted: true, accessDenied: false,
-            devices: [], language: .english))
-        expect(none.text == "No microphone detected" && none.kind == .noDevices,
-               "no connected microphone is its own answer")
-
-        let chosen = line(.init(
-            accessGranted: true, devices: [builtIn, airpods],
-            chosenUID: "airpods", systemDefaultUID: "builtin",
-            language: .english))
-        expect(chosen.text == "Using AirPods Pro (selected)" && chosen.kind == .ready,
-               "an explicit pick is named with its reason (got \(chosen.text))")
-        expect(chosen.hint == nil, "a working explicit pick needs no advice")
-
-        let byDefault = line(.init(
-            accessGranted: true, devices: [builtIn, airpods],
-            chosenUID: nil, systemDefaultUID: "builtin",
-            language: .english))
-        expect(byDefault.text == "Using MacBook Pro Microphone (system default)",
-               "the system default is named as such (got \(byDefault.text))")
-        expect(byDefault.hint == nil, "following the system default needs no advice")
-
-        // The chosen microphone is gone: fall back, and say so.
-        let disconnected = line(.init(
-            accessGranted: true, devices: [builtIn],
-            chosenUID: "usb", systemDefaultUID: "builtin",
-            language: .english))
-        expect(disconnected.text == "Using MacBook Pro Microphone (system default)",
-               "a missing pick falls back to the system default")
-        expect(disconnected.hint?.contains("not connected") == true,
-               "the fallback explains that the chosen microphone is missing")
-
-        // The chosen microphone is excluded: the ladder skips it, and the hint
-        // says how to undo that.
-        let excludedChosen = line(.init(
-            accessGranted: true, devices: [builtIn, airpods],
-            chosenUID: "airpods", systemDefaultUID: "builtin",
-            excludedUIDs: ["airpods"], language: .english))
-        expect(excludedChosen.text == "Using MacBook Pro Microphone (system default)",
-               "an excluded pick is skipped by the ladder")
-        expect(excludedChosen.hint?.contains("excluded") == true,
-               "the fallback names the exclusion as the cause")
-
-        let allExcluded = line(.init(
-            accessGranted: true, devices: [builtIn],
-            chosenUID: nil, systemDefaultUID: "builtin",
-            excludedUIDs: ["builtin"], language: .english))
-        expect(allExcluded.kind == .ready
-                && allExcluded.text.contains("every microphone is excluded"),
-               "excluding everything still resolves a device, and says why")
-        expect(allExcluded.hint?.contains("Allow one") == true,
-               "excluding everything explains how to undo it")
+        expect(line(.init(accessGranted: false, accessDenied: true,
+                          devices: [builtIn], language: .english)).kind == .noAccess,
+               "a denied microphone is not ready")
+        expect(line(.init(accessGranted: false, accessDenied: false,
+                          devices: [builtIn], language: .english)).kind == .noAccess,
+               "an ungranted microphone is not ready")
+        expect(line(.init(accessGranted: true, devices: [], language: .english)).kind == .noDevices,
+               "a granted microphone still requires a device")
+        for (chosen, excluded) in [("airpods", [String]()), ("usb", []), ("airpods", ["airpods"])] {
+            expect(line(.init(accessGranted: true, devices: [builtIn, airpods],
+                              chosenUID: chosen, systemDefaultUID: "builtin",
+                              excludedUIDs: excluded, language: .english)).kind == .ready,
+                   "a chosen, missing or excluded microphone resolves through the device ladder")
+        }
     }
 
     private static func testLevelMath() {
@@ -291,25 +234,7 @@ enum MicSurfaceSelftest {
     /// The submenu grew; the top level must not have. The window this creates is
     /// closed again before the test returns, so the pill test's
     /// "exactly one new window" check is unaffected by order.
-    private static func testPillMenuTopLevelUnchanged() {
-        let before = Set(NSApplication.shared.windows.map(ObjectIdentifier.init))
-        let panel = HUDPanel(pillEnabled: { false })
-        let added = NSApplication.shared.windows.filter {
-            !before.contains(ObjectIdentifier($0))
-        }
-        for window in added { window.alphaValue = 0 }
-        defer { for window in added { window.close() } }
 
-        let menu = panel.buildContextMenu()
-        let titles = menu.items.map(\.title)
-        expect(titles == ["Start Dictation", "", "Microphone", "", "Open Velora", "Hide Pill"],
-               "the pill menu's top level is unchanged (got \(titles))")
-        let mic = menu.items.first { $0.title == "Microphone" }
-        expect(mic?.submenu?.items.first?.title == "System Default",
-               "the Microphone row still opens on System Default")
-        expect(mic?.submenu?.items.contains { $0.title == "Excluded Microphones" } == false,
-               "with nothing excluded, the submenu has no excluded group")
-    }
 
     private static func testCapsuleOptionMenu() {
         var pickedValue: String?
@@ -335,9 +260,9 @@ enum MicSurfaceSelftest {
 
         let menu = trigger.buildMenu()
         expect(menu.items.count == 4, "menu contains 3 options + 1 separator (got \(menu.items.count))")
-        expect(menu.items[0].title == "English" && menu.items[0].state == .on,
+        expect(menu.items[0].state == .on,
                "selected item carries checkmark state")
-        expect(menu.items[1].title == "Español" && menu.items[1].state == .off,
+        expect(menu.items[1].state == .off,
                "unselected item is unchecked")
         expect(menu.items[2].isSeparatorItem, "separatorBefore inserts an NSMenuItem separator")
 

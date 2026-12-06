@@ -201,7 +201,7 @@ def test_malformed_site_entity_does_not_interrupt_gate(home, site):
     gate = run_gate("hello world", config, bundle_id="com.google.Chrome",
                     entities=[{"type": "site", "value": site}])
     assert gate.mode.name == "Default"
-    assert gate.text == "Hello world."
+    assert gate.use_llm and gate.text == "hello world"
     assert config.mode_for_site(site) is None
 
 

@@ -18,7 +18,6 @@ from velora_engine.cleanup import (
     neutralize_control_tokens,
 )
 from velora_engine.cleanup_process import CleanupProcess
-from velora_engine.decisions import DecisionResult
 from velora_engine.native_cleanup import NativeCleanupRouter, SYSTEM_PROMPT
 from velora_engine.native_runtime import validate_request, MODEL_SHA256, NativePackage, NativeRuntime
 from test_native_runtime import alive, package, rows as native_rows  # shared dummy-child fixture
@@ -75,9 +74,6 @@ class Standard:
         self.events.append("standard.cleanup")
         return self.result
 
-    async def decide(self, *args, **kwargs):
-        self.events.append("standard.decide")
-        return DecisionResult("ok")
 
     async def prepare_prefix(self, *args, **kwargs):
         self.events.append("standard.prefix")
@@ -302,7 +298,7 @@ async def test_native_budget_utf8_ceiling_and_explicit_copy_only(backends, raw, 
                                     copy_draft=copy_draft, timeout_ms=2345)
     kwargs = native.calls[-1][2]
     assert kwargs["draft_text"] == ""
-    assert kwargs["max_tokens"] == min(512, max(96, math.ceil(len(raw.encode("utf-8")) * 1.8)))
+    assert kwargs["max_tokens"] == min(2048, max(96, math.ceil(len(raw.encode("utf-8")) * 1.8)))
     assert kwargs["deadline_ms"] == 2345
     await cleanup.aclose()
 
@@ -337,8 +333,6 @@ async def test_transport_failure_and_failed_reap_return_raw_and_block_next_load(
     assert not result.applied and result.text == "original raw" and cleanup.native_error
     result = await cleanup.cleanup_dictation("next raw", "system", CONTEXT)
     assert not result.applied and result.text == "next raw"
-    decision = await cleanup.decide("state", [])
-    assert decision.status == "unavailable"
     assert not standard.loaded and "standard.ensure" not in events
     native.close_error = None
     await cleanup.aclose()
@@ -396,7 +390,7 @@ async def test_divergence_restore_and_pre_cancel(backends):
     await cleanup.aclose()
 
 
-async def test_native_actions_decisions_and_prefix_never_wake_standard(backends):
+async def test_native_actions_and_prefix_never_wake_standard(backends):
     cleanup = router(backends)
     standard, native, events, _ = backends
     await cleanup.load_async()
@@ -407,9 +401,7 @@ async def test_native_actions_decisions_and_prefix_never_wake_standard(backends)
     await cleanup.release_action_memory()
     assert events == []
     assert (await cleanup.cleanup("action", "system", check_ratio=False)).attempted_backend == "native_lfm3_g"
-    decision = await cleanup.decide("state", [])
-    assert decision.status == "unavailable" and not decision.answers
-    assert "standard.cleanup" not in events and "standard.decide" not in events
+    assert "standard.cleanup" not in events
     await cleanup.cleanup_dictation("Clean text.", "system", CONTEXT)
     assert cleanup.native_active and not standard.loaded
     await cleanup.aclose()
@@ -461,7 +453,7 @@ async def test_every_generic_writing_prompt_uses_selected_native(backends, raw, 
     assert result.applied and result.text == response
     assert result.attempted_backend == result.backend == "native_lfm3_g"
     assert result.model_identity == MODEL_SHA256
-    assert kwargs["deadline_ms"] == 12000 and 1 <= kwargs["max_tokens"] <= 512
+    assert kwargs["deadline_ms"] == 12000 and 1 <= kwargs["max_tokens"] <= 2048
     assert kwargs["draft_text"] == ""  # Transformations must not copy a dictation draft.
     assert cleanup.effective_model_id == "native_lfm3_g"
     assert cleanup.model_id == standard.model_id
@@ -502,8 +494,8 @@ async def test_generic_native_load_cancellation_stays_cancelled_without_standard
 
 
 @pytest.mark.parametrize("raw,prompt", [
-    ("Keep this text.", "x" * 16385),
-    ("é" * 32769, "Rewrite faithfully."),
+    ("Keep this text.", "x" * 65537),
+    ("é" * 65537, "Rewrite faithfully."),
 ], ids=["oversized-system", "oversized-utf8-user"])
 async def test_invalid_native_request_does_not_poison_selected_model(backends, raw, prompt):
     cleanup = router(backends)
@@ -528,7 +520,7 @@ async def test_invalid_native_request_does_not_poison_selected_model(backends, r
     await cleanup.aclose()
 
 
-@pytest.mark.parametrize("budget,expected", [(16, 16), (1000, 512)])
+@pytest.mark.parametrize("budget,expected", [(16, 16), (1000, 1000), (3000, 2048)])
 async def test_generic_native_cleanup_respects_smaller_output_budget(backends, budget, expected):
     cleanup = router(backends)
     native = backends[1]
@@ -756,7 +748,6 @@ async def test_real_fresh_standard_proxy_stays_empty_on_native_startup(package):
         result = await cleanup.cleanup("Generate a short JSON recap.", "Return JSON.", check_ratio=False)
         assert result.applied and result.backend == "native_lfm3_g" and result.text == "Ready."
         assert await cleanup.ensure_standard_loaded()  # Legacy alias honors native selection.
-        assert not (await cleanup.decide("state", [])).ok
         cleanup.resume_recovery()
         await asyncio.sleep(.05)
         assert standard.pid is None and native.pid is not None and native.loaded

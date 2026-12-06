@@ -16,6 +16,7 @@ final class FakeActionHost: ActionHost {
     var elementLabel: String?
     var focusedRole: String?
     var visibleNamesValue: [String] = []
+    private(set) var observationAXReads = 0
     var uiSnapshotValue: ActionUISnapshot?
     var uiSnapshotValues: [ActionUISnapshot] = []
     var uiWindowStillCurrent = true
@@ -157,6 +158,7 @@ final class FakeActionHost: ActionHost {
     }
 
     func frontmostWindowTitle() -> String? {
+        observationAXReads += 1
         defer {
             if loseDraftOwnershipAfterContextRead {
                 loseDraftOwnershipAfterContextRead = false
@@ -165,10 +167,10 @@ final class FakeActionHost: ActionHost {
         }
         return windowTitle
     }
-    func focusedElementLabel() -> String? { elementLabel }
-    func focusedSelectionLabel() -> String? { nil }
-    func focusedElementRole() -> String? { focusedRole }
-    func visibleNames() -> [String] { visibleNamesValue }
+    func focusedElementLabel() -> String? { observationAXReads += 1; return elementLabel }
+    func focusedSelectionLabel() -> String? { observationAXReads += 1; return nil }
+    func focusedElementRole() -> String? { observationAXReads += 1; return focusedRole }
+    func visibleNames() -> [String] { observationAXReads += 1; return visibleNamesValue }
     func uiSnapshot() -> ActionUISnapshot? {
         uiSnapshotReads += 1
         onUISnapshotRead?(uiSnapshotReads)
@@ -2094,8 +2096,8 @@ extension Selftest {
            "role":"AXButton","label":"Shivangi Gupta","target":"Shivangi Gupta",
            "purpose":"goal","attestation":"engine"},
           {"do":"type_text","text":"hello"}]}
-        """, state: &goalThenTextState) == nil,
-               "goal evidence cannot authorize typing into an unbound native field")
+        """, state: &goalThenTextState) != nil,
+               "foreground native typing uses focus and existing target evidence")
 
         var verifiedState = ActionPlan.BatchState()
         verifiedState.requireUITargetVerification = true

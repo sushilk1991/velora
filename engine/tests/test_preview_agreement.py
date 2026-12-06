@@ -1,18 +1,10 @@
-"""Wave 2 V-04: LocalAgreement preview lane + Parakeet CPU-budget backoff.
-
-`StreamingLocalAgreement.update` is the pure two-window gate (first window
-confirms nothing); `display_update` is what the backends show — first-window
-and zero-overlap passthroughs preserve the pre-existing contract that a lone
-`decode_preview` call returns its text (test_stt_segmenting /
-test_parakeet_segmenting rely on that), while from the second agreeing
-window onward only the confirmed prefix is displayed.
-"""
+"""Word/timestamp agreement, structured preview state and adaptive cadence."""
 
 import numpy as np
 import pytest
 
 import velora_engine.stt as stt_mod
-from velora_engine.preview_agreement import StreamingLocalAgreement
+from velora_engine.preview_agreement import PreviewState, StreamingLocalAgreement, TimedLocalAgreement
 from velora_engine.stt import (
     SAMPLE_RATE,
     ParakeetBackend,
@@ -222,129 +214,178 @@ def test_backend_reset_clears_preview_agreement(monkeypatch):
     assert backend._preview_agreement_committed == ()  # noqa: SLF001
 
 
-# ---- Parakeet cadence + CPU budget ----------------------------------------------
+# ---- adaptive cadence and structured state -------------------------------------
 
 
 def test_preview_cadence_constants():
-    assert stt_mod._PARAKEET_PREVIEW_INTERVAL_S == 0.3  # noqa: SLF001
-    assert stt_mod._PARAKEET_PREVIEW_BACKOFF_INTERVAL_S == 0.8  # noqa: SLF001
-    assert stt_mod.PREVIEW_BASE_INTERVAL_S == 0.8
+    assert stt_mod._PARAKEET_PREVIEW_INTERVAL_S == 0.25
+    assert stt_mod.PREVIEW_FIRST_S == 0.45
+    assert stt_mod.PREVIEW_MIN_SPAN_S == 0.40
+    assert stt_mod.PREVIEW_PAUSE_S == 0.22
+    assert stt_mod.PREVIEW_BASE_INTERVAL_S == 0.45
+    assert stt_mod.PREVIEW_MIN_NEW_S == 0.30
+    assert stt_mod.PREVIEW_BACKOFF == 1.15
+    assert stt_mod.PREVIEW_MAX_INTERVAL_S == 2.0
+    assert stt_mod.PREVIEW_WINDOW_S == 12.0
+    assert stt_mod.MIN_SEGMENT_S == 6.0
+    assert stt_mod.SEGMENT_SILENCE_S == 0.55
 
 
-def test_parakeet_cpu_budget_backs_off_the_floor_and_reset_restores(monkeypatch):
-    monkeypatch.setattr(stt_mod, "_clear_mlx_cache", lambda: None)
+def test_parakeet_pacing_recovers_after_slow_decode(monkeypatch):
     backend = ParakeetBackend("unused")
-    backend._transcribe = sequence_decoder(["hello world"])  # noqa: SLF001
-    backend._samples = 4 * SAMPLE_RATE  # noqa: SLF001 — 4 s take, budget 0.6 s
-    # Four 0.18 s decodes (0.18 * 1.5 = 0.27 < 0.30 floor), then one cheap
-    # 0.01 s decode, isolating the cumulative-budget effect.
-    times = iter([0.0, 0.18, 0.18, 0.36, 0.36, 0.54, 0.54, 0.72, 0.72, 0.73])
+    backend._transcribe = sequence_decoder(["hello world"])
+    times = iter([0, 2, 2, 2.4, 2.4, 2.41])
     monkeypatch.setattr(stt_mod.time, "perf_counter", lambda: next(times))
-
-    backend.decode_preview(request())
-    backend.decode_preview(request())
-    backend.decode_preview(request())
-    assert backend._preview_decode_total_s == pytest.approx(0.54)  # noqa: SLF001
-    assert backend._preview_backed_off is False  # noqa: SLF001
-    assert backend._preview_interval_s == stt_mod._PARAKEET_PREVIEW_INTERVAL_S  # noqa: SLF001
-
-    backend.decode_preview(request())  # cumulative 0.72 s > 15% of 4 s
-    assert backend._preview_backed_off is True  # noqa: SLF001
-    assert backend._preview_interval_s == stt_mod._PARAKEET_PREVIEW_BACKOFF_INTERVAL_S  # noqa: SLF001
-
-    backend.decode_preview(request())  # cheap decode: floor stays backed off
-    assert backend._preview_interval_s == stt_mod._PARAKEET_PREVIEW_BACKOFF_INTERVAL_S  # noqa: SLF001
-
-    backend.reset()
-    assert backend._preview_backed_off is False  # noqa: SLF001
-    assert backend._preview_decode_total_s == 0.0  # noqa: SLF001
-    assert backend._preview_interval_s == stt_mod._PARAKEET_PREVIEW_INTERVAL_S  # noqa: SLF001
-    assert backend._preview_agreement.has_previous is False  # noqa: SLF001
-
-
-def test_parakeet_cpu_budget_is_not_judged_before_a_two_second_take(monkeypatch):
-    monkeypatch.setattr(stt_mod, "_clear_mlx_cache", lambda: None)
-    backend = ParakeetBackend("unused")
-    backend._transcribe = sequence_decoder(["hello world"])  # noqa: SLF001
-    backend._samples = SAMPLE_RATE  # noqa: SLF001 — 1 s take: ratio not judged yet
-    times = iter([0.0, 0.18])
-    monkeypatch.setattr(stt_mod.time, "perf_counter", lambda: next(times))
-
-    backend.decode_preview(request())  # 0.18 s > 15% of 1 s, but take < 2 s
-
-    assert backend._preview_backed_off is False  # noqa: SLF001
-    assert backend._preview_interval_s == stt_mod._PARAKEET_PREVIEW_INTERVAL_S  # noqa: SLF001
-
-
-@pytest.fixture
-def parakeet(monkeypatch):
-    monkeypatch.setattr(stt_mod, "_clear_mlx_cache", lambda: None)
-
-    def make(decoder):
-        backend = ParakeetBackend("unused")
-        backend._model = object()  # noqa: SLF001 — skip load(); decode is faked
-        monkeypatch.setattr(backend, "_decode_tokens", decoder)
-        backend.start_session()
-        backend.preview_enabled = True
-        return backend
-
-    return make
-
-
-def tokens(text: str) -> list:
-    return [
-        stt_mod._Token(" " + word, float(i), float(i) + 0.5)  # noqa: SLF001
-        for i, word in enumerate(text.split())
-    ]
-
-
-def test_parakeet_backed_off_floor_gates_the_next_preview_request(parakeet, monkeypatch):
-    clock = [0.0]
-    monkeypatch.setattr(stt_mod.time, "perf_counter", lambda: clock[0])
-
-    def slow_decoder(_audio):
-        clock[0] += 0.18  # each preview decode burns 0.18 s (1.5x = 0.27 < 0.30 floor)
-        return tokens("hello brave world")
-
-    backend = parakeet(slow_decoder)
-    decoded_at_s = []
-
-    def feed(seconds: float) -> None:
-        for _ in range(round(seconds * 10)):
-            backend.feed_chunk(loud())
-            pending = backend.take_preview_request()
-            if pending is not None:
-                backend.decode_preview(pending)
-                decoded_at_s.append(backend._samples / SAMPLE_RATE)  # noqa: SLF001
-
-    feed(2.1)
-    # Fast 0.3 s cadence up to the 2.1 s mark; the 7th decode takes cumulative
-    # preview time to 1.26 s, past 15% of the 2.1 s taken so far.
-    assert decoded_at_s == [0.3, 0.6, 0.9, 1.2, 1.5, 1.8, 2.1]
-    assert backend._preview_backed_off is True  # noqa: SLF001
-    assert backend._preview_interval_s == stt_mod._PARAKEET_PREVIEW_BACKOFF_INTERVAL_S  # noqa: SLF001
-
-    feed(0.7)  # 0.7 s of new audio: not due under the 0.8 s floor
-    assert decoded_at_s == [0.3, 0.6, 0.9, 1.2, 1.5, 1.8, 2.1]
-    feed(0.1)  # 0.8 s of new audio: due again
-    assert decoded_at_s == [0.3, 0.6, 0.9, 1.2, 1.5, 1.8, 2.1, 2.9]
-
-
-def test_whisper_cadence_floor_stays_at_base_interval(monkeypatch):
-    monkeypatch.setattr(stt_mod, "_clear_mlx_cache", lambda: None)
-    backend = WhisperBackend("unused")
-    backend._decode = sequence_decoder(["hello world"])  # noqa: SLF001
-    assert backend._preview_interval_s == stt_mod.PREVIEW_BASE_INTERVAL_S  # noqa: SLF001
-
-    # Several slow-ish decodes: Whisper has no Parakeet CPU budget, and the
-    # per-decode adaptation stays under the 0.8 s floor here (0.4 * 1.5 = 0.6).
-    times = iter([0.0, 0.4, 0.4, 0.8, 0.8, 1.2])
-    monkeypatch.setattr(stt_mod.time, "perf_counter", lambda: next(times))
-    for _ in range(3):
+    for expected in (1.5, 0.46, 0.25):
         backend.decode_preview(request())
-
-    assert backend._preview_interval_s == stt_mod.PREVIEW_BASE_INTERVAL_S  # noqa: SLF001
-    assert not hasattr(backend, "_preview_backed_off")
-
+        assert backend._preview_interval_s == pytest.approx(expected)
     backend.reset()
-    assert backend._preview_interval_s == stt_mod.PREVIEW_BASE_INTERVAL_S  # noqa: SLF001
+    assert backend._preview_interval_s == 0.25
+    assert backend.last_preview_state is None
+
+
+def test_state_first_window_is_tentative_and_never_fake_confirmed():
+    gate = StreamingLocalAgreement()
+    assert gate.state_update("hello brave world") == PreviewState("", "hello brave world")
+    assert gate.state_update("hello brave word") == PreviewState("hello brave", "word")
+    assert gate.state_update(None).full_text == "hello brave word"
+
+
+@pytest.mark.parametrize("original,rewritten", [
+    ("we do not want this", "we don't want this"),
+    ("we don't want this", "we do not want this"),
+    ("hello brave new world", "hello brave old world"),
+])
+def test_upstream_rewrite_reanchors_and_advances_without_retraction(original, rewritten):
+    gate = StreamingLocalAgreement()
+    gate.update(original)
+    assert gate.update(original + " today") == original
+    assert gate.update(rewritten + " today") == original
+    assert gate.update(rewritten + " today again") == original + " today"
+    assert gate.tentative_text == "again"
+    assert gate.update(rewritten + " today again soon") == original + " today again"
+
+
+def test_unanchored_rewrite_cannot_replace_confirmed_words():
+    gate = StreamingLocalAgreement()
+    gate.update("one two three")
+    gate.update("one two three four")
+    assert gate.update("new unrelated words") == "one two three"
+    assert gate.update("new unrelated words again") == "one two three"
+
+
+def token(text, start, end):
+    return stt_mod._Token(text, start, end)
+
+
+def test_timed_agreement_holds_right_edge_then_confirms_and_slides():
+    gate = TimedLocalAgreement()
+    first = [token(" Hello", 0, .3), token(" world", .4, .9)]
+    assert gate.state_update(first, 1.0) == PreviewState("", "Hello world")
+    assert gate.state_update(first, 1.0) == PreviewState("Hello", "world")
+    assert gate.last_committed_end_s == .3
+    assert gate.state_update(first, 1.2) == PreviewState("Hello world", "")
+    shifted = [token(" world", .45, .95), token(" again", 1.0, 1.4)]
+    assert gate.state_update(shifted, 1.8) == PreviewState("Hello world", "again")
+    assert gate.state_update(shifted, 1.9) == PreviewState("Hello world again", "")
+    assert gate.last_committed_end_s == 1.4
+    gate.reset()
+    assert gate.last_committed_end_s == 0
+    assert gate.state_update(shifted, 1.9).confirmed == ""
+
+
+def test_timed_agreement_rejects_wrong_time_and_repeated_word_aliases():
+    gate = TimedLocalAgreement()
+    gate.state_update([token(" no", 0, .2), token(" no", .8, 1.0)], 1.5)
+    # The second no is a distinct token, never the earlier word at t=0.
+    assert gate.state_update([token(" no", .8, 1.0)], 1.5) == PreviewState("no", "")
+    assert gate.state_update([token(" no", 2, 2.2)], 2.6) == PreviewState("no", "no")
+
+
+@pytest.mark.parametrize("backend_type,method", [(WhisperBackend, "_decode"), (ParakeetBackend, "_transcribe")])
+def test_backend_structured_state_preserves_committed_prefix(backend_type, method):
+    backend = backend_type("unused")
+    setattr(backend, method, sequence_decoder(["hello world", "hello word"]))
+    assert backend.decode_preview(request(("Already done.",))) == "Already done. hello world"
+    assert backend.last_preview_state == PreviewState("Already done.", "hello world")
+    backend.decode_preview(request(("Already done.",)))
+    assert backend.last_preview_state == PreviewState("Already done. hello", "word")
+    backend.reset()
+    assert backend.last_preview_state is None
+
+
+def test_parakeet_timed_preview_uses_absolute_offset_and_trims_window():
+    backend = ParakeetBackend("unused")
+    backend._decode_tokens = lambda audio: [token(" hello", 0, .4), token(" world", .5, .9)]
+    snap = WhisperPreviewRequest(np.zeros(SAMPLE_RATE * 2, dtype=np.float32), ("prefix",), 20 * SAMPLE_RATE)
+    assert backend.decode_preview(snap) == "prefix hello world"
+    assert backend.last_preview_state == PreviewState("prefix", "hello world")
+    assert backend.decode_preview(snap) == "prefix hello world"
+    assert backend.last_preview_state == PreviewState("prefix hello world", "")
+    assert backend._timed_agreement.last_committed_end_s == 20.9
+    backend.preview_enabled = True
+    backend._samples = 22 * SAMPLE_RATE
+    backend._chunks = [np.zeros(SAMPLE_RATE, dtype=np.float32)] * 22
+    backend._preview_had_new_speech = True
+    backend._queue_preview_if_due()
+    pending = backend.take_preview_request()
+    assert pending.start_sample == int(19.9 * SAMPLE_RATE)
+    assert len(pending.audio) < 3 * SAMPLE_RATE
+
+
+def test_timed_parakeet_window_stays_small_and_keeps_all_confirmed_words():
+    backend = ParakeetBackend("unused")
+    backend._model = object()
+    backend.preview_enabled = True
+    sizes = []
+
+    def decode(audio):
+        sizes.append(len(audio))
+        start = float(audio[0]) - 1
+        end = float(audio[-1]) - 1 + 1 / SAMPLE_RATE
+        return [token(" w" + str(i), i - start, i + .2 - start)
+                for i in range(int(np.ceil(start)), int(np.floor(end - .2)) + 1)]
+
+    backend._decode_tokens = decode
+    samples = 35 * SAMPLE_RATE
+    for start in range(0, samples, SAMPLE_RATE // 20):
+        # Absolute time in the PCM lets the fake decoder report real offsets.
+        chunk = np.arange(start, start + SAMPLE_RATE // 20, dtype=np.float32) / SAMPLE_RATE + 1
+        backend.feed_chunk(chunk)
+        pending = backend.take_preview_request()
+        if pending is not None:
+            backend.decode_preview(pending)
+    state = backend.last_preview_state
+    assert state is not None
+    assert state.confirmed.split() == ["w" + str(i) for i in range(35)]
+    assert max(sizes) < 3 * SAMPLE_RATE
+    assert backend._decoded_samples == 0  # preview trim never commits final audio
+
+
+def test_empty_timed_pass_preserves_confirmed_state():
+    backend = ParakeetBackend("unused")
+    backend._decode_tokens = lambda audio: [token(" hello", 0, .3)]
+    backend.decode_preview(request())
+    backend.decode_preview(request())
+    backend._decode_tokens = lambda audio: []
+    assert backend.decode_preview(request()) == "hello"
+    assert backend.last_preview_state == PreviewState("hello", "")
+
+
+@pytest.mark.parametrize("backend_type,method,ready", [
+    (WhisperBackend, "_decode", "_loaded"),
+    (ParakeetBackend, "_transcribe", "_model"),
+])
+def test_segment_commit_clears_structured_preview_state(backend_type, method, ready):
+    backend = backend_type("unused")
+    setattr(backend, ready, True)
+    setattr(backend, method, sequence_decoder(["committed segment"]))
+    backend.last_preview_state = PreviewState("old preview", "tail")
+    backend._preview_agreement.state_update("old preview tail")
+    for _ in range(round(stt_mod.MIN_SEGMENT_S * 20)):
+        backend.feed_chunk(np.full(SAMPLE_RATE // 20, .1, dtype=np.float32))
+    for _ in range(round(stt_mod.SEGMENT_SILENCE_S * 20)):
+        backend.feed_chunk(np.zeros(SAMPLE_RATE // 20, dtype=np.float32))
+    assert backend.take_new_segments() == ["committed segment"]
+    assert backend.last_preview_state is None
+    assert backend._preview_agreement.has_previous is False

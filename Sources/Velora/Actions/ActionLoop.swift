@@ -306,14 +306,25 @@ final class ActionLoopRunner {
             case .turn(let sends, _, let stepsJSON, let done, let observed):
                 turnsUsed += 1
                 if lockedSends == nil {
-                    // Decided here, never again: a later turn upgrading a
-                    // draft into a send would sidestep the consent the caller
-                    // actually gave.
                     lockedSends = sends
                     // The model may summarize the task but cannot redefine
                     // what the user asked. Mirror the engine's immutable
                     // spoken-command goal at the app boundary.
                     lockedGoal = String(ActionPlan.sanitize(transcript).prefix(200))
+                }
+
+                // Consent follows every escalation, including later shell or
+                // coding-agent steps. Once raised it cannot be downgraded.
+                if sends { lockedSends = true }
+                if execute, lockedSends == true, !allowSend {
+                    planner.end()
+                    var probe = carried
+                    let plan = (try? ActionPlan.decode([
+                        "goal": lockedGoal, "sends": true, "steps": stepsJSON,
+                    ], state: &probe))
+                        ?? ActionPlan(goal: lockedGoal, sends: true, steps: [],
+                                      unsupported: nil)
+                    return .needsSendApproval(plan)
                 }
 
                 if stepsJSON.isEmpty {
@@ -405,17 +416,6 @@ final class ActionLoopRunner {
                     "sends": lockedSends ?? true,
                     "steps": stepsJSON,
                 ]
-
-                // The send gate comes before decode so even an undecodable
-                // batch cannot stall a refusal the caller is owed now.
-                if execute, lockedSends == true, !allowSend {
-                    var probe = carried
-                    let plan = (try? ActionPlan.decode(batchObject, state: &probe))
-                        ?? ActionPlan(goal: lockedGoal, sends: true, steps: [],
-                                      unsupported: nil)
-                    planner.end()
-                    return .needsSendApproval(plan)
-                }
 
                 var probe = carried
                 let plan: ActionPlan
@@ -785,10 +785,12 @@ final class ActionLoopRunner {
         let focusedRole: String
         let selection: String
         let capabilities = host.mediaCapabilities()
-        if host.isDrivingInBackground,
-           let routed = capabilitySnapshot(
-            host.uiSnapshot(), capabilities: capabilities, front: front) {
-            // One immutable Cua tree supplies a planner observation. Safety
+        let rawSnapshot = host.uiSnapshot()
+        let observedSnapshot = capabilitySnapshot(
+            rawSnapshot, capabilities: capabilities, front: front)
+        if let routed = observedSnapshot,
+           rawSnapshot != nil || host.isDrivingInBackground {
+            // One immutable tree supplies a planner observation. Safety
             // boundaries still take their own fresh snapshots before acting.
             snapshot = routed
             visibleNames = snapshotNames(routed)
@@ -803,8 +805,7 @@ final class ActionLoopRunner {
             focusedLabel = host.focusedElementLabel() ?? ""
             focusedRole = host.focusedElementRole() ?? ""
             selection = host.focusedSelectionLabel() ?? ""
-            snapshot = capabilitySnapshot(
-                host.uiSnapshot(), capabilities: capabilities, front: front)
+            snapshot = observedSnapshot
         }
         let pageURL = host.frontmostPageURL() ?? ""
         if state.urlTokenPool != nil {

@@ -2315,6 +2315,13 @@ NOTES_CONTEXT = {
 }
 
 
+@pytest.fixture
+def literal_final(home):
+    """A real model-free final while its mode's speculative prefix warms."""
+    (home / "snippets.json").write_text(json.dumps({
+        "version": 1, "snippets": [{"trigger": "sounds good", "text": "Sounds good."}]}))
+
+
 class WarmupCleanup:
     """Fake cleanup worker whose prefix warm-up blocks until released.
 
@@ -2441,7 +2448,7 @@ async def test_stalled_cleanup_warmup_is_cancelled_before_cleanup(engine, monkey
     client.close()
 
 
-async def test_short_final_does_not_wait_for_cleanup_warmup(engine, monkeypatch):
+async def test_snippet_final_does_not_wait_for_cleanup_warmup(engine, monkeypatch, literal_final):
     """A final that skips the model is not held, and its warm-up is cancelled."""
     eng, sock = engine
     monkeypatch.setenv("VELORA_FAKE_STT_TEXT", "sounds good")
@@ -2545,7 +2552,7 @@ async def test_wedged_cleanup_warmup_gives_raw_after_the_budget_and_one_replacem
 
 
 async def test_cancel_during_the_warmup_wait_lets_the_next_start_through(
-    engine, monkeypatch
+    engine, monkeypatch, literal_final
 ):
     """Cancelling a final that waits on the warm-up frees the engine at once.
 
@@ -2583,11 +2590,11 @@ async def test_cancel_during_the_warmup_wait_lets_the_next_start_through(
 
 
 async def test_next_start_waits_for_a_warmup_that_outlived_its_final(
-    engine, monkeypatch
+    engine, monkeypatch, literal_final
 ):
     """A new dictation starts with the cleanup worker free.
 
-    The short final skips the model and cancels its warm-up, which ignores
+    The snippet final skips the model and cancels its warm-up, which ignores
     the cancel. The next start waits for it rather than record beside it.
     """
     eng, sock = engine
@@ -2620,7 +2627,7 @@ async def test_next_start_waits_for_a_warmup_that_outlived_its_final(
     client.close()
 
 
-async def test_finalize_ends_after_its_warmup_stops(engine, monkeypatch):
+async def test_finalize_ends_after_its_warmup_stops(engine, monkeypatch, literal_final):
     """A finalize leaves no warm-up running behind it, within its bound."""
     eng, sock = engine
     monkeypatch.setenv("VELORA_FAKE_STT_TEXT", "sounds good")
@@ -2642,7 +2649,7 @@ async def test_finalize_ends_after_its_warmup_stops(engine, monkeypatch):
     client.close()
 
 
-async def test_shutdown_waits_for_a_running_cleanup_warmup(engine, monkeypatch):
+async def test_shutdown_waits_for_a_running_cleanup_warmup(engine, monkeypatch, literal_final):
     """Shutdown cancels a running warm-up and waits for it before closing."""
     eng, sock = engine
     monkeypatch.setenv("VELORA_FAKE_STT_TEXT", "sounds good")
@@ -3459,18 +3466,27 @@ def test_velora_home_created_private(config):
     assert (config.home.stat().st_mode & 0o777) == 0o700
 
 
-async def test_screen_context_entities_tag_end_to_end(engine, monkeypatch):
-    """Full socket path: entities in the start context reach cleanup and a
-    spoken 'tag' phrase becomes an @-mention (Cursor/code, Raw mode, no LLM)."""
+async def test_screen_context_entities_reach_cleanup_without_regex_tags(engine, monkeypatch):
+    """Screen spelling hints reach the model; its output is not tag-rewritten."""
     monkeypatch.setenv("VELORA_FAKE_STT_TEXT", "please fix the bug in tag authCheck now")
     eng, sock = engine
+    seen = []
+
+    class CapturingCleanup:
+        loaded = True
+
+        async def cleanup(self, raw, prompt, **kwargs):
+            seen.append((raw, prompt))
+            return CleanupResult(raw, True, 1)
+
+    eng.cleanup = CapturingCleanup()
     client = await connect(sock)
     await client.recv()  # ready
 
     await client.send_json({
         "cmd": "start", "session": "sc1",
         "context": {
-            "bundle_id": "com.todesktop.230313mzl4w4u92",  # Cursor → code/Raw
+            "bundle_id": "com.todesktop.230313mzl4w4u92",  # Cursor → Code
             "app_name": "Cursor", "mode": None,
             "entities": [{"type": "file", "value": "authCheck.ts"}],
         },
@@ -3481,8 +3497,9 @@ async def test_screen_context_entities_tag_end_to_end(engine, monkeypatch):
 
     final = await client.recv_event("final")
     assert final["session"] == "sc1"
-    assert "@authCheck.ts" in final["text"], final["text"]
-    assert "tag authCheck" not in final["text"]
+    assert seen and "authCheck.ts" in seen[0][1]
+    assert "tag authCheck" in seen[0][0]
+    assert final["text"] == "please fix the bug in tag authCheck now"
     client.close()
 
 
@@ -3513,3 +3530,21 @@ async def test_apply_formatting_passes_converted_text_to_llm(engine):
     assert "new line" not in fake.seen.lower()
     assert "⏎" in fake.seen
     assert applied and "\n" in text
+
+
+async def test_short_prose_final_uses_cleanup_after_warmup(engine, monkeypatch):
+    eng, sock = engine
+    monkeypatch.setenv("VELORA_FAKE_STT_TEXT", "sounds good")
+    cleanup = WarmupCleanup()
+    eng.cleanup = cleanup
+    client = await connect(sock)
+    await client.recv_event("ready")
+    await client.send_json({"cmd": "start", "session": "short-model", "context": NOTES_CONTEXT})
+    await client.send_audio(AUDIO)
+    await client.send_json({"cmd": "stop", "session": "short-model"})
+    await asyncio.to_thread(cleanup.started.wait, 1.0)
+    cleanup.release.set()
+    final = await client.recv_event("final")
+    assert final["cleanup_applied"] is True
+    assert [call[0] for call in cleanup.calls] == ["prepare", "prepared", "cleanup"]
+    client.close()

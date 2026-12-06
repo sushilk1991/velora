@@ -4,6 +4,7 @@ import copy
 import json
 import os
 from pathlib import Path
+from . import input_text
 from .data import assign, content_fields, digest, duplicate_policy, grams, norm, read, task_contract, validate
 
 SOTTO_REPO = 'juanquivilla/sotto-transcript-cleanup'
@@ -69,7 +70,7 @@ def curate(rows, holdout, ledger, seed='velora-public-20261106-v1', dev_percent=
         elif policy == 'strict' and values & seen:
             reason = 'duplicate normalized content'
         elif policy == 'same-component-contract':
-            key = (task_contract(row), row['raw'])
+            key = (task_contract(row), input_text(row))
             if key in contracts:
                 if contracts[key] != row['target']:
                     raise ValueError(f"{row['id']}: conflicting targets for task contract and raw")
@@ -78,7 +79,7 @@ def curate(rows, holdout, ledger, seed='velora-public-20261106-v1', dev_percent=
             excluded.append({'id': row['id'], 'reason': reason})
             continue
         seen.update(values)
-        if policy == 'same-component-contract':contracts[(task_contract(row),row['raw'])]=row['target']
+        if policy == 'same-component-contract':contracts[(task_contract(row),input_text(row))]=row['target']
         kept.append(copy.deepcopy(source_row))
     parent = list(range(len(kept)))
     def find(x):
@@ -110,7 +111,7 @@ def curate(rows, holdout, ledger, seed='velora-public-20261106-v1', dev_percent=
         row['scenario_group'] = 'component-' + kept[find(i)]['id']
     kept = assign(kept, seed=seed, dev_percent=dev_percent)
     validate(kept, holdout, ledger=ledger)
-    report = {'rows': len(kept), 'split': dict(collections.Counter(r['split'] for r in kept)), 'language_split': dict(collections.Counter(r['language'] + ':' + r['split'] for r in kept)), 'excluded': excluded, 'scenario_components': len({r['scenario_group'] for r in kept}), 'seed': seed, 'dev_percent': dev_percent}
+    report = {'rows': len(kept), 'split': dict(collections.Counter(r['split'] for r in kept)), 'language_split': dict(collections.Counter(r.get('language', 'unspecified') + ':' + r['split'] for r in kept)), 'excluded': excluded, 'scenario_components': len({r['scenario_group'] for r in kept}), 'seed': seed, 'dev_percent': dev_percent}
     return kept, report
 
 

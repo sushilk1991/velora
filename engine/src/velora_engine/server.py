@@ -36,13 +36,14 @@ from typing import Any, Callable, TypeVar
 import numpy as np
 
 from . import (
-    __version__, action_brain, action_fastpath, action_skills, actions,
+    __version__, action_brain, action_skills, actions,
     batch_priority, diarization, editing, formatting, models, protocol,
     text_formatting,
 )
 from .audio_store import ActiveAudioSpool, AudioStore
 from .cleanup import (
     BASE_WORDS,
+    CleanupResult,
     MS_PER_WORD,
     TIMEOUT_CEILING_MS,
     TIMEOUT_MS,
@@ -100,20 +101,6 @@ class _ActionContextTooLarge(Exception):
     """The bounded screen still exceeds Action Mode's local prefill ceiling."""
 
 
-# The attempt number of a decided (System-1) Action turn. It runs before the
-# controller's attempts 0 and 1 and never counts as one of them.
-_FAST_ATTEMPT = -1
-
-# A decided turn can add a decision and then its review (6 + 12 s at their
-# deadlines) ahead of the controller's own worst case: a cold call and a
-# repair, each with a 3 s press check, a review and a goal verifier, plus
-# one 12 s recovery wait and hard-timeout graces (~124 s). Only a turn
-# still under this many seconds decides one (3 + 18 + 124 ≈ 145 s); after
-# a slow completion check or model reload the sum would outrun the app's
-# 150 s backstop (ActionCoordinator.turnTimeout). Skills cost no decision
-# and always run.
-_FAST_ATTEMPT_MAX_ELAPSED_S = 3.0
-
 # Controller results refused before any worker ran them: the model was
 # loading, being replaced, unhealthy, or the queue wait ran out, or the
 # worker's pipe was already gone (CleanupProcess raises before writing).
@@ -123,28 +110,8 @@ _NOT_RUN_REASONS = frozenset((
     "error:cleanup worker is not connected"))
 
 
-@dataclass(frozen=True)
-class _FastReply:
-    """A decided Action turn standing in for the controller's CleanupResult.
-
-    Carries only the fields the turn pipeline reads, so the decided reply is
-    reviewed, verified and validated by exactly the controller's code path.
-    """
-
-    text: str
-    applied: bool = True
-    reason: str = ""
-    input_tokens: int = 0
 
 
-def _verdicts(answers: dict) -> str:
-    """Decision choices and their confidence for the log, never the state:
-    it holds the spoken command and screen labels.
-    Example: "next=press:0.97/0.99 target=14:0.99/0.98"."""
-    return " ".join(
-        f"{key}={answer.choice}:{answer.confidence:.2f}"
-        f"/{answer.label_mass:.2f}"
-        for key, answer in answers.items())
 
 
 class SpoolDisposition(Enum):
@@ -432,11 +399,6 @@ _UNBREAKABLE_RE = re.compile(
     r"^(?:[\w+.-]+@[\w.-]+|[a-z]+://\S+|[/~]\S+|[A-Za-z]:[/\\]\S+)$",
     re.IGNORECASE,
 )
-_EMAIL_GREETING_RE = re.compile(r"(?i)^(?:dear|hello|hi)\b[^\n]*,\n")
-_EMAIL_SIGNOFF_RE = re.compile(
-    r"(?i)\n(?:best regards|regards|sincerely),?[ \t]*(?:\n[^\n]*)?$"
-)
-
 _LIST_ITEM_START_RE = re.compile(r"^(?:\d+[.)]|[-*])\s+")
 _NUMBERED_ITEM_RE = re.compile(r"(?m)^\s*(\d+)[.)]\s+")
 
@@ -594,25 +556,34 @@ def _project_partial(
     raw_partial: str,
     raw_chunks: list[str],
     cleaned_chunks: list[str],
+    *,
+    confirmed: str | None = None,
+    live_cleaned_raw_words: int = 0,
+    live_cleaned_text: str = "",
 ) -> str:
-    """Replace only an exact, contiguous stable raw prefix with its cleanup.
+    """Compose committed cleanup, live cleanup and the confirmed source tail.
 
-    The unconfirmed Whisper tail remains visible and revisable. If the current
-    hypothesis no longer begins with the committed segment text, keep it raw:
-    publishing a guessed splice would be worse than a briefly unpolished one.
+    Structured previews contain committed words by construction; punctuation
+    can change without changing their word offsets. Legacy backends still
+    require matching source words before replacing their prefix.
     """
-    raw_partial = raw_partial.strip()
+    source = (raw_partial if confirmed is None else confirmed).strip()
+    words = source.split()
     count = min(len(raw_chunks), len(cleaned_chunks))
-    if not raw_partial or count == 0:
-        return raw_partial
-    raw_prefix = " ".join(raw_chunks[:count]).strip()
-    if raw_partial == raw_prefix:
-        tail = ""
-    elif raw_partial.startswith(raw_prefix + " "):
-        tail = raw_partial[len(raw_prefix) + 1 :]
-    else:
-        return raw_partial
-    return _join_chunks(cleaned_chunks[:count] + ([tail] if tail else []))
+    replaced = sum(len(chunk.split()) for chunk in raw_chunks[:count])
+    if not count and not live_cleaned_raw_words:
+        return source
+    if confirmed is None:
+        prefix = " ".join(raw_chunks[:count]).split()
+        key = lambda word: word.casefold().strip(".,!?;:")
+        if [key(word) for word in words[:replaced]] != [key(word) for word in prefix]:
+            return source
+    parts = cleaned_chunks[:count]
+    if live_cleaned_raw_words and live_cleaned_text:
+        committed = sum(len(chunk.split()) for chunk in raw_chunks)
+        parts = parts + [" ".join(words[replaced:committed]), live_cleaned_text]
+        replaced = committed + live_cleaned_raw_words
+    return _join_chunks(parts + [" ".join(words[replaced:])])
 
 
 def _numbering_restarts(parts: list[str]) -> bool:
@@ -671,6 +642,14 @@ class Session:
         self.preview_task: asyncio.Task[None] | None = None
         self.last_partial = ""
         self.last_raw_partial = ""
+        self.preview_confirmed: str | None = None
+        self.preview_tentative = ""
+        self.last_partial_state: tuple[str, str, str] | None = None
+        self.live_cleaned_raw_words = 0
+        self.live_cleaned_text = ""
+        self.live_clean_task: asyncio.Task[None] | None = None
+        self.live_clean_cancel = threading.Event()
+        self.live_clean_generation = 0
         # Capture the consumer's start-time choice; ordinary sessions retain
         # raw text for cleanup warm-up without projecting or sending drafts.
         self._partials_enabled = (self.context.get("stream_typing") is True
@@ -2718,46 +2697,151 @@ class Engine:
 
     async def _emit_partial(self, session: Session, partial: str | None) -> None:
         """Send one current-session partial, shared by stream and preview lanes."""
-        raw = (partial or "").strip()
-        # Empty/repeated hypotheses cannot change the draft. Completed chunk
-        # cleanup has its own projection callback, so audio-only feeds skip it.
-        if not raw or raw == session.last_raw_partial:
-            return
-
-        session.last_raw_partial = raw
-        await self._emit_projected_partial(session)
-
-    async def _emit_projected_partial(self, session: Session) -> None:
-        """Publish cleaned stable chunks plus the latest unconfirmed ASR tail."""
-        # Only a live Stream Typing consumer needs a full segment projection.
-        # Keep internal ASR/cleanup state independent of this socket surface.
-        if not session._partials_enabled or session.cancelled or self.session is not session:
-            return
-
-        cleaned: list[str] = []
-        for task in session.chunk_tasks:
-            if (
-                not task.done()
-                or task.cancelled()
-                or task.exception() is not None
-                or not isinstance(task.result(), _ChunkResult)
-            ):
-                break
-            cleaned.append(task.result().text)
-        text = _project_partial(
-            session.last_raw_partial,
-            session.chunk_raws,
-            cleaned,
-        )
-        if (
-            not text
-            or text == session.last_partial
+        state = getattr(self._session_stt(session), "last_preview_state", None)
+        confirmed = state.confirmed.strip() if state is not None else None
+        tentative = state.tentative.strip() if state is not None else ""
+        raw = (" ".join(part for part in (confirmed, tentative) if part)
+               if state is not None else (partial or "").strip())
+        if not raw or (raw, confirmed, tentative) == (
+            session.last_raw_partial, session.preview_confirmed, session.preview_tentative
         ):
             return
-        # Record before awaiting socket backpressure so two ready producers
-        # cannot emit the same transcript while the first send is suspended.
+        if confirmed is not None and session.preview_confirmed is not None:
+            previous = session.preview_confirmed.split()
+            current = confirmed.split()
+            key = lambda word: word.casefold().strip(".,!?;:")
+            if [key(word) for word in current[:len(previous)]] != [key(word) for word in previous]:
+                self._cancel_live_cleanup(session)
+        session.last_raw_partial = raw
+        session.preview_confirmed = confirmed
+        session.preview_tentative = tentative
+        await self._emit_projected_partial(session)
+        self._start_live_cleanup(session)
+
+    async def _emit_projected_partial(self, session: Session) -> None:
+        """Publish cleaned confirmed words and the immediately visible draft."""
+        if not session._partials_enabled or session.cancelled or self.session is not session:
+            return
+        cleaned: list[str] = []
+        for task in session.chunk_tasks:
+            if (not task.done() or task.cancelled() or task.exception() is not None
+                    or not isinstance(task.result(), _ChunkResult)):
+                break
+            cleaned.append(task.result().text)
+        confirmed = _project_partial(
+            session.last_raw_partial, session.chunk_raws, cleaned,
+            confirmed=session.preview_confirmed,
+            live_cleaned_raw_words=session.live_cleaned_raw_words,
+            live_cleaned_text=session.live_cleaned_text,
+        )
+        tentative = session.preview_tentative
+        text = " ".join(part for part in (confirmed, tentative) if part)
+        state = (text, confirmed, tentative)
+        if not text or state == session.last_partial_state:
+            return
         session.last_partial = text
-        await self._send({"event": "partial", "session": session.id, "text": text})
+        session.last_partial_state = state
+        await self._send({"event": "partial", "session": session.id, "text": text,
+                          "confirmed": confirmed, "tentative": tentative})
+
+    def _native_stream_request(self, session: Session, raw: str):
+        """Resolve student controls without rewriting the model's raw input."""
+        config = self._session_config(session)
+        ctx = session.context
+        mode = formatting.resolve_mode(config, ctx.get("bundle_id"), ctx.get("mode"))
+        category = formatting.category_for_bundle(ctx.get("bundle_id"))
+        use_llm = config.cleanup_enabled and mode.formatting != "off" and mode.steps is None
+        prompt = session.stream_prompt or formatting.build_system_prompt(
+            mode, config, ctx.get("app_name"), category, session.start_entities)
+        gate = formatting.GateResult(
+            mode, category, use_llm, "llm" if use_llm else "formatting_off", raw, prompt,
+        )
+        context = build_native_context(
+            gate, config, raw, app_name=ctx.get("app_name"), entities=session.start_entities)
+        return gate, context
+
+    @staticmethod
+    def _cancel_live_cleanup(session: Session) -> None:
+        session.live_clean_cancel.set()
+        session.live_clean_generation += 1
+        if session.live_clean_task is not None:
+            session.live_clean_task.cancel()
+        session.live_cleaned_raw_words = 0
+        session.live_cleaned_text = ""
+
+    def _start_live_cleanup(self, session: Session) -> None:
+        cleanup = self.cleanup
+        if (self.session is not session or session.cancelled or not session._partials_enabled
+                or session.preview_confirmed is None or session.streaming_disabled
+                or not self._session_config(session).streaming_cleanup
+                or not isinstance(cleanup, NativeCleanupRouter)
+                or not cleanup.native_enabled or not cleanup.loaded
+                or (session.live_clean_task is not None and not session.live_clean_task.done())
+                or any(not task.done() for task in session.chunk_tasks)):
+            return
+        committed = sum(len(chunk.split()) for chunk in session.chunk_raws)
+        words = session.preview_confirmed.split()[committed + session.live_cleaned_raw_words:]
+        if not words:
+            return
+        boundaries = [i + 1 for i, word in enumerate(words) if word.endswith((".", "?", "!"))]
+        if len(words) >= 3 and words[-1].endswith((".", "?", "!")):
+            count = len(words)
+        elif len(words) >= 12:
+            count = boundaries[-1] if boundaries else len(words)
+        else:
+            return
+        raw = " ".join(words[:count])
+        gate, context = self._native_stream_request(session, raw)
+        if context is None:
+            return
+        cancel = threading.Event()
+        session.live_clean_cancel = cancel
+        generation = session.live_clean_generation
+        offset = session.live_cleaned_raw_words
+        session.live_clean_task = asyncio.create_task(self._run_live_cleanup(
+            session, raw, count, offset, gate.system_prompt or STATIC_SYSTEM_PROMPT,
+            context, cancel, generation))
+
+    async def _run_live_cleanup(self, session: Session, raw: str, count: int, offset: int,
+                                prompt: str, context: dict, cancel: threading.Event,
+                                generation: int) -> None:
+        current = asyncio.current_task()
+        applied = False
+        request = asyncio.create_task(self.cleanup.cleanup_dictation(
+            raw, prompt, context, timeout_ms=2500, cancel_event=cancel,
+            allowed_terms=context["vocabulary"],
+        ))
+        try:
+            # Task cancellation must not tear down the native worker and make
+            # finalization reload it. Its bounded request observes our own
+            # cancellation event; stop never waits for this display task.
+            result = await asyncio.shield(request)
+            if (result.applied and not cancel.is_set() and self.session is session
+                    and not session.cancelled and generation == session.live_clean_generation):
+                session.live_cleaned_raw_words = offset + count
+                session.live_cleaned_text = _join_chunks([session.live_cleaned_text, result.text])
+                applied = True
+                await self._emit_projected_partial(session)
+        except asyncio.CancelledError:
+            cancel.set()
+            # Keep ownership until cooperative cancellation releases the
+            # router lock, even if stop and segment commit both cancel us.
+            while not request.done():
+                try:
+                    await asyncio.shield(request)
+                except asyncio.CancelledError:
+                    cancel.set()
+                except Exception:
+                    break
+            with contextlib.suppress(asyncio.CancelledError, Exception):
+                request.result()
+        except Exception:
+            log.exception("live cleanup failed; raw preview remains available")
+        finally:
+            if session.live_clean_task is current:
+                session.live_clean_task = None
+            if applied or generation != session.live_clean_generation:
+                self._start_live_cleanup(session)
 
     async def _feed_one(self, session: Session, chunk: np.ndarray) -> None:
         if session.cancelled:  # aborted: drain frames without touching STT
@@ -2792,7 +2876,6 @@ class Engine:
                 "stall_after_s": self._stt_stall_s(
                     self._next_stt_samples(session)),
             })
-        await self._emit_partial(session, partial)
         # Segment streaming: clean freshly-decoded segments WHILE the user
         # speaks. Any failure only costs the streaming fast path; finalization
         # falls back to whole-text cleanup.
@@ -2802,6 +2885,7 @@ class Engine:
         except Exception:
             log.exception("segment scheduling failed")
             session.streaming_disabled = True
+        await self._emit_partial(session, partial)
 
     async def _feed_loop(self, session: Session) -> None:
         while True:
@@ -3029,6 +3113,7 @@ class Engine:
         if session is None:
             return
         self.session = None
+        self._cancel_live_cleanup(session)
         session.cancelled = True
         # Stop optional previews immediately when cancellation detaches the
         # take. Decoder settings are restored later on their owning executor.
@@ -3060,6 +3145,7 @@ class Engine:
 
     @staticmethod
     def _cancel_chunk_tasks(session: Session) -> None:
+        Engine._cancel_live_cleanup(session)
         for task in session.chunk_tasks:
             Engine._cancel_chunk_task(session, task)
 
@@ -3129,6 +3215,7 @@ class Engine:
                 return
             await self._error("cancel: no active session", msg.get("session"))
             return
+        self._cancel_live_cleanup(session)
         self._cancelling_session = True
         detached = asyncio.Event()
 
@@ -3317,6 +3404,7 @@ class Engine:
 
     def _begin_finalize(self, session: Session, auto_stopped: bool = False) -> None:
         """Publish finalizing state before returning control to the socket reader."""
+        self._cancel_live_cleanup(session)
         self._finalizing = True
         self._finalizing_session_id = session.id
         self._finalizing_session = session
@@ -3514,6 +3602,7 @@ class Engine:
     def _on_new_segment(self, session: Session, seg_raw: str) -> None:
         """Schedule cleanup for one freshly-decoded raw segment (or merge it
         into the previous chunk when it opens with a retraction)."""
+        self._cancel_live_cleanup(session)
         seg_raw = seg_raw.strip()
         if not seg_raw or session.cancelled or session.streaming_disabled:
             return
@@ -3536,15 +3625,18 @@ class Engine:
         # whole-text path at stop instead.
         if session.stream_prompt is None:
             ctx = session.context
-            gate = formatting.run_gate(
-                seg_raw,
-                self._session_config(session),
-                bundle_id=ctx.get("bundle_id"),
-                app_name=ctx.get("app_name"),
-                explicit_mode=ctx.get("mode"),
-                entities=session.start_entities,
-            )
-            if not gate.use_llm and gate.reason in {"short_utterance", "formatting_off"}:
+            if isinstance(self.cleanup, NativeCleanupRouter) and self.cleanup.native_enabled:
+                gate, _ = self._native_stream_request(session, seg_raw)
+            else:
+                gate = formatting.run_gate(
+                    seg_raw,
+                    self._session_config(session),
+                    bundle_id=ctx.get("bundle_id"),
+                    app_name=ctx.get("app_name"),
+                    explicit_mode=ctx.get("mode"),
+                    entities=session.start_entities,
+                )
+            if not gate.use_llm and gate.reason == "formatting_off":
                 # This is a segment of an already-long recording, not a short
                 # standalone utterance. Probe the session mode's long-text path
                 # so a short first segment does not disable streaming for the
@@ -3639,6 +3731,7 @@ class Engine:
         # cancelled task replaced by a cross-boundary correction cannot leak
         # stale text back into the draft.
         asyncio.create_task(self._emit_projected_partial(session))
+        self._start_live_cleanup(session)
 
     async def _clean_chunk_task(
         self,
@@ -3691,6 +3784,17 @@ class Engine:
             cleanup = self.cleanup
             if system_prompt is None or cleanup is None:
                 return _ChunkResult(fallback(), 0)
+            if (isinstance(session, Session) and isinstance(cleanup, NativeCleanupRouter)
+                    and cleanup.native_enabled and not romanize):
+                gate, native_context = self._native_stream_request(session, seg_raw)
+                if native_context is not None:
+                    result = await cleanup.cleanup_dictation(
+                        seg_raw, system_prompt, native_context,
+                        timeout_ms=timeout_ms, cancel_event=cancel_event,
+                        allowed_terms=session.stream_allowed_terms,
+                    )
+                    return _ChunkResult(result.text if result.applied else seg_raw,
+                                        result.ms, applied=result.applied)
             piece = timeout_ms is not None
             if prev_text:
                 # Context follows the stable prefix. Bounded pieces need more
@@ -3724,7 +3828,7 @@ class Engine:
             # breaks before the LLM ever sees the chunk.
             seg_input = (
                 seg_raw if romanize or input_stage is _InputStage.gated else
-                formatting.apply_spoken_commands(formatting.scrub_fillers(seg_raw))
+                formatting.apply_spoken_commands(seg_raw)
             )
             if not seg_input.strip():
                 # A chunk that was ONLY a break command must keep its break.
@@ -3774,7 +3878,6 @@ class Engine:
         queue_timeout_s: float | None = None,
         progress_session: Session | None = None,
         previous_text: str | None = None,
-        email_envelope: bool = False,
         input_stage: _InputStage = _InputStage.raw,
     ) -> _ChunkResult:
         """Reuse streaming's per-chunk cleanup and seam prompt in raw order."""
@@ -3865,23 +3968,6 @@ class Engine:
                         "stall_after_s": self._cleanup_stall_s(),
                     })
                 queue_timeout_s = None
-        if email_envelope and cleaned:
-            # A model can vary its salutation or sign-off per piece. Keep the
-            # first greeting and last sign-off, regardless of exact wording.
-            first_greeting = next(
-                (index for index, part in enumerate(cleaned)
-                 if _EMAIL_GREETING_RE.match(part)), None
-            )
-            last_signoff = next(
-                (index for index in range(len(cleaned) - 1, -1, -1)
-                 if _EMAIL_SIGNOFF_RE.search(cleaned[index])), None
-            )
-            for index, part in enumerate(cleaned):
-                if index != first_greeting:
-                    part = _EMAIL_GREETING_RE.sub("", part, count=1)
-                if index != last_signoff:
-                    part = _EMAIL_SIGNOFF_RE.sub("", part, count=1)
-                cleaned[index] = part
         # The source seam determines whether a space belongs between pieces.
         # Splitting inside one CJK token has no separator; adjacent STT tokens do.
         joined = ""
@@ -4117,7 +4203,7 @@ class Engine:
         if not assembled.strip():
             return None
         # Gate over the FULL raw text — for its GateResult fields only
-        # (replacements/tags/category/chat rules, now with stop-time entities).
+        # (replacements/category/chat rules, now with stop-time entities).
         # Its use_llm is deliberately ignored: no second LLM pass here.
         text = formatting.postprocess(assembled, gate)
         # applied reflects whether the LLM actually cleaned ANY chunk — a
@@ -4369,8 +4455,7 @@ class Engine:
         native_context = None
         router = self.cleanup if isinstance(self.cleanup, NativeCleanupRouter) else None
         if (router is not None and router.native_enabled and not router.native_error
-                and _cleanup_units(gate.text) <= CLEANUP_SINGLE_CALL_UNITS
-                and not (session is not None and session.chunk_tasks)):
+                and _cleanup_units(gate.text) <= CLEANUP_SINGLE_CALL_UNITS):
             native_context = build_native_context(
                 gate, config, raw, app_name=app_name, entities=entities)
         desired_loaded = bool(self.cleanup and self.cleanup.loaded)
@@ -4434,7 +4519,6 @@ class Engine:
                     romanize=gate.romanize,
                     queue_timeout_s=queue_timeout_s,
                     progress_session=session,
-                    email_envelope=gate.mode.name == "Email",
                     input_stage=_InputStage.gated,
                 )
                 text = formatting.postprocess(result.text, gate)
@@ -5328,13 +5412,20 @@ class Engine:
         except Exception:  # noqa: BLE001 — memory hygiene cannot fail the action
             log.debug("writing model hibernation skipped", exc_info=True)
 
-    async def _action_busy_reason(self) -> tuple[str, str] | None:
+    async def _action_busy_reason(
+        self, session: actions.ActionSession | None = None, *, check_cleanup: bool = True,
+    ) -> tuple[str, str] | None:
         if self.session is not None or self._starting or self._finalizing:
             return ("action: busy (dictation in progress)", "busy")
         if (self._reprocessing or self._transcribing
                 or self._meeting_notes_running or self._editing or self._planning):
             return ("action: busy (another job in progress)", "busy")
-        if self.cleanup is None:
+        if check_cleanup and self.cleanup is None and not (session is not None and (
+            session.context.brain_backend != "local"
+            or actions.needs_app_presentation(session)
+            or actions.turn_is_observed_toggle_done({"done": True}, session)
+            or action_skills.reply_for(session) is not None
+        )):
             return ("action: writing model unavailable", "cleanup_unavailable")
         return None
 
@@ -5398,7 +5489,11 @@ class Engine:
                 f"action: command over {actions.MAX_TRANSCRIPT_CHARS} characters",
                 "too_large")
             return
-        busy = await self._action_busy_reason()
+        context = actions.ActionContext.from_dict(msg.get("context"))
+        context.transcript = transcript
+        session = actions.ActionSession(
+            transcript, context, require_target_verifier=True)
+        busy = await self._action_busy_reason(session)
         if busy is not None:
             await fail(*busy)
             return
@@ -5411,10 +5506,6 @@ class Engine:
             log.info("action_start: replacing an abandoned session %s", self._action_id)
             self._drop_action_session(self._action_id)
             await self._release_action_memory()
-        context = actions.ActionContext.from_dict(msg.get("context"))
-        context.transcript = transcript
-        session = actions.ActionSession(
-            transcript, context, require_target_verifier=True)
         self._action_session = session
         self._action_id = msg.get("id")
         self._action_terminal = False
@@ -5439,7 +5530,7 @@ class Engine:
         if session is None or msg.get("id") != self._action_id:
             await fail("action: no session with that id", "no_session")
             return
-        busy = await self._action_busy_reason()
+        busy = await self._action_busy_reason(session, check_cleanup=False)
         if busy is not None:
             await fail(*busy)
             return
@@ -5456,6 +5547,11 @@ class Engine:
         if not isinstance(observation, dict):
             await fail("action: missing 'observation'", "invalid_arguments")
             return
+        message = session.observation_message(observation)
+        busy = await self._action_busy_reason(session)
+        if busy is not None:
+            await fail(*busy)
+            return
         # The app may spend tens of seconds carrying out a batch. Prevent the
         # idle miner from owning the one cleanup worker when the next
         # interactive planning turn arrives.
@@ -5465,7 +5561,7 @@ class Engine:
         self._planning = True
         self._action_cancel.clear()
         asyncio.create_task(self._run_action_turn(
-            dict(msg), session, session.observation_message(observation)))
+            dict(msg), session, message))
 
     async def _run_action_turn(self, msg: dict[str, Any],
                                session: actions.ActionSession,
@@ -5505,27 +5601,6 @@ class Engine:
                 parsed = {"sends": False, "steps": [], "done": True}
                 turn = session.accept_reply(json.dumps(
                     parsed, ensure_ascii=False, separators=(",", ":")))
-            # Deliberate pressure hibernation is restored inside this task, not
-            # in the socket-command dispatcher. Model loading takes seconds;
-            # ping/cancel/status frames must remain responsive throughout.
-            if turn is None and getattr(self.cleanup, "hibernated", False):
-                loaded = await self._ensure_cleanup_loaded(self._action_cancel)
-                if self._action_cancel.is_set():
-                    self._drop_action_session(msg.get("id"))
-                    self._schedule_action_cleanup()
-                    await send_after_planning({
-                        "event": "action_failed", "id": msg.get("id"),
-                        "code": "cancelled", "error": "action: cancelled",
-                    })
-                    return
-                if not loaded:
-                    self._mark_action_terminal(msg.get("id"))
-                    await send_after_planning({
-                        "event": "action_failed", "id": msg.get("id"),
-                        "code": "planner_unavailable",
-                        "error": "the local action model could not leave hibernation",
-                    })
-                    return
             if self._action_cancel.is_set():
                 self._drop_action_session(msg.get("id"))
                 self._schedule_action_cleanup()
@@ -5534,13 +5609,6 @@ class Engine:
                     "code": "cancelled", "error": "action: cancelled",
                 })
                 return
-            # An accepted exact press is already bound to one observed target
-            # by capability checks. On its fresh post-click observation, ask the
-            # completion model directly whether unique active content proves
-            # the spoken goal. A refusal or malformed verdict is only an
-            # optimization miss: fall back to the normal controller below.
-            direct_goal_check = session.direct_goal_check_pending
-            session.direct_goal_check_pending = False
             # The switch the command names already shows the asked-for state
             # on this fresh observation: ends without a model call.
             if (turn is None
@@ -5551,73 +5619,70 @@ class Engine:
                 turn = session.accept_reply(
                     '{"sends":false,"steps":[],"done":true}')
 
-            # System 1: an obvious turn is decided (~0.2 s) instead of
-            # generated (3-10 s). Any refusal falls through to the controller.
-            #
-            #   attempts:  [FAST] → 0 → 1 (repair)
-            #               └ refused: no repair note, no rejection count
-            fast_reply = None
             if turn is None:
-                fast_reply = await self._fast_action_reply(session, t0)
+                try:
+                    skill = action_skills.reply_for(session)
+                    if skill is not None:
+                        turn = session.accept_reply(json.dumps(skill, ensure_ascii=False))
+                except Exception:  # A refused skill leaves the controller its turn.
+                    log.exception("action skill failed; controller runs")
             controller_attempts = [0, 1] if turn is None else []
-            if fast_reply is not None:
-                controller_attempts.insert(0, _FAST_ATTEMPT)
-            fast_accepted = False
             for attempt in controller_attempts:
                 authoritative_ui_refusal = False
-                if attempt == _FAST_ATTEMPT:
-                    result = _FastReply(fast_reply)
-                else:
-                    # The repair carries the actual rejection: "not valid JSON"
-                    # teaches nothing when the JSON was fine and a rule was broken.
-                    prompt = (session.system_prompt()
-                              if attempt == 0 or not last_error
-                              else session.system_prompt() + "\n"
-                                   + actions.turn_repair_note(last_error))
-                    cold_prefix = session.controller_calls == 0
-                    turn_timeout_ms = (actions.FIRST_TURN_TIMEOUT_MS
-                                       if cold_prefix
-                                       else actions.PLAN_TIMEOUT_MS)
-                    brain = session.context.brain_backend
-                    result = None
-                    if brain != "local":
-                        cli_result = await action_brain.plan_with_cli_brain(
-                            brain, message, prompt,
-                            timeout_ms=turn_timeout_ms,
-                            cancel_event=self._action_cancel,
-                        )
-                        if cli_result.applied or self._action_cancel.is_set():
-                            result = cli_result
-                        else:
-                            log.info(
-                                "action brain %s unavailable (%s); falling back to local MLX",
-                                brain, cli_result.reason)
-                    if result is None:
-                        result = await self.cleanup.cleanup(
-                            message, prompt,
-                            # The cold-start budget covers the session's FIRST
-                            # controller call only (turn 2 when turn 1 was
-                            # decided); the repair rides the now-warm prefix.
-                            # Without this the worst case (2×35s) outran the app's
-                            # backstop and a healthy engine got cancelled
-                            # mid-answer (review finding).
-                            timeout_ms=turn_timeout_ms,
-                            check_ratio=False,
-                            cancel_event=self._action_cancel,
-                            max_tokens=actions.PLAN_MAX_TOKENS,
-                            # Every turn of a session shares the same system prompt;
-                            # two synthetic user messages make their common token
-                            # prefix exactly that prompt, so turn 2+ skips its ~2k
-                            # tokens of prefill (~1.5s per turn on a 4B).
-                            prefix_candidates=[(prompt, "a"), (prompt, "b")],
-                            cache_scope="action",
-                            max_input_tokens=actions.ACTION_MAX_INPUT_TOKENS,
-                        )
-                    # Count only calls a worker ran. A plain `timeout` still
-                    # counts: its worker prefilled the prompt, and a second
-                    # cold budget would bring back the 2 x 35 s worst case.
-                    if result.reason not in _NOT_RUN_REASONS:
-                        session.controller_calls += 1
+                # The repair carries the actual rejection: "not valid JSON"
+                # teaches nothing when the JSON was fine and a rule was broken.
+                prompt = session.system_prompt()
+                attempt_message = message
+                if attempt != 0 and last_error:
+                    attempt_message += "\n" + actions.turn_repair_note(last_error)
+                cold_prefix = session.controller_calls == 0
+                turn_timeout_ms = (actions.FIRST_TURN_TIMEOUT_MS
+                                   if cold_prefix
+                                   else actions.PLAN_TIMEOUT_MS)
+                brain = session.context.brain_backend
+                result = None
+                if brain != "local":
+                    cli_result = await action_brain.plan_with_cli_brain(
+                        brain, attempt_message, prompt,
+                        timeout_ms=turn_timeout_ms,
+                        cancel_event=self._action_cancel,
+                    )
+                    if cli_result.applied or self._action_cancel.is_set():
+                        result = cli_result
+                    else:
+                        log.info(
+                            "action brain %s unavailable (%s); falling back to local MLX",
+                            brain, cli_result.reason)
+                if result is None and (self.cleanup is None or (
+                    getattr(self.cleanup, "hibernated", False)
+                    and not await self._ensure_cleanup_loaded(self._action_cancel)
+                )):
+                    result = CleanupResult(message, False, 0, "not_loaded")
+                if result is None:
+                    result = await self.cleanup.cleanup(
+                        attempt_message, prompt,
+                        # The cold-start budget covers the session's FIRST
+                        # controller call only; the repair uses the warm prefix.
+                        # Without this the worst case (2×35s) outran the app's
+                        # backstop and a healthy engine got cancelled
+                        # mid-answer (review finding).
+                        timeout_ms=turn_timeout_ms,
+                        check_ratio=False,
+                        cancel_event=self._action_cancel,
+                        max_tokens=actions.PLAN_MAX_TOKENS,
+                        # Every turn of a session shares the same system prompt;
+                        # two synthetic user messages make their common token
+                        # prefix exactly that prompt, so turn 2+ skips its ~2k
+                        # tokens of prefill (~1.5s per turn on a 4B).
+                        prefix_candidates=[(prompt, "a"), (prompt, "b")],
+                        cache_scope="action",
+                        max_input_tokens=actions.ACTION_MAX_INPUT_TOKENS,
+                    )
+                # Count only calls a worker ran. A plain `timeout` still
+                # counts: its worker prefilled the prompt, and a second
+                # cold budget would bring back the 2 x 35 s worst case.
+                if result.reason not in _NOT_RUN_REASONS:
+                    session.controller_calls += 1
                 if self._action_cancel.is_set():
                     self._drop_action_session(msg.get("id"))
                     # action_cancel/action_end may have arrived while the
@@ -5631,10 +5696,7 @@ class Engine:
                     return
                 if not result.applied:
                     if result.reason == "context_limit":
-                        raise _ActionContextTooLarge(
-                            "screen context needs "
-                            f"{result.input_tokens} tokens; the safe local limit is "
-                            f"{actions.ACTION_MAX_INPUT_TOKENS}")
+                        raise _ActionContextTooLarge(self._action_context_limit_message(result))
                     model_unavailable_error = (
                         f"model unavailable ({result.reason or 'no output'})")
                     # A call no worker ran rejected no reply: the next attempt
@@ -5668,12 +5730,16 @@ class Engine:
                     # and recipient-addressed content.
                     if actions.turn_requires_target_verifier(parsed, session):
                         authoritative_ui_refusal = True
-                        verifier_prompt = actions.build_target_verifier_prompt(
-                            session.current_ui_snapshot)
+                        verifier_prompt = actions.build_target_verifier_prompt()
                         verifier_message = actions.target_verifier_message(
                             session.transcript,
                             str(parsed.get("goal") or session.goal),
-                            parsed.get("steps") or [])
+                            parsed.get("steps") or [], session.current_ui_snapshot)
+                        if self.cleanup is None or (
+                            getattr(self.cleanup, "hibernated", False)
+                            and not await self._ensure_cleanup_loaded(self._action_cancel)
+                        ):
+                            raise _ActionModelUnavailable("target verifier unavailable (not_loaded)")
                         verdict = await self.cleanup.cleanup(
                             verifier_message, verifier_prompt,
                             timeout_ms=actions.VERIFIER_TIMEOUT_MS,
@@ -5693,11 +5759,7 @@ class Engine:
                             return
                         if not verdict.applied:
                             if verdict.reason == "context_limit":
-                                raise _ActionContextTooLarge(
-                                    "screen context needs "
-                                    f"{verdict.input_tokens} tokens; "
-                                    "the safe local limit is "
-                                    f"{actions.ACTION_MAX_INPUT_TOKENS}")
+                                raise _ActionContextTooLarge(self._action_context_limit_message(verdict))
                             raise _ActionModelUnavailable(
                                 "target verifier unavailable ("
                                 + str(verdict.reason or "no output") + ")")
@@ -5711,41 +5773,15 @@ class Engine:
                         reply_text = json.dumps(
                             parsed, ensure_ascii=False, separators=(",", ":"))
                     turn = session.accept_reply(reply_text)
-                    fast_accepted = attempt == _FAST_ATTEMPT
-                    if fast_accepted:
-                        action_fastpath.record_accepted(session, turn)
                     break
-                except _ActionContextTooLarge as exc:
-                    # Only the decided turn's own review overflowed; the
-                    # controller has not been asked, so it gets the turn.
-                    if attempt != _FAST_ATTEMPT:
-                        raise
-                    session.state.allowed_ui_attestation = None
-                    action_fastpath.record_refused(
-                        session, json.loads(result.text))
-                    log.info("action fast turn fell back: %s", exc)
-                    continue
                 except _ActionModelUnavailable as exc:
                     session.state.allowed_ui_attestation = None
-                    if attempt == _FAST_ATTEMPT:
-                        action_fastpath.record_refused(
-                            session, json.loads(result.text))
-                        log.info("action fast turn fell back: %s", exc)
-                        continue
                     last_error = str(exc)
                     model_unavailable_error = last_error
                     if attempt == 0:
                         await wait_for_model_recovery_once()
                 except actions.PlanError as exc:
                     session.state.allowed_ui_attestation = None
-                    # A refused decided turn is not the controller's mistake:
-                    # it must neither feed the repair note nor count as a
-                    # repeated rejection.
-                    if attempt == _FAST_ATTEMPT:
-                        action_fastpath.record_refused(
-                            session, json.loads(result.text))
-                        log.info("action fast turn fell back: %s", exc)
-                        continue
                     had_plan_error = True
                     last_error = str(exc)
                     repeats = session.note_rejected_reply(result.text)
@@ -5810,9 +5846,9 @@ class Engine:
             if msg.get("id") is not None:
                 evt["id"] = msg.get("id")
             self._restart_if_cleanup_unhealthy()
-            log.info("action turn %d: %d steps sends=%s done=%s fast=%s ms=%d",
+            log.info("action turn %d: %d steps sends=%s done=%s ms=%d",
                      session.turns_used, len(turn["steps"]), session.sends,
-                     turn["done"], fast_accepted, ms)
+                     turn["done"], ms)
             await send_after_planning(evt)
         except _ActionContextTooLarge as exc:
             self._mark_action_terminal(msg.get("id"))
@@ -5835,62 +5871,15 @@ class Engine:
                 self._planning = False
             self._schedule_mining()
 
-    async def _fast_action_reply(
-            self, session: actions.ActionSession,
-            turn_started: float) -> str | None:
-        """A decided reply for an obvious Action turn, or None.
+    def _action_context_limit_message(self, result) -> str:
+        active_ctx = getattr(self.cleanup, "max_context_tokens", None)
+        limit = (min(actions.ACTION_MAX_INPUT_TOKENS, active_ctx)
+                 if type(active_ctx) is int else actions.ACTION_MAX_INPUT_TOKENS)
+        if result.input_tokens > 0:
+            return f"screen context needs {result.input_tokens} tokens; the safe local limit is {limit}"
+        return f"screen context exceeds the safe local limit ({limit} tokens)"
 
-        None whenever the turn is not a known shape, the loaded engine cannot
-        decide, or the model is not confident; the controller then runs. Its
-        own failure is also None: an optimisation must never fail an action.
-        `turn_started` is the turn's `perf_counter` start.
-        """
-        try:
-            # A skill is a rule, not a model read: it needs no calibrated
-            # model and goes first ("play X on YouTube"). It costs no
-            # decision, so the elapsed gate below never turns it off.
-            skill = action_skills.reply_for(session)
-            if skill is not None:
-                log.info("action skill %s", skill["steps"][-1]["do"])
-                return json.dumps(
-                    skill, ensure_ascii=False, separators=(",", ":"))
 
-            if (time.perf_counter() - turn_started
-                    >= _FAST_ATTEMPT_MAX_ELAPSED_S):
-                return None
-            return await self._decide_action_reply(session)
-        except Exception:  # noqa: BLE001 — the controller is the fallback
-            log.exception("action fast path failed; controller runs")
-            return None
-
-    async def _decide_action_reply(
-            self, session: actions.ActionSession) -> str | None:
-        decide = getattr(self.cleanup, "decide", None)
-        model_id = getattr(self.cleanup, "model_id", None)
-        if (decide is None or self._action_cancel.is_set()
-                or model_id not in action_fastpath.CALIBRATED_MODEL_IDS):
-            return None
-        proposal = action_fastpath.propose(session)
-        if proposal is None:
-            return None
-
-        result = await decide(
-            proposal.state, list(proposal.questions),
-            cancel_event=self._action_cancel,
-            max_input_tokens=actions.ACTION_MAX_INPUT_TOKENS,
-        )
-        if not result.ok:
-            log.info("action fast path %s unavailable: %s %s",
-                     proposal.shape, result.status, result.reason)
-            return None
-
-        reply = action_fastpath.reply_for(session, proposal, result.answers)
-        log.info("action fast path %s %s ms=%d %s", proposal.shape,
-                 "proposed" if reply is not None else "declined",
-                 result.ms, _verdicts(result.answers))
-        if reply is None:
-            return None
-        return json.dumps(reply, ensure_ascii=False, separators=(",", ":"))
 
     async def _cmd_reprocess(self, msg: dict[str, Any]) -> None:
         msg = dict(msg)

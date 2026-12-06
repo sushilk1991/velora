@@ -3114,14 +3114,21 @@ final class DictationController: NSObject {
                 sendShortcutLabel: previous?.sendShortcutLabel)
             if fallback != nil { ActivityStore.shared.record(.modelFallback) }
 
-        case .partial(let session, let text):
+        case .partial(let session, let text, let confirmed, let tentative):
             guard session == sessionID, phase != .idle else { return }
             // Ordinary dictation keeps provisional Whisper output out of the
             // HUD and target. Stream Typing alone owns an exact live range and
             // may replace it; the authoritative final still wins below.
             if let stream = streamSession, stream.session == session {
-                stream.draft.update(text, mode: stream.mode)
+                stream.draft.update(confirmed, mode: stream.mode)
+                if stream.draft is StreamPreviewTypingSession {
+                    hud.model.liveConfirmed = confirmed
+                    hud.model.liveTentative = tentative
+                    hud.model.liveTranscript = text
+                }
             } else if sessionShowsLiveWords {
+                hud.model.liveConfirmed = confirmed
+                hud.model.liveTentative = tentative
                 hud.model.liveTranscript = text
             }
 
@@ -4707,6 +4714,10 @@ extension DictationController: HotkeyMonitorDelegate {
                 target: previewTarget,
                 inputGeneration: inputGeneration
             ) { [weak self] text in
+                if text.isEmpty {
+                    self?.hud.model.liveConfirmed = ""
+                    self?.hud.model.liveTentative = ""
+                }
                 self?.hud.model.liveTranscript = text
             }
             startStreamRecording(

@@ -39,12 +39,12 @@ extension MicrophoneStreamCapture: MicrophoneStreamCapturing {}
 struct CaptureTakeLevel: Equatable {
     /// Loudest sample, 0...1 of full scale.
     let peak: Float
-    /// RMS of the loudest ~100 ms chunk sent to the engine.
+    /// RMS of the loudest ~50 ms chunk sent to the engine.
     let loudestChunkRMS: Float
 }
 
 /// Microphone capture: a directly selected AVCaptureDevice converted to 16 kHz mono
-/// Float32, delivered as ~100 ms chunks (1600 samples / 6400 bytes) for the
+/// Float32, delivered as ~50 ms chunks (800 samples / 3200 bytes) for the
 /// engine, plus normalized RMS levels for the HUD waveform.
 ///
 /// Chunk callbacks fire on a private serial queue (callers forward to their
@@ -60,8 +60,8 @@ final class AudioCapture {
 
     /// Output format required by the engine (docs/ARCHITECTURE.md).
     static let sampleRate: Double = 16_000
-    /// ~100 ms at 16 kHz.
-    private static let chunkFrames = 1600
+    /// ~50 ms at 16 kHz.
+    static let chunkFrames = 800
 
     private let source: any MicrophoneStreamCapturing
     private let scheduleStartupCheck: (TimeInterval, DispatchWorkItem) -> Void
@@ -121,7 +121,7 @@ final class AudioCapture {
         self.scheduleStartupCheck = scheduleStartupCheck
     }
 
-    /// Starts capture. `onChunk` receives raw Float32 LE PCM (~100 ms each);
+    /// Starts capture. `onChunk` receives raw Float32 LE PCM (~50 ms each);
     /// `onLevel` receives a frequency spectrum (0…1 per band, main queue) for
     /// the HUD waveform, roughly every 32 ms.
     func start(
@@ -200,7 +200,7 @@ final class AudioCapture {
     /// Stops capture and tears down the tap. Safe to call when not running.
     ///
     /// Synchronously drains the buffer queue: already-queued tap callbacks
-    /// run first, then the partial tail chunk (< 100 ms) is flushed to the
+    /// run first, then the partial tail chunk (< 50 ms) is flushed to the
     /// chunk handler as-is — so the last syllable reaches the engine before
     /// the caller sends `stop`.
     func stop(completion: @escaping () -> Void = {}) {
@@ -373,7 +373,7 @@ final class AudioCapture {
 
     // MARK: - Buffer accumulation (bufferQueue only)
 
-    /// Appends converted samples, emits fixed ~100 ms chunks to the engine, and
+    /// Appends converted samples, emits fixed ~50 ms chunks to the engine, and
     /// emits a frequency spectrum for the HUD on a short (~32 ms) hop.
     private func accumulate(_ samples: [Float]) {
         guard chunkHandler != nil, !limitReached else { return }
@@ -383,7 +383,7 @@ final class AudioCapture {
         let accepted = samples.prefix(allowed)
         receivedSamples += accepted.count
         // Take level: loudest sample, and the loudest chunk's RMS on the same
-        // 100 ms grid the engine's speech tracker uses.
+        // 50 ms grid the engine's speech tracker uses.
         for sample in accepted {
             takePeak = max(takePeak, abs(sample))
         }
@@ -422,7 +422,7 @@ final class AudioCapture {
             }
         }
 
-        // Send a partial final chunk when the limit falls between 100 ms
+        // Send a partial final chunk when the limit falls between 50 ms
         // chunks, then ask the main queue to stop the microphone once.
         if let maxSamples, receivedSamples >= maxSamples {
             if !pending.isEmpty {

@@ -89,7 +89,7 @@ struct Request {
     int max_tokens, deadline_ms;
     std::string draft_text;
     static Request parse(const json & r,int output_limit=512) {
-        Request q{field(r,"id",128),field(r,"system",16384),field(r,"user",65536),
+        Request q{field(r,"id",128),field(r,"system",65536),field(r,"user",131072),
                   integer(r,"max_tokens",std::min(256,output_limit),1,output_limit),integer(r,"deadline_ms",10000,1,120000)};
         if(r.contains("draft_text")){
             if(!r.at("draft_text").is_string())throw std::runtime_error("invalid draft_text");
@@ -131,7 +131,7 @@ struct Runtime {
     uint64_t backend_sampled_tokens=0,filtered_rows_checked=0;
     Clock::time_point request_start;
     double first_decision_ms=-1;
-    PrefixCache prefix_cache{32*1024*1024};
+    PrefixCache prefix_cache{128*1024*1024};
     PrefixIdentity cache_identity;
     Cancellation control;
     std::mutex state_mutex;
@@ -208,12 +208,13 @@ struct Runtime {
         int result=llama_process(context.get(),LLAMA_PROCESS_TYPE_DECODE,batch.get());
         if(result){auto reason=control.reason();throw std::runtime_error(reason.empty()?"decode_error":reason);}
     }
-    std::vector<llama_token> prompt_tokens(const std::string & system_text,const std::string & user_text) {
+    std::vector<llama_token> prompt_tokens(const std::string & system_text,const std::string & user_text,int * out_token_count=nullptr) {
         RuntimeTrace::Timer timer(trace,"prompt_render_tokenize");
         common_chat_templates_inputs ci;ci.enable_thinking=false;ci.add_generation_prompt=true;
         common_chat_msg system,user;system.role="system";system.content=system_text;user.role="user";user.content=user_text;ci.messages={system,user};
         auto rendered=common_chat_templates_apply(templates.get(),ci).prompt.str();
         int n=-llama_tokenize(vocab,rendered.data(),rendered.size(),nullptr,0,true,true);
+        if(out_token_count)*out_token_count=n>0?n:0;
         if(n<=0 || uint64_t(n)>context_size)throw std::runtime_error("context_limit");
         std::vector<llama_token> tokens(n);
         if(llama_tokenize(vocab,rendered.data(),rendered.size(),tokens.data(),n,true,true)!=n)throw std::runtime_error("tokenization_error");
@@ -329,7 +330,7 @@ struct Runtime {
         auto source=copy_enabled?draft_tokens(q.draft_text):std::vector<llama_token>{};
         bool enabled=copy_enabled && !source.empty();size_t cursor=0;
         // Request-owned user-conditioned scratch; never inserted in static cache.
-        std::vector<uint8_t> scratch;constexpr size_t cap=32*1024*1024;
+        std::vector<uint8_t> scratch;constexpr size_t cap=128*1024*1024;
         stats["source_tokens"]=source.size();
         while(output.size()<size_t(q.max_tokens)){
             if(auto reason=control.reason();!reason.empty())throw std::runtime_error(reason);
@@ -408,8 +409,9 @@ struct Runtime {
         auto start=Clock::now();std::string answer,status="length";std::vector<llama_token> output;std::vector<llama_token> input;
         request_start=start;first_decision_ms=-1;
         json cache_metrics={{"enabled",cache_enabled},{"hit",false},{"prefix_tokens",0},{"reason",cache_enabled?"miss":"disabled"}};
+        int measured_prompt_tokens=0;
         try {
-            input=prompt_tokens(q.system,q.user);int n=input.size();
+            input=prompt_tokens(q.system,q.user,&measured_prompt_tokens);int n=input.size();
             if(uint64_t(n)+q.max_tokens>context_size)throw std::runtime_error("context_limit");
             llama_memory_clear(llama_get_memory(context.get()),true);
             int prefix=prepare_prefix(q,input,cache_metrics);
@@ -425,7 +427,7 @@ struct Runtime {
         auto ms=std::chrono::duration<double,std::milli>(Clock::now()-start).count();
         {std::lock_guard<std::mutex> lock(state_mutex);active=false;}
         json result={{"event","result"},{"id",q.id},{"status",status},{"text",status=="eos"?answer:""},
-              {"partial_text",status=="eos"?"":answer},{"prompt_tokens",input},{"output_tokens",output},{"elapsed_ms",ms},{"rss_bytes",rss()},{"prefix_cache",cache_metrics},{"copy_draft",copy_stats}};
+              {"partial_text",status=="eos"?"":answer},{"prompt_tokens",input},{"prompt_token_count",measured_prompt_tokens},{"output_tokens",output},{"elapsed_ms",ms},{"rss_bytes",rss()},{"prefix_cache",cache_metrics},{"copy_draft",copy_stats}};
         result["backend_sampling"]={{"enabled",experiments.backend_sampling},{"token_only",experiments.backend_token_only},
             {"sampled_tokens",backend_sampled_tokens},{"filtered_rows_checked",filtered_rows_checked}};
         if(trace.enabled){

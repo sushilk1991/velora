@@ -166,6 +166,16 @@ final class HUDModel: ObservableObject {
     /// Provisional text shown only for opaque Stream targets. It never enters
     /// the target field until the authoritative final is ready.
     @Published var liveTranscript = ""
+    @Published var liveConfirmed = "" {
+        didSet { syncLiveTranscript() }
+    }
+    @Published var liveTentative = "" {
+        didSet { syncLiveTranscript() }
+    }
+
+    private func syncLiveTranscript() {
+        liveTranscript = [liveConfirmed, liveTentative].filter { !$0.isEmpty }.joined(separator: " ")
+    }
     @Published var routeStatus = ""
     /// Completed engine steps shown while the one dictation is finalizing.
     @Published var transcribeProgress = "Transcribing…"
@@ -201,6 +211,8 @@ final class HUDModel: ObservableObject {
     /// Resets per-session UI state as a new recording starts.
     func beginSession(context: HUDSessionContext?) {
         sessionContext = context
+        liveConfirmed = ""
+        liveTentative = ""
         liveTranscript = ""
         routeStatus = ""
         transcribeProgress = "Transcribing…"

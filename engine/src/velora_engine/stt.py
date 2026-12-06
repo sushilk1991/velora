@@ -31,7 +31,7 @@ from typing import Any, Protocol
 import numpy as np
 
 from .media import quietest_cut
-from .preview_agreement import StreamingLocalAgreement
+from .preview_agreement import PreviewState, StreamingLocalAgreement, TimedLocalAgreement
 from .vad import NeuralSilenceTracker, VadFactory
 
 log = logging.getLogger("velora.stt")
@@ -70,14 +70,8 @@ _HARD_CUT_QUIET_S = 0.2
 # Stream Typing previews decode the open span this often (then back off with
 # decode time). Parakeet runs about 110x real time (p50 over the owner's
 # clips), so a 10 s open span costs about 0.1 s.
-_PARAKEET_PREVIEW_INTERVAL_S = 0.3
-# CPU budget for the preview lane: previews are display-only, so once their
-# cumulative decode time passes this share of the take's audio duration the
-# cadence floor backs off for the rest of the take. The share is only judged
-# once the take is long enough for the ratio to mean anything.
-_PARAKEET_PREVIEW_BACKOFF_INTERVAL_S = 0.8
-_PARAKEET_PREVIEW_CPU_BUDGET_RATIO = 0.15
-_PARAKEET_PREVIEW_BUDGET_MIN_TAKE_S = 2.0
+_PARAKEET_PREVIEW_INTERVAL_S = 0.25
+_PARAKEET_PREVIEW_WINDOW_S = 10.0
 PARAKEET_SPAN_CAP_S = 90.0
 _PARAKEET_SEAM_SEARCH_S = 15.0
 
@@ -85,25 +79,22 @@ _PARAKEET_SEAM_SEARCH_S = 15.0
 # Whisper decodes ~97x realtime but the cleanup LLM does not; segments decoded
 # DURING recording let the server clean them concurrently, so at stop only the
 # tail remains (flat stop→final latency at any dictation length).
-MIN_SEGMENT_S = 10.0  # min un-decoded audio before a pause may close a segment
-SEGMENT_SILENCE_S = 0.7  # trailing-pause length that closes a segment
+MIN_SEGMENT_S = 6.0  # min un-decoded audio before a pause may close a segment
+SEGMENT_SILENCE_S = 0.55  # trailing-pause length that closes a segment
 HARD_SEGMENT_S = 25.0  # close even mid-speech past this much un-decoded audio
 # Optional display-only preview lane used by Stream Typing. Ordinary dictation
 # leaves it disabled because the extra decodes compete with authoritative
 # Whisper and Qwen work even though they never feed final stitching.
-PREVIEW_FIRST_S = 1.0
-PREVIEW_MIN_SPAN_S = 0.7
-PREVIEW_PAUSE_S = 0.3
-PREVIEW_BASE_INTERVAL_S = 0.8
-PREVIEW_MAX_INTERVAL_S = 4.0
-PREVIEW_MIN_NEW_S = 0.5
+PREVIEW_FIRST_S = 0.45
+PREVIEW_MIN_SPAN_S = 0.40
+PREVIEW_PAUSE_S = 0.22
+PREVIEW_BASE_INTERVAL_S = 0.45
+PREVIEW_MAX_INTERVAL_S = 2.0
+PREVIEW_MIN_NEW_S = 0.30
 # A preview decodes at most the last PREVIEW_WINDOW_S of the uncommitted span.
-# Whisper closes a segment at HARD_SEGMENT_S even mid-speech, so its whole
-# open span fits and no provisional word drops out of view. Parakeet closes
-# segments only in a pause, so past this length its preview shows only the
-# newest words.
-PREVIEW_WINDOW_S = HARD_SEGMENT_S
-PREVIEW_BACKOFF = 1.5
+# Independent of the authoritative segment cap; previews never feed finals.
+PREVIEW_WINDOW_S = 12.0
+PREVIEW_BACKOFF = 1.15
 # Below this total duration, finalize re-decodes the WHOLE clip exactly like the
 # pre-segmenting code (segments were preview-only) so short/medium quality is
 # unchanged; above it, the stitched segments become the final text (those
@@ -119,6 +110,7 @@ class WhisperPreviewRequest:
 
     audio: np.ndarray
     committed_segments: tuple[str, ...]
+    start_sample: int = 0
 
 
 class SilenceTracker:
@@ -552,8 +544,8 @@ class ParakeetBackend:
     quiet (see _segment_due). Continuous speech is cut at a quietest seam
     by PARAKEET_SPAN_CAP_S, so model attention cannot grow without bound. The
     server cleans each segment while the user keeps talking; at stop only the
-    tail is decoded. With Stream Typing on, previews decode the last
-    PREVIEW_WINDOW_S of the open span about every 0.5 s.
+    tail is decoded. Stream Typing previews decode a timestamp-trimmed window
+    of at most ten seconds, paced from 0.25 s according to decode cost.
 
         audio   |---- seg 1 ----|..|---- seg 2 ----|..|- tail -|
         decode                     ^ pause            ^ pause    ^ stop
@@ -603,8 +595,9 @@ class ParakeetBackend:
         # prefix its windows belong to — a new commit restarts agreement.
         self._preview_agreement = StreamingLocalAgreement()
         self._preview_agreement_committed: tuple[str, ...] = ()
-        self._preview_decode_total_s = 0.0
-        self._preview_backed_off = False
+        self._timed_agreement = TimedLocalAgreement()
+        self._last_transcribe_tokens: list[_Token] | None = None
+        self.last_preview_state: PreviewState | None = None
         self._segment_decode_failed = False
 
     def take_new_segments(self) -> list[str]:
@@ -701,6 +694,9 @@ class ParakeetBackend:
             return None
 
         self._decoded_samples = end
+        self.last_preview_state = None
+        self._preview_agreement.reset()
+        self._timed_agreement.reset()
         # A forced seam leaves speech after it. Keep that tail marked as
         # speech so an empty later decode cannot silently discard it.
         self._span_speech_samples = self._samples - end if capped else 0
@@ -743,15 +739,19 @@ class ParakeetBackend:
         if new_s < self._preview_interval_s:
             return
 
-        # The open span, capped like Whisper's to the last PREVIEW_WINDOW_S:
-        # a span that never closes would otherwise make every preview decode
-        # more audio. Copy it: finalize or reset may drop the chunks mid-decode.
-        window_samples = int(PREVIEW_WINDOW_S * SAMPLE_RATE)
-        start = max(self._decoded_samples, self._samples - window_samples)
+        # Retain one second of committed-token overlap, at most ten seconds.
+        # Absolute token times keep confirmation stable as this window slides.
+        window_samples = int(_PARAKEET_PREVIEW_WINDOW_S * SAMPLE_RATE)
+        start = max(
+            self._decoded_samples,
+            int(max(0.0, self._timed_agreement.last_committed_end_s - 1.0) * SAMPLE_RATE),
+            self._samples - window_samples,
+        )
         audio = np.array(self._audio_span(start, self._samples), copy=True)
         self._pending_preview = WhisperPreviewRequest(
             audio=audio,
             committed_segments=tuple(self._segments),
+            start_sample=start,
         )
         self._last_preview_samples = self._samples
         self._preview_had_new_speech = False
@@ -765,50 +765,57 @@ class ParakeetBackend:
         self._pending_preview = None
 
     def decode_preview(self, request: WhisperPreviewRequest) -> str | None:
-        """Decode one display-only snapshot: committed segments plus the open
-        span. The next preview waits for at least 1.5x this decode's time.
-
-        The open span passes the LocalAgreement gate so its volatile tail
-        does not flicker between ticks; committed segments stay verbatim.
-        Preview decodes also charge a CPU budget: past 15% of the take's
-        audio duration (judged once the take reaches 2 s) the cadence floor
-        backs off from 0.5 s to 0.8 s for the rest of the take."""
+        """Decode a bounded display window, adapting to this pass's cost."""
+        self.last_preview_state = None
+        if request.committed_segments != self._preview_agreement_committed:
+            self._preview_agreement.reset()
+            self._timed_agreement.reset()
+            self._preview_agreement_committed = request.committed_segments
         started = time.perf_counter()
+        self._last_transcribe_tokens = None
         try:
             text = self._transcribe(request.audio)
-        except Exception:  # noqa: BLE001 — a preview must not affect the final text
+        except Exception:  # noqa: BLE001 — previews never affect final transcription
             log.exception("parakeet preview decode failed — final transcription remains available")
             return None
         finally:
             elapsed = time.perf_counter() - started
-            self._preview_decode_total_s += elapsed
-            take_s = self._samples / SAMPLE_RATE
-            if (
-                take_s >= _PARAKEET_PREVIEW_BUDGET_MIN_TAKE_S
-                and self._preview_decode_total_s
-                > _PARAKEET_PREVIEW_CPU_BUDGET_RATIO * take_s
-            ):
-                self._preview_backed_off = True
-            floor = (
-                _PARAKEET_PREVIEW_BACKOFF_INTERVAL_S
-                if self._preview_backed_off
-                else _PARAKEET_PREVIEW_INTERVAL_S
-            )
-            self._preview_interval_s = min(
-                PREVIEW_MAX_INTERVAL_S,
-                max(floor, elapsed * PREVIEW_BACKOFF),
-            )
-        if not text:
-            return None
-        if request.committed_segments != self._preview_agreement_committed:
-            self._preview_agreement.reset()
-            self._preview_agreement_committed = request.committed_segments
-        display = self._preview_agreement.display_update(text)
+            self._preview_interval_s = min(1.5, max(0.25, elapsed * 1.15))
+        if self._last_transcribe_tokens is not None:
+            offset = request.start_sample / SAMPLE_RATE
+            tokens = [_Token(t.text, t.start + offset, t.end + offset)
+                      for t in self._last_transcribe_tokens]
+            state = self._timed_agreement.state_update(
+                tokens, offset + len(request.audio) / SAMPLE_RATE)
+            display = state.full_text
+        else:
+            # Compatibility for text-only backends/stubs; state never pretends
+            # the first window's words are already confirmed.
+            display = self._preview_agreement.display_update(text)
+            state = PreviewState(self._preview_agreement.confirmed_text,
+                                 self._preview_agreement.tentative_text)
+        self.last_preview_state = PreviewState(
+            " ".join(part for part in (*request.committed_segments, state.confirmed) if part),
+            state.tentative,
+        )
         parts = [*request.committed_segments, *([display] if display else [])]
-        return " ".join(parts) if parts else None
+        return " ".join(parts) or None
 
     def _audio_span(self, start_sample: int, end_sample: int) -> np.ndarray:
-        return _chunk_span(self._chunks, start_sample, end_sample)
+        if end_sample != self._samples:
+            return _chunk_span(self._chunks, start_sample, end_sample)
+        # Preview reads visit only recent chunks, even in an hour-long take.
+        pieces = []
+        cursor = self._samples
+        for chunk in reversed(self._chunks):
+            start = cursor - len(chunk)
+            if cursor <= start_sample:
+                break
+            pieces.append(chunk[max(0, start_sample - start):])
+            cursor = start
+        if not pieces:
+            return np.empty(0, dtype=np.float32)
+        return pieces[0] if len(pieces) == 1 else np.concatenate(pieces[::-1])
 
     def finalize(self) -> str:
         self.segments_used_for_final = False
@@ -875,6 +882,7 @@ class ParakeetBackend:
             window 3                     [210 ......... 250)
                                 ^^^^^^^ decoded twice, merged once
         """
+        self._last_transcribe_tokens = []
         if len(audio) < MIN_FINAL_AUDIO_S * SAMPLE_RATE:
             return ""
 
@@ -904,6 +912,7 @@ class ParakeetBackend:
             prev_end = end
             if end == len(audio):
                 break
+        self._last_transcribe_tokens = merged
         return "".join(t.text for t in merged).strip()
 
     def _decode_tokens(self, audio: np.ndarray) -> list[_Token]:
@@ -932,8 +941,9 @@ class ParakeetBackend:
         self._pending_preview = None
         self._preview_agreement.reset()
         self._preview_agreement_committed = ()
-        self._preview_decode_total_s = 0.0
-        self._preview_backed_off = False
+        self._timed_agreement.reset()
+        self._last_transcribe_tokens = []
+        self.last_preview_state = None
         self._segment_decode_failed = False
         # initial_prompt / segments_used_for_final / final_tail survive a reset:
         # the server reads the finalize flags after finalize() has reset.
@@ -1284,7 +1294,9 @@ def _install_encoder_memo(model: Any) -> _EncodingMemo:
     return encoder.memo
 
 
-def _detect_on_first_window(model: Any, audio: np.ndarray) -> str | None:
+def _detect_on_first_window(
+    model: Any, audio: np.ndarray, detected: list[tuple[str, float]] | None = None
+) -> str | None:
     """Detect the language on the exact window the first decode will see.
 
     Stock mlx-whisper detects on the silence-padded clip, which differs
@@ -1313,12 +1325,13 @@ def _detect_on_first_window(model: Any, audio: np.ndarray) -> str | None:
     window = pad_or_trim(window, N_FRAMES, axis=-2).astype(mx.float16)
     _, probs = model.detect_language(window)
     language = max(probs, key=probs.get)
-    if probs[language] >= _SURE_LANGUAGE_P:
-        return _lean_english(probs)
-
-    stock_window = pad_or_trim(mel, N_FRAMES, axis=-2).astype(mx.float16)
-    _, probs = model.detect_language(stock_window)
-    return _lean_english(probs)
+    if probs[language] < _SURE_LANGUAGE_P:
+        stock_window = pad_or_trim(mel, N_FRAMES, axis=-2).astype(mx.float16)
+        _, probs = model.detect_language(stock_window)
+    selected = _lean_english(probs)
+    if detected is not None:
+        detected.append((selected, probs.get(selected, 0.0)))
+    return selected
 
 
 def _lean_english(probs: dict[str, float]) -> str:
@@ -1352,7 +1365,8 @@ def _lean_english(probs: dict[str, float]) -> str:
 
 @contextlib.contextmanager
 def _encoding_once(
-    model_path: str, audio: np.ndarray, language: str | None
+    model_path: str, audio: np.ndarray, language: str | None,
+    detected: list[tuple[str, float]] | None = None,
 ) -> Iterator[str | None]:
     """Scope one decode in which the loaded model encodes each window once.
 
@@ -1366,7 +1380,7 @@ def _encoding_once(
     memo = _install_encoder_memo(model)
     try:
         if language is None:
-            language = _detect_on_first_window(model, audio)
+            language = _detect_on_first_window(model, audio, detected)
         yield language
     finally:
         memo.entry = None
@@ -1380,6 +1394,8 @@ class WhisperBackend:
     def __init__(self, model_id: str, language: str = "auto") -> None:
         self.model_id = model_id
         self.language = language
+        self._session_language: str | None = None
+        self.last_preview_state: PreviewState | None = None
         self._model_path = model_id  # resolved to a local path in load()
         self._chunks: list[np.ndarray] = []
         self.windowed_finalize = False
@@ -1414,9 +1430,7 @@ class WhisperBackend:
         self._preview_had_new_speech = False
         self._preview_interval_s = PREVIEW_BASE_INTERVAL_S
         self._pending_preview: WhisperPreviewRequest | None = None
-        # Same LocalAgreement gate as Parakeet's preview lane, keyed to the
-        # committed prefix so a new segment restarts agreement (see
-        # ParakeetBackend). The 1.5 s Whisper cadence is unchanged.
+        # Word agreement for the open span; commits restart the gate.
         self._preview_agreement = StreamingLocalAgreement()
         self._preview_agreement_committed: tuple[str, ...] = ()
         # Sticky per-session kill switch: one failed segment decode degrades
@@ -1544,9 +1558,13 @@ class WhisperBackend:
         if temperature is not None:
             options["temperature"] = temperature
 
+        detected: list[tuple[str, float]] = []
         with _encoding_once(
-            self._model_path, audio, whisper_language(self.language)
+            self._model_path, audio, whisper_language(self.language) or self._session_language,
+            detected,
         ) as language:
+            if whisper_language(self.language) is None and detected and detected[-1][1] >= 0.7:
+                self._session_language = detected[-1][0]
             return mlx_whisper.transcribe(
                 audio,
                 path_or_hf_repo=self._model_path,
@@ -1771,6 +1789,8 @@ class WhisperBackend:
             self._retry_at_samples = self._samples + int(3 * SAMPLE_RATE)
             return None
         self._decoded_samples = self._samples
+        self.last_preview_state = None
+        self._preview_agreement.reset()
         self._silence.consume_pause()  # the pause that closed this segment is consumed
         self._span_speech_samples = 0
         self._last_preview_samples = self._samples
@@ -1836,6 +1856,7 @@ class WhisperBackend:
         Like Parakeet's lane, the open span passes the LocalAgreement gate
         (committed segments verbatim ahead of it); the Whisper cadence floor
         stays at PREVIEW_BASE_INTERVAL_S."""
+        self.last_preview_state = None
         started = time.perf_counter()
         try:
             # Previews are queued only after the tracker heard new speech, but
@@ -1852,8 +1873,6 @@ class WhisperBackend:
                 PREVIEW_MAX_INTERVAL_S,
                 max(PREVIEW_BASE_INTERVAL_S, elapsed * PREVIEW_BACKOFF),
             )
-        if not text:
-            return None
         log.debug(
             "whisper preview emitted decode_ms=%d window_ms=%d next_interval_ms=%d",
             int(elapsed * 1000),
@@ -1864,6 +1883,11 @@ class WhisperBackend:
             self._preview_agreement.reset()
             self._preview_agreement_committed = request.committed_segments
         display = self._preview_agreement.display_update(text)
+        self.last_preview_state = PreviewState(
+            " ".join(part for part in (*request.committed_segments,
+                                      self._preview_agreement.confirmed_text) if part),
+            self._preview_agreement.tentative_text,
+        )
         parts = [*request.committed_segments, *([display] if display else [])]
         return " ".join(parts).strip() or None
 
@@ -1955,6 +1979,8 @@ class WhisperBackend:
 
     def reset(self) -> None:
         had_audio = self._samples > 0
+        self._session_language = None
+        self.last_preview_state = None
         self._chunks = []
         self._samples = 0
         self._decoded_samples = 0

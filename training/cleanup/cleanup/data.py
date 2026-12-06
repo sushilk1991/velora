@@ -4,6 +4,7 @@ import json
 import re
 import unicodedata
 from pathlib import Path
+from . import explicit_prompt, input_text
 
 
 def read(path):
@@ -36,6 +37,8 @@ def duplicate_policy(ledger):
 
 def task_contract(row):
     """Exact fields rendered to the model; provenance and split are not prompt inputs."""
+    if explicit_prompt(row):
+        return json.dumps(['explicit', row['system_prompt']], ensure_ascii=False, separators=(',', ':'))
     return json.dumps([row.get('mode'), row.get('language'), row.get('romanize', False),
                        row.get('instructions', ''), row.get('vocabulary', [])],
                       ensure_ascii=False, separators=(',', ':'))
@@ -60,10 +63,15 @@ def content_fields(row, *, include_template=False, ledger=None, include_short_vo
     """
     context=row.get('scenario_context','')
     if not isinstance(context,str):raise ValueError(f"{row.get('id')}: scenario_context must be a string")
-    for field in ('raw','target')+(('template',) if include_template else ()):
+    explicit = explicit_prompt(row)
+    for field in (('user_content','target') if explicit else ('raw','target'))+(('template',) if include_template else ()):
         if isinstance(row.get(field),str):yield field,row[field]
     if context.strip():yield 'scenario_context',context
     enabled,templates=prompt_isolation(ledger)
+    # Explicit system prompts are also model inputs. Only exact, audited shared
+    # templates from the ledger may be omitted from content isolation.
+    if explicit and row['system_prompt'].strip() and row['system_prompt'] not in templates:
+        yield 'system_prompt',row['system_prompt']
     if not enabled:return
     instructions=row.get('instructions','')
     vocabulary=row.get('vocabulary',[])
@@ -114,6 +122,8 @@ def connected_components(rows, *, ledger=None):
 
 def meaning_warnings(row):
     """Flags for human review, not an automated correctness verdict."""
+    if explicit_prompt(row):
+        return []  # Dictation fidelity heuristics do not apply to other tasks.
     raw, target = row['raw'], row['target']
     warnings = []
     if set(re.findall(r'\d+(?:[.,]\d+)*', target)) - set(re.findall(r'\d+(?:[.,]\d+)*', raw)):
@@ -156,7 +166,9 @@ def validate(rows, holdout, *, ledger=_NO_LEDGER, require_splits=True, approved_
     for row in rows:
         if not isinstance(row, dict):
             raise ValueError('data row must be an object')
-        for field in ('id', 'raw', 'target', 'mode', 'language', 'scenario_group', 'visibility'):
+        explicit = explicit_prompt(row)
+        required = ('id', 'target', 'scenario_group', 'visibility') + (() if explicit else ('raw', 'mode', 'language'))
+        for field in required:
             if not isinstance(row.get(field), str) or not row[field].strip():
                 raise ValueError(f'missing {field}')
         if row['visibility'] != 'public':
@@ -174,7 +186,7 @@ def validate(rows, holdout, *, ledger=_NO_LEDGER, require_splits=True, approved_
         if row['id'] in ids:
             raise ValueError(f"duplicate id: {row['id']}")
         ids.add(row['id'])
-        if row['mode'] not in ('default', 'message', 'email', 'note', 'code', 'terminal'):
+        if not explicit and row['mode'] not in ('default', 'message', 'email', 'note', 'code', 'terminal'):
             raise ValueError(f"{row['id']}: invalid mode")
         if not isinstance(row.get('romanize', False), bool) or not isinstance(row.get('instructions', ''), str) or not isinstance(row.get('vocabulary', []), list) or any(not isinstance(x, str) for x in row.get('vocabulary', [])):
             raise ValueError(f"{row['id']}: invalid prompt options")
@@ -200,7 +212,7 @@ def validate(rows, holdout, *, ledger=_NO_LEDGER, require_splits=True, approved_
             if prior != split:
                 raise ValueError(f"{row['id']}: group crosses splits")
         if policy == 'same-component-contract':
-            key=(task_contract(row), row['raw'])
+            key=(task_contract(row), input_text(row))
             if key in contracts:
                 prior_target, prior_id = contracts[key]
                 if prior_target == row['target']:

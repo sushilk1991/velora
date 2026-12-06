@@ -74,8 +74,8 @@ def package(tmp_path, monkeypatch):
 
 
 def test_pins_match_approved_contract():
-    assert native.MODEL_SHA256 == "ec3710cf3bc12c0fbdfcf24587e5f87a2bf197f4c3129d390052af67e3d1a666"
-    assert native.BINARY_SHA256 == "6b5ab148f586b881d27577f5a61a5dafa551d1a24edb140213c29321ec044a3c"
+    assert native.MODEL_SHA256 == "48a1c1e88d03819ee3a8fda7861190f4f0c468d8487ec867ac845315d9c6d9fb"
+    assert native.BINARY_SHA256 == "fc5e95a9608948202257ddf75647d1b4a8fdef7ce5e931171a7aed3c9a07dc48"
     assert native.SUPERVISOR_SHA256 == "fd06b212cff24db00b855265dfae20b403623a15a379ef1e72eec39e106e0b02"
     assert native.LLAMA_COMMIT == "4b77dee0524c64b8471869232e2958bd9589607d"
 
@@ -175,11 +175,11 @@ async def test_load_generate_close_and_reload_own_both_processes(package):
     ("event", "other"), ("protocol", True), ("model_sha256", "wrong"),
     ("llama_commit", "wrong"), ("architecture", "qwen3"), ("context_tokens", 8192),
     ("copy_draft", False), ("copy_draft_max", 3), ("prefix_reuse", False),
-    ("prefill_batch_tokens", 256), ("max_output_tokens", 2048),
+    ("prefill_batch_tokens", 256), ("max_output_tokens", 512),
     ("batch_tokens", 256), ("ubatch_tokens", 256), ("swa_full", False),
     ("max_rss_mb", 32768),
     ("student_prefix_cache", True), ("recurrent_rollback", True),
-    ("research_long_context", True), ("bounded_swa", True),
+    ("research_long_context", False), ("bounded_swa", True),
     ("sampling", "backend_greedy"), ("backend_token_only", True),
     ("trace_runtime", True), ("pid", True), ("pid", os.getpid()),
 ])
@@ -375,7 +375,7 @@ async def test_native_request_error_drops_text_and_preserves_warm_worker(package
 
 
 @pytest.mark.parametrize("kwargs", [
-    {"max_tokens": 513, "deadline_ms": 500},
+    {"max_tokens": 2049, "deadline_ms": 500},
     {"max_tokens": True, "deadline_ms": 500},
     {"max_tokens": 64, "deadline_ms": 120001},
     {"max_tokens": 64, "deadline_ms": True},
@@ -387,3 +387,20 @@ async def test_invalid_request_is_rejected_before_starting_process(package, kwar
     with pytest.raises(ValueError):
         await runtime.generate("Edit.", "hello", **kwargs)
     assert not trace.exists()
+
+
+async def test_long_context_launch_and_ready_contract(package):
+    _, item, trace = package
+    runtime = native.NativeRuntime(item)
+    try:
+        ready = await runtime.load()
+        args = rows(trace)[0]["args"]
+        assert "--research-long-context" in args
+        for flag, expected in (("--context", "16384"), ("--prefill-batch", "512"),
+                               ("--max-output-tokens", "2048")):
+            assert args[args.index(flag) + 1] == expected
+        assert ready["context_tokens"] == 16384 and ready["max_output_tokens"] == 2048
+        assert ready["batch_tokens"] == ready["ubatch_tokens"] == ready["prefill_batch_tokens"] == 512
+        assert ready["research_long_context"] is True
+    finally:
+        await runtime.aclose()

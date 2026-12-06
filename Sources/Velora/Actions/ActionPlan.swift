@@ -364,6 +364,59 @@ enum ActionPlanError: Error, Equatable {
 }
 
 extension ActionPlan {
+    private static func validatedURL(_ raw: String, pool: Set<String>?) throws -> URL {
+        guard let url = URL(string: raw), let scheme = url.scheme?.lowercased(),
+              Limits.allowedURLSchemes.contains(scheme),
+              !raw.unicodeScalars.contains(where: {
+                  CharacterSet.controlCharacters.contains($0)
+              })
+        else { throw ActionPlanError.badURL(String(raw.prefix(120))) }
+        // Bound open_url as an outbound channel: the planner's prompt
+        // holds the selection, window titles and on-screen labels,
+        // and a query string can carry any of it off the machine.
+        // Spoken searches are short; bulk exfiltration is not.
+        guard raw.count <= Limits.maxURLCharacters else {
+            throw ActionPlanError.badURL(String(raw.prefix(120)))
+        }
+        if let mark = raw.firstIndex(where: { $0 == "?" || $0 == "#" }),
+           raw.distance(from: raw.index(after: mark),
+                        to: raw.endIndex) > Limits.maxURLQueryCharacters {
+            throw ActionPlanError.badURL(String(raw.prefix(120)))
+        }
+        // A user:pass@host authority is itself a data channel.
+        guard url.user == nil, url.password == nil else {
+            throw ActionPlanError.urlEmbedsCredentials
+        }
+        guard url.path.count <= Limits.maxURLPathCharacters else {
+            throw ActionPlanError.badURL(String(raw.prefix(120)))
+        }
+        // Content fence: query/fragment tokens must come from the
+        // session's allowed sources (spoken command, screen names,
+        // page URL) — never from titles or the selection.
+        if let pool,
+           let mark = raw.firstIndex(where: { $0 == "?" || $0 == "#" }) {
+            let payload = String(raw[raw.index(after: mark)...])
+                .replacingOccurrences(of: "+", with: " ")
+            let decoded = payload.removingPercentEncoding ?? payload
+            for run in decoded.lowercased()
+                .split(whereSeparator: { !$0.isLetter && !$0.isNumber })
+            where run.count >= Limits.urlTokenMinCharacters
+                && !Limits.urlMachineryTokens.contains(String(run)) {
+                // Plural/singular drift is legitimate ("cat videos"
+                // spoken, "cats" searched); a secret does not become
+                // safe by dropping an "s".
+                let token = String(run)
+                let variants = [token, token + "s",
+                                token.hasSuffix("s") ? String(token.dropLast()) : token]
+                guard variants.contains(where: { pool.contains($0) }) else {
+                    throw ActionPlanError.urlCarriesUnspokenData(
+                        token: String(token.prefix(40)))
+                }
+            }
+        }
+        return url
+    }
+
     /// Budgets, mirrored from `velora_engine/actions.py`. The app re-checks
     /// rather than trusting the engine: the engine guards the planner, the app
     /// guards the machine, and only one of them is holding the Accessibility
@@ -1335,55 +1388,7 @@ extension ActionPlan {
 
             case "open_url":
                 let raw = try string("url")
-                guard let url = URL(string: raw), let scheme = url.scheme?.lowercased(),
-                      Limits.allowedURLSchemes.contains(scheme),
-                      !raw.unicodeScalars.contains(where: {
-                          CharacterSet.controlCharacters.contains($0)
-                      })
-                else { throw ActionPlanError.badURL(String(raw.prefix(120))) }
-                // Bound open_url as an outbound channel: the planner's prompt
-                // holds the selection, window titles and on-screen labels,
-                // and a query string can carry any of it off the machine.
-                // Spoken searches are short; bulk exfiltration is not.
-                guard raw.count <= Limits.maxURLCharacters else {
-                    throw ActionPlanError.badURL(String(raw.prefix(120)))
-                }
-                if let mark = raw.firstIndex(where: { $0 == "?" || $0 == "#" }),
-                   raw.distance(from: raw.index(after: mark),
-                                to: raw.endIndex) > Limits.maxURLQueryCharacters {
-                    throw ActionPlanError.badURL(String(raw.prefix(120)))
-                }
-                // A user:pass@host authority is itself a data channel.
-                guard url.user == nil, url.password == nil else {
-                    throw ActionPlanError.urlEmbedsCredentials
-                }
-                guard url.path.count <= Limits.maxURLPathCharacters else {
-                    throw ActionPlanError.badURL(String(raw.prefix(120)))
-                }
-                // Content fence: query/fragment tokens must come from the
-                // session's allowed sources (spoken command, screen names,
-                // page URL) — never from titles or the selection.
-                if let pool = state.urlTokenPool,
-                   let mark = raw.firstIndex(where: { $0 == "?" || $0 == "#" }) {
-                    let payload = String(raw[raw.index(after: mark)...])
-                        .replacingOccurrences(of: "+", with: " ")
-                    let decoded = payload.removingPercentEncoding ?? payload
-                    for run in decoded.lowercased()
-                        .split(whereSeparator: { !$0.isLetter && !$0.isNumber })
-                    where run.count >= Limits.urlTokenMinCharacters
-                        && !Limits.urlMachineryTokens.contains(String(run)) {
-                        // Plural/singular drift is legitimate ("cat videos"
-                        // spoken, "cats" searched); a secret does not become
-                        // safe by dropping an "s".
-                        let token = String(run)
-                        let variants = [token, token + "s",
-                                        token.hasSuffix("s") ? String(token.dropLast()) : token]
-                        guard variants.contains(where: { pool.contains($0) }) else {
-                            throw ActionPlanError.urlCarriesUnspokenData(
-                                token: String(token.prefix(40)))
-                        }
-                    }
-                }
+                let url = try ActionPlan.validatedURL(raw, pool: state.urlTokenPool)
                 steps.append(.openURL(url))
                 // The URL handler is unknown until the runtime observation.
                 currentApp = ""
@@ -1546,6 +1551,7 @@ extension ActionPlan {
                 }
                 if state.requireUITargetVerification,
                    state.structuredUISnapshot?.source == .native,
+                   state.structuredUISnapshot?.windowID != nil,
                    !hasExactTarget, !uiTargetVerified {
                     throw ActionPlanError.invalidStructuredUICapability(
                         step: index)
@@ -1559,6 +1565,7 @@ extension ActionPlan {
                     }
                 }
                 if state.structuredUISnapshot?.source == .native,
+                   state.structuredUISnapshot?.windowID != nil,
                    hasExactTarget {
                     guard index == rawSteps.count - 1 else {
                         throw ActionPlanError.mutationRequiresFreshObservation(
@@ -2031,9 +2038,16 @@ extension ActionPlan {
                 guard Limits.browserControlActions.contains(action) else {
                     throw ActionPlanError.missingField(step: index, field: "action")
                 }
-                let target = (step["target"] as? String).map {
-                    ActionPlan.sanitize($0.trimmingCharacters(in: .whitespacesAndNewlines))
-                }.flatMap { $0.isEmpty ? nil : String($0.prefix(120)) }
+                let rawTarget = (step["target"] as? String)?
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                let target: String?
+                if action == "new_tab", let rawTarget, !rawTarget.isEmpty {
+                    _ = try ActionPlan.validatedURL(rawTarget, pool: state.urlTokenPool)
+                    target = rawTarget
+                } else {
+                    target = rawTarget.map { ActionPlan.sanitize($0) }
+                        .flatMap { $0.isEmpty ? nil : String($0.prefix(120)) }
+                }
                 if action == "switch_tab", target == nil {
                     throw ActionPlanError.missingField(step: index, field: "target")
                 }
