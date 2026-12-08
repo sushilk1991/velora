@@ -99,6 +99,15 @@ def test_config_patch_save_preserves_newer_unrelated_writer_values(home):
     assert projected["future_app_key"] == {"keep": True}
 
 
+# These harnesses drive the standard MLX process fixture. LFM3 Fast, the
+# fresh-config default, needs the native worker and has its own tests.
+STANDARD_CLEANUP_MODEL = "mlx-community/Qwen3.5-4B-MLX-8bit"
+
+
+def pin_standard_cleanup_default(monkeypatch) -> None:
+    monkeypatch.setattr(Config, "_auto_cleanup_model", lambda _self: STANDARD_CLEANUP_MODEL)
+
+
 @pytest.fixture(autouse=True)
 def local_transfers(monkeypatch, home):
     # Existing tests isolate backend loads, not transport. Preserve that seam
@@ -110,12 +119,14 @@ def local_transfers(monkeypatch, home):
     monkeypatch.setattr(server_mod, "DownloadCoordinator",
                         lambda: DownloadCoordinator(cache_root=home / "downloads"))
     monkeypatch.setattr(server_mod.models, "is_cached", lambda model: True)
+    pin_standard_cleanup_default(monkeypatch)
 
 
 @pytest.fixture
 async def engine(home, fake_stt, request, monkeypatch):
     if hasattr(request, "param"):
         monkeypatch.setattr(server_mod.models, "physical_ram_gb", lambda: request.param)
+    pin_standard_cleanup_default(monkeypatch)
     config = Config()
     eng = Engine(config, parent_pid=None, hard_exit=Mock())
     # AF_UNIX paths are length-limited (~104 bytes on macOS); pytest's tmp_path
@@ -567,6 +578,7 @@ async def serve_with_startup_worker(
     monkeypatch.setattr(server_mod.models, "is_cached", is_cached)
     # Adoption prunes superseded models from the real Hugging Face cache.
     monkeypatch.setattr(server_mod.models, "remove_from_cache", lambda _model_id: 0)
+    pin_standard_cleanup_default(monkeypatch)
     eng = Engine(Config(), parent_pid=None, hard_exit=Mock())
     sock_dir = Path(tempfile.mkdtemp(prefix="velora-t-"))
     sock = sock_dir / "e.sock"
@@ -3549,3 +3561,121 @@ async def test_short_prose_final_uses_cleanup_after_warmup(engine, monkeypatch):
     assert final["cleanup_applied"] is True
     assert [call[0] for call in cleanup.calls] == ["prepare", "prepared", "cleanup"]
     client.close()
+
+
+class _NativeRuntimeFake:
+    """Stands in for the GPU worker; echoes the transcript as clean text."""
+
+    def __init__(self, package):
+        self.package = package
+        self.loaded = False
+        self.unhealthy = False
+        self.pid = None
+        self.ready = {}
+        self.calls = []
+
+    async def load(self, cancel_event=None):
+        self.loaded = True
+        return {}
+
+    async def generate(self, system, user, **kwargs):
+        self.calls.append((system, user, kwargs))
+        try:
+            text = json.loads(user)["transcript"]
+        except (ValueError, KeyError, TypeError):
+            text = user
+        return {"event": "result", "status": "eos", "text": text,
+                "elapsed_ms": 1, "prompt_tokens": [1], "output_tokens": [2]}
+
+    async def aclose(self):
+        self.loaded = False
+
+
+@pytest.fixture
+def native_lfm3(monkeypatch):
+    from velora_engine import native_cleanup
+
+    package = SimpleNamespace()
+    monkeypatch.setattr(server_mod, "discover_package", lambda home: package)
+    monkeypatch.setattr(native_cleanup, "NativeRuntime", _NativeRuntimeFake)
+    return package
+
+
+async def test_selecting_lfm3_fast_downloads_and_adopts_native_without_trial_flag(
+        engine, native_lfm3, monkeypatch):
+    from velora_engine.native_cleanup import NativeCleanupRouter
+
+    eng, sock = engine
+    lfm3 = server_mod.models.NATIVE_LFM3_MODEL
+
+    def new_cleanup(model_id: str, **kwargs) -> CleanupProcess:
+        return CleanupProcess(model_id, worker_command=fixture_command(), **kwargs)
+
+    old = new_cleanup("fake-old")
+    await old.load_async("warm prompt")
+    old_pid = old.pid
+    eng.cleanup = old
+    monkeypatch.setattr(server_mod, "CleanupProcess", new_cleanup)
+    monkeypatch.setattr(server_mod, "fake_stt_enabled", lambda: False)
+    ensured = []
+    ensure = eng._downloads.ensure
+
+    async def recorded(model_id, kind):
+        ensured.append((model_id, kind))
+        return await ensure(model_id, kind)
+
+    monkeypatch.setattr(eng._downloads, "ensure", recorded)
+    assert eng.config.experimental_native_cleanup is False
+    client = await connect(sock)
+    await client.recv_event("ready")
+    await client.send_json({"cmd": "set_model", "kind": "cleanup", "model": lfm3})
+    assert (await client.recv_event("model_set"))["model"] == lfm3
+    assert ensured == [(lfm3, "cleanup")]  # its pinned GGUF uses the coordinator
+    router = eng.cleanup
+    assert isinstance(router, NativeCleanupRouter)
+    assert router.native_enabled and router.loaded and router.model_id == lfm3
+    with pytest.raises(ProcessLookupError):
+        os.kill(old_pid, 0)
+    saved = Config(eng.config.home)
+    assert saved.cleanup_model == lfm3 and saved.experimental_native_cleanup is False
+    raw = "Please send the revised report tomorrow morning."
+    text, _mode, _ms, applied, _reason = await eng._apply_formatting(raw, None, "TextEdit", "Default")
+    assert applied and text == raw and router.runtime.calls
+    # Choosing an MLX model returns to standard cleanup and retires native.
+    await client.send_json({"cmd": "set_model", "kind": "cleanup", "model": "fake-new"})
+    assert (await client.recv_event("model_set"))["model"] == "fake-new"
+    assert isinstance(eng.cleanup, CleanupProcess) and eng.cleanup.loaded
+    assert not router.runtime.loaded
+    client.close()
+
+
+async def test_trial_toggle_cannot_turn_native_off_under_lfm3_fast(engine, native_lfm3):
+    eng, sock = engine
+    eng.config.data["cleanup_model"] = server_mod.models.NATIVE_LFM3_MODEL
+    eng.config.save(keys={"cleanup_model"})
+    client = await connect(sock)
+    await client.recv_event("ready")
+    await client.send_json({"cmd": "set_native_cleanup", "enabled": False, "request_id": "off"})
+    while True:
+        status = await client.recv_event("status")
+        if status.get("native_cleanup_request_id") == "off":
+            break
+    assert "LFM3 Fast always runs natively" in status["native_cleanup_error"]
+    assert Config(eng.config.home).cleanup_model == server_mod.models.NATIVE_LFM3_MODEL
+    client.close()
+
+
+async def test_new_cleanup_process_treats_lfm3_as_native_by_identity(engine, monkeypatch):
+    from velora_engine.native_cleanup import NativeCleanupRouter
+
+    eng, _sock = engine
+    lfm3 = server_mod.models.NATIVE_LFM3_MODEL
+    monkeypatch.setattr(server_mod, "discover_package", lambda home: None)
+    with pytest.raises(RuntimeError, match="unavailable"):
+        eng._new_cleanup_process(lfm3)
+    assert isinstance(eng._new_cleanup_process("fake-quality"), CleanupProcess)
+    monkeypatch.setattr(server_mod, "discover_package", lambda home: SimpleNamespace())
+    for native in (None, False):
+        owner = eng._new_cleanup_process(lfm3, native=native)
+        assert isinstance(owner, NativeCleanupRouter) and owner.native_enabled
+        await owner.aclose()

@@ -19,14 +19,22 @@ struct OnboardingSetupState: Equatable {
 /// self-updating grant flip is the premium moment, design brief §4.2), and
 /// try-it completion.
 final class OnboardingModel: ObservableObject {
+    /// Welcome carries the privacy promise; setup asks the two model
+    /// questions. Permission steps stay one per grant: each polls its own
+    /// switch, and the app reopens setup at the first one missing.
     enum Step: Int, CaseIterable {
-        case welcome, privacy, languages, microphone, inputMonitoring, accessibility, hotkey, tryIt
+        case welcome, setup, microphone, inputMonitoring, accessibility, hotkey, tryIt
     }
 
-    /// Dictation language choice ("english" / "multilingual"), preselected
-    /// from the current setting so the step reflects a re-run.
-    @Published var languageScope: String = "english"
-    @Published var smartWriting: Bool = true
+    /// Dictation language choice ("english" / "multilingual"). A fresh
+    /// install starts on multilingual so mixed-language dictation works out
+    /// of the box; a re-run shows the current setting.
+    @Published var languageScope: String = "multilingual"
+    /// LFM3 Fast on every fresh install; a re-run shows the current answer.
+    @Published var smartWriting: SmartWritingChoice = .fast
+    /// The answer the step opened with. An unchanged answer on a re-run
+    /// keeps the exact writing model already in use.
+    private let initialSmartWriting: SmartWritingChoice
     /// The composition root starts acquisition only after this answer lands.
     var onSpeechModelChosen: ((String) -> Void)?
     private var languageChoiceCommitted = false
@@ -74,21 +82,27 @@ final class OnboardingModel: ObservableObject {
     /// own, so the gate doesn't depend on how loaded the machine is.
     private let now: () -> Date
 
-    /// Config store the language choice lands in. Injected so the selftest
-    /// can drive the real flow without touching `~/.velora`.
+    /// Config store the setup answers land in. Injected, with the download
+    /// state, so the selftest can drive the real flow without touching
+    /// `~/.velora` or depending on which engine an earlier test connected.
     private let appConfig: AppConfig
 
-    init(now: @escaping () -> Date = Date.init, config: AppConfig = .shared) {
+    init(now: @escaping () -> Date = Date.init, config: AppConfig = .shared,
+         downloads: DownloadState? = nil) {
         self.now = now
         self.appConfig = config
-        _languageScope = Published(initialValue: (config.onboardingComplete || config.preservesSetupModelChoice)
-            ? config.languageScope : "english")
-        _smartWriting = Published(initialValue: (config.onboardingComplete || config.preservesSetupModelChoice)
-            ? config.cleanupEnabled
-            : (config.cleanupEnabled && ProcessInfo.processInfo.physicalMemory >= 12 * 1_073_741_824))
-        downloads = EngineSupervisor.latestDownloads ?? DownloadState()
-        speechReady = downloads.speechReady
-        downloadObserver = downloads.objectWillChange.sink { [weak self] _ in
+        let preserved = config.onboardingComplete || config.preservesSetupModelChoice
+        _languageScope = Published(initialValue: preserved ? config.languageScope : "multilingual")
+        let writing: SmartWritingChoice = preserved
+            ? SmartWritingChoice(
+                cleanupEnabled: config.cleanupEnabled, cleanupModel: config.cleanupModel,
+                legacyNativeCleanup: config.legacyNativeCleanupEnabled)
+            : .fast
+        initialSmartWriting = writing
+        _smartWriting = Published(initialValue: writing)
+        self.downloads = downloads ?? EngineSupervisor.latestDownloads ?? DownloadState()
+        speechReady = self.downloads.speechReady
+        downloadObserver = self.downloads.objectWillChange.sink { [weak self] _ in
             DispatchQueue.main.async {
                 guard let self else { return }
                 self.speechReady = self.downloads.speechReady
@@ -155,7 +169,7 @@ final class OnboardingModel: ObservableObject {
     }
 
     func advance() {
-        if step == .languages { commitLanguageChoice() }
+        if step == .setup { commitLanguageChoice() }
         guard let next = Step(rawValue: step.rawValue + 1) else {
             onFinish?()
             return
@@ -233,17 +247,20 @@ final class OnboardingModel: ObservableObject {
         Permissions.openAccessibilitySettings()
     }
 
-    /// Applies the onboarding language choice: persists the scope, and when
-    /// the recommended model for it differs from the one already selected,
-    /// switches to it. Runs before the user can touch the model picker, so
-    /// the switch is the first-run default adoption. The composition root
-    /// starts the engine only after this answer is committed; a permission
-    /// repair re-run preserves an unchanged custom model choice.
+    /// Applies the setup step's answers: Smart Writing first, then the
+    /// language scope, whose speech-model callback is what launches the
+    /// engine on a first run — so both land in config.json before it reads
+    /// them. When the recommended speech model for the scope differs from
+    /// the one already selected, switches to it. Runs before the user can
+    /// touch the model picker, so the switch is the first-run default
+    /// adoption; a permission repair re-run preserves an unchanged custom
+    /// model choice.
     func commitLanguageChoice() {
         guard !languageChoiceCommitted,
               ["english", "multilingual"].contains(languageScope) else { return }
         languageChoiceCommitted = true
-        appConfig.cleanupEnabled = smartWriting
+        let ramGB = Double(ProcessInfo.processInfo.physicalMemory) / 1_073_741_824
+        commitSmartWriting(ramGB: ramGB)
         // Portable settings copied to a new Mac are deliberate choices too,
         // even though that Mac has never completed onboarding.
         if (appConfig.onboardingComplete || appConfig.preservesSetupModelChoice)
@@ -252,7 +269,6 @@ final class OnboardingModel: ObservableObject {
             return
         }
         appConfig.languageScope = languageScope
-        let ramGB = Double(ProcessInfo.processInfo.physicalMemory) / 1_073_741_824
         let recommended = STTModel.recommended(languageScope: languageScope, ramGB: ramGB)
         if let onSpeechModelChosen {
             onSpeechModelChosen(recommended)
@@ -261,6 +277,22 @@ final class OnboardingModel: ObservableObject {
             appConfig.sttModel = recommended
         } else {
             downloads.select(model: recommended, kind: .stt)
+        }
+    }
+
+    /// Off only clears `cleanup_enabled`, keeping the model for a later
+    /// change of mind. Fast and Max Accuracy also pick the writing model:
+    /// a running engine switches with `set_model`; before launch the
+    /// choice is written where the engine reads it at startup.
+    private func commitSmartWriting(ramGB: Double) {
+        appConfig.cleanupEnabled = smartWriting != .off
+        let preserved = appConfig.onboardingComplete || appConfig.preservesSetupModelChoice
+        guard !preserved || smartWriting != initialSmartWriting,
+              let model = smartWriting.cleanupModelID(ramGB: ramGB) else { return }
+        if downloads.isCurrent {
+            downloads.select(model: model, kind: .cleanup)
+        } else {
+            appConfig.cleanupModel = model
         }
     }
 }
@@ -273,15 +305,17 @@ private enum OnboardingLayout {
     static let buttonBottom: CGFloat = 32
     static let sideMargin: CGFloat = 24
     /// Side of the app icon on the welcome step.
-    static let welcomeIconSide: CGFloat = 96
+    static let welcomeIconSide: CGFloat = 72
+    /// Width of the welcome and setup content column.
+    static let contentWidth: CGFloat = 500
 }
 
-/// Eight-step onboarding flow (design brief §4.2): welcome → privacy →
-/// languages → microphone → input monitoring → accessibility → hotkey → try
-/// it. 640×520, dot page indicator, push transitions, Skip on every step
-/// after welcome. The languages step asks whether the user dictates English
-/// only, or English and other languages: the answer picks the default speech
-/// Qwen3-ASR model (fast for English, fitted to RAM for multilingual use).
+/// Seven-step onboarding flow (design brief §4.2): welcome → setup →
+/// microphone → input monitoring → accessibility → hotkey → try it.
+/// 640×520, dot page indicator, push transitions, Skip on every step after
+/// welcome. Welcome states the privacy promise in full; setup asks the two
+/// model questions: languages (multilingual or English-only Qwen3-ASR) and
+/// Smart Writing (LFM3 Fast, Qwen 4B Max Accuracy, or off).
 struct OnboardingView: View {
     @ObservedObject private var interfaceLocale = InterfaceLocale.shared
     @ObservedObject var model: OnboardingModel
@@ -291,8 +325,7 @@ struct OnboardingView: View {
             ZStack {
                 switch model.step {
                 case .welcome: welcomeStep.transition(.push(from: .trailing))
-                case .privacy: privacyStep.transition(.push(from: .trailing))
-                case .languages: languagesStep.transition(.push(from: .trailing))
+                case .setup: setupStep.transition(.push(from: .trailing))
                 case .microphone: microphoneStep.transition(.push(from: .trailing))
                 case .inputMonitoring: inputMonitoringStep.transition(.push(from: .trailing))
                 case .accessibility: accessibilityStep.transition(.push(from: .trailing))
@@ -347,23 +380,47 @@ struct OnboardingView: View {
 
     // MARK: - Steps
 
+    /// The privacy promise is required copy, so it sits on the first screen
+    /// in full, not behind an extra click. Network exceptions stay next to
+    /// the claim: a promise with a hidden asterisk is worse than no promise.
     private var welcomeStep: some View {
-        stepLayout(title: L10n.text("You talk. Velora types")) {
+        stepLayout(title: L10n.text("You talk. Velora types"), contentSpacing: VeloraSpacing.l) {
             // The real app icon, as in About and the update window.
             Image(nsImage: VeloraAppInfo.icon)
                 .resizable()
                 .interpolation(.high)
                 .frame(width: OnboardingLayout.welcomeIconSide, height: OnboardingLayout.welcomeIconSide)
+                .accessibilityHidden(true)
             Text(L10n.text("Hold a key, talk, let go. The words appear wherever your cursor is: an email, Slack, a terminal."))
                 .font(.title3)
                 .foregroundStyle(.secondary)
                 .multilineTextAlignment(.center)
                 .frame(width: 440)
-            Text(L10n.text("A few short steps, about two minutes."))
-                .font(.callout)
-                .foregroundStyle(.tertiary)
-                .multilineTextAlignment(.center)
-                .frame(width: 440)
+            HStack(alignment: .top, spacing: VeloraSpacing.m) {
+                Image(systemName: "airplane")
+                    .font(.system(size: 20))
+                    .foregroundStyle(VeloraBrand.iconGradient)
+                    .frame(width: 28)
+                    .accessibilityHidden(true)
+                VStack(alignment: .leading, spacing: VeloraSpacing.xs) {
+                    Text(L10n.text("Your voice stays on this Mac"))
+                        .font(.system(size: 14, weight: .semibold))
+                    Text(L10n.text("Velora has no dictation server. Your audio, the screenshots it takes and the text it reads on screen stay on this Mac and are never sent to us. Nothing it reads on screen is kept."))
+                        .font(.system(size: 12.5))
+                        .foregroundStyle(.secondary)
+                    Text(L10n.text("Dictation works with no internet. Velora goes online only for setup, model downloads, update checks, and syncing your Dictionary through iCloud."))
+                        .font(.system(size: 12.5))
+                        .foregroundStyle(.secondary)
+                }
+                .fixedSize(horizontal: false, vertical: true)
+                Spacer(minLength: 0)
+            }
+            .padding(VeloraSpacing.l)
+            .frame(width: OnboardingLayout.contentWidth)
+            .background(
+                VeloraPanel.groupFill,
+                in: RoundedRectangle(cornerRadius: VeloraRadius.card, style: .continuous))
+            .accessibilityElement(children: .combine)
         } button: {
             Button(L10n.text("Get Started")) { model.pressContinue(isRepeat: Self.pressIsRepeat) }
                 .buttonStyle(.primaryCapsule)
@@ -371,25 +428,40 @@ struct OnboardingView: View {
         }
     }
 
-    /// The privacy claims are required copy, so they get room of their own
-    /// rather than a fine-print block crowding the welcome step. Network
-    /// exceptions stay next to the claim: a promise with a hidden asterisk
-    /// is worse than no promise.
-    private var privacyStep: some View {
-        stepLayout(title: L10n.text("Your voice stays on this Mac")) {
-            Image(systemName: "airplane")
-                .font(.system(size: 60))
-                .foregroundStyle(VeloraBrand.iconGradient)
-            Text(L10n.text("Velora has no dictation server. Your audio, the screenshots it takes and the text it reads on screen stay on this Mac and are never sent to us. Nothing it reads on screen is kept."))
-                .font(.title3)
-                .foregroundStyle(.secondary)
-                .multilineTextAlignment(.center)
-                .frame(width: 440)
-            Text(L10n.text("Dictation works with no internet. Velora goes online only for setup, model downloads, update checks, and syncing your Dictionary through iCloud."))
-                .font(.callout)
-                .foregroundStyle(.tertiary)
-                .multilineTextAlignment(.center)
-                .frame(width: 440)
+    /// The two questions that decide what downloads next, on one screen.
+    /// Languages is a two-way segmented answer; Smart Writing gets radio
+    /// cards because each answer trades download size and speed against
+    /// accuracy, and that consequence deserves more than a dropdown.
+    private var setupStep: some View {
+        stepLayout(title: L10n.text("Set up dictation"), contentSpacing: VeloraSpacing.l) {
+            VStack(alignment: .leading, spacing: VeloraSpacing.s) {
+                setupSectionLabel(L10n.text("Languages"))
+                Picker(L10n.text("Languages you dictate"), selection: $model.languageScope) {
+                    Text(L10n.text("Auto · Multilingual")).tag("multilingual")
+                    Text(L10n.text("English Only")).tag("english")
+                }
+                .labelsHidden()
+                .pickerStyle(.segmented)
+                .frame(width: OnboardingLayout.contentWidth)
+                Text(L10n.text(model.languageScope == "english"
+                     ? "Fastest. Uses Qwen3-ASR Fast, a smaller download."
+                     : "Recommended. Mix English, Spanish, Hindi, and 27 more languages in one dictation."))
+                    .font(.system(size: 12))
+                    .foregroundStyle(.secondary)
+            }
+            VStack(alignment: .leading, spacing: VeloraSpacing.s) {
+                setupSectionLabel(L10n.text("Smart Writing"))
+                ForEach(SmartWritingChoice.allCases) { choice in
+                    SetupChoiceCard(
+                        title: Self.smartWritingTitle(choice),
+                        badge: choice == .fast ? L10n.text("Recommended") : nil,
+                        meta: Self.smartWritingMeta(choice),
+                        detail: Self.smartWritingDetail(choice),
+                        selected: model.smartWriting == choice) {
+                            model.smartWriting = choice
+                        }
+                }
+            }
         } button: {
             Button(L10n.text("Continue")) { model.pressContinue(isRepeat: Self.pressIsRepeat) }
                 .buttonStyle(.primaryCapsule)
@@ -397,41 +469,44 @@ struct OnboardingView: View {
         }
     }
 
-    /// The languages step asks the one question that decides the default
-    /// model. English favors Qwen3-ASR Fast; multilingual chooses by RAM.
-    /// Both tiers recognize the same 30 languages.
-    /// A radio-style pair of cards — the only choice control in onboarding —
-    /// because the answer changes what downloads next, and that consequence
-    /// deserves more than a dropdown.
-    private var languagesStep: some View {
-        stepLayout(title: L10n.text("Choose your dictation languages")) {
-            LanguageChoiceCard(
-                title: L10n.text("English only"),
-                detail: L10n.text("Use Qwen3-ASR Fast for a smaller download and fast dictation."),
-                selected: model.languageScope == "english") {
-                    model.languageScope = "english"
-                }
-            LanguageChoiceCard(
-                title: L10n.text("English and other languages"),
-                detail: L10n.text("Mix languages in the same dictation. Supports 30 languages, including Hindi."),
-                selected: model.languageScope == "multilingual") {
-                    model.languageScope = "multilingual"
-                }
-            Toggle(isOn: $model.smartWriting) {
-                VStack(alignment: .leading, spacing: VeloraSpacing.xs) {
-                    Text(L10n.text("Add smart writing"))
-                    Text(L10n.text("Optional AI rewriting downloads a separate model. Leave this off for fast dictation with less memory."))
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                        .fixedSize(horizontal: false, vertical: true)
-                }
-            }
-            .toggleStyle(.switch)
-            .frame(width: 480)
-        } button: {
-            Button(L10n.text("Continue")) { model.pressContinue(isRepeat: Self.pressIsRepeat) }
-                .buttonStyle(.primaryCapsule)
-                .keyboardShortcut(.defaultAction)
+    private func setupSectionLabel(_ text: String) -> some View {
+        Text(text)
+            .font(.system(size: 12, weight: .semibold))
+            .foregroundStyle(.secondary)
+            .accessibilityAddTraits(.isHeader)
+    }
+
+    static func smartWritingTitle(_ choice: SmartWritingChoice) -> String {
+        switch choice {
+        case .fast: return L10n.text("LFM3 Fast")
+        case .maxAccuracy: return L10n.text("Qwen 4B Max Accuracy")
+        case .off: return L10n.text("Off (Speech Only)")
+        }
+    }
+
+    /// Download size for this Mac, then speed. Max Accuracy names the
+    /// variant this Mac's memory gets rather than a range.
+    static func smartWritingMeta(
+        _ choice: SmartWritingChoice,
+        ramGB: Double = Double(ProcessInfo.processInfo.physicalMemory) / 1_073_741_824
+    ) -> String {
+        switch choice {
+        case .fast:
+            let size = CleanupModel.catalog(CleanupModel.recommendedFastID)?.size ?? ""
+            return L10n.format("%@ · ~60 ms", size)
+        case .maxAccuracy:
+            let size = CleanupModel.catalog(CleanupModel.recommendedMaxAccuracyID(ramGB: ramGB))?.size ?? ""
+            return L10n.format("%@ · ~3× slower", size)
+        case .off:
+            return L10n.text("0 GB extra")
+        }
+    }
+
+    static func smartWritingDetail(_ choice: SmartWritingChoice) -> String {
+        switch choice {
+        case .fast: return L10n.text("Covers 90% of dictation, live cleanup, and Action Mode.")
+        case .maxAccuracy: return L10n.text("Stronger on heavy prose edits and dense meetings. Uses more memory.")
+        case .off: return L10n.text("Instant raw transcription with no rewriting model.")
         }
     }
 
@@ -651,14 +726,16 @@ struct OnboardingView: View {
     }
 }
 
-// MARK: - Language choice card (onboarding)
+// MARK: - Setup choice card (onboarding)
 
-/// One selectable answer on the languages step: a card with a radio
-/// selection state, not a toggle — the two scopes are answers to one
-/// question, not independent switches.
-private struct LanguageChoiceCard: View {
+/// One selectable answer on the setup step: a compact card with a radio
+/// selection state, not a toggle — the answers to one question are not
+/// independent switches. Callers pass localized text.
+private struct SetupChoiceCard: View {
     @ObservedObject private var interfaceLocale = InterfaceLocale.shared
     let title: String
+    let badge: String?
+    let meta: String
     let detail: String
     let selected: Bool
     let action: () -> Void
@@ -666,22 +743,36 @@ private struct LanguageChoiceCard: View {
 
     var body: some View {
         Button(action: action) {
-            HStack(spacing: VeloraSpacing.m) {
+            HStack(alignment: .center, spacing: VeloraSpacing.m) {
                 Image(systemName: selected ? "checkmark.circle.fill" : "circle")
-                    .font(.system(size: 20))
+                    .font(.system(size: 18))
                     .foregroundStyle(selected ? VeloraStatus.success : Color.secondary)
                 VStack(alignment: .leading, spacing: 2) {
-                    Text(L10n.text(title))
-                        .font(.system(size: 15, weight: .semibold))
-                    Text(L10n.text(detail))
-                        .font(.system(size: 13))
+                    HStack(spacing: 6) {
+                        Text(title)
+                            .font(.system(size: 14, weight: .semibold))
+                        if let badge {
+                            Text(badge)
+                                .font(.system(size: 10, weight: .medium))
+                                .foregroundStyle(VeloraBrand.accent)
+                                .padding(.horizontal, 6)
+                                .padding(.vertical, 1.5)
+                                .background(Capsule().fill(VeloraBrand.accent.opacity(0.14)))
+                        }
+                        Spacer(minLength: VeloraSpacing.s)
+                        Text(meta)
+                            .font(.system(size: 11.5).monospacedDigit())
+                            .foregroundStyle(.secondary)
+                    }
+                    Text(detail)
+                        .font(.system(size: 12))
                         .foregroundStyle(.secondary)
                         .fixedSize(horizontal: false, vertical: true)
                 }
-                Spacer()
             }
-            .padding(VeloraSpacing.l)
-            .frame(width: 480)
+            .padding(.horizontal, VeloraSpacing.l)
+            .padding(.vertical, 10)
+            .frame(width: OnboardingLayout.contentWidth)
             .background(
                 VeloraPanel.groupFill,
                 in: RoundedRectangle(cornerRadius: VeloraRadius.card, style: .continuous))
@@ -690,9 +781,13 @@ private struct LanguageChoiceCard: View {
                     .strokeBorder(
                         selected ? VeloraBrand.sky.color.opacity(0.6) : Color.clear,
                         lineWidth: 1.5))
+            .contentShape(RoundedRectangle(cornerRadius: VeloraRadius.card, style: .continuous))
         }
         .buttonStyle(.plain)
-        .accessibilityAddTraits(selected ? .isSelected : [])
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(title)
+        .accessibilityValue([badge, meta, detail].compactMap { $0 }.joined(separator: ", "))
+        .accessibilityAddTraits(selected ? [.isButton, .isSelected] : .isButton)
         .animation(reduceMotion ? nil : VeloraMotion.quick, value: selected)
     }
 }

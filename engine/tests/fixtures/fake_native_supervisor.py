@@ -49,14 +49,14 @@ def main():
             "event": "ready", "pid": child.pid, "protocol": 1,
             "model_sha256": sys.argv[3],
             "llama_commit": "4b77dee0524c64b8471869232e2958bd9589607d",
-            "architecture": "lfm3", "context_tokens": 16384,
-            "batch_tokens": 512, "ubatch_tokens": 512, "swa_full": True,
+            "architecture": "lfm3", "context_tokens": 32768,
+            "batch_tokens": 512, "ubatch_tokens": 512, "swa_full": False,
             "max_rss_mb": 8192,
-            "prefill_batch_tokens": 512, "max_output_tokens": 2048,
+            "prefill_batch_tokens": 512, "max_output_tokens": 8192,
             "copy_draft": True, "copy_draft_max": 8, "prefix_reuse": True,
             "student_prefix_cache": False, "research_long_context": True,
             "recurrent_rollback": False, "recurrent_snapshots": 0,
-            "bounded_swa": False, "backend_token_only": False,
+            "bounded_swa": True, "backend_token_only": False,
             "trace_runtime": False, "sampling": "upstream_cpu_greedy",
         }
         ready.update(json.loads(os.environ.get("VELORA_FAKE_NATIVE_READY", "{}")))

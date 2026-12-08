@@ -10,13 +10,20 @@ import os
 from pathlib import Path
 import shutil
 import stat
+import sys
 import tempfile
 
 ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "engine" / "src"))
+# The engine's pins are authoritative; a kit with other bytes is never found.
+from velora_engine.native_runtime import (  # noqa: E402
+    BINARY_SHA256, LLAMA_COMMIT, MODEL_SHA256, SUPERVISOR_SHA256,
+)
+
 PINS = {
-    "model.gguf": "ec3710cf3bc12c0fbdfcf24587e5f87a2bf197f4c3129d390052af67e3d1a666",
-    "velora-cleanup-native": "6b5ab148f586b881d27577f5a61a5dafa551d1a24edb140213c29321ec044a3c",
-    "supervise.py": "fd06b212cff24db00b855265dfae20b403623a15a379ef1e72eec39e106e0b02",
+    "model.gguf": MODEL_SHA256,
+    "velora-cleanup-native": BINARY_SHA256,
+    "supervise.py": SUPERVISOR_SHA256,
 }
 PACKAGE_NAME = "lfm3-native-v1"
 
@@ -56,8 +63,8 @@ def install(model: Path, binary: Path, supervisor: Path, *, home: Path,
             "supervisor_sha256": PINS["supervise.py"],
             "model_bytes": model.stat().st_size,
             "base_revision": "4d6d94c9c2c2f249f1f740f4f08e071b0dbfe099",
-            "adapter_sha256": "a5b141b7e5b261f04f5888d7943bd2a0c2c6d1e3de7e32a0df10040a390c2dd4",
-            "llama_commit": "4b77dee0524c64b8471869232e2958bd9589607d",
+            "adapter_sha256": "c5b38f222995794b3c1d6bb89acc0f7a3415dfbfa69c734998715dea68584471",
+            "llama_commit": LLAMA_COMMIT,
             "quality_qualified": False,
         }
         if destination.exists() or destination.is_symlink():

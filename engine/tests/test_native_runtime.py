@@ -74,9 +74,12 @@ def package(tmp_path, monkeypatch):
 
 
 def test_pins_match_approved_contract():
-    assert native.MODEL_SHA256 == "a93b7ee72a298bc238fe916c067ebd3ad307fcde2618bc6fb1f275b62c231360"
-    assert native.BINARY_SHA256 == "fc5e95a9608948202257ddf75647d1b4a8fdef7ce5e931171a7aed3c9a07dc48"
-    assert native.SUPERVISOR_SHA256 == "fd06b212cff24db00b855265dfae20b403623a15a379ef1e72eec39e106e0b02"
+    assert native.MODEL_SHA256 == "1b3716520b13517485335da2aefbaeebe5d047173ab12f5b191e129e680eb1fa"
+    assert native.MODEL_BYTES == 1099627136
+    assert native.BINARY_SHA256 == "008496168db829a1108ec36245f57a2bd7abb39ce1d9a04ebfc7e3459f820554"
+    assert native.SUPERVISOR_SHA256 == "eafa9b9308a5cc81a0964a1ec92b6e760c2053690a0e7862ca54f9095ff77415"
+    supervisor = Path(__file__).parents[2] / "native" / "cleanup" / "supervise.py"
+    assert digest(supervisor) == native.SUPERVISOR_SHA256
     assert native.LLAMA_COMMIT == "4b77dee0524c64b8471869232e2958bd9589607d"
 
 
@@ -175,11 +178,11 @@ async def test_load_generate_close_and_reload_own_both_processes(package):
     ("event", "other"), ("protocol", True), ("model_sha256", "wrong"),
     ("llama_commit", "wrong"), ("architecture", "qwen3"), ("context_tokens", 8192),
     ("copy_draft", False), ("copy_draft_max", 3), ("prefix_reuse", False),
-    ("prefill_batch_tokens", 256), ("max_output_tokens", 512),
-    ("batch_tokens", 256), ("ubatch_tokens", 256), ("swa_full", False),
+    ("prefill_batch_tokens", 256), ("max_output_tokens", 2048),
+    ("batch_tokens", 256), ("ubatch_tokens", 256), ("swa_full", True),
     ("max_rss_mb", 32768),
     ("student_prefix_cache", True), ("recurrent_rollback", True),
-    ("research_long_context", False), ("bounded_swa", True),
+    ("research_long_context", False), ("bounded_swa", False),
     ("sampling", "backend_greedy"), ("backend_token_only", True),
     ("trace_runtime", True), ("pid", True), ("pid", os.getpid()),
 ])
@@ -375,18 +378,26 @@ async def test_native_request_error_drops_text_and_preserves_warm_worker(package
 
 
 @pytest.mark.parametrize("kwargs", [
-    {"max_tokens": 2049, "deadline_ms": 500},
+    {"max_tokens": 8193, "deadline_ms": 500},
     {"max_tokens": True, "deadline_ms": 500},
     {"max_tokens": 64, "deadline_ms": 120001},
     {"max_tokens": 64, "deadline_ms": True},
-    {"max_tokens": 64, "deadline_ms": 500, "draft_text": "x" * 65537},
+    {"max_tokens": 64, "deadline_ms": 500, "draft_text": "x" * 131073},
+    {"max_tokens": 64, "deadline_ms": 500, "user": "é" * 131073},
 ])
 async def test_invalid_request_is_rejected_before_starting_process(package, kwargs):
     _, item, trace = package
     runtime = native.NativeRuntime(item)
+    user = kwargs.pop("user", "hello")
     with pytest.raises(ValueError):
-        await runtime.generate("Edit.", "hello", **kwargs)
+        await runtime.generate("Edit.", user, **kwargs)
     assert not trace.exists()
+
+
+def test_long_context_request_bounds_accept_32k_prompts():
+    # A 32K-token prompt is ~128-200 KiB of UTF-8; the draft is the raw text.
+    native.validate_request("s", "x" * native.MAX_USER_BYTES, 8192, 120000, "x" * native.MAX_DRAFT_BYTES)
+    native.validate_request("s", "é" * (native.MAX_USER_BYTES // 2), 1, 1, "")
 
 
 async def test_long_context_launch_and_ready_contract(package):
@@ -395,12 +406,135 @@ async def test_long_context_launch_and_ready_contract(package):
     try:
         ready = await runtime.load()
         args = rows(trace)[0]["args"]
-        assert "--research-long-context" in args
-        for flag, expected in (("--context", "16384"), ("--prefill-batch", "512"),
-                               ("--max-output-tokens", "2048")):
+        assert "--research-long-context" in args and "--bounded-swa" in args
+        for flag, expected in (("--context", "32768"), ("--prefill-batch", "512"),
+                               ("--max-output-tokens", "8192")):
             assert args[args.index(flag) + 1] == expected
-        assert ready["context_tokens"] == 16384 and ready["max_output_tokens"] == 2048
+        assert ready["context_tokens"] == 32768 and ready["max_output_tokens"] == 8192
+        assert ready["bounded_swa"] is True and ready["swa_full"] is False
         assert ready["batch_tokens"] == ready["ubatch_tokens"] == ready["prefill_batch_tokens"] == 512
         assert ready["research_long_context"] is True
     finally:
         await runtime.aclose()
+
+
+@pytest.fixture
+def split(tmp_path, monkeypatch):
+    """App-bundled worker + separately downloaded weights; no trial kit."""
+    monkeypatch.delenv("VELORA_NATIVE_BINARY_DIR", raising=False)
+    home = tmp_path / "home"
+    weights = home / "models" / "lfm3" / "model.gguf"
+    weights.parent.mkdir(parents=True)
+    weights.write_bytes(b"fake model")
+    resources = tmp_path / "Velora.app" / "Contents" / "Resources"
+    (resources / "Models").mkdir(parents=True)
+    worker_dir = resources / "native"
+    worker_dir.mkdir()
+    binary = worker_dir / "velora-cleanup-native"
+    binary.write_bytes(b"#!/bin/sh\nexit 0\n")
+    binary.chmod(0o755)
+    (worker_dir / "supervise.py").write_bytes(FIXTURE.read_bytes())
+    monkeypatch.setattr(native, "MODEL_SHA256", digest(weights))
+    monkeypatch.setattr(native, "MODEL_BYTES", weights.stat().st_size)
+    monkeypatch.setattr(native, "BINARY_SHA256", digest(binary))
+    monkeypatch.setattr(native, "SUPERVISOR_SHA256", digest(worker_dir / "supervise.py"))
+    monkeypatch.setenv("VELORA_HOME", str(home))
+    monkeypatch.setenv("VELORA_BUNDLED_MODELS_DIR", str(resources / "Models"))
+    trace = tmp_path / "trace.jsonl"
+    monkeypatch.setenv("VELORA_FAKE_NATIVE_TRACE", str(trace))
+    yield home, worker_dir.resolve(), weights, trace
+    for row in rows(trace):
+        for key in ("worker", "supervisor"):
+            if key in row and alive(row[key]):
+                os.kill(row[key], signal.SIGKILL)
+
+
+def sign(worker_dir, *, pinned=None):
+    """Simulate make-app.sh: codesign rewrites bytes; manifest records both SHAs."""
+    binary = worker_dir / "velora-cleanup-native"
+    binary.write_bytes(binary.read_bytes() + b"# signature\n")
+    (worker_dir / "manifest.json").write_text(json.dumps({
+        "schema": 1, "binary_sha256": pinned or native.BINARY_SHA256,
+        "signed_binary_sha256": digest(binary), "supervisor_sha256": native.SUPERVISOR_SHA256,
+    }))
+
+
+async def test_bundled_worker_pairs_with_downloaded_model_and_loads(split):
+    home, worker_dir, weights, trace = split
+    found = native.discover_package(home)
+    assert found == native.NativePackage(worker_dir, weights)
+    assert found.model_path == weights and found.binary_path.parent == worker_dir
+    found.verify()
+    runtime = native.NativeRuntime(found)
+    try:
+        await runtime.load()
+        args = rows(trace)[0]["args"]
+        assert args[:3] == [str(found.binary_path), str(weights), native.MODEL_SHA256]
+        result = await runtime.generate("Edit faithfully.", "hello", max_tokens=64, deadline_ms=500)
+        assert result["status"] == "eos" and result["text"] == "Ready."
+    finally:
+        await runtime.aclose()
+
+
+def test_signed_bundle_worker_verifies_through_packaging_manifest(split):
+    home, worker_dir, _, _ = split
+    sign(worker_dir)
+    found = native.discover_package(home)
+    found.verify()
+    binary = worker_dir / "velora-cleanup-native"
+    binary.write_bytes(binary.read_bytes() + b"tampered")
+    with pytest.raises(ValueError, match="SHA256"):
+        found.verify()
+
+
+@pytest.mark.parametrize("change", [
+    {"binary_sha256": "0" * 64}, {"supervisor_sha256": "0" * 64}, {"schema": 2}, {"schema": True},
+    {"signed_binary_sha256": "short"}, {"signed_binary_sha256": "Z" * 64},
+])
+def test_bundle_manifest_identity_mismatch_is_not_discovered(split, change):
+    home, worker_dir, _, _ = split
+    sign(worker_dir)
+    path = worker_dir / "manifest.json"
+    value = json.loads(path.read_text())
+    value.update(change)
+    path.write_text(json.dumps(value))
+    assert native.discover_package(home) is None
+
+
+def test_legacy_trial_weights_are_reused_with_bundled_worker(split):
+    home, worker_dir, weights, _ = split
+    legacy = home / "experimental" / "lfm3-native-v1"
+    legacy.mkdir(parents=True)
+    weights.rename(legacy / "model.gguf")
+    # The stale kit's own worker/manifest no longer match the pins.
+    (legacy / "manifest.json").write_text(json.dumps({"schema": 1, "checkpoint": "G"}))
+    found = native.discover_package(home)
+    assert found == native.NativePackage(worker_dir, legacy / "model.gguf")
+    found.verify()
+
+
+def test_explicit_worker_dir_override_and_missing_pieces(split, monkeypatch, tmp_path):
+    home, worker_dir, weights, _ = split
+    override = tmp_path / "dev-native"
+    override.mkdir()
+    for name in ("velora-cleanup-native", "supervise.py"):
+        (override / name).write_bytes((worker_dir / name).read_bytes())
+    (override / "velora-cleanup-native").chmod(0o755)
+    monkeypatch.setenv("VELORA_NATIVE_BINARY_DIR", str(override))
+    assert native.discover_package(home).root == override.resolve()
+    monkeypatch.delenv("VELORA_NATIVE_BINARY_DIR")
+    monkeypatch.delenv("VELORA_BUNDLED_MODELS_DIR")
+    assert native.discover_package(home) is None  # weights without any worker
+    monkeypatch.setenv("VELORA_BUNDLED_MODELS_DIR", str(worker_dir.parent / "Models"))
+    weights.write_bytes(b"partial")
+    assert native.discover_package(home) is None  # size must match the pin
+    weights.unlink()
+    weights.symlink_to(tmp_path / "elsewhere.gguf")
+    assert native.discover_package(home) is None
+
+
+def test_bundle_discovery_never_hashes(split, monkeypatch):
+    home, worker_dir, _, _ = split
+    sign(worker_dir)
+    monkeypatch.setattr(native, "_sha256", lambda _path: pytest.fail("status discovery hashed"))
+    assert native.discover_package(home) is not None

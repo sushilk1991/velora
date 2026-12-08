@@ -25,7 +25,11 @@ from test_server import AUDIO, connect, engine, local_transfers  # noqa: F401 â€
 from velora_engine import media
 from velora_engine.media import MeetingAudio, SAMPLE_RATE
 from velora_engine.meeting_notes import (
+    MAX_MERGED_NOTE_ITEMS,
+    MAX_NOTE_ITEMS,
+    REMOTE_AUDIO_SILENT_NOTE,
     chunk_transcript,
+    group_notes_for_reduce,
     merge_notes,
     parse_notes_json,
 )
@@ -34,6 +38,15 @@ from velora_engine.server import Engine
 from velora_engine import server as server_mod
 
 _REAL_CONVERT_MEETING = media._convert_meeting
+
+
+@pytest.fixture
+def chunked_notes(monkeypatch):
+    """Force the section map/reduce path these tests exercise directly.
+
+    Without it a short transcript fits the single whole-meeting notes call.
+    """
+    monkeypatch.setattr(server_mod, "MEETING_NOTES_SINGLE_PASS_MAX_BYTES", 0)
 
 
 def _fixture_track(pcm: np.ndarray, directory: Path) -> MeetingAudio:
@@ -1070,10 +1083,12 @@ async def test_meeting_notes_return_strict_structured_output(engine):
         unhealthy = False
 
         async def cleanup(self, raw, system_prompt, **kwargs):
+            # A meeting that fits the single-pass budget is one whole-meeting
+            # call with the reducer's output ceiling and the long deadline.
             assert kwargs["check_ratio"] is False
             assert kwargs["cancel_event"] is eng._meeting_notes_preempt
-            assert kwargs["timeout_ms"] == 20_000
-            assert kwargs["max_tokens"] == 384
+            assert kwargs["timeout_ms"] == server_mod.MEETING_NOTES_SINGLE_PASS_TIMEOUT_MS
+            assert kwargs["max_tokens"] == server_mod.MEETING_NOTES_REDUCE_MAX_TOKENS
             return SimpleNamespace(
                 applied=True,
                 text=json.dumps({
@@ -1091,7 +1106,6 @@ async def test_meeting_notes_return_strict_structured_output(engine):
         "transcript": "[00:00] Them: The launch is approved. [00:03] Me: I will run QA.",
     })
     await client.recv_event("meeting_notes_accepted")
-    await client.recv_event("meeting_notes_progress")
     ready = await client.recv_event("meeting_notes_ready")
     assert ready["summary"] == "The launch was approved."
     assert ready["decisions"] == ["Ship Friday"]
@@ -1099,7 +1113,7 @@ async def test_meeting_notes_return_strict_structured_output(engine):
     assert ready["partial"] is False
 
 
-async def test_meeting_notes_keep_other_chunks_when_one_chunk_fails(engine):
+async def test_meeting_notes_keep_other_chunks_when_one_chunk_fails(engine, chunked_notes):
     """One section that times out even after its bounded retry used to throw
     away every other section's notes. Keep them and flag the notes partial."""
     eng, sock = engine
@@ -1110,7 +1124,7 @@ async def test_meeting_notes_keep_other_chunks_when_one_chunk_fails(engine):
         calls: list[str] = []
 
         async def cleanup(self, raw, system_prompt, **kwargs):
-            if kwargs["max_tokens"] == 512:
+            if kwargs["max_tokens"] == server_mod.MEETING_NOTES_REDUCE_MAX_TOKENS:
                 self.calls.append("reduce")
                 return SimpleNamespace(
                     applied=True,
@@ -1160,7 +1174,7 @@ def _section_notes(letter: str) -> SimpleNamespace:
 
 
 async def test_meeting_notes_restart_when_the_model_goes_away_after_some_sections(
-    engine,
+    engine, chunked_notes,
 ):
     """A model that goes away mid-meeting (its worker died and is
     recovering) fails every later section too. Notes from the sections
@@ -1199,7 +1213,7 @@ async def test_meeting_notes_restart_when_the_model_goes_away_after_some_section
     assert not eng._meeting_notes_running
 
 
-async def test_meeting_notes_fail_when_the_model_is_gone_and_cannot_restart(engine):
+async def test_meeting_notes_fail_when_the_model_is_gone_and_cannot_restart(engine, chunked_notes):
     """A model that is not loaded and not recovering cannot be brought
     back by a restart either. Fail the notes job for Retry Notes instead of
     shipping the sections before the outage as the meeting's notes."""
@@ -1233,7 +1247,7 @@ async def test_meeting_notes_fail_when_the_model_is_gone_and_cannot_restart(engi
     assert not eng.shutdown.is_set()
 
 
-async def test_meeting_notes_keep_recovered_pieces_when_a_later_piece_fails(engine):
+async def test_meeting_notes_keep_recovered_pieces_when_a_later_piece_fails(engine, chunked_notes):
     """A failed section is retried as smaller pieces. A piece that fails
     after others succeeded must not throw the recovered pieces away."""
     eng, sock = engine
@@ -1265,7 +1279,7 @@ async def test_meeting_notes_keep_recovered_pieces_when_a_later_piece_fails(engi
     assert ready["summary"] == "Section one."
 
 
-async def test_meeting_notes_keep_going_after_a_streak_of_section_failures(engine):
+async def test_meeting_notes_keep_going_after_a_streak_of_section_failures(engine, chunked_notes):
     """A section that times out says nothing about the next one, so a
     streak of failed sections must not cost the sections after it. The
     streak only caps the cost: after MEETING_NOTES_MAX_CONSECUTIVE_FAILURES
@@ -1309,7 +1323,7 @@ async def test_meeting_notes_keep_going_after_a_streak_of_section_failures(engin
     assert ready["partial"] is True
 
 
-async def test_meeting_notes_content_failures_keep_the_split_retry(engine):
+async def test_meeting_notes_content_failures_keep_the_split_retry(engine, chunked_notes):
     """Only deadline and malformed-output failures count toward the streak.
     A section the model answered with unusable content costs no timeout, so
     three of them in a row must not take the split retry from a later
@@ -1356,7 +1370,7 @@ async def test_meeting_notes_content_failures_keep_the_split_retry(engine):
     assert ready["partial"] is True
 
 
-async def test_meeting_notes_streak_counts_timeouts_the_split_recovered(engine):
+async def test_meeting_notes_streak_counts_timeouts_the_split_recovered(engine, chunked_notes):
     """The streak caps what a slow model costs. A section whose first
     attempt timed out cost that timeout even when its split retry
     recovered, so it counts; resetting there gave every section of a slow
@@ -1398,7 +1412,7 @@ async def test_meeting_notes_streak_counts_timeouts_the_split_recovered(engine):
     assert ready["partial"] is True
 
 
-async def test_meeting_notes_output_limit_keeps_every_split_retry(engine):
+async def test_meeting_notes_output_limit_keeps_every_split_retry(engine, chunked_notes):
     """A detailed custom prompt can push every full section past the map
     token cap while its halves fit. Hitting that cap costs no timeout, so it
     must not build the streak: in 0.24.2 every section got its split retry,
@@ -1440,7 +1454,7 @@ async def test_meeting_notes_output_limit_keeps_every_split_retry(engine):
     assert ready["partial"] is False
 
 
-async def test_meeting_notes_multi_chunk_reduce_failure_keeps_valid_map_notes(engine):
+async def test_meeting_notes_multi_chunk_reduce_failure_keeps_valid_map_notes(engine, chunked_notes):
     eng, sock = engine
 
     class ReduceFailureCleanup:
@@ -1452,7 +1466,7 @@ async def test_meeting_notes_multi_chunk_reduce_failure_keeps_valid_map_notes(en
             self.calls += 1
             if self.calls <= 2:
                 assert len(raw) <= 4_000
-                assert kwargs["max_tokens"] == 384
+                assert kwargs["max_tokens"] == server_mod.MEETING_NOTES_MAP_MAX_TOKENS
             if self.calls == 1:
                 return SimpleNamespace(
                     applied=True,
@@ -1472,10 +1486,12 @@ async def test_meeting_notes_multi_chunk_reduce_failure_keeps_valid_map_notes(en
                     }),
                 )
             reduced_input = json.loads(raw)
-            assert kwargs["max_tokens"] == 512
+            assert kwargs["max_tokens"] == server_mod.MEETING_NOTES_REDUCE_MAX_TOKENS
             assert isinstance(reduced_input, dict)
             assert set(reduced_input) == {"summary", "decisions", "action_items"}
-            assert len(reduced_input["action_items"]) == 8
+            # Nothing is cut before the reducer reads it: the old merge kept
+            # the first 8 in section order and lost the meeting's end.
+            assert len(reduced_input["action_items"]) == 10
             return SimpleNamespace(
                 applied=False, text=raw, reason="timeout_hard")
 
@@ -1493,11 +1509,326 @@ async def test_meeting_notes_multi_chunk_reduce_failure_keeps_valid_map_notes(en
     assert ready["summary"] == "First section. Second section."
     assert ready["decisions"] == ["Ship Friday"]
     assert ready["action_items"] == [
-        "Run QA", "A2", "A3", "A4", "A5", "Deploy", "A7", "A8",
+        "Run QA", "A2", "A3", "A4", "A5", "Deploy", "A7", "A8", "A9", "A10",
     ]
 
 
-async def test_meeting_notes_retries_failed_map_as_smaller_pieces(engine):
+def _passages(count: int, speaker: str = "me") -> list[dict]:
+    return [{"key": f"{speaker}:{index}", "text": f"Line {index} of the meeting.",
+             "start_ms": index * 1_000, "end_ms": index * 1_000 + 900}
+            for index in range(count)]
+
+
+def _section_passages(letters: str) -> list[dict]:
+    """One ~3,000-character passage per letter: each is its own map section."""
+    return [{"key": f"me:{index}", "text": letter * 2_990,
+             "start_ms": index * 60_000, "end_ms": index * 60_000 + 59_000}
+            for index, letter in enumerate(letters)]
+
+
+def _section_letter(raw: str) -> str:
+    return raw.split("] ", 1)[1][:1]
+
+
+def _notes(summary: str, decisions=(), actions=(), **extra) -> SimpleNamespace:
+    return SimpleNamespace(applied=True, text=json.dumps({
+        "summary": summary, "decisions": list(decisions),
+        "action_items": list(actions), **extra,
+    }))
+
+
+async def test_meeting_notes_single_pass_reads_the_whole_meeting_with_chapters(engine):
+    """A meeting inside the single-pass budget is one call over every
+    passage. It returns up to 20 items per array and whole-meeting chapters
+    validated against the real passages."""
+    eng, sock = engine
+    calls: list[tuple[str, str, dict]] = []
+
+    class SinglePassCleanup:
+        loaded = True
+        unhealthy = False
+
+        async def cleanup(self, raw, system_prompt, **kwargs):
+            calls.append((raw, system_prompt, kwargs))
+            return _notes(
+                "Whole meeting.", [f"D{i}" for i in range(12)], [f"A{i}" for i in range(15)],
+                chapters=[
+                    {"title": "Opening", "start_key": "me:0", "end_key": "me:29"},
+                    {"title": "Closing", "start_key": "me:30", "end_key": "me:59"},
+                    {"title": "Invented", "start_key": "me:900", "end_key": "me:901"},
+                ])
+
+    eng.cleanup = SinglePassCleanup()
+    client = await connect(sock)
+    await client.recv_event("ready")
+    await client.send_json({
+        "cmd": "meeting_notes", "id": "single", "meeting_id": "m-single",
+        "transcript": "unused when passages are present", "passages": _passages(60),
+    })
+    await client.recv_event("meeting_notes_accepted")
+    ready = await client.recv_event("meeting_notes_ready")
+
+    assert len(calls) == 1
+    raw, prompt, kwargs = calls[0]
+    assert raw.startswith("[@me:0] Line 0") and raw.endswith("[@me:59] Line 59 of the meeting.")
+    assert kwargs["timeout_ms"] == server_mod.MEETING_NOTES_SINGLE_PASS_TIMEOUT_MS
+    assert kwargs["max_tokens"] == server_mod.MEETING_NOTES_REDUCE_MAX_TOKENS + 512
+    assert "from this meeting transcript" in prompt and "topic chapters" in prompt
+    assert ready["decisions"] == [f"D{i}" for i in range(12)]
+    assert ready["action_items"] == [f"A{i}" for i in range(15)]
+    assert [chapter["title"] for chapter in ready["chapters"]] == ["Opening", "Closing"]
+    assert ready["partial"] is False
+    assert not eng._meeting_notes_running
+
+
+async def test_meeting_notes_malformed_single_pass_falls_back_to_sections(engine):
+    """Malformed JSON from the one long call (LFM3 does this) costs one call;
+    the chunked path still delivers complete notes."""
+    eng, sock = engine
+    calls: list[int] = []
+
+    class MalformedOnceCleanup:
+        loaded = True
+        unhealthy = False
+
+        async def cleanup(self, raw, system_prompt, **kwargs):
+            calls.append(kwargs["max_tokens"])
+            if len(calls) == 1:
+                return SimpleNamespace(applied=True, text='{"summary": "cut", "decisions": [')
+            if kwargs["max_tokens"] == server_mod.MEETING_NOTES_REDUCE_MAX_TOKENS:
+                return _notes("Merged.", ["Ship"], ["Run QA", "Deploy"])
+            return _notes(f"Section {len(calls)}.", [], [f"Item {len(calls)}"])
+
+    eng.cleanup = MalformedOnceCleanup()
+    client = await connect(sock)
+    await client.recv_event("ready")
+    await client.send_json({
+        "cmd": "meeting_notes", "id": "fallback", "meeting_id": "m-fallback",
+        "transcript": "\n".join(letter * 3_000 for letter in "AB"),
+    })
+    await client.recv_event("meeting_notes_accepted")
+    ready = await client.recv_event("meeting_notes_ready")
+
+    map_tokens = server_mod.MEETING_NOTES_MAP_MAX_TOKENS
+    assert calls == [server_mod.MEETING_NOTES_REDUCE_MAX_TOKENS, map_tokens, map_tokens,
+                     server_mod.MEETING_NOTES_REDUCE_MAX_TOKENS]
+    assert ready["summary"] == "Merged."
+    assert ready["partial"] is False
+
+
+async def test_meeting_notes_single_pass_model_loss_never_maps_sections(engine):
+    """A lost model fails every section the same way: no chunked retry."""
+    eng, sock = engine
+    calls: list[str] = []
+
+    class GoneCleanup:
+        loaded = True
+        unhealthy = False
+
+        async def cleanup(self, raw, system_prompt, **kwargs):
+            calls.append(raw)
+            return SimpleNamespace(applied=False, text=raw, reason="llm_not_loaded")
+
+    eng.cleanup = GoneCleanup()
+    client = await connect(sock)
+    await client.recv_event("ready")
+    await client.send_json({
+        "cmd": "meeting_notes", "id": "gone-single", "meeting_id": "m-gone-single",
+        "transcript": "\n".join(letter * 3_000 for letter in "AB"),
+    })
+    await client.recv_event("meeting_notes_accepted")
+    failed = await client.recv_event("meeting_notes_failed")
+
+    assert len(calls) == 1
+    assert failed["code"] == "generation_failed"
+    assert "llm_not_loaded" in failed["error"]
+
+
+async def test_meeting_notes_past_the_single_pass_budget_map_sections(engine, monkeypatch):
+    """Above the byte budget, and on a model whose context cannot hold the
+    whole meeting, the first call is already a bounded section."""
+    eng, sock = engine
+    monkeypatch.setattr(server_mod, "MEETING_NOTES_SINGLE_PASS_MAX_BYTES", 5_000)
+    first_inputs: list[int] = []
+
+    class SectionCleanup:
+        loaded = True
+        unhealthy = False
+        max_context_tokens = 32_768
+
+        async def cleanup(self, raw, system_prompt, **kwargs):
+            first_inputs.append(len(raw))
+            if kwargs["max_tokens"] == server_mod.MEETING_NOTES_REDUCE_MAX_TOKENS:
+                return _notes("Merged.")
+            return _notes("Section.")
+
+    eng.cleanup = SectionCleanup()
+    client = await connect(sock)
+    await client.recv_event("ready")
+    await client.send_json({
+        "cmd": "meeting_notes", "id": "big", "meeting_id": "m-big",
+        "transcript": "\n".join(letter * 3_000 for letter in "AB"),
+    })
+    await client.recv_event("meeting_notes_accepted")
+    await client.recv_event("meeting_notes_ready")
+    assert first_inputs[0] <= server_mod.MEETING_NOTES_CHUNK_CHARS
+
+    # A small-context model shrinks the budget below the byte ceiling.
+    monkeypatch.setattr(server_mod, "MEETING_NOTES_SINGLE_PASS_MAX_BYTES", 56_000)
+    SectionCleanup.max_context_tokens = 4_096
+    first_inputs.clear()
+    await client.send_json({
+        "cmd": "meeting_notes", "id": "small-ctx", "meeting_id": "m-small-ctx",
+        "transcript": "\n".join(letter * 3_000 for letter in "AB"),
+    })
+    await client.recv_event("meeting_notes_accepted")
+    await client.recv_event("meeting_notes_ready")
+    assert first_inputs[0] <= server_mod.MEETING_NOTES_CHUNK_CHARS
+
+
+async def test_meeting_notes_closing_items_survive_a_long_map_reduce(engine, chunked_notes):
+    """Regression (60-min stress test): 15 sections each found distinct
+    actions; the old merge kept the first 8 in section order, so 14/15 found
+    actions became 1/15 delivered. Every section's items must reach a reducer,
+    and past one reducer's ceiling the groups are reduced again."""
+    eng, sock = engine
+    reducer_inputs: list[dict] = []
+
+    class LongMeetingCleanup:
+        loaded = True
+        unhealthy = False
+
+        async def cleanup(self, raw, system_prompt, **kwargs):
+            if kwargs["max_tokens"] == server_mod.MEETING_NOTES_REDUCE_MAX_TOKENS:
+                merged = json.loads(raw)
+                reducer_inputs.append(merged)
+                # A faithful reducer: keeps the last 20 items, so the test
+                # fails if an early cut had already lost the closing ones.
+                return _notes("Reduced.", merged["decisions"][-20:],
+                              merged["action_items"][-20:])
+            section = _section_letter(raw)
+            key = raw[2:raw.index("]")]
+            return _notes(f"Section {section}.", [f"Decide {section}"],
+                          [f"{section}{n} action" for n in range(4)],
+                          chapters=[{"title": section, "start_key": key, "end_key": key}])
+
+    eng.cleanup = LongMeetingCleanup()
+    client = await connect(sock)
+    await client.recv_event("ready")
+    letters = "ABCDEFGHIJKLMNO"
+    await client.send_json({
+        "cmd": "meeting_notes", "id": "long-items", "meeting_id": "m-long-items",
+        "transcript": "unused", "passages": _section_passages(letters),
+    })
+    await client.recv_event("meeting_notes_accepted")
+    ready = await client.recv_event("meeting_notes_ready")
+
+    # 60 actions: two first-level groups of <= 40, then one final reduce.
+    assert len(reducer_inputs) == 3
+    assert all(len(item["action_items"]) <= 40 for item in reducer_inputs)
+    seen = {action for item in reducer_inputs[:2] for action in item["action_items"]}
+    assert seen == {f"{letter}{n} action" for letter in letters for n in range(4)}
+    assert "chapters" not in reducer_inputs[-1]
+    assert "O3 action" in ready["action_items"]
+    assert "Decide O" in ready["decisions"]
+    # Every section's chapter survives: they never pass through a reducer.
+    assert [chapter["title"] for chapter in ready["chapters"]] == list(letters)
+    assert ready["partial"] is False
+
+
+async def test_meeting_notes_reducer_that_keeps_everything_still_gets_a_final_say(
+        engine, chunked_notes):
+    """Regression (60-min Qwen3.5-4B run): asked for at most 20, the reducer
+    returned all 40 items it read. The parser cut each reply to its first 20,
+    so the closing sections' actions vanished between levels; then two
+    full-length replies could not share a call and were just concatenated."""
+    eng, sock = engine
+    reducer_inputs: list[dict] = []
+
+    class KeepEverythingCleanup:
+        loaded = True
+        unhealthy = False
+
+        async def cleanup(self, raw, system_prompt, **kwargs):
+            if kwargs["max_tokens"] == server_mod.MEETING_NOTES_REDUCE_MAX_TOKENS:
+                merged = json.loads(raw)
+                reducer_inputs.append(merged)
+                return _notes("Reduced.", merged["decisions"], merged["action_items"])
+            section = _section_letter(raw)
+            return _notes(f"Section {section}.", [],
+                          [f"{section}{n} action" for n in range(4)])
+
+    eng.cleanup = KeepEverythingCleanup()
+    client = await connect(sock)
+    await client.recv_event("ready")
+    letters = "ABCDEFGHIJKLMNO"
+    await client.send_json({
+        "cmd": "meeting_notes", "id": "keep-all", "meeting_id": "m-keep-all",
+        "transcript": "unused", "passages": _section_passages(letters),
+    })
+    await client.recv_event("meeting_notes_accepted")
+    ready = await client.recv_event("meeting_notes_ready")
+
+    every_action = [f"{letter}{n} action" for letter in letters for n in range(4)]
+    assert [len(item["action_items"]) for item in reducer_inputs] == [40, 20, 60]
+    assert reducer_inputs[-1]["action_items"] == every_action
+    assert ready["action_items"] == every_action
+    assert ready["partial"] is False
+
+
+async def test_meeting_notes_failed_reducers_keep_every_section_item(engine, chunked_notes):
+    eng, sock = engine
+
+    class NoReducerCleanup:
+        loaded = True
+        unhealthy = False
+
+        async def cleanup(self, raw, system_prompt, **kwargs):
+            if kwargs["max_tokens"] == server_mod.MEETING_NOTES_REDUCE_MAX_TOKENS:
+                return SimpleNamespace(applied=False, text=raw, reason="timeout")
+            section = _section_letter(raw)
+            return _notes(f"Section {section}.", [], [f"{section}{n}" for n in range(4)])
+
+    eng.cleanup = NoReducerCleanup()
+    client = await connect(sock)
+    await client.recv_event("ready")
+    letters = "ABCDEFGHIJKL"
+    await client.send_json({
+        "cmd": "meeting_notes", "id": "no-reduce", "meeting_id": "m-no-reduce",
+        "transcript": "unused", "passages": _section_passages(letters),
+    })
+    await client.recv_event("meeting_notes_accepted")
+    ready = await client.recv_event("meeting_notes_ready")
+    assert ready["action_items"] == [f"{letter}{n}" for letter in letters for n in range(4)]
+
+
+async def test_meeting_notes_note_a_silent_remote_track(engine):
+    """Notes from one side of a call say so, after the model wrote them."""
+    eng, sock = engine
+
+    class Cleanup:
+        loaded = True
+        unhealthy = False
+
+        async def cleanup(self, raw, system_prompt, **kwargs):
+            return _notes("I walked through the roadmap.")
+
+    eng.cleanup = Cleanup()
+    client = await connect(sock)
+    await client.recv_event("ready")
+    for flag, expected in ((True, True), (False, False), ("yes", False)):
+        await client.send_json({
+            "cmd": "meeting_notes", "id": f"remote-{flag}", "meeting_id": "m-remote",
+            "transcript": "[00:00] Me: I walked through the roadmap.",
+            "remote_audio_silent": flag,
+        })
+        await client.recv_event("meeting_notes_accepted")
+        ready = await client.recv_event("meeting_notes_ready")
+        assert ready["summary"].startswith("I walked through the roadmap.")
+        assert ready["summary"].endswith(REMOTE_AUDIO_SILENT_NOTE) is expected
+
+
+async def test_meeting_notes_retries_failed_map_as_smaller_pieces(engine, chunked_notes):
     eng, sock = engine
 
     class RetryCleanup:
@@ -1510,7 +1841,7 @@ async def test_meeting_notes_retries_failed_map_as_smaller_pieces(engine):
             if len(self.calls) == 1:
                 return SimpleNamespace(
                     applied=False, text=raw, reason="timeout_hard")
-            if kwargs["max_tokens"] == 512:
+            if kwargs["max_tokens"] == server_mod.MEETING_NOTES_REDUCE_MAX_TOKENS:
                 return SimpleNamespace(
                     applied=True,
                     text=json.dumps({
@@ -1541,11 +1872,12 @@ async def test_meeting_notes_retries_failed_map_as_smaller_pieces(engine):
     ready = await client.recv_event("meeting_notes_ready")
 
     assert ready["summary"] == "Recovered final notes."
-    assert cleanup.calls[:3] == [(3_999, 384), (2_000, 384), (1_999, 384)]
-    assert cleanup.calls[3][1] == 512
+    map_tokens = server_mod.MEETING_NOTES_MAP_MAX_TOKENS
+    assert cleanup.calls[:3] == [(3_999, map_tokens), (2_000, map_tokens), (1_999, map_tokens)]
+    assert cleanup.calls[3][1] == server_mod.MEETING_NOTES_REDUCE_MAX_TOKENS
 
 
-async def test_meeting_notes_retries_short_failed_map_once(engine):
+async def test_meeting_notes_retries_short_failed_map_once(engine, chunked_notes):
     eng, sock = engine
 
     class RetryCleanup:
@@ -1580,7 +1912,8 @@ async def test_meeting_notes_retries_short_failed_map_once(engine):
     ready = await client.recv_event("meeting_notes_ready")
 
     assert ready["summary"] == "Recovered short tail."
-    assert cleanup.calls == [(1_500, 384), (1_500, 384)]
+    map_tokens = server_mod.MEETING_NOTES_MAP_MAX_TOKENS
+    assert cleanup.calls == [(1_500, map_tokens), (1_500, map_tokens)]
 
 
 async def test_meeting_notes_unhealthy_worker_restarts_without_failure_event(engine):
@@ -1730,7 +2063,7 @@ async def test_meeting_notes_schema_invalid_output_is_not_reported_as_ready(engi
     assert failed["code"] == "generation_failed"
 
 
-async def test_meeting_notes_cancel_during_reduce_never_emits_ready(engine):
+async def test_meeting_notes_cancel_during_reduce_never_emits_ready(engine, chunked_notes):
     eng, sock = engine
     reduce_started = asyncio.Event()
 
@@ -1865,7 +2198,7 @@ async def test_meeting_notes_truncates_oversized_prompt(engine):
     ready = await client.recv_event("meeting_notes_ready")
     assert ready["summary"] == "Trimmed"
     assert seen_prompts
-    assert seen_prompts[0].startswith("x" * 8_000 + " Keep this partial summary")
+    assert seen_prompts[0].startswith("x" * 8_000 + " Keep the summary to 3-6")
     assert "Return JSON only with exact keys summary" in seen_prompts[0]
 
 
@@ -1924,7 +2257,6 @@ async def test_live_dictation_preempts_and_then_resumes_meeting_notes(engine, mo
     final = await client.recv_event("final", timeout=10)
     assert final["session"] == "live"
 
-    await client.recv_event("meeting_notes_progress", timeout=10)
     ready = await client.recv_event("meeting_notes_ready", timeout=10)
     assert ready["summary"] == "Resumed notes"
     assert cleanup.calls >= 3
@@ -1949,6 +2281,25 @@ def test_meeting_note_helpers_bound_and_validate_generation():
     assert merged["summary"] == "One Two"
     assert merged["decisions"] == ["Ship"]
     assert merged["action_items"] == ["Test", "Deploy"]
+    sections = [{"summary": f"S{i}", "decisions": [f"D{i}"],
+                 "action_items": [f"A{i}-{n}" for n in range(4)]} for i in range(15)]
+    merged = merge_notes(sections)
+    assert len(merged["action_items"]) == 60 and merged["action_items"][-1] == "A14-3"
+    groups = group_notes_for_reduce(sections)
+    assert [len(group) for group in groups] == [10, 5]
+    assert [part for group in groups for part in group] == sections
+    assert all(len(merge_notes(group)["action_items"]) <= MAX_MERGED_NOTE_ITEMS
+               for group in groups)
+    long_summaries = [{"summary": "s" * 3_000, "decisions": [], "action_items": []}] * 3
+    assert [len(group) for group in group_notes_for_reduce(long_summaries)] == [2, 1]
+    # A response that keeps more items than the prompts' 20 is believed, never
+    # cut by position: the cut would land on the meeting's closing items.
+    assert MAX_NOTE_ITEMS == 20
+    parsed = parse_notes_json(json.dumps({
+        "summary": "S", "decisions": [f"D{i}" for i in range(30)],
+        "action_items": [f"A{i}" for i in range(90)]}))
+    assert parsed is not None and parsed["decisions"][-1] == "D29"
+    assert parsed["action_items"][-1] == "A89"
 
 
 async def test_engine_shutdown_emits_terminal_meeting_failures(engine, tmp_path, monkeypatch):

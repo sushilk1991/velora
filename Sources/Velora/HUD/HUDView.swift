@@ -624,8 +624,19 @@ struct HUDView: View {
     }
 
     private var meetingEndTitle: String {
-        if case .meetingEnd(let title) = model.state { return title }
+        if case .meetingEnd(let title, _) = model.state { return title }
         return L10n.text("Meeting")
+    }
+
+    private var meetingEndSilent: Bool {
+        if case .meetingEnd(_, let silent) = model.state { return silent }
+        return false
+    }
+
+    private var meetingEndHeading: String {
+        if meetingEndSilent { return L10n.text("Meeting silent?") }
+        return model.meetingEndCountdownRemaining != nil
+            ? L10n.text("Meeting ended") : L10n.text("Meeting ended?")
     }
 
     private var meetingEndContent: some View {
@@ -634,14 +645,15 @@ struct HUDView: View {
         let fraction = remaining.map { CGFloat(max(0, min(total, $0))) / CGFloat(total) }
         return ZStack(alignment: .bottomLeading) {
             HStack(spacing: VeloraSpacing.s) {
-                Image(systemName: remaining != nil ? "phone.down.circle.fill" : "questionmark.circle.fill")
+                Image(systemName: meetingEndSilent ? "speaker.slash.circle.fill"
+                    : remaining != nil ? "phone.down.circle.fill" : "questionmark.circle.fill")
                     .font(.system(size: 15, weight: .semibold))
                     .foregroundStyle(VeloraStatus.warning)
                     .frame(
                         width: HUDGeometry.meetingPromptIconSide,
                         height: HUDGeometry.meetingPromptIconSide)
                 VStack(alignment: .leading, spacing: 1) {
-                    Text(remaining != nil ? L10n.text("Meeting ended") : L10n.text("Meeting ended?"))
+                    Text(meetingEndHeading)
                         .font(.system(size: 12, weight: .semibold))
                         .foregroundStyle(hudPrimaryText)
                     if let remaining {
@@ -1172,8 +1184,8 @@ struct HUDView: View {
             return "Meeting detected, \(source), \(title)"
         case .meeting(let title, let systemAudio):
             return "Recording \(title), \(MeetingCoordinator.sourcesLabel(systemAudio: systemAudio))"
-        case .meetingEnd(let title):
-            return "Meeting ended, \(title)"
+        case .meetingEnd(let title, let silent):
+            return silent ? "Meeting silent, \(title)" : "Meeting ended, \(title)"
         case .meetingFailure(_, let message), .error(let message):
             return message
         case .actionResult(_, let status, _, let message, let appName):

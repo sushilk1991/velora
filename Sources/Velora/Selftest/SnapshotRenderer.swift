@@ -65,6 +65,7 @@ enum SnapshotRenderer {
                 title: "Quarterly product planning with the leadership team",
                 source: "Microsoft Teams")),
             ("hud-meeting-end", .meetingEnd(title: "Harshi Ko")),
+            ("hud-meeting-silent", .meetingEnd(title: "Harshi Ko", silent: true)),
             ("hud-meeting", .meeting(title: "Design review", systemAudio: true)),
             ("hud-meeting-hour", .meeting(title: "Design review", systemAudio: true)),
             ("hud-meeting-mic-only", .meeting(title: "Design review", systemAudio: false)),

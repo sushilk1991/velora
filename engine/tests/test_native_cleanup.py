@@ -19,7 +19,9 @@ from velora_engine.cleanup import (
 )
 from velora_engine.cleanup_process import CleanupProcess
 from velora_engine.native_cleanup import NativeCleanupRouter, SYSTEM_PROMPT
-from velora_engine.native_runtime import validate_request, MODEL_SHA256, NativePackage, NativeRuntime
+from velora_engine.native_runtime import (
+    validate_request, MAX_OUTPUT_TOKENS, MAX_USER_BYTES, MODEL_SHA256, NativePackage, NativeRuntime,
+)
 from test_native_runtime import alive, package, rows as native_rows  # shared dummy-child fixture
 
 
@@ -289,7 +291,11 @@ async def test_canonical_prompt_copy_budget_and_native_metadata(backends):
     await cleanup.aclose()
 
 
-@pytest.mark.parametrize("raw,check_ratio,copy_draft", [("é" * 31, False, True), ("x" * 1000, True, False)])
+@pytest.mark.parametrize("raw,check_ratio,copy_draft", [
+    ("é" * 31, False, True), ("x" * 1000, True, False),
+    ("हमें शुक्रवार तक प्रतीक्षा करनी चाहिए। " * 40, False, False),
+    ("x" * 6000, False, False),
+])
 async def test_native_budget_utf8_ceiling_and_explicit_copy_only(backends, raw, check_ratio, copy_draft):
     cleanup = router(backends)
     native = backends[1]
@@ -298,7 +304,9 @@ async def test_native_budget_utf8_ceiling_and_explicit_copy_only(backends, raw, 
                                     copy_draft=copy_draft, timeout_ms=2345)
     kwargs = native.calls[-1][2]
     assert kwargs["draft_text"] == ""
-    assert kwargs["max_tokens"] == min(2048, max(96, math.ceil(len(raw.encode("utf-8")) * 1.8)))
+    # Characters, not UTF-8 bytes: Devanagari is ~3 bytes per character.
+    assert kwargs["max_tokens"] == min(MAX_OUTPUT_TOKENS, max(96, math.ceil(len(raw) * 1.8)))
+    assert kwargs["max_tokens"] < math.ceil(len(raw.encode("utf-8")) * 1.8) or raw.isascii()
     assert kwargs["deadline_ms"] == 2345
     await cleanup.aclose()
 
@@ -453,7 +461,7 @@ async def test_every_generic_writing_prompt_uses_selected_native(backends, raw, 
     assert result.applied and result.text == response
     assert result.attempted_backend == result.backend == "native_lfm3_g"
     assert result.model_identity == MODEL_SHA256
-    assert kwargs["deadline_ms"] == 12000 and 1 <= kwargs["max_tokens"] <= 2048
+    assert kwargs["deadline_ms"] == 12000 and 1 <= kwargs["max_tokens"] <= MAX_OUTPUT_TOKENS
     assert kwargs["draft_text"] == ""  # Transformations must not copy a dictation draft.
     assert cleanup.effective_model_id == "native_lfm3_g"
     assert cleanup.model_id == standard.model_id
@@ -495,7 +503,7 @@ async def test_generic_native_load_cancellation_stays_cancelled_without_standard
 
 @pytest.mark.parametrize("raw,prompt", [
     ("Keep this text.", "x" * 65537),
-    ("é" * 65537, "Rewrite faithfully."),
+    ("é" * (MAX_USER_BYTES // 2 + 1), "Rewrite faithfully."),
 ], ids=["oversized-system", "oversized-utf8-user"])
 async def test_invalid_native_request_does_not_poison_selected_model(backends, raw, prompt):
     cleanup = router(backends)
@@ -520,7 +528,7 @@ async def test_invalid_native_request_does_not_poison_selected_model(backends, r
     await cleanup.aclose()
 
 
-@pytest.mark.parametrize("budget,expected", [(16, 16), (1000, 1000), (3000, 2048)])
+@pytest.mark.parametrize("budget,expected", [(16, 16), (1000, 1000), (3000, 3000), (9000, 8192)])
 async def test_generic_native_cleanup_respects_smaller_output_budget(backends, budget, expected):
     cleanup = router(backends)
     native = backends[1]

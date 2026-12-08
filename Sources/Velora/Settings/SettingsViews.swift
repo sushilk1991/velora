@@ -539,15 +539,15 @@ struct DictationSettingsView: View {
     private var writingCard: some View {
         GroupCard(header: L10n.text("Writing and cleanup")) {
             SettingsToggleRow(
-                title: "Fast dictation",
-                subtitle: "Skip AI rewriting and the writing-model download at startup. Voice Edit and Action Mode need a writing model.",
+                title: "Speech only",
+                subtitle: "Turns Smart Writing off: no AI rewriting or writing-model download. Voice Edit and Action Mode need Smart Writing.",
                 isOn: Binding(
                     get: { !model.cleanupEnabled },
                     set: { model.cleanupEnabled = !$0 }))
             GroupDivider()
             SettingsToggleRow(
                 title: "Remove hesitation sounds without AI rewriting",
-                subtitle: "Removes standalone um and uh in Fast dictation. As Heard and technical modes keep their words.",
+                subtitle: "Removes standalone um and uh in Speech only. As Heard and technical modes keep their words.",
                 isOn: $model.removeHesitations)
             GroupDivider()
             SettingsToggleRow(
@@ -720,15 +720,43 @@ struct ModelSettingsView: View {
         }
     }
 
-    private var cleanupChoices: [Choice] {
-        let recommended = model.recommendedCleanupModel
-        let base = model.cleanupEngineModels.map {
+    /// The three Smart Writing answers in onboarding's order, LFM3 Fast
+    /// first. Max Accuracy names the 4B precision this Mac's memory gets.
+    /// Copy comes from the app catalog so it matches onboarding; sizes come
+    /// from the engine registry once it has reported.
+    private var smartWritingRows: [(answer: SmartWritingChoice, choice: Choice)] {
+        let ramGB = Double(ProcessInfo.processInfo.physicalMemory) / 1_073_741_824
+        return SmartWritingChoice.allCases.map { answer in
+            guard let id = answer.cleanupModelID(ramGB: ramGB) else {
+                return (answer, Choice(
+                    id: Self.smartWritingOffID, name: L10n.text("Off (Speech Only)"),
+                    detail: L10n.text("Types exactly what you said, instantly. Voice Edit and Action Mode need Smart Writing."),
+                    size: "", isRecommended: false))
+            }
+            let catalog = CleanupModel.catalog(id)
+            let advertised = model.cleanupEngineModels.first { $0.id == id }
+            return (answer, Choice(
+                id: id,
+                name: L10n.text(catalog?.displayName ?? advertised?.displayName ?? id),
+                detail: L10n.text(catalog?.detail ?? advertised?.description ?? ""),
+                size: advertised?.size ?? catalog?.size ?? "",
+                isRecommended: answer == .fast))
+        }
+    }
+
+    private static let smartWritingOffID = "smart-writing-off"
+
+    /// Writing models the engine offers beyond the three answers (the other
+    /// 4B precision, older tiers), so a choice made before stays visible.
+    private var otherCleanupChoices: [Choice] {
+        let curated = Set(smartWritingRows.map(\.choice.id))
+        let others = model.cleanupEngineModels.filter { !curated.contains($0.id) }.map {
             Choice(
                 id: $0.id, name: $0.displayName,
                 detail: $0.description, size: $0.size,
-                isRecommended: $0.id == recommended)
+                isRecommended: false)
         }
-        return sortChoices(base, selected: model.cleanupModel)
+        return sortChoices(others, selected: model.cleanupModel)
     }
 
     private func sortChoices(_ choices: [Choice], selected: String) -> [Choice] {
@@ -783,7 +811,6 @@ struct ModelSettingsView: View {
                 speechModelsCard
             } right: {
                 writingModelsCard
-                nativeCleanupSection
                 customAndStorageCard
             }
         }
@@ -810,8 +837,8 @@ struct ModelSettingsView: View {
         ) {
             GroupRow(label: L10n.text("Languages")) {
                 Picker(L10n.text("Languages you dictate"), selection: $model.languageScope) {
-                    Text(L10n.text("English only")).tag("english")
-                    Text(L10n.text("Multilingual")).tag("multilingual")
+                    Text(L10n.text("Auto · Multilingual")).tag("multilingual")
+                    Text(L10n.text("English Only")).tag("english")
                 }
                 .labelsHidden()
                 .pickerStyle(.segmented)
@@ -898,49 +925,52 @@ struct ModelSettingsView: View {
     }
 
     private var writingModelsCard: some View {
-        let writingFooter = model.nativeCleanupEnabled
-            ? "LFM3 Native is active below. Turn it off to switch between standard writing models."
-            : "Writing models polish grammar and structure after transcription. Save memory unloads the model while idle; speech models stay ready."
+        let writingDisabled = model.legacyNativeCleanup.switching || !model.downloads.isCurrent
+        let others = otherCleanupChoices
         return GroupCard(
-            header: L10n.text("Writing model"),
-            headerCaption: L10n.text(model.cleanupLoaded ? "Loaded" : "Standby"),
-            footer: writingFooter
+            header: L10n.text("Smart Writing"),
+            headerCaption: L10n.text(!model.cleanupEnabled ? "Off" : model.cleanupLoaded ? "Loaded" : "Standby"),
+            footer: "LFM3 Fast handles most dictation in about 60 ms. Qwen 4B is about 3× slower and stronger on dense edits and long meetings. Save memory unloads the writing model while idle; speech models stay ready."
         ) {
-            if model.nativeCleanupEnabled {
-                GroupRow(
-                    label: "LFM3 Native",
-                    sub: L10n.text("Active for all writing tasks.")
+            ForEach(Array(smartWritingRows.enumerated()), id: \.element.choice.id) { index, row in
+                if index > 0 { GroupDivider() }
+                modelCatalogRow(
+                    choice: row.choice,
+                    kind: .cleanup,
+                    // Fast also covers the default before the engine names a
+                    // model, and LFM3 run through the old trial switch.
+                    isSelected: row.answer == .maxAccuracy
+                        ? model.isActiveWritingModel(row.choice.id)
+                        : model.smartWritingChoice == row.answer,
+                    disabled: row.answer != .off && writingDisabled
                 ) {
-                    Text(L10n.text("Active"))
-                        .font(.system(size: 12, weight: .medium))
-                        .foregroundStyle(VeloraBrand.accent)
+                    model.selectSmartWriting(row.answer)
                 }
-            } else if cleanupChoices.isEmpty {
-                let fallback = model.cleanupModel.isEmpty
-                    ? L10n.text("Automatic (on-device)")
-                    : shortName(model.cleanupModel)
-                GroupRow(
-                    label: fallback,
-                    sub: L10n.text(model.cleanupLoaded
-                        ? "Loaded and ready on this Mac."
-                        : "Selected automatically based on this Mac's memory.")
-                ) {
-                    Text(L10n.text("On-device"))
-                        .font(.system(size: 12))
-                        .foregroundStyle(.secondary)
-                }
-            } else {
-                ForEach(Array(cleanupChoices.enumerated()), id: \.element.id) { index, choice in
-                    if index > 0 { GroupDivider() }
+            }
+            if !others.isEmpty {
+                GroupDivider()
+                Text(L10n.text("Other writing models"))
+                    .font(.system(size: 12))
+                    .foregroundStyle(.secondary)
+                    .padding(.horizontal, 14)
+                    .padding(.top, VeloraSpacing.s)
+                    .accessibilityAddTraits(.isHeader)
+                ForEach(others) { choice in
                     modelCatalogRow(
                         choice: choice,
                         kind: .cleanup,
-                        isSelected: choice.id == model.cleanupModel,
-                        disabled: model.nativeCleanupSwitching || !model.downloads.isCurrent
+                        isSelected: model.isActiveWritingModel(choice.id),
+                        disabled: writingDisabled
                     ) {
-                        model.setCleanupModel(choice.id)
+                        model.selectWritingModel(choice.id)
                     }
                 }
+            }
+            if let error = model.legacyNativeCleanup.error {
+                GroupDivider()
+                Text(error)
+                    .font(.caption).foregroundStyle(VeloraStatus.warningText)
+                    .padding(.horizontal, 14).padding(.vertical, VeloraSpacing.s)
             }
             GroupDivider()
             GroupRow(label: L10n.text("Idle memory policy")) {
@@ -986,52 +1016,6 @@ struct ModelSettingsView: View {
             }
             .padding(.horizontal, 14)
             .padding(.vertical, VeloraSpacing.m)
-        }
-    }
-
-    @ViewBuilder
-    private var nativeCleanupSection: some View {
-        if model.nativeCleanupSelection.isVisible {
-            GroupCard(
-                header: L10n.text("Experimental writing model"),
-                footer: "LFM3 handles every writing task and never switches models automatically. It is tuned for dictation; editing and translation may be less reliable."
-            ) {
-                SettingsToggleRow(
-                    title: "LFM3 Native",
-                    subtitle: "Runs natively without switching models.",
-                    isOn: nativeCleanupBinding,
-                    disabled: !model.canChangeNativeCleanup)
-                if model.nativeCleanupSwitching {
-                    GroupDivider()
-                    HStack(spacing: VeloraSpacing.s) {
-                        ProgressView().controlSize(.small).accessibilityHidden(true)
-                        Text(L10n.text(model.nativeCleanupSelection.pendingEnabled == false
-                             ? "Switching to the saved writing model…"
-                             : "Waiting for the engine to confirm the change…"))
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                    }
-                    .padding(.horizontal, 14)
-                    .padding(.vertical, VeloraSpacing.s)
-                }
-                if !model.nativeCleanupConnected {
-                    GroupDivider()
-                    Text(L10n.text("Reconnect to the engine to change this choice."))
-                        .font(.caption).foregroundStyle(.secondary)
-                        .padding(.horizontal, 14).padding(.vertical, VeloraSpacing.s)
-                } else if !model.nativeCleanupAvailable && model.nativeCleanupEnabled {
-                    GroupDivider()
-                    Text(L10n.text("LFM3 Native is unavailable. Restore the local package or turn this off to choose another writing model."))
-                        .font(.caption).foregroundStyle(.secondary)
-                        .padding(.horizontal, 14).padding(.vertical, VeloraSpacing.s)
-                }
-                if let error = model.nativeCleanupError {
-                    GroupDivider()
-                    Text(error)
-                        .font(.caption).foregroundStyle(VeloraStatus.warningText)
-                        .padding(.horizontal, 14).padding(.vertical, VeloraSpacing.s)
-                }
-            }
         }
     }
 
@@ -1165,10 +1149,6 @@ struct ModelSettingsView: View {
         case .ready:
             EmptyView()
         }
-    }
-
-    private var nativeCleanupBinding: Binding<Bool> {
-        Binding(get: { model.nativeCleanupEnabled }, set: { model.setNativeCleanupEnabled($0) })
     }
 
     // MARK: Storage

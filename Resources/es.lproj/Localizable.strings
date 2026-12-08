@@ -119,6 +119,7 @@
 "Lowers the system volume to a third, then restores it. Music and Spotify still pause." = "Baja el volumen del sistema a un tercio y luego lo restaura. Music y Spotify siguen pausándose.";
 "Meeting" = "Reunión";
 "Meeting ended?" = "¿Terminó la reunión?";
+"Meeting silent?" = "¿Reunión en silencio?";
 "Meetings" = "Reuniones";
 "Microphone" = "Micrófono";
 "Model storage" = "Almacenamiento de modelos";

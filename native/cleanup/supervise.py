@@ -23,8 +23,8 @@ def main():
     p.add_argument('--hard-grace-ms',type=int,default=2000)
     a=p.parse_args()
     if not 1<=a.startup_deadline_ms<=120000 or not 0<=a.hard_grace_ms<=10000:p.error('invalid deadline bound')
-    if not (128<=a.context<=4096 or a.research_long_context and a.context in (8192,16384)):p.error('invalid context research bound')
-    if not 1<=a.max_output_tokens<=(2048 if a.research_long_context else 512):p.error('invalid output research bound')
+    if not (128<=a.context<=4096 or a.research_long_context and a.context in (8192,16384,32768)):p.error('invalid context research bound')
+    if not 1<=a.max_output_tokens<=(8192 if a.research_long_context else 512):p.error('invalid output research bound')
     termination_signal=None
     def owner_signal(signum,frame):
         nonlocal termination_signal

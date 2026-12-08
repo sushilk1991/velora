@@ -408,7 +408,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 self.meetingHUDActive = true
                 self.hud.model.recordingStart = startedAt
                 let meetingState: HUDState = endDetected
-                    ? .meetingEnd(title: title)
+                    ? .meetingEnd(title: title, silent: self.meetingCoordinator.silencePrompt)
                     : .meeting(title: title, systemAudio: systemAudio)
                 self.meetingOwnedHUDState = meetingState
                 self.hud.transition(to: meetingState)

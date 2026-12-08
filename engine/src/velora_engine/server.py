@@ -67,8 +67,11 @@ from .media import (
     sweep_meeting_failures, sweep_meeting_temp,
 )
 from .meeting_notes import (
+    MAX_NOTE_ITEMS,
+    REMOTE_AUDIO_SILENT_NOTE,
     chunk_transcript,
     compose_condensed_transcript,
+    group_notes_for_reduce,
     merge_notes,
     parse_notes_json,
     split_head_middle_tail,
@@ -267,6 +270,9 @@ ROMANIZE_TIMEOUT_MS = 4000
 # Idle gap before (and between) vocab-mining steps — mining must only ever use
 # compute nobody is waiting on, and yields the moment a session starts.
 MINE_IDLE_S = 20.0
+# STT bias also takes a short window subject ("Q3 plan"); the shared sanitizer
+# still bounds it and rejects instruction-shaped values.
+_STT_CONTEXT_TYPES = formatting._CONTEXT_TYPES | {"subject"}
 _MEMORY_PRESSURE_WARNING = 2
 MINE_STARTUP_DELAY_S = 60.0
 
@@ -301,17 +307,26 @@ MEETING_MIN_TRACK_S = 0.2
 MEETING_NOTES_TIMEOUT_MS = 20_000
 MEETING_NOTES_CHUNK_CHARS = 4_000
 MEETING_NOTES_RETRY_CHUNK_CHARS = 2_000
-MEETING_NOTES_MAP_MAX_TOKENS = 384
-MEETING_NOTES_REDUCE_MAX_TOKENS = 512
-# Transcript a notes pass reads without condensing. The reducer keeps only
-# 8 notes items and 4,000 summary characters after merging, so past roughly
-# five map sections its bounded merge drops whatever came last — usually the
-# closing decisions and action items. Beyond this budget the middle is
-# condensed instead; a meeting inside it keeps the exact chunk/map/reduce
-# path it had before.
-MEETING_NOTES_SINGLE_PASS_CHARS = 5 * MEETING_NOTES_CHUNK_CHARS
+# Ceilings, not targets: generation stops at EOS. Rich sections and a 20-item
+# reducer must close their JSON instead of being cut off mid-object.
+MEETING_NOTES_MAP_MAX_TOKENS = 768
+MEETING_NOTES_REDUCE_MAX_TOKENS = 2048
+# A meeting whose transcript fits this many UTF-8 bytes (~14K tokens of
+# English; bytes, not characters, so CJK and Devanagari stay inside the same
+# token budget) is noted in one call that reads it whole. Measured on a 60-min
+# meeting with Qwen3.5-4B: 13.0 s instead of 63.8 s for map/reduce, 8/8
+# decisions instead of 3/8. Any failure of that call falls back to the
+# chunked path below, so reliability is never lower than map/reduce alone.
+MEETING_NOTES_SINGLE_PASS_MAX_BYTES = 56_000
+# The single call reads up to ~14K prompt tokens before it writes anything.
+# Prefill and decode on a slower Mac need more than one section's deadline;
+# dictation still preempts it between prefill batches and tokens.
+MEETING_NOTES_SINGLE_PASS_TIMEOUT_MS = 60_000
+# Legacy transcripts without passages past this size have their middle
+# condensed before the map stage; head and tail stay verbatim.
+MEETING_NOTES_CONDENSE_ABOVE_CHARS = 5 * MEETING_NOTES_CHUNK_CHARS
 # One middle digest is a short paragraph, not notes.
-MEETING_NOTES_CONDENSE_MAX_TOKENS = 320
+MEETING_NOTES_CONDENSE_MAX_TOKENS = 512
 # Consecutive middle sections that fail to condense before the rest are
 # omitted outright. Each attempt can cost a full timeout, and a model that
 # just timed out twice will not recover on the 40th section of a 2h meeting.
@@ -1011,7 +1026,10 @@ class Engine:
             local_model_path=local_model_path,
             on_unhealthy=self._queue_cleanup_unhealthy_restart,
         )
-        use_native = self.config.experimental_native_cleanup if native is None else native
+        # LFM3 Fast is native by identity; the experimental flag only routes
+        # other models through the trial kit.
+        use_native = (model_id == models.NATIVE_LFM3_MODEL
+                      or (self.config.experimental_native_cleanup if native is None else native))
         if use_native:
             package = discover_package(self.config.home)
             if package is not None:
@@ -1330,10 +1348,13 @@ class Engine:
         failure = None
         cleanup_stop_started = False
         startup_cleanup = kind == "cleanup" and origin is _ModelJobOrigin.startup
-        native_cleanup = (kind == "cleanup" and self.config.experimental_native_cleanup
-                          and origin is not _ModelJobOrigin.selection)
+        lfm3_cleanup = kind == "cleanup" and model == models.NATIVE_LFM3_MODEL
+        native_cleanup = lfm3_cleanup or (kind == "cleanup" and self.config.experimental_native_cleanup
+                                          and origin is not _ModelJobOrigin.selection)
         try:
-            if not fake_stt_enabled() and not native_cleanup:
+            # A trial kit carries its own weights; LFM3 Fast acquires its
+            # pinned GGUF through the same progress/retry coordinator.
+            if not fake_stt_enabled() and (lfm3_cleanup or not native_cleanup):
                 result = await self._downloads.ensure(model, kind)
                 await self._publish_downloads()
             if (result is not None and not Path(model).expanduser().exists()
@@ -1442,7 +1463,10 @@ class Engine:
                         "retryable": False})
             await self._publish_downloads()
             log.warning("%s model acquisition failed: %s (%s)", kind, model, type(error).__name__)
-            if ((result is not None or native_cleanup) and kind == "cleanup" and self.cleanup is None
+            # A failed LFM3 download, like any failed acquisition, waits for an
+            # explicit retry; only trial kits (no download) retry their load.
+            if ((result is not None or (native_cleanup and not lfm3_cleanup))
+                    and kind == "cleanup" and self.cleanup is None
                     and self.config.cleanup_enabled and not self.shutdown.is_set()):
                 retry_cleanup = True
             failure = error
@@ -1662,7 +1686,8 @@ class Engine:
             # Loading an uncached model would download it inside the worker,
             # without progress UI; a failed download waits for the next launch.
             model_id = self.config.cleanup_model
-            native_cleanup = self.config.experimental_native_cleanup
+            native_cleanup = (model_id == models.NATIVE_LFM3_MODEL
+                              or self.config.experimental_native_cleanup)
             if native_cleanup and discover_package(self.config.home) is None:
                 log.warning("selected native writing model is unavailable; stopped retrying")
                 return True
@@ -2531,7 +2556,11 @@ class Engine:
                 backend.windowed_finalize = True
             backend.initial_prompt = session.admission_glossary
             if hasattr(backend, "set_vocabulary"):
-                backend.set_vocabulary(self._session_config(session).user_vocabulary)
+                config = self._session_config(session)
+                ctx = session.context
+                backend.set_vocabulary(self._session_hotwords(
+                    config, formatting.resolve_mode(config, ctx.get("bundle_id"), ctx.get("mode")),
+                    session.start_entities))
             if hasattr(backend, "preview_enabled"):
                 backend.preview_enabled = (session.context.get("stream_typing") is True
                                            or session.context.get("preview_only") is True)
@@ -2755,8 +2784,11 @@ class Engine:
         use_llm = config.cleanup_enabled and mode.formatting != "off" and mode.steps is None
         prompt = session.stream_prompt or formatting.build_system_prompt(
             mode, config, ctx.get("app_name"), category, session.start_entities)
+        # Live display text must follow the same script intent as the final.
+        romanize = use_llm and config.romanize_output and formatting.is_mostly_non_latin(raw)
         gate = formatting.GateResult(
             mode, category, use_llm, "llm" if use_llm else "formatting_off", raw, prompt,
+            romanize=romanize,
         )
         context = build_native_context(
             gate, config, raw, app_name=ctx.get("app_name"), entities=session.start_entities)
@@ -2794,7 +2826,9 @@ class Engine:
             return
         raw = " ".join(words[:count])
         gate, context = self._native_stream_request(session, raw)
-        if context is None:
+        # Transliteration fails the display path's divergence guard; the
+        # final pass romanizes the whole text instead.
+        if context is None or gate.romanize:
             return
         cancel = threading.Event()
         session.live_clean_cancel = cancel
@@ -3661,7 +3695,7 @@ class Engine:
                 self._cancel_chunk_tasks(session)
                 return
             session.stream_prompt = gate.system_prompt or STATIC_SYSTEM_PROMPT
-            session.stream_allowed_terms = self._allowed_terms(gate.mode)
+            session.stream_allowed_terms = self._allowed_terms(gate.mode, session.start_entities)
             session.stream_prefix_candidates = (
                 formatting.build_prefill_prompt_candidates(
                     self._session_config(session),
@@ -4451,7 +4485,7 @@ class Engine:
             explicit_mode=explicit_mode,
             entities=entities,
         )
-        allowed_terms = list(dict.fromkeys(config.global_vocabulary + list(gate.mode.vocabulary)))
+        allowed_terms = formatting.cleanup_vocabulary(config, gate.mode, entities)
         if not raw.strip():
             return "", gate.mode.name, 0, False, "empty_transcript"
         native_context = None
@@ -4535,12 +4569,17 @@ class Engine:
             # the model the literal words, which it dutifully kept as content.
             if gate.romanize:
                 # Transliteration: skip the length-ratio guard and allow longer.
-                result = await self.cleanup.cleanup(
-                    gate.text, gate.system_prompt or STATIC_SYSTEM_PROMPT,
-                    timeout_ms=timeout_ms, check_ratio=False, cancel_event=cancel_event,
-                    prefix_candidates=prefix_candidates,
-                    queue_timeout_s=queue_timeout_s,
-                )
+                kwargs = dict(timeout_ms=timeout_ms, check_ratio=False, cancel_event=cancel_event,
+                              prefix_candidates=prefix_candidates,
+                              queue_timeout_s=queue_timeout_s)
+                if native_context is not None:
+                    # The student is trained on romanize; its JSON flag carries it.
+                    result = await router.cleanup_dictation(
+                        gate.text, gate.system_prompt or STATIC_SYSTEM_PROMPT,
+                        native_context, **kwargs)
+                else:
+                    result = await self.cleanup.cleanup(
+                        gate.text, gate.system_prompt or STATIC_SYSTEM_PROMPT, **kwargs)
             else:
                 kwargs = dict(timeout_ms=timeout_ms, cancel_event=cancel_event,
                     allowed_terms=allowed_terms, prefix_candidates=prefix_candidates,
@@ -4589,32 +4628,33 @@ class Engine:
         return formatting.normalize_spoken_punctuation(
             formatting.apply_spoken_commands(formatting.scrub_fillers(raw)))
 
-    def _allowed_terms(self, mode: Any) -> list[str]:
-        """Exact spellings the active cleanup prompt is allowed to introduce.
-
-        Keep this aligned with formatting.build_system_prompt: global personal
-        vocabulary first, then only the resolved mode's vocabulary.
-        """
-        return list(dict.fromkeys(self.config.global_vocabulary + list(mode.vocabulary)))
+    def _allowed_terms(self, mode: Any, entities: list[dict[str, Any]] | None = None) -> list[str]:
+        """Exact spellings the active cleanup prompt is allowed to introduce:
+        personal vocabulary, the resolved mode's vocabulary, and the same
+        screen terms the prompt and native student receive."""
+        return formatting.cleanup_vocabulary(self.config, mode, entities)
 
     # ---------------- STT glossary + idle vocab mining (smartness-v2 §4) ----------------
 
     def _glossary(self, entities: list[dict[str, Any]] | None = None) -> str | None:
         """The whisper initial_prompt for the current config + screen context.
-        Only NAME-like entity types feed it — nearby free text stays out."""
-        entity_names = [
-            str(e.get("value", "")).strip()
-            for e in (entities or [])
-            if isinstance(e, dict)
-            and e.get("type") in ("person", "file", "channel", "subject")
-            and str(e.get("value", "")).strip()
-        ]
+        Screen terms pass the cleanup prompt's bounded, injection-screened
+        sanitizer, so nearby free text and instruction-shaped values stay out."""
         return build_glossary_prompt(
             self.config.user_vocabulary,
             self.config.learned_vocabulary,
             self.config.auto_vocabulary,
-            entity_names,
+            formatting.context_terms(entities, _STT_CONTEXT_TYPES),
         )
+
+    @staticmethod
+    def _session_hotwords(config: Config, mode: Any = None,
+                          entities: list[dict[str, Any]] | None = None) -> list[str]:
+        """Qwen3-ASR hotwords, most trusted first; the backend dedups and caps
+        at 24, so lower-priority learned and auto-mined terms fill what's left."""
+        return (config.user_vocabulary + list(getattr(mode, "vocabulary", None) or [])
+                + formatting.context_terms(entities, _STT_CONTEXT_TYPES)
+                + config.learned_vocabulary + config.auto_vocabulary)
 
     def _meeting_glossary(self) -> str | None:
         """Conservative prompt for long-form meeting transcription.
@@ -4821,6 +4861,9 @@ class Engine:
             return
         if enabled and not self.config.cleanup_enabled:
             await reject("Enable AI writing before choosing its model.")
+            return
+        if not enabled and self.config.cleanup_model == models.NATIVE_LFM3_MODEL:
+            await reject("LFM3 Fast always runs natively. Choose another writing model instead.")
             return
         previous = self.config.experimental_native_cleanup
         original = self.cleanup
@@ -5998,7 +6041,7 @@ class Engine:
                     # Reprocess biases from the LIVE config vocab, same as a fresh
                     # session (there is no screen context for an archived clip).
                     prompt = self._glossary()
-                    vocabulary = self.config.user_vocabulary
+                    vocabulary = self._session_hotwords(self.config)
                     # Plan from small seam probes, then decode only one span
                     # at a time. A live start waits for the active span and
                     # restarts this recovery from its durable clip later.
@@ -6206,7 +6249,7 @@ class Engine:
                 # Re-set per chunk: a dictation in between overwrites the prompt.
                 prompt = self._glossary() if private_context else None
                 language = snapshot.language if snapshot is not None else self.config.language
-                vocabulary = self.config.user_vocabulary if private_context else []
+                vocabulary = self._session_hotwords(self.config) if private_context else []
                 piece = await self._stt_call(self._transcribe_file_piece, self.stt, chunk, prompt, language, vocabulary)
                 if self.shutdown.is_set():
                     await fail("engine shutting down")
@@ -6806,7 +6849,8 @@ class Engine:
                 self._refresh_batch_priority()
                 sample_a, sample_b, chunk_speaker = spans[index]
                 prompt = self._meeting_glossary()
-                vocabulary = self.config.user_vocabulary
+                # Same durable-signal rule as _meeting_glossary: no auto-mined terms.
+                vocabulary = self.config.user_vocabulary + self.config.learned_vocabulary
                 decode_started = time.perf_counter()
                 audio = await asyncio.to_thread(
                     pcm.read, sample_a, sample_b, cancel=cancelled)
@@ -6976,19 +7020,22 @@ class Engine:
             "strings), and action_items (array of strings). Use an empty array when "
             "the transcript contains no explicit decision or action item."
         )
-        default_guidance = (
-            "Create faithful meeting notes from this transcript chunk. "
-            "Do not invent owners, deadlines, decisions, or facts. "
-            "Me and Them are audio channels, not verified identities. If a legacy "
-            "transcript contains Speaker-number labels, treat those the same way. "
-            "Never guess who a speaker is."
-            " Preserve tentative suggestions and unresolved points as such. "
-            "The word should alone does not establish a decision or commitment."
-        )
+
+        def default_guidance(source: str) -> str:
+            return (
+                f"Create faithful meeting notes from this {source}. "
+                "Do not invent owners, deadlines, decisions, or facts. "
+                "Me and Them are audio channels, not verified identities. If a legacy "
+                "transcript contains Speaker-number labels, treat those the same way. "
+                "Never guess who a speaker is."
+                " Preserve tentative suggestions and unresolved points as such. "
+                "The word should alone does not establish a decision or commitment."
+            )
+
         # Truncate rather than reject: Swift counts the same Unicode scalars,
         # but a completed meeting must never fail over prompt length skew.
         custom_guidance = str(msg.get("prompt") or "").strip()[:8_000]
-        guidance = custom_guidance or default_guidance
+        guidance = custom_guidance or default_guidance("transcript chunk")
         map_schema = schema_clause if not passages else (
             "Return JSON only with exact keys summary (string), decisions (array of strings), "
             "action_items (array of strings), and chapters (array). Use empty arrays when "
@@ -7014,9 +7061,31 @@ class Engine:
                 if custom_guidance
                 else ""
             )
-            + "Keep the summary to 3-6 concise sentences and each array to at most 8 "
-            + f"concise items. {schema_clause}"
+            + "Combine items that say the same thing. Return at most "
+            + f"{MAX_NOTE_ITEMS} decisions and {MAX_NOTE_ITEMS} action items: choose "
+            + "those with a named owner, a deadline, or the most consequence from "
+            + "anywhere in the meeting, including its end, and leave out vague or "
+            + "tentative ones. An item's position in the list says nothing about "
+            + "its importance. Keep the summary to 3-6 concise sentences. "
+            + schema_clause
         )
+        # One call over the whole meeting: the reducer's sizing, plus whole-
+        # meeting chapters when passages carry citable keys.
+        single_prompt = (
+            f"{custom_guidance or default_guidance('meeting transcript')} "
+            "Keep the summary to 3-6 concise sentences. List every explicit decision "
+            "and action item from the whole meeting, including its closing minutes, "
+            f"with each array at most {MAX_NOTE_ITEMS} concise items.\n\n{map_schema}"
+        )
+        if passages:
+            single_prompt += (
+                " Propose up to 15 meaningful topic chapters that follow the meeting in "
+                "order, based on changes in subject, never fixed time intervals. Each "
+                "chapter has exact keys title (short descriptive string), start_key and "
+                "end_key (the exact @block keys, without @, enclosing its contiguous "
+                "transcript range). Chapters must not overlap. Do not split a block, "
+                "infer speaker identities, or invent a chapter if there is no clear topic."
+            )
         # Middle sections of a long meeting reach the model as digests, so the
         # prompt asks for what notes must be able to cite later: decisions,
         # owners, deadlines, and open questions, each as stated.
@@ -7037,7 +7106,8 @@ class Engine:
             })
 
         async def generate_text(
-            user_text: str, prompt: str, max_tokens: int
+            user_text: str, prompt: str, max_tokens: int,
+            timeout_ms: int = MEETING_NOTES_TIMEOUT_MS,
         ) -> tuple[str | None, str | None, _NotesFailure | None]:
             """Raw model text for free-form work (middle-section digests).
 
@@ -7094,7 +7164,7 @@ class Engine:
                     continue
                 result = await cleanup.cleanup(
                     user_text, prompt,
-                    timeout_ms=MEETING_NOTES_TIMEOUT_MS,
+                    timeout_ms=timeout_ms,
                     max_tokens=max_tokens,
                     check_ratio=False,
                     cancel_event=self._meeting_notes_preempt,
@@ -7138,9 +7208,11 @@ class Engine:
             return None, "cancelled", None
 
         async def generate(
-            user_text: str, prompt: str, max_tokens: int
+            user_text: str, prompt: str, max_tokens: int,
+            timeout_ms: int = MEETING_NOTES_TIMEOUT_MS,
         ) -> tuple[dict[str, Any] | None, str | None, _NotesFailure | None]:
-            text, error, failure = await generate_text(user_text, prompt, max_tokens)
+            text, error, failure = await generate_text(
+                user_text, prompt, max_tokens, timeout_ms)
             if text is None:
                 return None, error, failure
             parsed = parse_notes_json(text)
@@ -7154,14 +7226,122 @@ class Engine:
                 parsed["chapters"] = chapters_in_chunk(parsed["chapters"], user_text)
             return parsed, None, None
 
+        async def model_lost(error: str) -> None:
+            # The model is gone, so sections summarized so far are a
+            # fragment, not the meeting's notes. An unkillable Metal call
+            # cannot be repaired inside this process: keep the app's durable
+            # notes-only job active and restart the sidecar; MeetingProcessor
+            # requeues that exact transcript on reconnect. Sending
+            # meeting_notes_failed first would turn the row back to
+            # ready+attention and lose the automatic resume the restart is
+            # meant to provide.
+            if self._restart_if_cleanup_unhealthy(include_recovering=True):
+                log.warning(
+                    "meeting notes retaining %s for engine-restart recovery",
+                    meeting_id,
+                )
+                return
+            # Not recovering either: a restart would not bring it back. Fail
+            # for Retry Notes.
+            log.warning("meeting notes failed for %s: %s", meeting_id, error)
+            await fail(error + "; retry to generate notes", "generation_failed")
+
+        async def stopped() -> bool:
+            if self.shutdown.is_set():
+                await fail("engine shutting down", "engine_shutdown")
+                return True
+            if self._meeting_notes_cancel:
+                await fail("cancelled", "cancelled")
+                return True
+            return False
+
+        async def reduce_notes(parts: list[dict[str, Any]]) -> dict[str, Any] | None:
+            """Merge section notes with the model; None once stopped.
+
+            One reducer call reads at most MAX_MERGED_NOTE_ITEMS per array,
+            so a long meeting reduces consecutive groups, then their results.
+            No item is cut before a model has seen it. A failed call keeps its
+            group's deterministic merge: every item in it already passed the
+            strict schema.
+            """
+            level = parts
+            while len(level) > 1:
+                groups = group_notes_for_reduce(level)
+                if len(groups) == len(level):
+                    # No two neighbours fit one call: earlier reducers kept
+                    # long lists or failed. One last call reads everything so
+                    # the model, not list order, picks what the notes keep.
+                    groups = [level]
+                next_level: list[dict[str, Any]] = []
+                for group in groups:
+                    if len(group) == 1:
+                        next_level.append(group[0])
+                        continue
+                    merged_group = merge_notes(group)
+                    reduced, reduce_error, _ = await generate(
+                        json.dumps(merged_group, ensure_ascii=False),
+                        reduce_prompt,
+                        MEETING_NOTES_REDUCE_MAX_TOKENS,
+                    )
+                    if await stopped():
+                        return None
+                    if reduced is None:
+                        log.warning(
+                            "meeting notes merge failed for %s: %s", meeting_id,
+                            reduce_error or "local notes merge failed")
+                        next_level.append(merged_group)
+                    else:
+                        reduced.pop("chapters", None)
+                        next_level.append(reduced)
+                level = next_level
+            return level[0] if len(level) == 1 else merge_notes(level)
+
+        def single_pass_budget() -> int:
+            """UTF-8 bytes one notes call may read whole on the active model."""
+            budget = MEETING_NOTES_SINGLE_PASS_MAX_BYTES
+            context = getattr(self.cleanup, "max_context_tokens", None)
+            if type(context) is int:
+                # Leave room for the prompt and the whole answer; ~3 bytes per
+                # token keeps non-Latin scripts inside the window too.
+                output = MEETING_NOTES_REDUCE_MAX_TOKENS + 512
+                budget = min(budget, (context - output - 1_024) * 3)
+            return max(0, budget)
+
         self._begin_batch_job(lower_priority=False)
         try:
+            if len(transcript.encode("utf-8")) <= single_pass_budget():
+                single_max_tokens = MEETING_NOTES_REDUCE_MAX_TOKENS + (512 if passages else 0)
+                notes, single_error, failure = await generate(
+                    transcript, single_prompt, single_max_tokens,
+                    MEETING_NOTES_SINGLE_PASS_TIMEOUT_MS)
+                if await stopped():
+                    return
+                if notes is not None:
+                    chapters = validate_chapters(notes.pop("chapters", []), passages)
+                    if msg.get("remote_audio_silent") is True:
+                        notes["summary"] = with_omission_note(
+                            notes["summary"], REMOTE_AUDIO_SILENT_NOTE)
+                    await self._send({
+                        "event": "meeting_notes_ready", "id": job_id,
+                        "meeting_id": meeting_id, **notes,
+                        "partial": False, "chapters": chapters,
+                    })
+                    self._restart_if_cleanup_unhealthy()
+                    return
+                if failure is _NotesFailure.model:
+                    await model_lost(single_error or "local notes generation failed")
+                    return
+                # Malformed JSON, the output limit, or a deadline on the one
+                # long call: the chunked path below still produces the notes.
+                log.warning(
+                    "meeting notes single pass failed for %s (%s); using sections",
+                    meeting_id, single_error)
             middle_note: str | None = None
             # Passages carry chapter keys the model has to cite verbatim, so
             # that path never condenses its middle.
             if not passages:
                 plan = split_head_middle_tail(
-                    transcript, MEETING_NOTES_SINGLE_PASS_CHARS,
+                    transcript, MEETING_NOTES_CONDENSE_ABOVE_CHARS,
                     middle_chunk_chars=MEETING_NOTES_CHUNK_CHARS)
                 if plan.truncated:
                     digests: list[str | None] = []
@@ -7297,27 +7477,7 @@ class Engine:
                 if notes is None and (not recovered or piece_failed):
                     error = generation_error or "local notes generation failed"
                     if failure is _NotesFailure.model:
-                        # The model is gone, so the sections summarized so
-                        # far are a fragment, not the meeting's notes.
-                        # An unkillable Metal call cannot be repaired inside
-                        # this process: keep the app's durable notes-only
-                        # job active and restart the sidecar;
-                        # MeetingProcessor requeues that exact transcript on
-                        # reconnect. Sending meeting_notes_failed first would
-                        # turn the row back to ready+attention and lose the
-                        # automatic resume the restart is meant to provide.
-                        if self._restart_if_cleanup_unhealthy(
-                            include_recovering=True
-                        ):
-                            log.warning(
-                                "meeting notes retaining %s for engine-restart recovery",
-                                meeting_id,
-                            )
-                            return
-                        # Not recovering either: a restart would not bring
-                        # it back. Fail for Retry Notes.
-                        log.warning("meeting notes failed for %s: %s", meeting_id, error)
-                        await fail(error + "; retry to generate notes", "generation_failed")
+                        await model_lost(error)
                         return
                     # Only this section failed: it stays (partly)
                     # unsummarized, every other section's notes are kept,
@@ -7340,43 +7500,24 @@ class Engine:
                 log.warning("meeting notes failed for %s: %s", meeting_id, error)
                 await fail(error + "; retry to generate notes", "generation_failed")
                 return
-            merged = merge_notes(partials)
-            chapters = validate_chapters(merged.pop("chapters", []), passages)
-            if len(partials) > 1:
-                reduced, reduce_error, _ = await generate(
-                    # merge_notes applies global size/item bounds before this
-                    # model call. Passing every per-chunk response directly
-                    # made a maximum-size transcript create an unbounded
-                    # reducer context despite the per-call output-token cap.
-                    json.dumps(merged, ensure_ascii=False),
-                    reduce_prompt,
-                    MEETING_NOTES_REDUCE_MAX_TOKENS,
-                )
-                if self.shutdown.is_set():
-                    await fail("engine shutting down", "engine_shutdown")
-                    return
-                if self._meeting_notes_cancel:
-                    await fail("cancelled", "cancelled")
-                    return
-                if reduced is None:
-                    error = reduce_error or "local notes merge failed"
-                    log.warning("meeting notes merge failed for %s: %s", meeting_id, error)
-                    # Every map result already passed the strict schema. A
-                    # deterministic merge is less polished but remains real
-                    # generated notes, unlike the old raw-transcript fallback.
-                else:
-                    merged = reduced
-            if self._meeting_notes_cancel:
-                await fail("cancelled", "cancelled")
+            # Chapters come from the map sections; reducers merge notes only.
+            chapters = validate_chapters(
+                [chapter for part in partials for chapter in part.pop("chapters", [])],
+                passages)
+            merged = await reduce_notes(partials)
+            if merged is None or await stopped():
                 return
-            if middle_note:
-                # Appended after the reducer, so no later model call can drop
-                # the one sentence that keeps the summary honest.
-                merged = {
-                    **merged,
-                    "summary": with_omission_note(
-                        str(merged.get("summary") or ""), middle_note),
-                }
+            # Notes are appended after the reducer, so no later model call can
+            # drop the sentences that keep the summary honest.
+            for note in (middle_note,
+                         REMOTE_AUDIO_SILENT_NOTE if msg.get("remote_audio_silent") is True
+                         else None):
+                if note:
+                    merged = {
+                        **merged,
+                        "summary": with_omission_note(
+                            str(merged.get("summary") or ""), note),
+                    }
             await self._send({
                 "event": "meeting_notes_ready", "id": job_id,
                 "meeting_id": meeting_id, **merged,

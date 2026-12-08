@@ -200,6 +200,30 @@ async def test_trial_busy_and_missing_package_do_not_change_selection(engine, tr
     client.close()
 
 
+async def test_screen_context_and_romanize_stay_on_native_student(engine, trial):
+    eng, sock = engine
+    await install_standard(eng)
+    client = await connect(sock)
+    await client.recv_event("ready")
+    await client.send_json({"cmd": "set_native_cleanup", "enabled": True, "request_id": "ctx"})
+    await settled(client, "ctx")
+    router = eng.cleanup
+    entities = [{"type": "person", "value": "Vishant"}, {"type": "glossary", "value": "Codex"}]
+    raw = "Ask Vishant to review the Codex change tomorrow morning."
+    text, _, _, applied, _ = await eng._apply_formatting(raw, None, "TextEdit", "Default", entities)
+    system, payload, _ = router.runtime.calls[-1]
+    assert applied and text == raw and system == native_cleanup.SYSTEM_PROMPT
+    assert payload["vocabulary"][-2:] == ["Vishant", "Codex"] and payload["romanize"] is False
+
+    eng.config.data["romanize_output"] = True
+    raw = "कल सुबह संशोधित रिपोर्ट भेज देना"
+    text, _, _, applied, _ = await eng._apply_formatting(raw, None, "TextEdit", "Default")
+    system, payload, _ = router.runtime.calls[-1]
+    assert applied and system == native_cleanup.SYSTEM_PROMPT
+    assert payload["romanize"] is True and payload["transcript"] == raw
+    client.close()
+
+
 async def test_custom_dictation_keeps_selected_native_model_and_no_idle_mining_wake(engine, trial):
     eng, sock = engine
     await install_standard(eng)

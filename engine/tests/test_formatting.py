@@ -698,8 +698,8 @@ def test_recommended_cleanup_model_by_ram():
     big = recommended_cleanup_model(ram_gb=64)
     assert lookup(small) is not None and lookup(small).kind == "cleanup"
     assert lookup(big) is not None and lookup(big).kind == "cleanup"
-    # more RAM → a bigger (or equal) tier, never smaller
-    assert small != big
+    # LFM3 Fast needs ~2 GB, so every RAM tier gets the same native default.
+    assert small == big == lookup(big).id and lookup(big).backend == "native_lfm3"
 
 
 # ---- multilingual prompt-driven cleanup ----

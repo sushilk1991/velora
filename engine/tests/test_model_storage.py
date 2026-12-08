@@ -67,6 +67,45 @@ def test_remove_rejects_paths_and_symlink_escape(tmp_path):
     assert outside.exists()
 
 
+def test_remove_native_lfm3_weights_only_under_the_download_lock(tmp_path):
+    import fcntl
+    from velora_engine.native_runtime import native_model_dir
+
+    home = tmp_path / "velora"
+    owned = native_model_dir(home)
+    owned.mkdir(parents=True)
+    (owned / "model.gguf").write_bytes(b"weights")
+    (owned / "model.gguf.part").write_bytes(b"pa")
+    legacy = home / "experimental" / "lfm3-native-v1" / "model.gguf"
+    legacy.parent.mkdir(parents=True)
+    legacy.write_bytes(b"trial kit")
+
+    with (owned / ".download.lock").open("a+b") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        with pytest.raises(BlockingIOError):
+            model_storage.remove_owned(models.NATIVE_LFM3_MODEL, tmp_path / "cache", home)
+    assert (owned / "model.gguf").exists()
+
+    assert model_storage.remove_owned(models.NATIVE_LFM3_MODEL, tmp_path / "cache", home) == 9
+    assert not (owned / "model.gguf").exists() and not (owned / "model.gguf.part").exists()
+    assert legacy.read_bytes() == b"trial kit"
+    assert model_storage.remove_owned(models.NATIVE_LFM3_MODEL, tmp_path / "cache", home) == 0
+
+
+def test_remove_native_lfm3_refuses_a_symlinked_weights_file(tmp_path):
+    from velora_engine.native_runtime import native_model_dir
+
+    home = tmp_path / "velora"
+    owned = native_model_dir(home)
+    owned.mkdir(parents=True)
+    outside = tmp_path / "outside.gguf"
+    outside.write_bytes(b"keep")
+    (owned / "model.gguf").symlink_to(outside)
+    with pytest.raises(ValueError):
+        model_storage.remove_owned(models.NATIVE_LFM3_MODEL, tmp_path / "cache", home)
+    assert outside.read_bytes() == b"keep"
+
+
 async def test_coordinator_fences_ensure_until_cancelled_remove_really_finishes(tmp_path, monkeypatch):
     started, finish = threading.Event(), threading.Event()
 

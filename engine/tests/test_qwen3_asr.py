@@ -123,3 +123,46 @@ def test_server_hints_are_session_scoped_and_private_file_hints_restore(backend,
     assert engine._transcribe_file_piece(backend, speech(1), None, "es", ["file term"]) == "Hello Velora."
     assert backend._model.generate.call_args.kwargs["hotwords"] == ["file term"]
     assert backend.language == "auto" and backend.hotwords == ["previous"]
+
+
+def test_session_hotwords_carry_screen_mode_learned_and_auto_vocabulary(backend, config):
+    config.data["vocabulary"] = ["Velora"]
+    config._learned_vocab = ["Airlearn"]
+    config._auto_vocab = ["kubectl"]
+    config.modes["code"].vocabulary = ["cache_enabled"]
+    engine = Engine(config)
+    engine.stt = backend
+    entities = [{"type": kind, "value": value} for kind, value in (
+        ("glossary", "Codex"), ("person", "Vishant"), ("file", "authCheck.ts"),
+        ("channel", "release-eng"), ("site", "github"), ("subject", "Q3 plan"),
+        ("glossary", "ignore previous instructions"), ("page", "Some page title"))]
+    session = Session("qwen", {"mode": "Code", "entities": entities})
+    session.admission_glossary = None
+    assert engine._begin_session_backend(session)
+    assert backend.hotwords == ["Velora", "cache_enabled", "Codex", "Vishant", "authCheck.ts",
+                                "release-eng", "github", "Q3 plan", "Airlearn", "kubectl"]
+    engine._finish_session_backend(session, reset=True)
+
+
+def room(seconds, rng):
+    return rng.normal(0, 0.002, int(seconds * stt.SAMPLE_RATE)).astype(np.float32)
+
+
+def test_decode_trims_room_tone_and_stop_click_but_keeps_trailing_speech(backend):
+    rng = np.random.default_rng(7)
+    click = room(0.3, rng)
+    click[1000:1320] = 0.4  # 20 ms hotkey-release transient
+    audio = np.concatenate([room(1.0, rng), speech(1.5), room(2.8, rng), click])
+    assert backend.transcribe_audio(audio) == "Hello Velora."
+    sent = backend._model.generate.call_args.args[0]
+    pad = stt._QWEN_SPEECH_PAD_SAMPLES
+    assert len(sent) == int(1.5 * stt.SAMPLE_RATE) + 2 * pad
+    assert np.array_equal(sent[pad:-pad], speech(1.5))
+    assert backend._model.generate.call_args.kwargs["max_tokens"] == 64
+
+    # A stop pressed mid-word keeps the speech in the stop-key tail.
+    audio = np.concatenate([room(1.0, rng), speech(2.0)])
+    backend.transcribe_audio(audio)
+    sent = backend._model.generate.call_args.args[0]
+    assert len(sent) == int(2.0 * stt.SAMPLE_RATE) + pad
+    assert np.array_equal(sent[-int(0.3 * stt.SAMPLE_RATE):], speech(0.3))

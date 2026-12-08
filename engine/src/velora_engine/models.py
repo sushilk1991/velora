@@ -33,6 +33,14 @@ WHISPER_CPP_TINY_EN_SHA256 = "921e4cf8686fdd993dcd081a5da5b6c365bfde1162e72b08d7
 WHISPER_CPP_BASE_EN_SHA256 = "a03779c86df3323075f5e796cb2ce5029f00ec8869eee3fdfb897afe36c6d002"
 WHISPER_CPP_BASE_SHA256 = "60ed5bc3dd14eea856493d334349b405782ddcaf0028d4b5df4088345fba2efe"
 WHISPER_CPP_SMALL_EN_SHA256 = "c6138d6d58ecc8322097e0f987c32f1be8bb0a18532a3f88f734d1bbf9c41e5d"
+# Native LFM3 writing model: Velora's own Q4_K_M fine-tune served by the
+# bundled velora-cleanup-native worker, not mlx-lm. One pinned GGUF downloads
+# from a GitHub release; native_runtime owns its SHA, size and local paths.
+NATIVE_LFM3_MODEL = "velora/lfm3-q4_k_m"
+NATIVE_LFM3_URL = (
+    "https://github.com/sushilk1991/velora/releases/download/"
+    "models-lfm3-v4/velora-lfm3-q4_k_m.gguf"
+)
 # Registry sizes are decimal gigabytes of download (Hub byte counts).
 _BYTES_PER_GB = 10**9
 _SINGLE_FILE_MODELS = {
@@ -98,7 +106,14 @@ PARAKEET_V2_MODEL = "mlx-community/parakeet-tdt-0.6b-v2"
 PARAKEET_V2_INT8_MODEL = PARAKEET_V2_MODEL + ":int8"
 QWEN_ASR_MODEL = "mlx-community/Qwen3-ASR-1.7B-4bit"
 QWEN_ASR_FAST_MODEL = "mlx-community/Qwen3-ASR-0.6B-8bit"
-QWEN_ASR_ACCURACY_MODEL = "mlx-community/Qwen3-ASR-1.7B-8bit"
+QWEN_ASR_ACCURACY_MODEL = "mlx-community/Qwen3-ASR-1.7B-5bit"
+# Speech catalog IDs a later build replaced. A saved choice loads its
+# successor instead of falling through create_backend to Parakeet: 5-bit
+# matched the 8-bit Max Accuracy build's measured WER at a 0.7 GB smaller
+# download. AppConfig.swift's STTModel.superseded mirrors this map.
+SUPERSEDED_STT_MODELS: dict[str, str] = {
+    "mlx-community/Qwen3-ASR-1.7B-8bit": QWEN_ASR_ACCURACY_MODEL,
+}
 # Qwen3-ASR's explicit language hints (auto leaves decoding unconstrained).
 QWEN_ASR_LANGUAGES = {
     "zh": "Chinese", "en": "English", "yue": "Cantonese", "ar": "Arabic",
@@ -152,7 +167,7 @@ REGISTRY: list[ModelInfo] = [
     ),
     ModelInfo(
         id=QWEN_ASR_ACCURACY_MODEL, name="Qwen3-ASR Max Accuracy", kind="stt", backend="qwen3_asr",
-        size="2.5 GB",
+        size="1.8 GB",
         description="Highest Qwen3-ASR accuracy, with a larger download and memory footprint. 30 languages and bilingual code-switching.",
     ),
     ModelInfo(
@@ -295,7 +310,18 @@ REGISTRY: list[ModelInfo] = [
         size="0.20 GB",
         description="English on the Apple Neural Engine, leaving the GPU free. First preparation can take several minutes. Requires Python 3.12 or 3.13.",
     ),
-    # --- cleanup / formatting LLMs, smallest first ---
+    # --- cleanup / formatting LLMs: the native default, then MLX by size ---
+    ModelInfo(
+        id=NATIVE_LFM3_MODEL,
+        name="LFM3 Fast",
+        kind="cleanup",
+        backend="native_lfm3",
+        size="1.1 GB",
+        description=(
+            "Recommended default. Covers 90% of dictation, live cleanup, and "
+            "Action Mode at 4-6x speed and ~2 GB RAM."
+        ),
+    ),
     ModelInfo(
         id="mlx-community/Qwen3.5-2B-MLX-4bit",
         name="Compact",
@@ -313,8 +339,8 @@ REGISTRY: list[ModelInfo] = [
         backend="mlx-lm",
         size="3.1 GB",
         description=(
-            "For Macs with 16 GB of memory. The Quality model in about half "
-            "the memory."
+            "Max Accuracy option for Macs with 16 GB of memory. The Quality "
+            "model in about half the memory; about 3x slower than LFM3 Fast."
         ),
     ),
     ModelInfo(
@@ -324,18 +350,19 @@ REGISTRY: list[ModelInfo] = [
         backend="mlx-lm",
         size="5.2 GB",
         description=(
-            "For Macs with 24 GB of memory or more. The cleanest writing."
+            "Max Accuracy for Macs with 24 GB of memory or more. The cleanest "
+            "writing; about 3x slower than LFM3 Fast."
         ),
     ),
 ]
 
 _BY_ID = {m.id: m for m in REGISTRY}
 
-# Cleanup-model tiers by physical RAM (GB), largest that fits first.
+# Cleanup-model tiers by physical RAM (GB), largest that fits first. LFM3
+# Fast needs ~2 GB, so it is the default on every Mac; the Qwen MLX models
+# remain selectable as Max Accuracy options.
 _CLEANUP_TIERS: list[tuple[int, str]] = [
-    (24, "mlx-community/Qwen3.5-4B-MLX-8bit"),
-    (14, "mlx-community/Qwen3.5-4B-MLX-4bit"),
-    (0, "mlx-community/Qwen3.5-2B-MLX-4bit"),
+    (0, NATIVE_LFM3_MODEL),
 ]
 
 # Writing models a previous build shipped as a RAM-tier default, each mapped to
@@ -467,6 +494,31 @@ def _verified_sha256(path: str, size: int, mtime_ns: int, expected: str) -> bool
         for chunk in iter(lambda: handle.read(1024 * 1024), b""):
             digest.update(chunk)
     return digest.hexdigest() == expected
+
+
+def native_model_path() -> str | None:
+    """SHA-verified local LFM3 weights, without any network request.
+
+    Prefers the downloaded copy, then a legacy trial kit's identical weights.
+    Hashes once per file identity per process; call off the event loop.
+    """
+    import os
+    import stat as stat_module
+    from .native_runtime import MODEL_BYTES, MODEL_SHA256, native_model_candidates
+
+    for path in native_model_candidates():
+        try:
+            info = path.lstat()
+        except OSError:
+            continue
+        if not stat_module.S_ISREG(info.st_mode) or info.st_size != MODEL_BYTES:
+            continue
+        try:
+            if _verified_sha256(os.fspath(path), info.st_size, info.st_mtime_ns, MODEL_SHA256):
+                return str(path)
+        except OSError:
+            continue
+    return None
 
 
 def _single_file_is_valid(model_id: str, path: str) -> bool:
@@ -696,6 +748,15 @@ def ensure_downloaded(model_id: str) -> str:
     Local-first: a complete cached snapshot is used without any network
     request — the Hub is only contacted when files are actually missing.
     """
+    if model_id == NATIVE_LFM3_MODEL:
+        path = native_model_path()
+        if path is not None:
+            return path
+        if getattr(_resolution_policy, "installed_only", False):
+            raise FileNotFoundError("The selected writing model is not installed")
+        from .download_worker import _run
+        return _run(model_id, Path(), False, lambda _: None)[0]
+
     local_path = Path(model_id).expanduser()
     if local_path.exists():
         resolved = str(local_path.resolve())
@@ -784,6 +845,11 @@ def cached_model_path(model_id: str) -> str | None:
 
 def is_cached(model_id: str) -> bool:
     """Probe owned manifests or backend-required legacy files without network."""
+    if model_id == NATIVE_LFM3_MODEL:
+        try:
+            return native_model_path() is not None
+        except Exception:  # noqa: BLE001 — probe must never raise
+            return False
     try:
         return _owned_cached(model_id) is not None or _legacy_cached(model_id) is not None
     except Exception:  # noqa: BLE001 — probe must never raise

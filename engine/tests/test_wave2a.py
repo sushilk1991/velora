@@ -16,13 +16,13 @@ from velora_engine.server import Engine, Session, _project_partial
 
 def test_native_utf8_limits_and_runtime_constants():
     assert (native_runtime.CONTEXT_TOKENS, native_runtime.MAX_OUTPUT_TOKENS,
-            native_runtime.PREFILL_BATCH_TOKENS) == (16384, 2048, 512)
-    native_runtime.validate_request("é" * 32768, "é" * 65536, 2048, 2500, "x" * 65536)
+            native_runtime.PREFILL_BATCH_TOKENS) == (32768, 8192, 512)
+    native_runtime.validate_request("é" * 32768, "é" * 131072, 8192, 2500, "x" * 131072)
     for system, user, draft in (("é" * 32769, "u", ""),
-                                ("s", "é" * 65537, ""),
-                                ("s", "u", "x" * 65537)):
+                                ("s", "é" * 131073, ""),
+                                ("s", "u", "x" * 131073)):
         with pytest.raises(ValueError):
-            native_runtime.validate_request(system, user, 2048, 2500, draft)
+            native_runtime.validate_request(system, user, 8192, 2500, draft)
 
 
 async def test_native_context_limit_retains_exact_tokenizer_count(backends):
@@ -32,7 +32,7 @@ async def test_native_context_limit_retains_exact_tokenizer_count(backends):
                             "prompt_token_count": 17011}
     result = await cleanup.cleanup("raw", "system")
     assert result.reason == "context_limit" and result.input_tokens == 17011
-    assert cleanup.max_context_tokens == 16384
+    assert cleanup.max_context_tokens == 32768
     backends[1].ready = {"context_tokens": 8192}
     assert cleanup.max_context_tokens == 8192
     cleanup.native_enabled = False

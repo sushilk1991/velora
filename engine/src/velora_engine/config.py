@@ -18,13 +18,15 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from .models import NATIVE_LFM3_MODEL, SUPERSEDED_STT_MODELS
+
 log = logging.getLogger("velora.config")
 
 DEFAULT_STT_MODEL = "mlx-community/Qwen3-ASR-1.7B-4bit"
-# Qwen3.5-4B (8-bit MLX): newer generation than Qwen3-4B, higher precision than
-# the old 4-bit build. Verified to load via stock mlx-lm and clean well
-# (~0.3-0.5s/paragraph); ~4.8 GiB / more RAM is the accepted tradeoff.
-DEFAULT_CLEANUP_MODEL = "mlx-community/Qwen3.5-4B-MLX-8bit"
+# LFM3 Fast (native Q4_K_M): ~2 GB RAM and several times faster than the
+# Qwen3.5-4B MLX models, which stay selectable as Max Accuracy options.
+# Only new configs take this default; a saved cleanup_model is never rewritten.
+DEFAULT_CLEANUP_MODEL = NATIVE_LFM3_MODEL
 
 DEFAULT_CONFIG: dict[str, Any] = {
     "stt_model": DEFAULT_STT_MODEL,
@@ -411,7 +413,8 @@ class Config:
     # ---- properties ----
     @property
     def stt_model(self) -> str:
-        return str(self.data.get("stt_model") or self._auto_stt_model())
+        model = str(self.data.get("stt_model") or self._auto_stt_model())
+        return SUPERSEDED_STT_MODELS.get(model, model)
 
     @property
     def language_scope(self) -> str:

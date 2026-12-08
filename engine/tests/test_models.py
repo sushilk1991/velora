@@ -190,9 +190,9 @@ def test_snapshot_model_download_is_offline_first(monkeypatch, tmp_path):
 
 
 def test_model_helpers_cover_tiers_sizes_and_probe_failures(monkeypatch):
-    assert models.recommended_cleanup_model(8).endswith("Qwen3.5-2B-MLX-4bit")
-    assert models.recommended_cleanup_model(16).endswith("Qwen3.5-4B-MLX-4bit")
-    assert models.recommended_cleanup_model(32).endswith("Qwen3.5-4B-MLX-8bit")
+    # LFM3 Fast needs ~2 GB, so it is the default on every RAM tier.
+    for ram in (4, 8, 16, 32, 128):
+        assert models.recommended_cleanup_model(ram) == models.NATIVE_LFM3_MODEL
     assert models.expected_bytes("missing/model") is None
     # Registry sizes are decimal GB, the unit Hub byte counts come in.
     assert models.expected_bytes(models.TRANSCRIBE_CPP_Q8_MODEL) == int(0.9 * 10**9)
@@ -447,3 +447,47 @@ def test_parakeet_fast_int8_alias_resolution_and_bits():
     assert models.parakeet_requested_bits(models.PARAKEET_V3_INT8_MODEL, ram_gb=16) == 8
     assert models.parakeet_requested_bits(models.PARAKEET_V3_INT8_MODEL, ram_gb=8) == 4
     assert models.parakeet_requested_bits(models.PARAKEET_V3_MODEL, ram_gb=36) is None
+
+
+def test_lfm3_fast_is_first_cleanup_entry_with_max_accuracy_options():
+    from velora_engine.config import DEFAULT_CLEANUP_MODEL
+    from velora_engine import native_runtime
+
+    cleanup = [m for m in models.REGISTRY if m.kind == "cleanup"]
+    assert cleanup[0].id == models.NATIVE_LFM3_MODEL == DEFAULT_CLEANUP_MODEL
+    assert (cleanup[0].name, cleanup[0].backend) == ("LFM3 Fast", "native_lfm3")
+    assert cleanup[0].description.startswith("Recommended default.")
+    # Decimal GB, like every registry size: the pinned GGUF is 1.10e9 bytes.
+    assert models.expected_bytes(models.NATIVE_LFM3_MODEL) == int(1.1 * 10**9)
+    assert abs(native_runtime.MODEL_BYTES - 1.1 * 10**9) < 0.05 * 10**9
+    for model_id in ("mlx-community/Qwen3.5-4B-MLX-8bit", "mlx-community/Qwen3.5-4B-MLX-4bit"):
+        info = models.lookup(model_id)
+        assert info.kind == "cleanup" and info.description.startswith("Max Accuracy")
+    assert models.NATIVE_LFM3_URL.startswith(
+        "https://github.com/sushilk1991/velora/releases/download/models-lfm3-v4/")
+
+
+def test_lfm3_local_resolution_never_touches_hub(tmp_path, monkeypatch):
+    from velora_engine import native_runtime
+
+    monkeypatch.setenv("VELORA_HOME", str(tmp_path))
+    payload = b"verified gguf"
+    monkeypatch.setattr(native_runtime, "MODEL_BYTES", len(payload))
+    monkeypatch.setattr(native_runtime, "MODEL_SHA256", hashlib.sha256(payload).hexdigest())
+
+    def no_hub(**_kwargs):
+        raise AssertionError("LFM3 must not resolve through the Hub")
+
+    monkeypatch.setattr(huggingface_hub, "snapshot_download", no_hub)
+    monkeypatch.setattr(huggingface_hub, "hf_hub_download", no_hub)
+    assert models.is_cached(models.NATIVE_LFM3_MODEL) is False
+    target = native_runtime.native_model_dir() / "model.gguf"
+    target.parent.mkdir(parents=True)
+    target.write_bytes(payload)
+    assert models.is_cached(models.NATIVE_LFM3_MODEL) is True
+    with models.installed_only():
+        assert models.ensure_downloaded(models.NATIVE_LFM3_MODEL) == str(target)
+    target.unlink()
+    target.symlink_to(tmp_path / "elsewhere")
+    (tmp_path / "elsewhere").write_bytes(payload)
+    assert models.is_cached(models.NATIVE_LFM3_MODEL) is False

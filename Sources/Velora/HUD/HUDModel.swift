@@ -34,7 +34,9 @@ enum HUDState: Equatable {
     case meeting(title: String, systemAudio: Bool)
     /// A title-only end inference is uncertain, so the persistent meeting HUD
     /// asks instead of opening a separate modal or stopping silently.
-    case meetingEnd(title: String)
+    /// `silent`: a manual recording heard nothing on either track for
+    /// minutes; the same question, raised by silence instead of the call.
+    case meetingEnd(title: String, silent: Bool = false)
     /// A post-capture failure with direct recovery. Unlike a generic notice,
     /// this capsule must not turn a click into a new dictation.
     case meetingFailure(meetingID: String, message: String)

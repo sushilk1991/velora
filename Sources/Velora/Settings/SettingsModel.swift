@@ -111,58 +111,26 @@ enum PillVisibility: CaseIterable, Identifiable {
     }
 }
 
-/// Engine acknowledgements own the trial choice; a click only starts a request.
-/// Kept independent of the window and config so request ordering is testable.
-struct NativeCleanupSelection: Equatable {
-    private(set) var available = false
+/// The engine's report on the LFM3 trial switch (`experimental_native_cleanup`).
+/// Read-only since LFM3 Fast became an ordinary writing model selected with
+/// `set_model`: an install that turned the trial on still runs LFM3, and
+/// Settings shows it as LFM3 Fast. Engines without the fields leave it off.
+struct LegacyNativeCleanupStatus: Equatable {
     private(set) var enabled = false
     private(set) var switching = false
     private(set) var error: String?
-    private(set) var pendingRequestID: String?
-    private(set) var pendingEnabled: Bool?
-
-    var isSwitching: Bool { switching || pendingRequestID != nil }
-    var isVisible: Bool { available || enabled || isSwitching || error != nil }
-
-    func canChange(connected: Bool) -> Bool {
-        connected && !isSwitching && (available || enabled)
-    }
-
-    mutating func request(
-        enabled: Bool, connected: Bool, requestID: String
-    ) -> [String: Any]? {
-        guard canChange(connected: connected), enabled != self.enabled,
-              !enabled || available, !requestID.isEmpty else { return nil }
-        pendingRequestID = requestID
-        pendingEnabled = enabled
-        error = nil
-        return ["cmd": "set_native_cleanup", "enabled": enabled, "request_id": requestID]
-    }
 
     mutating func apply(_ payload: [String: Any]) {
-        guard let available = payload["native_cleanup_available"] as? Bool,
-              let enabled = payload["native_cleanup_enabled"] as? Bool,
+        guard let enabled = payload["native_cleanup_enabled"] as? Bool,
               let switching = payload["native_cleanup_switching"] as? Bool else { return }
-        self.available = available
-        // Unsolicited/older status can refresh package availability, but cannot
-        // acknowledge or roll back a newer selection still awaiting its reply.
-        if let pendingRequestID,
-           payload["native_cleanup_request_id"] as? String != pendingRequestID { return }
         self.enabled = enabled
         self.switching = switching
         error = (payload["native_cleanup_error"] as? String).flatMap { $0.isEmpty ? nil : $0 }
-        if !switching {
-            pendingRequestID = nil
-            pendingEnabled = nil
-        }
     }
 
+    /// A switch in flight cannot finish without its engine; the next status
+    /// reply reports the choice that stuck.
     mutating func disconnect() {
-        if isSwitching {
-            error = "The engine disconnected before confirming the change. Reconnect to check the active choice."
-        }
-        pendingRequestID = nil
-        pendingEnabled = nil
         switching = false
     }
 }
@@ -179,7 +147,6 @@ final class SettingsModel: ObservableObject {
 
     private var statusObserver: NSObjectProtocol?
     private var engineStateObserver: NSObjectProtocol?
-    private var nativeCleanupStatusTimer: Timer?
     private var hudPrefsObserver: NSObjectProtocol?
     private var updateStateObserver: NSObjectProtocol?
     private var updateCheckObserver: NSObjectProtocol?
@@ -381,20 +348,14 @@ final class SettingsModel: ObservableObject {
     /// Retention window for archived clips, reported by the engine (days).
     @Published var audioRetentionDays: Double = 180
 
-    /// The active cleanup model and the one the engine recommends for this Mac's
-    /// RAM (from the `status` reply). Empty until the first status lands.
+    /// The active cleanup model (from the `status` reply). Empty until the
+    /// first status lands. The recommendation is `CleanupModel.recommendedFastID`
+    /// on every Mac, so the engine's RAM-tier suggestion is not mirrored.
     @Published var cleanupModel: String = ""
-    @Published var recommendedCleanupModel: String = ""
-    @Published private(set) var nativeCleanupSelection = NativeCleanupSelection()
-    var nativeCleanupAvailable: Bool { nativeCleanupSelection.available }
-    var nativeCleanupEnabled: Bool { nativeCleanupSelection.enabled }
-    var nativeCleanupSwitching: Bool { nativeCleanupSelection.isSwitching }
-    var nativeCleanupError: String? { nativeCleanupSelection.error }
-    var nativeCleanupPendingRequestID: String? { nativeCleanupSelection.pendingRequestID }
-    var nativeCleanupConnected: Bool { supervisor != nil && downloads.isCurrent }
-    var canChangeNativeCleanup: Bool {
-        nativeCleanupSelection.canChange(connected: nativeCleanupConnected)
-    }
+    @Published private(set) var legacyNativeCleanup = LegacyNativeCleanupStatus()
+    /// Set only while `selectWritingModel` turns Smart Writing on, so the
+    /// `cleanupEnabled` observer acquires that model, not the saved one.
+    private var cleanupModelOnEnable: String?
     @Published private(set) var storageRevision = 0
     @Published private(set) var storageError: String?
 
@@ -424,32 +385,45 @@ final class SettingsModel: ObservableObject {
         return id
     }
 
-    /// Switches the cleanup LLM (engine downloads on demand, persists the choice).
-    func setCleanupModel(_ id: String) {
-        guard !id.isEmpty else { return }
-        guard id != cleanupModel || downloads.pending[.cleanup] != nil else { return }
-        downloads.select(model: id, kind: .cleanup)
+    /// The Smart Writing answer live state reads as (Settings › Models).
+    var smartWritingChoice: SmartWritingChoice {
+        SmartWritingChoice(
+            cleanupEnabled: cleanupEnabled, cleanupModel: cleanupModel,
+            legacyNativeCleanup: legacyNativeCleanup.enabled)
     }
 
-    func setNativeCleanupEnabled(_ enabled: Bool) {
-        guard let command = nativeCleanupSelection.request(
-            enabled: enabled, connected: nativeCleanupConnected,
-            requestID: UUID().uuidString) else { return }
-        supervisor?.send(command)
-        refreshNativeCleanupPolling()
+    /// Whether `id` is the writing model serving dictation now. LFM3 run
+    /// through the trial switch counts as LFM3 Fast.
+    func isActiveWritingModel(_ id: String) -> Bool {
+        guard cleanupEnabled else { return false }
+        if legacyNativeCleanup.enabled { return id == CleanupModel.recommendedFastID }
+        return id == cleanupModel
     }
 
-    private func refreshNativeCleanupPolling() {
-        guard nativeCleanupSwitching else {
-            nativeCleanupStatusTimer?.invalidate()
-            nativeCleanupStatusTimer = nil
+    /// Off clears `cleanup_enabled`; Fast and Max Accuracy select their model.
+    func selectSmartWriting(
+        _ choice: SmartWritingChoice,
+        ramGB: Double = Double(ProcessInfo.processInfo.physicalMemory) / 1_073_741_824
+    ) {
+        guard let id = choice.cleanupModelID(ramGB: ramGB) else {
+            cleanupEnabled = false
             return
         }
-        guard nativeCleanupStatusTimer == nil else { return }
-        nativeCleanupStatusTimer = Timer.scheduledTimer(withTimeInterval: 2, repeats: true) {
-            [weak self] _ in
-            self?.requestStatus()
+        selectWritingModel(id)
+    }
+
+    /// Switches the writing model, turning Smart Writing on if it was off.
+    /// The engine downloads on demand and persists the choice once live.
+    func selectWritingModel(_ id: String) {
+        guard !id.isEmpty else { return }
+        guard cleanupEnabled else {
+            cleanupModelOnEnable = id
+            cleanupEnabled = true
+            cleanupModelOnEnable = nil
+            return
         }
+        guard !isActiveWritingModel(id) || downloads.pending[.cleanup] != nil else { return }
+        downloads.select(model: id, kind: .cleanup)
     }
 
     init(
@@ -543,8 +517,7 @@ final class SettingsModel: ObservableObject {
                 guard let self, let supervisor = self.supervisor else { return }
                 switch supervisor.state {
                 case .stopped, .launching, .degraded:
-                    self.nativeCleanupSelection.disconnect()
-                    self.refreshNativeCleanupPolling()
+                    self.legacyNativeCleanup.disconnect()
                 case .ready:
                     self.requestStatus()
                 case .connecting:
@@ -647,7 +620,6 @@ final class SettingsModel: ObservableObject {
     deinit {
         if let statusObserver { NotificationCenter.default.removeObserver(statusObserver) }
         if let engineStateObserver { NotificationCenter.default.removeObserver(engineStateObserver) }
-        nativeCleanupStatusTimer?.invalidate()
         if let hudPrefsObserver { NotificationCenter.default.removeObserver(hudPrefsObserver) }
         if let updateStateObserver { NotificationCenter.default.removeObserver(updateStateObserver) }
         if let updateCheckObserver { NotificationCenter.default.removeObserver(updateCheckObserver) }
@@ -740,8 +712,7 @@ final class SettingsModel: ObservableObject {
 
     private func applyStatus(_ payload: [String: Any]?) {
         guard let payload else { return }
-        nativeCleanupSelection.apply(payload)
-        refreshNativeCleanupPolling()
+        legacyNativeCleanup.apply(payload)
         if payload.keys.contains("storage_error") {
             storageError = payload["storage_error"] as? String
             storageRevision += 1
@@ -759,9 +730,6 @@ final class SettingsModel: ObservableObject {
         if let accepted = payload["accepted_model"] as? String,
            let kind = (payload["accepted_kind"] as? String).flatMap(DownloadKind.init(rawValue:)) {
             adoptModel(accepted, kind: kind)
-        }
-        if let rec = payload["recommended_cleanup_model"] as? String {
-            recommendedCleanupModel = rec
         }
         if let rec = payload["recommended_stt_model"] as? String, !rec.isEmpty {
             recommendedSTTModel = rec
@@ -975,9 +943,14 @@ final class SettingsModel: ObservableObject {
             config.cleanupEnabled = cleanupEnabled
             supervisor?.send(["cmd": "reload_config"])
             if cleanupEnabled {
-                // Opting back into writing also acquires/loads its weights.
-                downloads.select(model: config.cleanupModel
-                    ?? recommendedCleanupModel, kind: .cleanup)
+                // Opting back into writing also acquires/loads its weights:
+                // the model just chosen, else the saved one (LFM3 for a
+                // trial-switch install), else the default.
+                let saved = legacyNativeCleanup.enabled || config.legacyNativeCleanupEnabled
+                    ? CleanupModel.recommendedFastID : config.cleanupModel
+                downloads.select(
+                    model: cleanupModelOnEnable ?? saved ?? CleanupModel.recommendedFastID,
+                    kind: .cleanup)
             }
         }
     }

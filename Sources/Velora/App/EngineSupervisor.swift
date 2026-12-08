@@ -514,6 +514,15 @@ final class EngineSupervisor: NSObject, EngineClientDelegate {
             if FileManager.default.fileExists(atPath: models.path) {
                 env["VELORA_BUNDLED_MODELS_DIR"] = models.path
             }
+            // The signed LFM3 worker. The engine otherwise finds it only as
+            // Models' sibling, so a bundle without Resources/Models would
+            // lose native cleanup. An explicit override in the environment
+            // (development builds) still wins.
+            let native = resources.appendingPathComponent("native", isDirectory: true)
+            if env["VELORA_NATIVE_BINARY_DIR"] == nil,
+               FileManager.default.fileExists(atPath: native.path) {
+                env["VELORA_NATIVE_BINARY_DIR"] = native.path
+            }
         }
         proc.environment = env
 

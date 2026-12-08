@@ -440,3 +440,121 @@ def test_legacy_revision_nullable(tmp_path, monkeypatch):
     assert progress["revision"] is None
     assert progress["bytes_received"] == 3
     assert progress["bytes_total"] is None
+
+
+_LFM3 = b"lfm3-weights-" * 1000
+
+
+@pytest.fixture
+def lfm3_release(tmp_path, monkeypatch):
+    """GitHub-like release: 302 to a strong-ETag asset honoring Range/If-Range."""
+    from velora_engine import models, native_runtime
+
+    state = {"mode": "valid", "gets": [], "probes": 0}
+
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, *_args):
+            pass
+
+        def do_GET(self):
+            if self.path != "/asset":
+                self.send_response(HTTPStatus.FOUND)
+                self.send_header("Location", "/asset")
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                return
+            body = bytearray(_LFM3)
+            if state["mode"] == "corrupt":
+                body[0] ^= 1
+            total = len(body) + (1 if state["mode"] == "wrong_size" else 0)
+            first, _, last = self.headers.get("Range", "bytes=0-")[6:].partition("-")
+            start, end = int(first), int(last) if last else len(body) - 1
+            if (start, end) == (0, 0):
+                state["probes"] += 1
+            else:
+                state["gets"].append(dict(self.headers))
+            ranged = "Range" in self.headers
+            self.send_response(HTTPStatus.PARTIAL_CONTENT if ranged else HTTPStatus.OK)
+            self.send_header("ETag", '"0xSTRONG"')
+            if ranged:
+                self.send_header("Content-Range", f"bytes {start}-{end}/{total}")
+            self.send_header("Content-Length", str(end + 1 - start))
+            self.end_headers()
+            if state["mode"] == "interrupted" and end > 0:
+                self.wfile.write(bytes(body[start:start + 4000]))
+                self.wfile.flush()
+                self.close_connection = True
+                return
+            self.wfile.write(bytes(body[start:end + 1]))
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    home = tmp_path / "home"
+    monkeypatch.setenv("VELORA_HOME", str(home))
+    monkeypatch.setattr(models, "NATIVE_LFM3_URL", f"http://127.0.0.1:{server.server_port}/release")
+    monkeypatch.setattr(native_runtime, "MODEL_BYTES", len(_LFM3))
+    monkeypatch.setattr(native_runtime, "MODEL_SHA256", hashlib.sha256(_LFM3).hexdigest())
+    yield home, state
+    server.shutdown()
+    thread.join()
+    server.server_close()
+
+
+def test_lfm3_pinned_download_resumes_and_verifies(lfm3_release):
+    from velora_engine import models
+    from velora_engine.download_worker import _run
+
+    home, state = lfm3_release
+    target = home / "models" / "lfm3" / "model.gguf"
+    assert not models.is_cached(models.NATIVE_LFM3_MODEL)
+    state["mode"] = "interrupted"
+    with pytest.raises(ConnectionError):
+        _run(models.NATIVE_LFM3_MODEL, home, False, lambda _: None)
+    assert not target.exists() and target.with_name("model.gguf.part").stat().st_size == 4000
+    state["mode"] = "valid"
+    events = []
+    path, revision = _run(models.NATIVE_LFM3_MODEL, home, False, events.append)
+    assert (path, revision) == (str(target), None)
+    assert target.read_bytes() == _LFM3
+    assert state["gets"][-1]["Range"] == "bytes=4000-" and state["gets"][-1]["If-Range"] == '"0xSTRONG"'
+    assert any(e.get("resume") == "partial" for e in events)
+    assert events[-1]["bytes_received"] == events[-1]["bytes_total"] == len(_LFM3)
+    assert not target.with_name("model.gguf.part").exists()
+    assert models.is_cached(models.NATIVE_LFM3_MODEL)
+    assert models.ensure_downloaded(models.NATIVE_LFM3_MODEL) == str(target)
+    gets = len(state["gets"])
+    assert _run(models.NATIVE_LFM3_MODEL, home, False, lambda _: None)[0] == str(target)
+    assert len(state["gets"]) == gets  # verified weights are never fetched again
+
+
+@pytest.mark.parametrize("mode", ["corrupt", "wrong_size"])
+def test_lfm3_download_never_promotes_unverified_bytes(lfm3_release, mode):
+    from velora_engine import models
+    from velora_engine.download_worker import _run
+
+    home, state = lfm3_release
+    state["mode"] = mode
+    with pytest.raises(ValueError):
+        _run(models.NATIVE_LFM3_MODEL, home, False, lambda _: None)
+    assert not (home / "models" / "lfm3" / "model.gguf").exists()
+    assert state["probes"] == 1 and len(state["gets"]) == (0 if mode == "wrong_size" else 1)
+    assert _classify(ValueError())["category"] == "verification"
+
+
+def test_lfm3_reuses_verified_trial_weights_offline(lfm3_release):
+    from velora_engine import models
+    from velora_engine.download_worker import _run
+
+    home, state = lfm3_release
+    legacy = home / "experimental" / "lfm3-native-v1" / "model.gguf"
+    legacy.parent.mkdir(parents=True)
+    legacy.write_bytes(_LFM3)
+    assert models.is_cached(models.NATIVE_LFM3_MODEL)
+    assert _run(models.NATIVE_LFM3_MODEL, home, False, lambda _: None)[0] == str(legacy)
+    assert state["probes"] == 0 and state["gets"] == []
+    # Same size, wrong bytes: not reused, and installed-only resolution refuses.
+    legacy.write_bytes(bytes(reversed(_LFM3)))
+    assert not models.is_cached(models.NATIVE_LFM3_MODEL)
+    with models.installed_only(), pytest.raises(FileNotFoundError):
+        models.ensure_downloaded(models.NATIVE_LFM3_MODEL)

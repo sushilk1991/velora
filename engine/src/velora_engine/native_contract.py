@@ -1,4 +1,4 @@
-"""The tested English student request fields and personal-trial eligibility."""
+"""The native student request fields and their eligibility rules."""
 from __future__ import annotations
 
 from functools import lru_cache
@@ -9,6 +9,12 @@ import unicodedata
 from . import formatting
 
 
+# The student is trained on English, Spanish and Hindi, written in Latin or
+# Devanagari; anything else stays on the standard model.
+_TRAINED_LANGUAGES = frozenset({"en", "english", "es", "spanish", "hi", "hindi"})
+_TRAINED_SCRIPTS = ("LATIN ", "DEVANAGARI ")
+
+
 @lru_cache(maxsize=1)
 def _stock_modes() -> dict:
     directory = importlib.resources.files("velora_engine").joinpath("modes_builtin")
@@ -17,21 +23,22 @@ def _stock_modes() -> dict:
 
 
 def build_native_context(gate, config, raw: str, *, app_name=None, entities=None):
-    """Return the original full student controls, or None for standard routing.
+    """Return the student controls, or None for standard routing.
 
-    Auto language is an explicit English-trial choice, not a claim that script
-    inspection can distinguish every language written with Latin letters.
+    Trained languages, romanize, and screen context stay on the student;
+    screen terms reach it as vocabulary.
     """
-    if not gate.use_llm or gate.romanize or entities:
+    if not gate.use_llm:
         return None
     # The student contract has no instruction to preserve the production
     # formatter's protected break markers. Keep explicit layout on standard.
     if "\n" in gate.text or formatting.BREAK_MARK in gate.text:
         return None
     language = config.language.casefold()
-    if language not in ("en", "english", "auto") and not language.startswith("en-"):
+    if language != "auto" and language.split("-")[0] not in _TRAINED_LANGUAGES:
         return None
-    if any(char.isalpha() and not unicodedata.name(char, "").startswith("LATIN ") for char in raw):
+    if any(char.isalpha() and not unicodedata.name(char, "").startswith(_TRAINED_SCRIPTS)
+           for char in raw):
         return None
     if any(marker in raw.casefold() for marker in ("<|", "<think>", "</think>")):
         return None
@@ -50,8 +57,8 @@ def build_native_context(gate, config, raw: str, *, app_name=None, entities=None
     instructions.extend(part for part in contextual if not part.startswith("Vocabulary —"))
     context = {
         "mode": gate.mode.name.lower(), "language": config.language,
-        "romanize": False, "instructions": "\n\n".join(instructions),
-        "vocabulary": list(dict.fromkeys(config.global_vocabulary + gate.mode.vocabulary)),
+        "romanize": bool(gate.romanize), "instructions": "\n\n".join(instructions),
+        "vocabulary": formatting.cleanup_vocabulary(config, gate.mode, entities),
     }
     if any(marker in json.dumps(context, ensure_ascii=False).casefold()
            for marker in ("<|", "<think>", "</think>")):

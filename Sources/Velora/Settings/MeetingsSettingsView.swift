@@ -817,7 +817,9 @@ private struct MeetingStatusCard: View {
                     row(
                         symbol: recordingSymbol(endDetected: endDetected),
                         tint: endDetected || microphoneSilent ? VeloraStatus.warning : VeloraStatus.danger,
-                        label: endDetected ? "Did \(title) end?" : "Recording \(title)",
+                        label: endDetected
+                            ? (coordinator.silencePrompt ? "\(title) is silent. Finish?" : "Did \(title) end?")
+                            : "Recording \(title)",
                         sub: Self.recordingDetail(
                             elapsed: elapsed, systemAudio: systemAudio,
                             microphoneSilent: microphoneSilent)

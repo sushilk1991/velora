@@ -62,7 +62,7 @@ def test_recommended_stt_unknown_scope_falls_back_to_multilingual():
 
 def test_qwen_catalog_and_auto_language_default(home):
     for model_id, size in ((QWEN_ASR_MODEL, "1.6 GB"), (QWEN_ASR_FAST_MODEL, "1.0 GB"),
-                           (QWEN_ASR_ACCURACY_MODEL, "2.5 GB")):
+                           (QWEN_ASR_ACCURACY_MODEL, "1.8 GB")):
         assert lookup(model_id).backend == "qwen3_asr"
         assert lookup(model_id).size == size
     assert len(QWEN_ASR_LANGUAGES) == 30
@@ -371,3 +371,14 @@ def test_quantized_round_trip_preserves_linear_output(tmp_path):
     reloaded.load_weights(str(out / "model.safetensors"))
     mx.eval(reloaded.parameters())
     assert mx.allclose(reloaded(x), expected, atol=1e-4)
+
+
+def test_saved_8bit_max_accuracy_choice_loads_the_5bit_successor(home):
+    """A retired catalog ID must never fall through to the Parakeet backend."""
+    assert QWEN_ASR_ACCURACY_MODEL == "mlx-community/Qwen3-ASR-1.7B-5bit"
+    assert lookup("mlx-community/Qwen3-ASR-1.7B-8bit") is None
+    config = Config()
+    config.data["stt_model"] = "mlx-community/Qwen3-ASR-1.7B-8bit"
+    assert config.stt_model == QWEN_ASR_ACCURACY_MODEL
+    config.data["stt_model"] = QWEN_ASR_FAST_MODEL
+    assert config.stt_model == QWEN_ASR_FAST_MODEL

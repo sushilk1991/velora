@@ -277,6 +277,39 @@ else
   echo "WARNING: uv not found on PATH — development bundle will use a system uv"
 fi
 
+# Ship the native LFM3 worker (the default writing model's runtime) beside
+# its supervisor. Only the exact build pinned in native_runtime.py is
+# accepted; the engine finds it via Resources/native next to Resources/Models.
+NATIVE_RUNTIME_PY=engine/src/velora_engine/native_runtime.py
+NATIVE_BINARY_PIN="$(sed -n 's/^BINARY_SHA256 = "\([0-9a-f]\{64\}\)"$/\1/p' "$NATIVE_RUNTIME_PY")"
+NATIVE_SUPERVISOR_PIN="$(sed -n 's/^SUPERVISOR_SHA256 = "\([0-9a-f]\{64\}\)"$/\1/p' "$NATIVE_RUNTIME_PY")"
+NATIVE_SRC=""
+for candidate in build/native/velora-cleanup-native /tmp/velora-native-research/build/velora-cleanup-native; do
+  if [[ -f "$candidate" ]]; then NATIVE_SRC="$candidate"; break; fi
+done
+NATIVE_DIR="$APP/Contents/Resources/native"
+if [[ -n "$NATIVE_SRC" ]]; then
+  if [[ "$(shasum -a 256 "$NATIVE_SRC" | awk '{print $1}')" != "$NATIVE_BINARY_PIN" ]]; then
+    echo "ERROR: $NATIVE_SRC is not the native worker pinned in $NATIVE_RUNTIME_PY" >&2
+    exit 1
+  fi
+  if [[ "$(shasum -a 256 native/cleanup/supervise.py | awk '{print $1}')" != "$NATIVE_SUPERVISOR_PIN" ]]; then
+    echo "ERROR: native/cleanup/supervise.py does not match SUPERVISOR_SHA256" >&2
+    exit 1
+  fi
+  mkdir -p "$NATIVE_DIR"
+  cp "$NATIVE_SRC" "$NATIVE_DIR/velora-cleanup-native"
+  chmod 755 "$NATIVE_DIR/velora-cleanup-native"
+  cp native/cleanup/supervise.py native/cleanup/LICENSE.llama.cpp "$NATIVE_DIR/"
+  chmod 644 "$NATIVE_DIR/supervise.py" "$NATIVE_DIR/LICENSE.llama.cpp"
+elif [[ "${VELORA_DISTRIBUTION:-0}" == "1" ]]; then
+  echo "ERROR: distribution builds require the pinned native worker (LFM3 Fast is the default writing model)." >&2
+  echo "       Build it per native/cleanup/README.md into build/native/velora-cleanup-native." >&2
+  exit 1
+else
+  echo "WARNING: native worker not found — LFM3 Fast will be unavailable in this bundle"
+fi
+
 printf 'APPL????' > "$APP/Contents/PkgInfo"
 
 if [[ "${VELORA_DISTRIBUTION:-0}" == "1" ]]; then
@@ -301,6 +334,16 @@ fi
 # resources, not nested code; re-sign it before the outer seal is computed).
 if [[ -x "$APP/Contents/Resources/bin/uv" ]]; then
   codesign "${SIGN_ARGS[@]}" "$APP/Contents/Resources/bin/uv"
+fi
+if [[ -f "$NATIVE_DIR/velora-cleanup-native" ]]; then
+  codesign "${SIGN_ARGS[@]}" "$NATIVE_DIR/velora-cleanup-native"
+  # Signing rewrites the binary. Record its signed SHA beside the verified
+  # build pin; the outer seal below covers this manifest.
+  NATIVE_SIGNED_SHA="$(shasum -a 256 "$NATIVE_DIR/velora-cleanup-native" | awk '{print $1}')"
+  printf '{"schema": 1, "binary_sha256": "%s", "signed_binary_sha256": "%s", "supervisor_sha256": "%s"}\n' \
+    "$NATIVE_BINARY_PIN" "$NATIVE_SIGNED_SHA" "$NATIVE_SUPERVISOR_PIN" > "$NATIVE_DIR/manifest.json"
+  chmod 644 "$NATIVE_DIR/manifest.json"
+  "$NATIVE_DIR/velora-cleanup-native" --selftest >/dev/null
 fi
 codesign "${SIGN_ARGS[@]}" "${APP_SIGN_ARGS[@]}" --identifier "$APP_BUNDLE_ID" "$APP"
 codesign --verify --deep --strict --verbose=2 "$APP"

@@ -868,7 +868,19 @@ final class MeetingProcessor: ObservableObject {
         ]
         let custom = notesPrompt().trimmingCharacters(in: .whitespacesAndNewlines)
         if !custom.isEmpty { message["prompt"] = custom }
+        if Self.remoteAudioSilent(record) { message["remote_audio_silent"] = true }
         sendToEngine(message)
+    }
+
+    /// True when a meeting recorded Mac audio and your microphone has lines,
+    /// but not one remote line survived. A dropped system tap or a Bluetooth
+    /// headset switching profiles leaves the other side silent; the engine
+    /// then says so in the summary instead of passing one side off as the
+    /// whole conversation.
+    static func remoteAudioSilent(_ record: MeetingRecord) -> Bool {
+        record.systemPath != nil
+            && record.segments.contains { $0.speaker == .me }
+            && !record.segments.contains { $0.speaker.isRemote }
     }
 
     private func failActive(_ message: String, code: String? = nil) {

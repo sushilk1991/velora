@@ -13,7 +13,7 @@ enum HistoryTrialBackend: String, Codable {
 /// Text-free diagnostics written by the engine for the personal trial.
 /// Session IDs alone are insufficient after History Edit or Reprocess.
 struct HistoryTrialRun: Codable, Equatable {
-    static let nativeModelIdentity = "a93b7ee72a298bc238fe916c067ebd3ad307fcde2618bc6fb1f275b62c231360"
+    static let nativeModelIdentity = "1b3716520b13517485335da2aefbaeebe5d047173ab12f5b191e129e680eb1fa"
 
     let schema: Int
     let sessionID: String

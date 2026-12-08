@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import errno
+import fcntl
 import json
 import os
 import shutil
@@ -9,6 +10,8 @@ import sys
 import time
 import urllib.error
 import urllib.request
+from contextlib import contextmanager
+from dataclasses import asdict
 from pathlib import Path
 from http import HTTPStatus
 
@@ -241,9 +244,116 @@ def _local_bytes(path: Path) -> int:
     return total
 
 
+class _PinnedFile:
+    """One pinned artifact at a fixed Velora-owned path.
+
+    Implements the cache surface _transfer_file/_promote use, so a direct
+    HTTPS asset gets the same resume, identity and SHA-before-promotion rules.
+    """
+
+    def __init__(self, path: Path):
+        if path.is_symlink() or path.parent.is_symlink():
+            raise ValueError("symlink in owned model path")
+        self._path = path
+
+    @contextmanager
+    def _lock(self):
+        self._path.parent.mkdir(parents=True, exist_ok=True)
+        with (self._path.parent / ".download.lock").open("a+b") as handle:
+            fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            try:
+                yield
+            finally:
+                fcntl.flock(handle, fcntl.LOCK_UN)
+
+    def _complete(self, spec, file) -> Path:
+        return self._path
+
+    def _partial(self, spec, file) -> Path:
+        return self._path.with_name(self._path.name + ".part")
+
+    def _identity_path(self, spec, file) -> Path:
+        return self._path.with_name(self._path.name + ".part.identity.json")
+
+    def _identity(self, spec, file, etag) -> dict:
+        return {"revision": spec.revision, "file": asdict(file), "etag": etag}
+
+    def _save_identity(self, spec, file, etag) -> None:
+        path = self._identity_path(spec, file)
+        temp = path.with_name(path.name + ".tmp")
+        temp.write_text(json.dumps(self._identity(spec, file, etag), sort_keys=True))
+        os.replace(temp, path)
+
+    def _same_identity(self, spec, file, etag) -> bool:
+        try:
+            return json.loads(self._identity_path(spec, file).read_text()) == self._identity(spec, file, etag)
+        except (OSError, ValueError):
+            return False
+
+    def _bytes(self, spec) -> int:
+        file = spec.files[0]
+        for path in (self._complete(spec, file), self._partial(spec, file)):
+            try:
+                return min(path.stat().st_size, file.size)
+            except FileNotFoundError:
+                continue
+        return 0
+
+    def _discard(self, spec, file) -> None:
+        self._partial(spec, file).unlink(missing_ok=True)
+        self._identity_path(spec, file).unlink(missing_ok=True)
+
+
+def _strong_etag(header: str | None) -> str:
+    # _transfer_file takes the bare value; weak or missing ETags disable resume.
+    if header and len(header) > 2 and header[0] == header[-1] == '"':
+        return header[1:-1]
+    return ""
+
+
+def _run_native_lfm3(model: str, restart: bool, emit):
+    from .models import NATIVE_LFM3_URL, native_model_path
+    from .native_runtime import MODEL_BYTES, MODEL_SHA256, native_model_dir
+
+    file = _File("model.gguf", MODEL_BYTES, MODEL_SHA256, "sha256")
+    spec = _Manifest(model, None, (file,))
+    target = _PinnedFile(native_model_dir() / file.name)
+    with target._lock():
+        if restart:
+            target._discard(spec, file)
+        emit({"event": "phase", "state": "verifying"})
+        # Already-verified weights (downloaded, or a legacy trial kit's
+        # identical file) are used as-is, never fetched again.
+        existing = native_model_path()
+        if existing is not None:
+            emit({"event": "progress", "state": "verifying", "revision": None,
+                  "bytes_received": file.size, "bytes_total": file.size, "resume": "completed_files"})
+            return existing, None
+        emit({"event": "phase", "state": "metadata"})
+        # A 1-byte ranged GET, not HEAD: Python 3.12 urllib follows a HEAD
+        # redirect as a full GET. The asset's total size must match the pin.
+        request = urllib.request.Request(NATIVE_LFM3_URL, headers={
+            "Accept-Encoding": "identity", "Range": "bytes=0-0"})
+        with urllib.request.urlopen(request, timeout=_METADATA_S) as response:
+            if response.status == HTTPStatus.PARTIAL_CONTENT:
+                total = response.headers.get("Content-Range", "").rpartition("/")[2]
+            else:
+                total = response.headers.get("Content-Length")
+            if total != str(file.size):
+                raise ValueError("metadata identity changed")
+            etag = _strong_etag(response.headers.get("ETag"))
+        # Each request re-resolves the release redirect; signed locations expire.
+        _transfer_file(target, spec, file, NATIVE_LFM3_URL, etag, emit)
+        _progress(target, spec, emit, state="verifying")
+        return str(target._complete(spec, file)), None
+
+
 def _run(model: str, root: Path, restart: bool, emit):
     from huggingface_hub import get_hf_file_metadata, hf_hub_url
-    from .models import _legacy_cached, _SINGLE_FILE_REVISIONS, hub_repo
+    from .models import NATIVE_LFM3_MODEL, _legacy_cached, _SINGLE_FILE_REVISIONS, hub_repo
+
+    if model == NATIVE_LFM3_MODEL:
+        return _run_native_lfm3(model, restart, emit)
 
     # Explicit user paths retain their existing loading semantics, not Hub trust.
     local = Path(model).expanduser()

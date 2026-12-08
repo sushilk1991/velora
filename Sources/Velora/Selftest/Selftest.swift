@@ -173,7 +173,8 @@ enum Selftest {
         let preferencesBaseline = Set(scratchPreferenceFiles().map(\.lastPathComponent))
         testLivePreviewStreaming()
         testEditDistance()
-        testNativeCleanupSelection()
+        testLegacyNativeCleanupStatus()
+        testSmartWritingCatalog()
         testMishearingShapes()
         testLearningThresholds()
         testDictionaryValues()
@@ -284,6 +285,8 @@ enum Selftest {
         testOnboardingReturn()
         testLanguageScopeAndSTTDefaults()
         testScopeSelectionUsesNewAnswer()
+        testSmartWritingSelection()
+        testOnboardingSmartWriting()
         testOutputDucking()
         testStatsAverageKey()
         testShellWindowKeepsSize()
@@ -381,6 +384,8 @@ enum Selftest {
         testMeetingFineSubtitles()
         testLiveMeetingWindowSealing()
         testLiveMeetingPreviewPipeline()
+        testLiveMeetingPreviewPromotion()
+        testMeetingTrackGapsAndDeadAir()
         testLiveSystemWriterIsolation()
         testWritingRecovery()
         testSnippetsAndActivity()
@@ -2942,44 +2947,138 @@ enum Selftest {
         testRecoveryStorage()
     }
 
-    // Local UI notifications and repeated serving snapshots cannot acknowledge a newer request.
-    private static func testNativeCleanupSelection() {
-        var state = NativeCleanupSelection()
-        expect(!state.enabled && !state.available && !state.isSwitching,
-               "native trial defaults off and unavailable")
-        expect(state.request(enabled: true, connected: true, requestID: "missing") == nil,
-               "native trial cannot enable without its package")
-        func status(_ enabled: Bool, id: String? = nil, switching: Bool = false,
-                    available: Bool = true, error: String? = nil) -> [String: Any] {
-            var result: [String: Any] = ["native_cleanup_enabled": enabled,
-                "native_cleanup_available": available, "native_cleanup_switching": switching]
-            if let id { result["native_cleanup_request_id"] = id }
-            if let error { result["native_cleanup_error"] = error }
-            return result
-        }
-        state.apply(status(false))
-        expect(!state.canChange(connected: false), "offline native switch stays disabled")
-        let request = state.request(enabled: true, connected: true, requestID: "first")
-        expect(request?["cmd"] as? String == "set_native_cleanup"
-               && request?["enabled"] as? Bool == true
-               && request?["request_id"] as? String == "first", "native request wire contract")
-        expect(!state.enabled && state.isSwitching, "native request is not optimistic adoption")
-        state.apply(status(true, id: "older"))
-        expect(!state.enabled && state.pendingRequestID == "first", "stale native ack ignored")
-        state.apply(status(true, id: "first", switching: true))
-        expect(state.isSwitching && state.pendingRequestID == "first", "native loading is not completion")
-        state.apply(status(false, id: "first", error: "busy"))
-        expect(!state.enabled && !state.isSwitching && state.error == "busy", "native rejection preserves standard")
-        _ = state.request(enabled: true, connected: true, requestID: "second")
-        state.apply(status(true, id: "second"))
-        expect(state.enabled && !state.isSwitching && state.error == nil, "matching native ack adopts choice")
-        state.apply(status(true, available: false))
-        expect(state.canChange(connected: true), "missing package still allows switching native off")
-        _ = state.request(enabled: false, connected: true, requestID: "off")
+    // The LFM3 trial switch is read-only status now: it still marks LFM3 as
+    // the active writing model on an install that turned it on.
+    private static func testLegacyNativeCleanupStatus() {
+        var state = LegacyNativeCleanupStatus()
+        expect(!state.enabled && !state.switching && state.error == nil,
+               "legacy native status defaults off")
+        state.apply(["native_cleanup_enabled": true])
+        expect(!state.enabled, "a partial native status is ignored")
+        state.apply(["native_cleanup_enabled": true, "native_cleanup_switching": true,
+                     "native_cleanup_error": ""])
+        expect(state.enabled && state.switching && state.error == nil,
+               "native status mirrors the engine; an empty error is no error")
+        state.apply(["native_cleanup_enabled": false, "native_cleanup_switching": false,
+                     "native_cleanup_error": "busy"])
+        expect(!state.enabled && !state.switching && state.error == "busy",
+               "native status reports the engine's error")
+        state.apply(["native_cleanup_enabled": true, "native_cleanup_switching": true])
         state.disconnect()
-        expect(!state.isSwitching && state.error != nil, "disconnect clears pending native spinner")
-        state.apply(status(false, available: false))
-        expect(!state.enabled && state.error == nil, "fresh engine status reconciles native choice")
+        expect(state.enabled && !state.switching, "disconnect clears a switch in flight, not the choice")
+    }
+
+    /// The three Smart Writing answers and the models they select. LFM3
+    /// Fast is the default on every Mac; Max Accuracy fits the 4B to RAM.
+    private static func testSmartWritingCatalog() {
+        expect(CleanupModel.recommendedFastID == "velora/lfm3-q4_k_m"
+               && CleanupModel.catalog(CleanupModel.recommendedFastID)?.size == "1.1 GB",
+               "LFM3 Fast is the 1.1 GB velora/lfm3-q4_k_m model")
+        expect(CleanupModel.recommendedMaxAccuracyID(ramGB: 8) == "mlx-community/Qwen3.5-4B-MLX-4bit"
+               && CleanupModel.recommendedMaxAccuracyID(ramGB: 23.9) == "mlx-community/Qwen3.5-4B-MLX-4bit"
+               && CleanupModel.recommendedMaxAccuracyID(ramGB: 24) == "mlx-community/Qwen3.5-4B-MLX-8bit"
+               && CleanupModel.recommendedMaxAccuracyID(ramGB: 128) == "mlx-community/Qwen3.5-4B-MLX-8bit",
+               "Max Accuracy runs the 8-bit 4B from 24 GB and the 4-bit below")
+        expect([8.0, 16, 24, 128].allSatisfy {
+                   SmartWritingChoice.fast.cleanupModelID(ramGB: $0) == CleanupModel.recommendedFastID
+               } && SmartWritingChoice.off.cleanupModelID(ramGB: 36) == nil,
+               "Fast selects LFM3 at every RAM size; Off selects no model")
+        expect(SmartWritingChoice.allCases == [.fast, .maxAccuracy, .off],
+               "Smart Writing offers Fast, Max Accuracy, then Off")
+        expect(SmartWritingChoice(cleanupEnabled: false, cleanupModel: CleanupModel.recommendedFastID,
+                                  legacyNativeCleanup: true) == .off,
+               "disabled writing reads as Off whatever model is saved")
+        expect(SmartWritingChoice(cleanupEnabled: true, cleanupModel: nil, legacyNativeCleanup: false) == .fast
+               && SmartWritingChoice(cleanupEnabled: true, cleanupModel: "", legacyNativeCleanup: false) == .fast,
+               "no saved writing model reads as the LFM3 default")
+        expect(SmartWritingChoice(cleanupEnabled: true, cleanupModel: CleanupModel.recommendedFastID,
+                                  legacyNativeCleanup: false) == .fast,
+               "the LFM3 model reads as Fast")
+        expect(SmartWritingChoice(cleanupEnabled: true, cleanupModel: CleanupModel.maxAccuracy8BitID,
+                                  legacyNativeCleanup: false) == .maxAccuracy,
+               "a standard Qwen writing model reads as Max Accuracy")
+        expect(SmartWritingChoice(cleanupEnabled: true, cleanupModel: CleanupModel.maxAccuracy8BitID,
+                                  legacyNativeCleanup: true) == .fast,
+               "the legacy trial switch reads as LFM3 Fast")
+        let ramGB = Double(ProcessInfo.processInfo.physicalMemory) / 1_073_741_824
+        expect(OnboardingView.smartWritingMeta(.fast) == "1.1 GB · ~60 ms"
+               && OnboardingView.smartWritingMeta(.maxAccuracy, ramGB: 32) == "5.2 GB · ~3× slower"
+               && OnboardingView.smartWritingMeta(.maxAccuracy, ramGB: 16) == "3.1 GB · ~3× slower"
+               && OnboardingView.smartWritingMeta(.off, ramGB: ramGB) == "0 GB extra",
+               "setup cards state this Mac's download size and speed")
+    }
+
+    /// Settings › Models: each answer reaches the engine the same way as a
+    /// model pick — Off through `cleanup_enabled` and `reload_config`, the
+    /// models through `set_model` kind cleanup. The trial switch counts as
+    /// LFM3 Fast, so picking Fast there sends nothing.
+    private static func testSmartWritingSelection() {
+        let config = AppConfig.shared
+        let oldEnabled = config.cleanupEnabled
+        let oldModel = config.cleanupModel
+        defer { config.cleanupEnabled = oldEnabled; config.cleanupModel = oldModel }
+        config.cleanupEnabled = true
+        config.cleanupModel = CleanupModel.maxAccuracy8BitID
+        var commands: [[String: Any]] = []
+        let supervisor = EngineSupervisor.forSelftest(
+            commandSink: { commands.append($0) }, readyOverride: { false }, restartSink: {})
+        supervisor.simulateState(.connecting)
+        var serving = recoveryItem(kind: "cleanup", state: "ready", model: CleanupModel.maxAccuracy8BitID)
+        serving["active_model"] = CleanupModel.maxAccuracy8BitID
+        supervisor.engineClient(supervisor.client, didReceive: .downloadStatus(
+            DownloadSnapshot.parse(recoveryWire([serving], boot: "smart-writing"))!))
+        let fixture = DictionaryRepositoryFixture()
+        defer { fixture.remove(); supervisor.downloads.disconnect() }
+        let repository = makeSyncRepository(fixture)
+        let sync = ICloudDictionarySync(repository: repository, transport: FakeDictionarySyncTransport(),
+                                        identityURL: fixture.directory.appendingPathComponent("identity"))
+        let settings = SettingsModel(supervisor: supervisor, dictionary: repository, dictionarySync: sync)
+        func selections() -> [String] {
+            commands.filter { $0["cmd"] as? String == "set_model" && $0["kind"] as? String == "cleanup" }
+                .compactMap { $0["model"] as? String }
+        }
+        expect(settings.smartWritingChoice == .maxAccuracy
+               && settings.isActiveWritingModel(CleanupModel.maxAccuracy8BitID),
+               "a saved 4B model shows as Max Accuracy")
+
+        settings.selectSmartWriting(.fast)
+        expect(selections() == [CleanupModel.recommendedFastID],
+               "choosing Fast selects LFM3 with set_model kind cleanup")
+        expect(config.cleanupModel == CleanupModel.maxAccuracy8BitID,
+               "the request does not persist before the engine adopts it")
+
+        commands.removeAll()
+        settings.selectSmartWriting(.off)
+        expect(!settings.cleanupEnabled && !config.cleanupEnabled
+               && commands.contains { $0["cmd"] as? String == "reload_config" }
+               && selections().isEmpty,
+               "Off turns writing off and reloads the engine without a model switch")
+        expect(settings.smartWritingChoice == .off
+               && !settings.isActiveWritingModel(CleanupModel.maxAccuracy8BitID),
+               "Off shows no active writing model")
+
+        commands.removeAll()
+        settings.selectSmartWriting(.maxAccuracy, ramGB: 16)
+        expect(settings.cleanupEnabled && config.cleanupEnabled
+               && selections() == [CleanupModel.maxAccuracy4BitID],
+               "Max Accuracy from Off turns writing on and selects the 4B that fits this Mac")
+
+        supervisor.engineClient(supervisor.client, didReceive: .status([
+            "native_cleanup_enabled": true, "native_cleanup_switching": false,
+        ]))
+        expect(waitUntil(timeout: 1) { settings.legacyNativeCleanup.enabled },
+               "the engine's trial-switch status reaches Settings")
+        expect(settings.smartWritingChoice == .fast
+               && settings.isActiveWritingModel(CleanupModel.recommendedFastID)
+               && !settings.isActiveWritingModel(CleanupModel.maxAccuracy8BitID),
+               "the trial switch shows as LFM3 Fast")
+        commands.removeAll()
+        settings.downloads.accept(model: CleanupModel.maxAccuracy4BitID, kind: .cleanup)
+        settings.selectSmartWriting(.fast)
+        expect(selections().isEmpty, "Fast on a trial-switch install is already active")
+        settings.selectSmartWriting(.maxAccuracy, ramGB: 32)
+        expect(selections() == [CleanupModel.maxAccuracy8BitID],
+               "Max Accuracy leaves the trial switch through set_model even when the saved model matches")
     }
 
     private static func testCachedSelection() {
@@ -3186,17 +3285,17 @@ enum Selftest {
                                         identityURL: fixture.directory.appendingPathComponent("identity"))
         let settings = SettingsModel(supervisor: supervisor, dictionary: repository, dictionarySync: sync)
         settings.setSpeechModel("example/new-speech")
-        settings.setCleanupModel("example/new-writing")
+        settings.selectWritingModel("example/new-writing")
         expect(settings.sttModel == oldSpeech && config.sttModel == oldSpeech,
                "speech request does not persist or claim active selection")
         settings.setSpeechModel(oldSpeech)
         expect(settings.downloads.pending[.stt] == oldSpeech,
                "A to B to A requests latest A even while A still serves")
         settings.setSpeechModel("example/new-speech")
-        settings.setCleanupModel(servingWriting)
+        settings.selectWritingModel(servingWriting)
         expect(settings.downloads.pending[.cleanup] == servingWriting,
                "writing A to B to A is not dropped as already selected")
-        settings.setCleanupModel("example/new-writing")
+        settings.selectWritingModel("example/new-writing")
         expect(config.cleanupModel == servingWriting && settings.cleanupModel != "example/new-writing",
                "writing request preserves durable old model")
         supervisor.engineClient(supervisor.client, didReceive: EngineEvent.parse(recoveryWire([
@@ -13656,10 +13755,10 @@ enum Selftest {
         window.contentView = nil
     }
 
-// MARK: - Language-scope STT defaults (onboarding languages step)
+// MARK: - Language-scope STT defaults (onboarding setup step)
 
-/// The languages step answers one question — English only, or English and
-/// other languages — and the answer picks the default speech model. The
+/// The setup step's languages question — multilingual, or English only —
+/// picks the default speech model. The
 /// Swift table mirrors the engine's `recommended_stt_model`; the engine is
 /// the authority (its status reply carries `recommended_stt_model`), this
 /// copy serves onboarding, which runs before the first status reply.
@@ -13748,12 +13847,12 @@ private static func testLanguageScopeAndSTTDefaults() {
                "audio ducking stays app-side — it never reaches the engine config")
 
         // The onboarding choice runs through the same store: the scope is
-        // persisted and the recommended model adopted (fresh install: the
-        // default Turbo is not what an English-only user should download).
-        let model = OnboardingModel(now: Date.init, config: config)
-        expect(model.languageScope == "english",
-               "the languages step preselects the persisted scope")
-        model.languageScope = "multilingual"
+        // persisted and the recommended model adopted. A fresh install
+        // opens on multilingual, so mixed-language dictation works out of
+        // the box whatever scope a pre-setup write left behind.
+        let model = OnboardingModel(now: Date.init, config: config, downloads: DownloadState())
+        expect(model.languageScope == "multilingual",
+               "a fresh install's setup step opens on multilingual")
         model.commitLanguageChoice()
         let expectedMultilingual = STTModel.recommended(
             languageScope: "multilingual",
@@ -13761,14 +13860,18 @@ private static func testLanguageScopeAndSTTDefaults() {
         expect(config.languageScope == "multilingual"
                && config.sttModel == expectedMultilingual,
                "answering multilingual adopts the RAM-appropriate multilingual default")
-        let englishModel = OnboardingModel(now: Date.init, config: config)
+        let englishModel = OnboardingModel(now: Date.init, config: config, downloads: DownloadState())
         englishModel.languageScope = "english"
-        englishModel.smartWriting = false
+        englishModel.smartWriting = .off
         englishModel.commitLanguageChoice()
         expect(!config.cleanupEnabled, "declining smart writing persists the no-writing-model startup path")
         expect(config.languageScope == "english"
                && config.sttModel == "mlx-community/Qwen3-ASR-0.6B-8bit",
                "answering english switches to the recommended English model")
+        config.onboardingComplete = true
+        let rerun = OnboardingModel(now: Date.init, config: config, downloads: DownloadState())
+        expect(rerun.languageScope == "english" && rerun.smartWriting == .off,
+               "a re-run preselects the persisted scope and Smart Writing answer")
 
         // A portable settings document on a new Mac has no local onboarding
         // flag. It must still retain its deliberate language/model choices.
@@ -13783,9 +13886,9 @@ private static func testLanguageScopeAndSTTDefaults() {
             settingsFileURL: copiedSettings,
             engineConfigURL: directory.appendingPathComponent("copied-config.json"),
             registerDefaults: false)
-        let copiedOnboarding = OnboardingModel(config: copiedConfig)
+        let copiedOnboarding = OnboardingModel(config: copiedConfig, downloads: DownloadState())
         expect(copiedOnboarding.languageScope == "multilingual"
-               && !copiedOnboarding.smartWriting,
+               && copiedOnboarding.smartWriting == .off,
                "first-run onboarding preselects imported portable choices")
         var launchedModel: String?
         copiedOnboarding.onSpeechModelChosen = { launchedModel = $0 }
@@ -13832,6 +13935,92 @@ private static func testScopeSelectionUsesNewAnswer() {
         $0["cmd"] as? String == "set_model"
             && $0["model"] as? String == "mlx-community/Qwen3-ASR-0.6B-8bit"
     }, "a new English answer ignores the previous multilingual recommendation")
+}
+
+/// Setup's Smart Writing answer. A first run writes it where the engine
+/// reads it at startup, before the speech-model callback launches the
+/// engine; a running engine switches with `set_model`; an unchanged re-run
+/// keeps the exact model already chosen. LFM3 Fast is the default on every
+/// Mac, whatever its memory.
+private static func testOnboardingSmartWriting() {
+    let directory = FileManager.default.temporaryDirectory
+        .appendingPathComponent("velora-selftest-writing-\(UUID().uuidString)")
+    var suites: [String] = []
+    defer {
+        try? FileManager.default.removeItem(at: directory)
+        suites.forEach { UserDefaults.standard.removePersistentDomain(forName: $0) }
+    }
+    func freshConfig(_ name: String) -> AppConfig {
+        let suite = "velora-selftest-writing-\(UUID().uuidString)"
+        suites.append(suite)
+        return AppConfig(
+            defaults: UserDefaults(suiteName: suite)!,
+            settingsFileURL: directory.appendingPathComponent("\(name)-settings.json"),
+            engineConfigURL: directory.appendingPathComponent("\(name)-config.json"),
+            registerDefaults: false)
+    }
+    func engineEnabled(_ name: String) -> Bool? {
+        let url = directory.appendingPathComponent("\(name)-config.json")
+        let payload = (try? Data(contentsOf: url))
+            .flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] }
+        return payload?["cleanup_enabled"] as? Bool
+    }
+    let ramGB = Double(ProcessInfo.processInfo.physicalMemory) / 1_073_741_824
+
+    // First run, default answer: LFM3 lands before the engine launches.
+    let fresh = freshConfig("fresh")
+    let onboarding = OnboardingModel(config: fresh, downloads: DownloadState())
+    expect(onboarding.smartWriting == .fast, "a fresh install's setup step selects LFM3 Fast on every Mac")
+    var atLaunch: (model: String?, enabled: Bool?)?
+    onboarding.onSpeechModelChosen = { _ in atLaunch = (fresh.cleanupModel, engineEnabled("fresh")) }
+    onboarding.commitLanguageChoice()
+    expect(atLaunch?.model == CleanupModel.recommendedFastID && atLaunch?.enabled == true,
+           "LFM3 Fast and cleanup_enabled reach config.json before the engine launches")
+
+    // First run, Max Accuracy: the 4B precision this Mac's memory gets.
+    let accurate = freshConfig("accurate")
+    let accurateOnboarding = OnboardingModel(config: accurate, downloads: DownloadState())
+    accurateOnboarding.smartWriting = .maxAccuracy
+    accurateOnboarding.commitLanguageChoice()
+    expect(accurate.cleanupEnabled
+           && accurate.cleanupModel == CleanupModel.recommendedMaxAccuracyID(ramGB: ramGB),
+           "Max Accuracy writes the RAM-fitted Qwen 4B before launch")
+
+    // First run, Off: writing disabled, no model chosen for the engine.
+    let off = freshConfig("off")
+    let offOnboarding = OnboardingModel(config: off, downloads: DownloadState())
+    offOnboarding.smartWriting = .off
+    offOnboarding.commitLanguageChoice()
+    expect(!off.cleanupEnabled && engineEnabled("off") == false && off.cleanupModel == nil,
+           "Off disables writing and names no writing model")
+
+    // Re-run with an unchanged answer keeps a custom writing model.
+    let custom = freshConfig("custom")
+    custom.cleanupModel = "example/custom-writing"
+    custom.onboardingComplete = true
+    let unchanged = OnboardingModel(config: custom, downloads: DownloadState())
+    expect(unchanged.smartWriting == .maxAccuracy, "a standard writing model reads as Max Accuracy on a re-run")
+    unchanged.commitLanguageChoice()
+    expect(custom.cleanupEnabled && custom.cleanupModel == "example/custom-writing",
+           "an unchanged re-run keeps the exact writing model")
+
+    // Re-run with a running engine: a changed answer is a set_model.
+    var commands: [[String: Any]] = []
+    let live = DownloadState()
+    live.bind { commands.append($0) }
+    live.connect()
+    expect(live.apply(DownloadSnapshot.parse(recoveryWire([], boot: "onboarding-writing"))!),
+           "the onboarding engine fixture is current")
+    let switching = OnboardingModel(config: custom, downloads: live)
+    switching.smartWriting = .fast
+    switching.commitLanguageChoice()
+    expect(commands.contains {
+        $0["cmd"] as? String == "set_model" && $0["kind"] as? String == "cleanup"
+            && $0["model"] as? String == CleanupModel.recommendedFastID
+    }, "a re-run's new Fast answer selects LFM3 on the running engine")
+    expect(custom.cleanupModel == "example/custom-writing",
+           "the running engine, not setup, persists the adopted model")
+    live.disconnect()
 }
 
 private static func testOutputDucking() {
@@ -13946,13 +14135,13 @@ private final class RecordingOutputVolume: OutputVolumeControlling {
         model.pressContinue(isRepeat: true)
         expect(model.step == .welcome, "a held Return's autorepeat does not advance onboarding")
         model.pressContinue(isRepeat: false)
-        expect(model.step == .privacy, "one Return advances one step")
+        expect(model.step == .setup, "one Return advances one step")
         clock += 0.2
         model.pressContinue(isRepeat: false)
-        expect(model.step == .privacy, "a second Return right after the first is dropped")
+        expect(model.step == .setup, "a second Return right after the first is dropped")
         clock += OnboardingModel.stepSettleInterval
         model.pressContinue(isRepeat: false)
-        expect(model.step == .languages, "a Return once the step has settled advances")
+        expect(model.step == .microphone, "a Return once the step has settled advances")
         model.microphoneGranted = false
         clock += 10
         model.pressContinue(isRepeat: false)
@@ -13962,17 +14151,17 @@ private final class RecordingOutputVolume: OutputVolumeControlling {
         // the same gate: a double click passes one step. It still passes a
         // missing grant; that is what it is for.
         let skipper = OnboardingModel(now: { clock })
-        skipper.step = .privacy
+        skipper.step = .setup
         skipper.microphoneGranted = false
         skipper.pressContinue(isRepeat: false)
         clock += 0.2
         skipper.pressSkip(isRepeat: false)
-        expect(skipper.step == .languages, "a Skip right after Continue is dropped")
+        expect(skipper.step == .microphone, "a Skip right after Continue is dropped")
         clock += 5
         skipper.pressSkip(isRepeat: true)
-        expect(skipper.step == .languages, "a held Skip's autorepeat does not advance")
+        expect(skipper.step == .microphone, "a held Skip's autorepeat does not advance")
         skipper.pressSkip(isRepeat: false)
-        expect(skipper.step == .microphone, "a settled Skip passes a missing grant")
+        expect(skipper.step == .inputMonitoring, "a settled Skip passes a missing grant")
 
         // The wiring: host the real view on a step, press Return, see where
         // it lands. Input Monitoring is never hosted: its onAppear raises
@@ -13988,7 +14177,9 @@ private final class RecordingOutputVolume: OutputVolumeControlling {
             on step: OnboardingModel.Step, presses: Int = 1,
             setUp: (OnboardingModel) -> Void = { _ in }
         ) -> (step: OnboardingModel.Step, finished: Bool) {
-            let model = OnboardingModel(now: { clock })
+            // An unconnected download state: Continue on setup commits its
+            // answers without reaching an engine an earlier test connected.
+            let model = OnboardingModel(now: { clock }, downloads: DownloadState())
             var finished = false
             model.onFinish = { finished = true }
             setUp(model)
@@ -14011,10 +14202,9 @@ private final class RecordingOutputVolume: OutputVolumeControlling {
             return landed
         }
 
-        expect(afterReturn(on: .welcome).step == .privacy, "Return on the welcome step is Get Started")
-        expect(afterReturn(on: .privacy).step == .languages, "Return on the privacy step is Continue")
-        expect(afterReturn(on: .languages).step == .microphone, "Return on the languages step is Continue")
-        expect(afterReturn(on: .welcome, presses: 2).step == .privacy,
+        expect(afterReturn(on: .welcome).step == .setup, "Return on the welcome step is Get Started")
+        expect(afterReturn(on: .setup).step == .microphone, "Return on the setup step is Continue")
+        expect(afterReturn(on: .welcome, presses: 2).step == .setup,
                "a double Return on the welcome step moves one step, not two")
         expect(afterReturn(on: .microphone) { $0.microphoneGranted = false }.step == .microphone,
                "Return on the microphone step waits for the grant")
@@ -19770,6 +19960,146 @@ private static func testLiveMeetingPreviewPipeline() {
            && !FileManager.default.fileExists(atPath: directory.path),
            "terminal cancellation clears provisional passages, chapters, checkpoints, and spool")
     expect(store.delete(meetingID: id), "drained preview releases the recording for explicit deletion")
+}
+
+/// Stop promotes the rolling transcript when the untranscribed tail is
+/// short in audio, however many windows hold it: a window still decoding
+/// plus each track's sealed tail used to exceed a two-window cap and send a
+/// complete meeting back through full-track transcription.
+private static func testLiveMeetingPreviewPromotion() {
+    let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString).resolvingSymlinksInPath()
+    MeetingStore.ensurePrivateDirectory(root)
+    defer { try? FileManager.default.removeItem(at: root) }
+    let store = MeetingStore(url: root.appendingPathComponent("meetings.sqlite3"), filesRoot: root)
+
+    func meeting(seconds: [MeetingSpeaker: Double], sampleRate: Double, window: Double) -> (String, URL) {
+        let id = UUID().uuidString
+        let parent = root.appendingPathComponent(id)
+        MeetingStore.ensurePrivateDirectory(parent)
+        let date = Date()
+        store.insertRecording(MeetingRecord(id: id, title: "Promotion", startedAt: date,
+            endedAt: date, status: .recording, micPath: id + "/me.caf", systemPath: id + "/them.caf"))
+        let directory = parent.appendingPathComponent(".live-preview")
+        let format = AVAudioFormat(standardFormatWithSampleRate: sampleRate, channels: 1)!
+        for (speaker, duration) in seconds {
+            let writer = MeetingLiveWindowWriter(directory: directory, meetingID: id,
+                speaker: speaker, windowSeconds: window)
+            let frames = AVAudioFrameCount(duration * sampleRate)
+            let pcm = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: frames)!
+            pcm.frameLength = frames
+            writer.append(pcm); writer.finish()
+        }
+        return (id, directory)
+    }
+
+    // Three mic windows and one Mac-audio window: one decoding, three tails.
+    let (id, directory) = meeting(seconds: [.me: 0.75, .them: 0.25], sampleRate: 16_000, window: 0.25)
+    var messages: [[String: Any]] = []
+    let preview = MeetingLivePreview(store: store, engineReady: { true },
+        send: { messages.append($0) }, defaults: nil, now: { 0 })
+    preview.enabled = true; preview.begin(meetingID: id)
+    expect(messages.count == 1 && messages[0]["cmd"] as? String == "meeting_transcribe",
+           "the rolling preview decodes the first sealed window during the meeting")
+    var promoted: [MeetingLivePassage]?? = .none
+    preview.finishAndPromoteIfComplete { promoted = .some($0) }
+    var answered = 0
+    while answered < 8, let last = messages.last, last["cmd"] as? String == "meeting_transcribe",
+          let jobID = last["id"] as? String, let wire = last["meeting_id"] as? String,
+          let path = last["path"] as? String, promoted == nil {
+        let speaker: MeetingSpeaker = last["speaker"] as? String == "them" ? .them : .me
+        let name = URL(fileURLWithPath: path).deletingPathExtension().lastPathComponent
+        preview.handle(.meetingSegment(id: jobID, segment: MeetingSegment(meetingID: wire,
+            speaker: speaker, chunkIndex: 0, startMs: 0, endMs: 250, text: "Window \(name)")))
+        preview.handle(.meetingTranscribed(id: jobID, meetingID: wire,
+            speaker: speaker, durationS: 0.25, chunks: 1))
+        answered += 1
+    }
+    expect(answered == 4, "stop decodes the in-flight window and every sealed tail window")
+    let passages = promoted.flatMap { $0 } ?? []
+    expect(passages.map(\.text).sorted() == ["Window me-0", "Window me-4000", "Window me-8000", "Window them-0"],
+           "a meeting whose rolling transcript kept up is promoted whole at stop")
+    expect(!FileManager.default.fileExists(atPath: directory.path),
+           "promotion drains and removes the live spool")
+
+    // A minute and more of untranscribed audio goes back to the full pipeline.
+    let (slowID, _) = meeting(seconds: [.me: 61], sampleRate: 1_000, window: 30)
+    messages.removeAll()
+    let slow = MeetingLivePreview(store: store, engineReady: { true },
+        send: { messages.append($0) }, defaults: nil, now: { 0 })
+    slow.enabled = true; slow.begin(meetingID: slowID)
+    guard let active = messages.last, let activeID = active["id"] as? String,
+          let activeWire = active["meeting_id"] as? String else {
+        expect(false, "the slow preview starts decoding"); return
+    }
+    var fellBack = false
+    slow.finishAndPromoteIfComplete { fellBack = $0 == nil }
+    expect(messages.last?["cmd"] as? String == "meeting_transcribe_cancel" && !fellBack,
+           "a long tail cancels the in-flight window and waits for its terminal reply")
+    slow.handle(.meetingTranscribeFailed(id: activeID, meetingID: activeWire, speaker: .me,
+        error: "cancelled", code: "cancelled"))
+    expect(fellBack, "more than a minute of untranscribed tail falls back to full transcription")
+}
+
+private static func testMeetingTrackGapsAndDeadAir() {
+    // Remote audio that produced no line is named in the notes.
+    let date = Date()
+    var record = MeetingRecord(id: UUID().uuidString, title: "Sync", startedAt: date, endedAt: date,
+        status: .processing, micPath: "m/me.caf", systemPath: "m/them.caf")
+    record.segments = [MeetingSegment(meetingID: record.id, speaker: .me, chunkIndex: 0,
+        startMs: 0, endMs: 9_000, text: "I walked through the roadmap.")]
+    expect(MeetingProcessor.remoteAudioSilent(record),
+           "Mac audio recorded with mic lines and no remote line flags a silent remote track")
+    var answered = record
+    answered.segments.append(MeetingSegment(meetingID: record.id, speaker: .remote(1), chunkIndex: 0,
+        startMs: 9_000, endMs: 12_000, text: "Sounds good."))
+    var micOnly = record
+    micOnly.systemPath = nil
+    var empty = record
+    empty.segments = []
+    expect(!MeetingProcessor.remoteAudioSilent(answered) && !MeetingProcessor.remoteAudioSilent(micOnly)
+           && !MeetingProcessor.remoteAudioSilent(empty),
+           "a diarized remote line, a mic-only capture, or no speech at all adds no note")
+
+    // Dead air: both tracks quiet, measured on an injected clock.
+    var clock: TimeInterval = 100
+    let watch = MeetingDeadAirWatch(now: { clock })
+    clock = 250
+    watch.observe(peak: 0.005); watch.observe(peak: nil)
+    expect(watch.quietSeconds == 150, "room tone and missing levels never reset the quiet clock")
+    watch.observe(peak: 0.3)
+    clock = 260
+    expect(watch.quietSeconds == 10, "speech on either track restarts the quiet clock")
+    watch.restart()
+    expect(watch.quietSeconds == 0, "Keep Recording asks again only after a new full quiet period")
+
+    typealias Watch = MeetingDeadAirWatch
+    expect(Watch.action(prompting: false, endDetected: false, eligible: true,
+                        quietSeconds: 300, threshold: 300) == .ask
+           && Watch.action(prompting: false, endDetected: false, eligible: true,
+                           quietSeconds: 299, threshold: 300) == .none,
+           "a manual recording asks once both tracks are quiet for the threshold")
+    expect(Watch.action(prompting: false, endDetected: false, eligible: false,
+                        quietSeconds: 3_600, threshold: 300) == .none
+           && Watch.action(prompting: false, endDetected: true, eligible: true,
+                           quietSeconds: 3_600, threshold: 300) == .none,
+           "a call-bound watch or an open end question is never asked over")
+    expect(Watch.action(prompting: true, endDetected: true, eligible: true,
+                        quietSeconds: 4, threshold: 300) == .withdraw
+           && Watch.action(prompting: true, endDetected: true, eligible: false,
+                           quietSeconds: 900, threshold: 300) == .withdraw
+           && Watch.action(prompting: true, endDetected: false, eligible: true,
+                           quietSeconds: 900, threshold: 300) == .withdraw
+           && Watch.action(prompting: true, endDetected: true, eligible: true,
+                           quietSeconds: 900, threshold: 300) == .none,
+           "sound, a bound call, or a cleared question withdraws it; silence keeps asking without stopping")
+    expect(Watch.defaultSilenceSeconds == 300, "the silence question waits five minutes by default")
+
+    // A retired speech-model choice loads its catalog successor.
+    let successor = STTModel.superseded["mlx-community/Qwen3-ASR-1.7B-8bit"]
+    expect(successor == "mlx-community/Qwen3-ASR-1.7B-5bit"
+           && STTModel.all.contains { $0.id == successor }
+           && !STTModel.all.contains { $0.id == "mlx-community/Qwen3-ASR-1.7B-8bit" },
+           "the 8-bit Max Accuracy choice reads as the listed 5-bit model")
 }
 
 private static func testLiveSystemWriterIsolation() {

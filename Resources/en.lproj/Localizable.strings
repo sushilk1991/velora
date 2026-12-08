@@ -120,6 +120,7 @@
 "Lowers the system volume to a third, then restores it. Music and Spotify still pause." = "Lowers the system volume to a third, then restores it. Music and Spotify still pause.";
 "Meeting" = "Meeting";
 "Meeting ended?" = "Meeting ended?";
+"Meeting silent?" = "Meeting silent?";
 "Meetings" = "Meetings";
 "Microphone" = "Microphone";
 "Model storage" = "Model storage";

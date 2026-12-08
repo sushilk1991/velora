@@ -356,7 +356,9 @@ class NativeCleanupRouter:
             timeout_ms = adaptive_timeout_ms(raw)
         max_tokens = kwargs.get("max_tokens")
         if max_tokens is None:
-            max_tokens = min(MAX_OUTPUT_TOKENS, max(96, math.ceil(len(raw.encode("utf-8")) * 1.8)))
+            # Budget from characters: UTF-8 bytes overcount Devanagari/CJK ~3x,
+            # and a character never expands into more than ~1.8 output tokens.
+            max_tokens = min(MAX_OUTPUT_TOKENS, max(96, math.ceil(len(raw) * 1.8)))
         elif type(max_tokens) is not int or max_tokens < 1:
             return _result(CleanupResult(raw, False, 0, "invalid_max_tokens"), NATIVE_BACKEND, MODEL_SHA256)
         else:

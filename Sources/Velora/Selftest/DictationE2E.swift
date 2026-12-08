@@ -86,7 +86,7 @@ enum DictationE2E {
                 supervisor.onSpawnForSelftest = { [weak self] in self?.publishLease() }
                 let onboarding = OnboardingModel()
                 onboarding.languageScope = "english"
-                onboarding.smartWriting = false
+                onboarding.smartWriting = .off
                 var committedBeforeStart = false
                 onboarding.onSpeechModelChosen = { model in
                     config.sttModel = model

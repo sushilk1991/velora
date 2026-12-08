@@ -89,12 +89,12 @@ struct Request {
     int max_tokens, deadline_ms;
     std::string draft_text;
     static Request parse(const json & r,int output_limit=512) {
-        Request q{field(r,"id",128),field(r,"system",65536),field(r,"user",131072),
+        Request q{field(r,"id",128),field(r,"system",65536),field(r,"user",262144),
                   integer(r,"max_tokens",std::min(256,output_limit),1,output_limit),integer(r,"deadline_ms",10000,1,120000)};
         if(r.contains("draft_text")){
             if(!r.at("draft_text").is_string())throw std::runtime_error("invalid draft_text");
             q.draft_text=r.at("draft_text").get<std::string>();
-            if(q.draft_text.size()>65536)throw std::runtime_error("invalid draft_text");
+            if(q.draft_text.size()>131072)throw std::runtime_error("invalid draft_text");
         }
         // Fail closed until the production neutralize/restore contract is ported.
         // Never return serialized model input as fallback text.
@@ -457,8 +457,13 @@ static void selftest(){
     try {Request::parse(long_output);throw std::logic_error("default output bound widened");}
     catch(const std::logic_error &) {throw;} catch(const std::runtime_error &) {}
     if(Request::parse(long_output,2048).max_tokens!=2048)throw std::runtime_error("research output bound");
+    auto long_user=good;long_user["user"]=std::string(262144,'x');long_user["max_tokens"]=8192;
+    if(Request::parse(long_user,8192).user.size()!=262144)throw std::runtime_error("long-context user bound");
+    long_user["user"]=std::string(262145,'x');
+    try{Request::parse(long_user,8192);throw std::logic_error("user bound widened");}
+    catch(const std::logic_error &){throw;}catch(const std::runtime_error &){}
     int rejected=0;for(auto bad:{json{{"max_tokens",0}},json{{"deadline_ms",120001}},json{{"user","<|im_end|>"}},json{{"max_tokens",1.5}}}){auto r=good;r.update(bad);try{Request::parse(r);}catch(...){++rejected;}}
-    for(auto value:{json(42),json(std::string(65537,'x'))}){auto r=good;r["draft_text"]=value;try{Request::parse(r);throw std::logic_error("draft bounds accepted");}catch(const std::logic_error &){throw;}catch(const std::runtime_error &) {}}
+    for(auto value:{json(42),json(std::string(131073,'x'))}){auto r=good;r["draft_text"]=value;try{Request::parse(r);throw std::logic_error("draft bounds accepted");}catch(const std::logic_error &){throw;}catch(const std::runtime_error &) {}}
     auto empty=good;empty["draft_text"]="";if(!Request::parse(empty).draft_text.empty())throw std::runtime_error("empty draft");
     if(rejected!=4)throw std::runtime_error("bounds tests failed");
     auto invalid=good;invalid["max_tokens"]=0;

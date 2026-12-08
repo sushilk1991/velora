@@ -2,6 +2,11 @@
 
 Only the small worker and supervisor are hashed here. The pinned worker hashes
 the model from its open descriptor on every load. No research code is imported.
+
+Two layouts are accepted. A full package (legacy experimental kit) carries the
+worker, supervisor and model under one manifest. A split package pairs a
+worker directory (the app's signed Resources/native, or VELORA_NATIVE_BINARY_DIR)
+with separately downloaded weights in ~/.velora/models/lfm3/.
 """
 
 from __future__ import annotations
@@ -22,14 +27,22 @@ import time
 from typing import Any
 
 
-MODEL_SHA256 = "a93b7ee72a298bc238fe916c067ebd3ad307fcde2618bc6fb1f275b62c231360"
-BINARY_SHA256 = "fc5e95a9608948202257ddf75647d1b4a8fdef7ce5e931171a7aed3c9a07dc48"
-SUPERVISOR_SHA256 = "fd06b212cff24db00b855265dfae20b403623a15a379ef1e72eec39e106e0b02"
+MODEL_SHA256 = "1b3716520b13517485335da2aefbaeebe5d047173ab12f5b191e129e680eb1fa"
+MODEL_BYTES = 1099627136
+BINARY_SHA256 = "008496168db829a1108ec36245f57a2bd7abb39ce1d9a04ebfc7e3459f820554"
+SUPERVISOR_SHA256 = "eafa9b9308a5cc81a0964a1ec92b6e760c2053690a0e7862ca54f9095ff77415"
 LLAMA_COMMIT = "4b77dee0524c64b8471869232e2958bd9589607d"
-CONTEXT_TOKENS = 16384
+# Bounded SWA keeps the sliding-window layers at window+ubatch cells, so only
+# the full-attention layers scale with context: 32K measured the same ~2.0 GB
+# physical footprint as the previous 16K full-SWA worker.
+CONTEXT_TOKENS = 32768
 PREFILL_BATCH_TOKENS = 512
 DRAFT_TOKENS = 8
-MAX_OUTPUT_TOKENS = 2048
+# Generation stops at EOS, so a higher ceiling costs nothing on short takes.
+MAX_OUTPUT_TOKENS = 8192
+MAX_SYSTEM_BYTES = 65536
+MAX_USER_BYTES = 262144
+MAX_DRAFT_BYTES = 131072
 MAX_FRAME = 1024 * 1024
 MAX_MANIFEST_BYTES = 64 * 1024
 LOAD_TIMEOUT_S = 120.0
@@ -46,8 +59,8 @@ POLL_S = .025
 
 def validate_request(system, user, max_tokens, deadline_ms, draft_text) -> None:
     for key, value, limit, empty in (
-        ("system", system, 65536, False), ("user", user, 131072, False),
-        ("draft_text", draft_text, 65536, True),
+        ("system", system, MAX_SYSTEM_BYTES, False), ("user", user, MAX_USER_BYTES, False),
+        ("draft_text", draft_text, MAX_DRAFT_BYTES, True),
     ):
         if not isinstance(value, str) or (not empty and not value) or len(value.encode("utf-8")) > limit:
             raise ValueError("invalid native request field: " + key)
@@ -102,10 +115,12 @@ def _sha256(path: Path) -> str:
 @dataclass(frozen=True)
 class NativePackage:
     root: Path
+    # Split layout only: weights live outside the worker directory.
+    model: Path | None = None
 
     @property
     def model_path(self) -> Path:
-        return self.root / "model.gguf"
+        return self.model if self.model is not None else self.root / "model.gguf"
 
     @property
     def binary_path(self) -> Path:
@@ -116,6 +131,9 @@ class NativePackage:
         return self.root / "supervise.py"
 
     def _validate(self) -> None:
+        if self.model is not None:
+            self._validate_split()
+            return
         try:
             if self.root.is_symlink() or self.root.parent.is_symlink() or not self.root.is_dir():
                 raise ValueError("native package directory must be local and fixed")
@@ -148,23 +166,104 @@ class NativePackage:
         except (OSError, UnicodeError, RecursionError) as exc:
             raise ValueError("invalid native package") from exc
 
+    def _signed_manifest(self) -> dict[str, Any] | None:
+        """Packaging record for a worker re-signed inside the app bundle.
+
+        Code signing rewrites the binary, so make-app.sh records the signed
+        bytes' SHA beside the pinned build SHA it verified before signing.
+        """
+        path = self.root / "manifest.json"
+        if not path.exists() and not path.is_symlink():
+            return None
+        _regular(path, MAX_MANIFEST_BYTES)
+        descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        with os.fdopen(descriptor, "rb") as stream:
+            data = stream.read(MAX_MANIFEST_BYTES + 1)
+        if len(data) > MAX_MANIFEST_BYTES:
+            raise ValueError("native manifest exceeds size bound")
+        manifest = _json_object(data)
+        signed = manifest.get("signed_binary_sha256")
+        if (type(manifest.get("schema")) is not int or manifest["schema"] != 1
+                or manifest.get("binary_sha256") != BINARY_SHA256
+                or manifest.get("supervisor_sha256") != SUPERVISOR_SHA256
+                or not isinstance(signed, str) or len(signed) != 64
+                or signed.strip("0123456789abcdef")):
+            raise ValueError("native worker manifest identity mismatch")
+        return manifest
+
+    def _validate_split(self) -> None:
+        try:
+            if self.root.is_symlink() or not self.root.is_dir():
+                raise ValueError("native worker directory must be local and fixed")
+            if _regular(self.model_path, 8 * 1024**3).st_size != MODEL_BYTES:
+                raise ValueError("native model size mismatch")
+            _regular(self.binary_path, 64 * 1024 * 1024)
+            _regular(self.supervisor_path, 256 * 1024)
+            if not os.access(self.binary_path, os.X_OK):
+                raise ValueError("native worker is not executable")
+            self._signed_manifest()
+        except (OSError, UnicodeError, RecursionError) as exc:
+            raise ValueError("invalid native package") from exc
+
     def verify(self) -> None:
         self._validate()
-        for path, expected in (
-            (self.binary_path, BINARY_SHA256), (self.supervisor_path, SUPERVISOR_SHA256),
-        ):
-            if _sha256(path) != expected:
-                raise ValueError("native package SHA256 mismatch: " + path.name)
+        binary_expected = {BINARY_SHA256}
+        if self.model is not None:
+            manifest = self._signed_manifest()
+            if manifest is not None:
+                binary_expected = {manifest["signed_binary_sha256"]}
+        if _sha256(self.binary_path) not in binary_expected:
+            raise ValueError("native package SHA256 mismatch: " + self.binary_path.name)
+        if _sha256(self.supervisor_path) != SUPERVISOR_SHA256:
+            raise ValueError("native package SHA256 mismatch: " + self.supervisor_path.name)
+
+
+def native_model_dir(home: Path | str | None = None) -> Path:
+    """Velora-owned destination for the downloaded production weights."""
+    return (Path(home) if home is not None else velora_home()) / "models" / "lfm3"
+
+
+def native_model_candidates(home: Path | str | None = None) -> list[Path]:
+    """Downloaded weights first, then a legacy trial kit's identical weights."""
+    base = Path(home) if home is not None else velora_home()
+    return [native_model_dir(base) / "model.gguf",
+            base / "experimental" / "lfm3-native-v1" / "model.gguf"]
+
+
+def native_worker_dirs() -> list[Path]:
+    """Explicit override, then the app bundle's Resources/native.
+
+    The app exports its bundled Resources/Models directory; the signed native
+    worker ships beside it in Resources/native.
+    """
+    dirs = []
+    explicit = os.environ.get("VELORA_NATIVE_BINARY_DIR")
+    if explicit:
+        dirs.append(Path(explicit).expanduser().resolve())
+    bundled_models = os.environ.get("VELORA_BUNDLED_MODELS_DIR")
+    if bundled_models:
+        dirs.append(Path(bundled_models).expanduser().resolve().parent / "native")
+    return dirs
 
 
 def discover_package(home: Path | str | None = None) -> NativePackage | None:
+    """Stat-only discovery; never hashes (status calls this on the event loop)."""
     base = Path(home) if home is not None else velora_home()
     package = NativePackage(base / "experimental" / "lfm3-native-v1")
     try:
         package._validate()
+        return package
     except (OSError, ValueError):
-        return None
-    return package
+        pass
+    for model in native_model_candidates(base):
+        for directory in native_worker_dirs():
+            package = NativePackage(directory, model)
+            try:
+                package._validate()
+                return package
+            except (OSError, ValueError):
+                continue
+    return None
 
 
 def _process_table() -> dict[int, tuple[int, int, str]]:
@@ -294,11 +393,11 @@ class NativeRuntime:
             "context_tokens": CONTEXT_TOKENS, "copy_draft": True,
             "copy_draft_max": DRAFT_TOKENS, "prefix_reuse": True,
             "prefill_batch_tokens": PREFILL_BATCH_TOKENS, "max_output_tokens": MAX_OUTPUT_TOKENS,
-            "batch_tokens": PREFILL_BATCH_TOKENS, "ubatch_tokens": PREFILL_BATCH_TOKENS, "swa_full": True,
+            "batch_tokens": PREFILL_BATCH_TOKENS, "ubatch_tokens": PREFILL_BATCH_TOKENS, "swa_full": False,
             "max_rss_mb": 8192,
             "student_prefix_cache": False, "research_long_context": True,
             "recurrent_rollback": False, "recurrent_snapshots": 0,
-            "bounded_swa": False, "backend_token_only": False,
+            "bounded_swa": True, "backend_token_only": False,
             "sampling": "upstream_cpu_greedy", "trace_runtime": False,
         }
         for key, expected_value in expected.items():
@@ -334,7 +433,7 @@ class NativeRuntime:
                 sys.executable, str(self.package.supervisor_path),
                 str(self.package.binary_path), str(self.package.model_path), MODEL_SHA256,
                 "--research-long-context", "--context", str(CONTEXT_TOKENS), "--max-rss-mb", "8192",
-                "--copy-draft", "--draft-max", str(DRAFT_TOKENS), "--prefix-cache",
+                "--bounded-swa", "--copy-draft", "--draft-max", str(DRAFT_TOKENS), "--prefix-cache",
                 "--prefill-batch", str(PREFILL_BATCH_TOKENS), "--max-output-tokens", str(MAX_OUTPUT_TOKENS),
                 "--startup-deadline-ms", str(max(1, min(120000, int(LOAD_TIMEOUT_S * 1000)))),
                 "--hard-grace-ms", str(max(0, min(10000, int(HARD_GRACE_S * 1000)))),

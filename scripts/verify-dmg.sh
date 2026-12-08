@@ -99,6 +99,27 @@ test -f "$ENGINE/src/velora_engine/cleanup_process.py"
 test -f "$ENGINE/src/velora_engine/cleanup_worker.py"
 codesign --verify --strict --verbose=2 "$UV"
 "$UV" --version >/dev/null
+NATIVE_DIR="$APP/Contents/Resources/native"
+NATIVE="$NATIVE_DIR/velora-cleanup-native"
+if [[ -e "$NATIVE" ]]; then
+  echo "Verifying bundled native writing worker..."
+  codesign --verify --strict --verbose=2 "$NATIVE"
+  NATIVE_SIGNATURE="$(codesign -dvvv --verbose=4 "$NATIVE" 2>&1)"
+  grep -q '^Authority=Developer ID Application:' <<< "$NATIVE_SIGNATURE"
+  validate_signature_team_value "$(sed -n 's/^TeamIdentifier=//p' <<< "$NATIVE_SIGNATURE" | head -n 1)"
+  grep -q 'flags=.*runtime' <<< "$NATIVE_SIGNATURE"
+  grep -q '^Timestamp=' <<< "$NATIVE_SIGNATURE"
+  test -s "$NATIVE_DIR/supervise.py"
+  python3 - "$NATIVE_DIR" <<'PY'
+import hashlib, json, pathlib, sys
+root = pathlib.Path(sys.argv[1])
+manifest = json.loads((root / "manifest.json").read_text())
+digest = lambda name: hashlib.sha256((root / name).read_bytes()).hexdigest()
+assert manifest["signed_binary_sha256"] == digest("velora-cleanup-native"), "native worker SHA mismatch"
+assert manifest["supervisor_sha256"] == digest("supervise.py"), "native supervisor SHA mismatch"
+PY
+  "$NATIVE" --selftest >/dev/null
+fi
 "$CLI" --help >/dev/null
 PROBE_PYTHON="$("$UV" python find 3.12)"
 PYTHONPATH="$ENGINE/src" "$PROBE_PYTHON" -c \

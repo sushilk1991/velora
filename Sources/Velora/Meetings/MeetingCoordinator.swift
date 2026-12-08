@@ -79,10 +79,22 @@ final class MeetingCoordinator: ObservableObject {
             if !state.isRecording {
                 microphoneSilent = false
                 silenceAlert = MeetingSilenceAlert()
+                silencePrompt = false
+                deadAirTimer?.invalidate()
+                deadAirTimer = nil
             }
             onStateChange?(state)
         }
     }
+    /// True while the end question on screen was raised by silence on both
+    /// tracks of a manual recording, not by its call ending. Set before
+    /// `state`, so `onStateChange` observers read the reason with it.
+    @Published private(set) var silencePrompt = false
+    /// Quiet seconds on both tracks before a manual recording asks whether
+    /// it is over. Selftests shorten it.
+    var deadAirPromptSeconds = MeetingDeadAirWatch.defaultSilenceSeconds
+    private let deadAir = MeetingDeadAirWatch()
+    private var deadAirTimer: Timer?
     /// True while the current recording's microphone delivers only exact
     /// zeros: the meeting still records, but "Me" will have no lines.
     @Published private(set) var microphoneSilent = false
@@ -138,7 +150,9 @@ final class MeetingCoordinator: ObservableObject {
         capture.onMicrophoneSilenceChange = { [weak self] change in
             self?.microphoneSilenceDidChange(change)
         }
-        capture.onAudioLevels = { [weak self] mic, system in
+        capture.onAudioLevels = { [weak self, deadAir] mic, system in
+            // Capture queues, many times a second; each call carries one track.
+            deadAir.observe(peak: mic ?? system)
             self?.onAudioLevels?(mic, system)
         }
     }
@@ -506,6 +520,9 @@ final class MeetingCoordinator: ObservableObject {
                     && MeetingWatchScope.callKey(for: $0) != nil
             }
             if endDetected {
+                // Silence raised this question: a call title or presence
+                // says nothing about sound. Sound or the user withdraws it.
+                if silencePrompt { return }
                 if present {
                     // The call is back (rejoined, or a flaky poll) — withdraw
                     // the HUD countdown rather than let it stop a live meeting.
@@ -605,6 +622,51 @@ final class MeetingCoordinator: ObservableObject {
         }
     }
 
+    private func startDeadAirWatch() {
+        deadAirTimer?.invalidate()
+        deadAir.restart()
+        let timer = Timer(timeInterval: 10, repeats: true) { [weak self] _ in
+            self?.checkDeadAir()
+        }
+        RunLoop.main.add(timer, forMode: .common)
+        deadAirTimer = timer
+    }
+
+    /// A manual recording (no call bound to the watch) that has heard
+    /// nothing on either track for `deadAirPromptSeconds` asks in the HUD
+    /// whether to stop and create notes. It only asks: no countdown, so
+    /// nothing stops without an answer. Sound coming back withdraws it.
+    func checkDeadAir() {
+        dispatchPrecondition(condition: .onQueue(.main))
+        // The destructive confirmation freezes the watch, as it does
+        // presence: neither ask over it nor pull the question out from under it.
+        guard case .recording(
+            let id, let title, let startedAt, let systemAudio, let endDetected
+        ) = state, discardConfirmToken == nil else { return }
+        let quiet = deadAir.quietSeconds
+        switch MeetingDeadAirWatch.action(
+            prompting: silencePrompt, endDetected: endDetected,
+            eligible: watchScope == .unknown && MeetingPolicy.shared.endBehavior != .never,
+            quietSeconds: quiet, threshold: deadAirPromptSeconds
+        ) {
+        case .ask:
+            silencePrompt = true
+            state = .recording(
+                id: id, title: title, startedAt: startedAt,
+                systemAudio: systemAudio, endDetected: true)
+            veloraLog("Velora: meeting \(id) silent on both tracks for \(Int(quiet)) s — asking whether to finish")
+        case .withdraw:
+            silencePrompt = false
+            guard endDetected else { return }
+            state = .recording(
+                id: id, title: title, startedAt: startedAt,
+                systemAudio: systemAudio, endDetected: false)
+            veloraLog("Velora: meeting \(id) silence question withdrawn")
+        case .none:
+            break
+        }
+    }
+
     /// Commits completed live rolling passages into durable meeting segments,
     /// indexing per-speaker chunks in chronological order so `MeetingProcessor`
     /// can proceed directly to notes generation.
@@ -641,6 +703,11 @@ final class MeetingCoordinator: ObservableObject {
             let id, let title, let startedAt, let systemAudio, true
         ) = state else { return }
         cancelEndCountdown()
+        if silencePrompt {
+            // Asks again only after another full quiet period.
+            silencePrompt = false
+            deadAir.restart()
+        }
         state = .recording(
             id: id, title: title, startedAt: startedAt,
             systemAudio: systemAudio, endDetected: false)
@@ -773,6 +840,7 @@ final class MeetingCoordinator: ObservableObject {
                     endDetected: false)
                 self.armEndWatch(
                     channel: channel, callConfirmed: callConfirmed, micBacked: micBacked)
+                self.startDeadAirWatch()
                 if let cue = Self.startSound(for: start) {
                     self.sounds.play(cue)
                 }
@@ -966,5 +1034,62 @@ struct MeetingSilenceAlert {
         guard change == .neverHeard, !alerted else { return .mark }
         alerted = true
         return .alert
+    }
+}
+
+/// How long both tracks of a recording have been quiet. Capture queues
+/// report peaks; the main queue reads the result.
+///
+///     peak ≥ quietPeak (either track) ─► quiet clock restarts
+///     quietSeconds ≥ prompt threshold ─► the coordinator asks (no countdown)
+final class MeetingDeadAirWatch {
+    /// Peaks below this (about −34 dBFS) hold no nearby speech: room tone
+    /// and fans stay under it, while talking or typing at the Mac and a
+    /// call's remote voices cross it.
+    static let quietPeak: Float = 0.02
+    static let defaultSilenceSeconds: TimeInterval = 300
+
+    private let lock = NSLock()
+    private let now: () -> TimeInterval
+    private var lastSoundAt: TimeInterval
+
+    init(now: @escaping () -> TimeInterval = { ProcessInfo.processInfo.systemUptime }) {
+        self.now = now
+        lastSoundAt = now()
+    }
+
+    /// Any thread. A quiet buffer costs one comparison.
+    func observe(peak: Float?) {
+        guard let peak, peak >= Self.quietPeak else { return }
+        let time = now()
+        lock.lock(); lastSoundAt = time; lock.unlock()
+    }
+
+    func restart() {
+        let time = now()
+        lock.lock(); lastSoundAt = time; lock.unlock()
+    }
+
+    var quietSeconds: TimeInterval {
+        let time = now()
+        lock.lock(); defer { lock.unlock() }
+        return max(0, time - lastSoundAt)
+    }
+
+    enum Action: Equatable { case ask, withdraw, none }
+
+    /// The silence question's whole policy. `eligible`: a manual recording
+    /// (no call bound to the watch) whose end prompts are allowed.
+    /// It asks once quiet reaches `threshold`, never over another end
+    /// question, and withdraws when sound returns, a call binds the watch,
+    /// or something else already cleared the question.
+    static func action(
+        prompting: Bool, endDetected: Bool, eligible: Bool,
+        quietSeconds: TimeInterval, threshold: TimeInterval
+    ) -> Action {
+        if prompting {
+            return !endDetected || !eligible || quietSeconds < threshold ? .withdraw : .none
+        }
+        return eligible && !endDetected && quietSeconds >= threshold ? .ask : .none
     }
 }

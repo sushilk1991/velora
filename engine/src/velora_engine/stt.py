@@ -2020,6 +2020,28 @@ class WhisperBackend:
         _clear_mlx_cache()
 
 
+# Qwen3-ASR decodes every sample it is handed: a 2.8 s flat 0.002 RMS tail
+# plus the stop-key click came back as invented trailing words ("So pretty.",
+# "and.") in the field (2026-12-07). Speech is padded on both sides so soft
+# onsets and word endings below the frame threshold are kept.
+_QWEN_SPEECH_PAD_SAMPLES = int(0.2 * SAMPLE_RATE)
+
+
+def _speech_bounds(audio: np.ndarray, threshold: float) -> tuple[int, int] | None:
+    """Sample range from the first to the last 20 ms frame at speech level."""
+    frame_count = len(audio) // _SPEECH_FRAME_SAMPLES
+    if not frame_count:
+        return None
+    framed = np.asarray(
+        audio[: frame_count * _SPEECH_FRAME_SAMPLES], dtype=np.float32
+    ).reshape(frame_count, _SPEECH_FRAME_SAMPLES)
+    rms = np.sqrt(np.mean(np.square(framed, dtype=np.float64), axis=1))
+    active = np.flatnonzero(rms >= threshold)
+    if not active.size:
+        return None
+    return int(active[0]) * _SPEECH_FRAME_SAMPLES, (int(active[-1]) + 1) * _SPEECH_FRAME_SAMPLES
+
+
 class Qwen3ASRBackend(WhisperBackend):
     """Native MLX Qwen3-ASR with the shared pause/preview lifecycle.
 
@@ -2065,10 +2087,23 @@ class Qwen3ASRBackend(WhisperBackend):
             had_speech = self._span_had_speech
         evidence = (audio[:-_STOP_NOISE_SAMPLES]
                     if ignore_stop_tail and len(audio) > _STOP_NOISE_SAMPLES else audio)
+        reference = self._speech_reference()
         if (not had_speech or len(audio) < MIN_FINAL_AUDIO_S * SAMPLE_RATE
-                or not _reaches_speech_level(evidence, self._speech_reference())
+                or not _reaches_speech_level(evidence, reference)
                 or _is_room_tone(evidence, self._noise_floor())):
             return ""
+        # The stop-key tail stays only when it carries speech (a stop pressed
+        # mid-word); a click or room tone there is never decoded.
+        search = audio
+        if evidence is not audio and not _reaches_speech_level(
+                audio[-_STOP_NOISE_SAMPLES:], reference):
+            search = evidence
+        # Same adaptive level as SilenceTracker: 15% of speech, 0.003 floor.
+        bounds = _speech_bounds(search, max(_SPEECH_ACTIVE_RMS, 0.15 * reference))
+        if bounds is None:
+            return ""
+        audio = audio[max(0, bounds[0] - _QWEN_SPEECH_PAD_SAMPLES):
+                      min(len(search), bounds[1] + _QWEN_SPEECH_PAD_SAMPLES)]
         if self._model is None:
             raise RuntimeError("Qwen3-ASR is not loaded")
         from .models import QWEN_ASR_LANGUAGES

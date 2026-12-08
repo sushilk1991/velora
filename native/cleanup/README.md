@@ -8,6 +8,12 @@ The [follow-up study](../../docs/research/2026-11-06-cleanup-push-v3.md) confirm
 
 The [English cleanup qualification](../../docs/research/2026-11-07-simple-english-cleanup/README.md) retains exact scalar/copy8 parity on192 cases, rejects compact instructions after owner omissions, and records two small calibration passes. Neither qualifies an app/model switch. Its source-only evaluation audit also corrects mode-incompatible labels before reaffirming the preservation failure.
 
+## Production launch (LFM3 Fast)
+
+The engine (`engine/src/velora_engine/native_runtime.py`) pins this worker's build SHA and launches it with `--research-long-context --context 32768 --bounded-swa --max-output-tokens 8192 --prefill-batch 512 --copy-draft --draft-max 8 --prefix-cache`. Bounded SWA keeps the sliding-window layers at window+ubatch cells, so 32K measured the same ~2.0 GB physical footprint as the earlier 16K full-SWA launch. Request bounds are system 64 KiB, user 256 KiB, draft 128 KiB. The static-prefix snapshot is ~2.1 MiB under bounded SWA; per-request copy-draft scratch stays capped at 128 MiB, so very long prompts (≈12K tokens and up) decode without drafts.
+
+`scripts/make-app.sh` copies the pinned binary from `build/native/velora-cleanup-native` (or the research build directory) with `supervise.py` into `Velora.app/Contents/Resources/native/`, re-signs it like `uv`, and records the signed SHA in `manifest.json` next to the pinned build SHA. Distribution builds fail without it. Weights download separately to `~/.velora/models/lfm3/model.gguf`.
+
 ## Why this backend
 
 Primary source inspection on 2026-11-06:

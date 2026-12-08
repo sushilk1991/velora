@@ -48,8 +48,8 @@ struct STTModel: Identifiable, Equatable {
             languages: "30 languages and bilingual code-switching. Fits Macs with 8 GB"
         ),
         STTModel(
-            id: "mlx-community/Qwen3-ASR-1.7B-8bit",
-            displayName: "Qwen3-ASR Max Accuracy", size: "2.5 GB", speed: "Fast",
+            id: "mlx-community/Qwen3-ASR-1.7B-5bit",
+            displayName: "Qwen3-ASR Max Accuracy", size: "1.8 GB", speed: "Fast",
             languages: "Highest Qwen3-ASR accuracy. 30 languages and bilingual code-switching"
         ),
         STTModel(
@@ -150,6 +150,83 @@ struct STTModel: Identifiable, Equatable {
     static var defaultID: String {
         recommended(languageScope: "multilingual",
                     ramGB: Double(ProcessInfo.processInfo.physicalMemory) / 1_073_741_824)
+    }
+
+    /// Catalog IDs a later build replaced; a saved choice reads as its
+    /// successor. Mirrors `models.SUPERSEDED_STT_MODELS` in the engine.
+    static let superseded = [
+        "mlx-community/Qwen3-ASR-1.7B-8bit": "mlx-community/Qwen3-ASR-1.7B-5bit",
+    ]
+}
+
+/// A Smart Writing (cleanup) model the app names before the engine's first
+/// status reply. Same duplication contract as `STTModel.all`: the engine
+/// registry (`engine/src/velora_engine/models.py`) is the authority, and
+/// Settings prefers the sizes it advertises in `status.models`. Sizes are
+/// decimal GB of download, the registry's unit.
+struct CleanupModel: Identifiable, Equatable {
+    let id: String
+    let displayName: String
+    let size: String
+    let detail: String
+
+    /// LFM3 Q4_K_M on the native runtime: the default on every Mac, 8 GB
+    /// ones included. Selected with `set_model` like any writing model.
+    static let recommendedFastID = "velora/lfm3-q4_k_m"
+    static let maxAccuracy8BitID = "mlx-community/Qwen3.5-4B-MLX-8bit"
+    static let maxAccuracy4BitID = "mlx-community/Qwen3.5-4B-MLX-4bit"
+    /// Max Accuracy runs the 8-bit 4B from this much RAM, the 4-bit below.
+    static let maxAccuracy8BitMinimumRAMGB: Double = 24
+
+    static let all: [CleanupModel] = [
+        CleanupModel(
+            id: recommendedFastID, displayName: "LFM3 Fast", size: "1.1 GB",
+            detail: "About 60 ms. Covers 90% of dictation, live cleanup, and Action Mode."),
+        CleanupModel(
+            id: maxAccuracy8BitID, displayName: "Qwen 4B Max Accuracy", size: "5.2 GB",
+            detail: "About 3× slower. Stronger on heavy prose edits and dense meetings. Uses more memory."),
+        CleanupModel(
+            id: maxAccuracy4BitID, displayName: "Qwen 4B Max Accuracy", size: "3.1 GB",
+            detail: "About 3× slower. Stronger on heavy prose edits and dense meetings. Uses more memory."),
+    ]
+
+    static func recommendedMaxAccuracyID(ramGB: Double) -> String {
+        ramGB >= maxAccuracy8BitMinimumRAMGB ? maxAccuracy8BitID : maxAccuracy4BitID
+    }
+
+    static func catalog(_ id: String) -> CleanupModel? {
+        all.first { $0.id == id }
+    }
+}
+
+/// The one Smart Writing question onboarding and Settings › Models ask.
+/// Stored as the existing `cleanup_enabled` preference plus the engine's
+/// `cleanup_model`; there is no third key to drift.
+enum SmartWritingChoice: String, CaseIterable, Identifiable {
+    case fast, maxAccuracy, off
+
+    var id: String { rawValue }
+
+    /// The writing model this answer selects; nil for Off.
+    func cleanupModelID(ramGB: Double) -> String? {
+        switch self {
+        case .fast: return CleanupModel.recommendedFastID
+        case .maxAccuracy: return CleanupModel.recommendedMaxAccuracyID(ramGB: ramGB)
+        case .off: return nil
+        }
+    }
+
+    /// Classifies saved state. No model yet means the default, LFM3 Fast;
+    /// any standard writing model reads as Max Accuracy. `legacyNativeCleanup`
+    /// is the LFM3 trial switch: an install that turned it on runs LFM3.
+    init(cleanupEnabled: Bool, cleanupModel: String?, legacyNativeCleanup: Bool) {
+        guard cleanupEnabled else {
+            self = .off
+            return
+        }
+        let model = cleanupModel ?? ""
+        self = legacyNativeCleanup || model.isEmpty || model == CleanupModel.recommendedFastID
+            ? .fast : .maxAccuracy
     }
 }
 
@@ -360,9 +437,15 @@ final class AppConfig {
         engineConfigStorageURL = engineConfigURL
         let existingEngine = (try? Data(contentsOf: engineConfigURL))
             .flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] }
+        // Registered defaults are process-wide, so a later AppConfig (the
+        // selftest's) would read the shared one's registered speech model
+        // as a choice. Only a stored value counts.
+        let storedSpeech = defaults.object(forKey: Key.sttModel) as? String
+        let registeredSpeech = defaults.volatileDomain(
+            forName: UserDefaults.registrationDomain)[Key.sttModel] as? String
         preservesSetupModelChoice = FileManager.default.fileExists(atPath: settingsFileURL.path)
             || (existingEngine?["stt_model"] as? String)?.isEmpty == false
-            || (defaults.object(forKey: Key.sttModel) as? String)?.isEmpty == false
+            || (storedSpeech?.isEmpty == false && storedSpeech != registeredSpeech)
         if registerDefaults {
             defaults.register(defaults: [
                 Key.hotkeyMode: HotkeyMode.hold.rawValue,
@@ -1280,7 +1363,10 @@ final class AppConfig {
     }
 
     var sttModel: String {
-        get { readSetting(\.models.speech) }
+        get {
+            let saved = readSetting(\.models.speech)
+            return STTModel.superseded[saved] ?? saved
+        }
         set {
             updateSettings { $0.models.speech = newValue }
             preservesSetupModelChoice = true
@@ -1307,11 +1393,7 @@ final class AppConfig {
     /// recommendation; status/model-set events fill it in thereafter.
     var cleanupModel: String? {
         get {
-            Self.engineConfigLock.lock()
-            defer { Self.engineConfigLock.unlock() }
-            guard let data = try? Data(contentsOf: engineConfigStorageURL),
-                  let payload = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-                  let model = payload["cleanup_model"] as? String,
+            guard let model = engineConfigPayload()?["cleanup_model"] as? String,
                   !model.isEmpty else { return nil }
             return model
         }
@@ -1325,6 +1407,21 @@ final class AppConfig {
                 }
             }
         }
+    }
+
+    /// The LFM3 trial's engine-owned switch (`experimental_native_cleanup`).
+    /// Read-only: LFM3 Fast is now an ordinary writing model, and the engine
+    /// clears this flag when a writing model is selected. True still means
+    /// LFM3 runs on a config written by an older build.
+    var legacyNativeCleanupEnabled: Bool {
+        engineConfigPayload()?["experimental_native_cleanup"] as? Bool == true
+    }
+
+    private func engineConfigPayload() -> [String: Any]? {
+        Self.engineConfigLock.lock()
+        defer { Self.engineConfigLock.unlock() }
+        guard let data = try? Data(contentsOf: engineConfigStorageURL) else { return nil }
+        return (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
     }
 
     var portableEngineSettings: SettingsDocument.Engine {

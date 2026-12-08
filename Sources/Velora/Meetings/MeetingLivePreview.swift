@@ -31,6 +31,16 @@ final class MeetingLivePreview: ObservableObject {
         let job: Job
         var passages: [Int: MeetingLivePassage] = [:]
     }
+    /// Untranscribed audio, summed over pending windows of both tracks,
+    /// that stop may still decode before notes. Past it, the full-track
+    /// pipeline is the faster path.
+    static let promotableTailSeconds: Double = 60
+    /// Passages one meeting's checkpoint keeps: about 2.5 h of two-track
+    /// 15 s windows. A longer meeting drops its oldest passages and falls
+    /// back to full-track transcription at stop.
+    static let maxPassages = 2_400
+    private static let maxPassageTextBytes = 1_500_000
+    private static let maxCheckpointBytes = 2_000_000
     @Published var enabled: Bool {
         didSet { defaults?.set(enabled, forKey: "experimentalLiveMeetingPreview") }
     }
@@ -85,7 +95,7 @@ final class MeetingLivePreview: ObservableObject {
         promoteTimeoutItem?.cancel(); promoteTimeoutItem = nil; promoteCompletion = nil
         chapterFailures = 0; windowsSinceChapters = 0; notBefore = 0
         let url = directory.appendingPathComponent("preview.json")
-        if let data = MeetingLiveWindowWriter.readData(at: url, maxBytes: 256_000),
+        if let data = MeetingLiveWindowWriter.readData(at: url, maxBytes: Self.maxCheckpointBytes),
            let saved = try? JSONDecoder().decode(Checkpoint.self, from: data) {
             checkpoint = saved
             boundCheckpoint()
@@ -99,13 +109,14 @@ final class MeetingLivePreview: ObservableObject {
 
     /// Capture has already closed its writers and sealed any final tail window.
     /// When rolling live transcription kept up with zero skipped frames and at
-    /// most 2 tiny tail windows remain, finishes those tail windows within
-    /// `timeout` seconds and returns the complete sorted passages so
-    /// `MeetingProcessor` can jump straight to notes generation without
-    /// re-transcribing the entire meeting. Otherwise falls back cleanly to
-    /// `stopAndDrain` and returns `nil`.
+    /// most `promotableTailSeconds` of audio is still untranscribed (the
+    /// window in flight plus each track's sealed tail), finishes those
+    /// windows within `timeout` seconds and returns the complete sorted
+    /// passages so `MeetingProcessor` can jump straight to notes generation
+    /// without re-transcribing the entire meeting. Otherwise falls back
+    /// cleanly to `stopAndDrain` and returns `nil`.
     func finishAndPromoteIfComplete(
-        timeout: TimeInterval = 8.0,
+        timeout: TimeInterval = 15.0,
         completion: @escaping ([MeetingLivePassage]?) -> Void
     ) {
         dispatchPrecondition(condition: .onQueue(.main))
@@ -119,9 +130,11 @@ final class MeetingLivePreview: ObservableObject {
         let pending = MeetingLiveWindowWriter.pending(in: directory).filter {
             $0.meetingID == meetingID && !checkpoint.completedWindows.contains($0.id)
         }
-        // If we fell more than 2 tail windows behind, fall back to the full
-        // batch pipeline rather than delaying stop.
-        guard pending.count <= 2 else {
+        // Counted in audio, not windows: at stop each track seals its own
+        // tail while a third window may still be decoding. Further behind,
+        // fall back to the full batch pipeline rather than delaying stop.
+        let pendingSeconds = pending.reduce(0) { $0 + Double($1.frameCount) / $1.sampleRate }
+        guard pendingSeconds <= Self.promotableTailSeconds else {
             stopAndDrain { completion(nil) }
             return
         }
@@ -314,7 +327,8 @@ final class MeetingLivePreview: ObservableObject {
             }
             return
         }
-        let newPassages = checkpoint.passages.filter { !checkpoint.chapteredKeys.contains($0.key) }
+        let chaptered = Set(checkpoint.chapteredKeys)
+        let newPassages = checkpoint.passages.filter { !chaptered.contains($0.key) }
         if chapterFailures < 3, windowsSinceChapters >= 2, !newPassages.isEmpty {
             var input: [MeetingLivePassage] = []; var chars = 0
             for passage in newPassages.prefix(12) {
@@ -405,13 +419,19 @@ final class MeetingLivePreview: ObservableObject {
                 && seen.insert($0.key).inserted
         }
         checkpoint.passages = validPassages.sorted { ($0.startMs, $0.key) < ($1.startMs, $1.key) }
-        if checkpoint.passages.count > 400 {
+        if checkpoint.passages.count > Self.maxPassages {
             passagesDroppedByBound = true
-            checkpoint.passages = Array(checkpoint.passages.suffix(400))
+            checkpoint.passages = Array(checkpoint.passages.suffix(Self.maxPassages))
         }
-        while checkpoint.passages.reduce(0, { $0 + $1.text.utf8.count }) > 220_000 {
+        var textBytes = checkpoint.passages.reduce(0) { $0 + $1.text.utf8.count }
+        var dropped = 0
+        while textBytes > Self.maxPassageTextBytes, dropped < checkpoint.passages.count {
+            textBytes -= checkpoint.passages[dropped].text.utf8.count
+            dropped += 1
+        }
+        if dropped > 0 {
             passagesDroppedByBound = true
-            checkpoint.passages.removeFirst()
+            checkpoint.passages.removeFirst(dropped)
         }
         let keys = Set(checkpoint.passages.map(\.key))
         checkpoint.chapters = Array(checkpoint.chapters.filter {
@@ -423,7 +443,7 @@ final class MeetingLivePreview: ObservableObject {
         // Chapters repeat their exact boundary text; bound their encoded
         // checkpoint too, rather than only counting displayed rows.
         while !checkpoint.chapters.isEmpty,
-              (try? JSONEncoder().encode(checkpoint).count) ?? Int.max > 240_000 {
+              (try? JSONEncoder().encode(checkpoint).count) ?? Int.max > Self.maxCheckpointBytes - 16_000 {
             checkpoint.chapters.removeFirst()
         }
     }
@@ -474,7 +494,9 @@ struct MeetingLivePreviewView: View {
                             ForEach(Array(model.chapters.enumerated()), id: \.offset) { _, chapter in
                                 Text(chapter.title).font(.callout.weight(.semibold))
                             }
-                            ForEach(model.passages) { passage in
+                            // The most recent rows: a long meeting holds
+                            // thousands, and this is a non-lazy stack.
+                            ForEach(model.passages.suffix(200)) { passage in
                                 HStack(alignment: .top, spacing: 8) {
                                     Text(L10n.text(passage.speaker == "me" ? "Me" : "Them"))
                                         .font(.caption.weight(.semibold)).frame(width: 42, alignment: .leading)

@@ -11,16 +11,26 @@ from typing import Any
 
 log = logging.getLogger("velora.meeting_notes")
 
-MAX_SUMMARY_CHARS = 4_000
-MAX_NOTE_ITEMS = 8
+MAX_SUMMARY_CHARS = 8_000
+# Items per array the notes prompts ask for (a single pass or a reducer).
+MAX_NOTE_ITEMS = 20
+# Items one reducer call reads per array. A meeting with more is reduced in
+# consecutive groups (group_notes_for_reduce), then reduced again. Item lists
+# are never cut by position anywhere: that drops whatever came last, usually
+# the closing decisions and action items. A response that keeps more than
+# MAX_NOTE_ITEMS is believed; its token ceiling already bounds its length.
+MAX_MERGED_NOTE_ITEMS = 40
 MAX_NOTE_ITEM_CHARS = 1_000
 _NOTES_KEYS = {"summary", "decisions", "action_items"}
+# Appended after generation when the app reports a silent remote track, so
+# notes built from one side of a call never read as the whole conversation.
+REMOTE_AUDIO_SILENT_NOTE = (
+    "Note: Only your microphone audio was captured; remote participants' "
+    "audio was silent or unavailable."
+)
 
-# Transcript text a single notes pass reads. The reducer keeps only
-# MAX_NOTE_ITEMS decisions and MAX_SUMMARY_CHARS of summary after merging, so
-# past ~5 map sections its bounded merge starts dropping whatever came last —
-# usually the closing decisions and action items. Below that the chunk/map/
-# reduce path is enough; above it the middle is condensed first.
+# Default size of the verbatim head + tail budget for condensing a long
+# legacy transcript (split_head_middle_tail); the middle beyond it is digested.
 SINGLE_PASS_CHARS = 20_000
 # The head and the tail of a long meeting stay verbatim. The opening frames
 # what the meeting is about; the closing carries the decisions and action
@@ -299,11 +309,18 @@ def parse_notes_json(raw: str) -> dict[str, Any] | None:
 
 
 def merge_notes(parts: list[dict[str, Any]]) -> dict[str, Any]:
+    """Combine section notes in meeting order, dropping exact duplicates only.
+
+    Items are never truncated here. Callers bound a reducer's input by
+    grouping sections first (group_notes_for_reduce); a cap at this point
+    would silently lose the end of the meeting.
+    """
     summaries = [str(part.get("summary") or "").strip() for part in parts]
     summaries = [value for value in summaries if value]
     result = {
         "summary": " ".join(summaries)[:MAX_SUMMARY_CHARS],
-        "decisions": _dedupe(item for part in parts for item in _strings(part.get("decisions"))),
+        "decisions": _dedupe(
+            item for part in parts for item in _strings(part.get("decisions"))),
         "action_items": _dedupe(
             item for part in parts for item in _strings(part.get("action_items"))
         ),
@@ -313,6 +330,37 @@ def merge_notes(parts: list[dict[str, Any]]) -> dict[str, Any]:
     return result
 
 
+def group_notes_for_reduce(
+    parts: list[dict[str, Any]], max_items: int = MAX_MERGED_NOTE_ITEMS
+) -> list[list[dict[str, Any]]]:
+    """Consecutive runs of section notes that one reducer call can read whole.
+
+    Each group's merged decisions and action items fit ``max_items`` and its
+    summaries fit MAX_SUMMARY_CHARS, so no reducer is handed a list that was
+    cut to fit. A section that cannot share a call with its neighbour stays a
+    group of one; groups never reorder sections.
+    """
+    groups: list[list[dict[str, Any]]] = []
+    current: list[dict[str, Any]] = []
+    for part in parts:
+        if current and not _fits_one_reduce([*current, part], max_items):
+            groups.append(current)
+            current = []
+        current.append(part)
+    if current:
+        groups.append(current)
+    return groups
+
+
+def _fits_one_reduce(parts: list[dict[str, Any]], max_items: int) -> bool:
+    merged = merge_notes(parts)
+    summary_chars = sum(
+        len(str(part.get("summary") or "").strip()) + 1 for part in parts)
+    return (len(merged["decisions"]) <= max_items
+            and len(merged["action_items"]) <= max_items
+            and summary_chars <= MAX_SUMMARY_CHARS)
+
+
 def _strings(value: Any) -> list[str]:
     if not isinstance(value, list):
         return []
@@ -320,7 +368,7 @@ def _strings(value: Any) -> list[str]:
         item.strip()[:MAX_NOTE_ITEM_CHARS]
         for item in value
         if isinstance(item, str) and item.strip()
-    ][:MAX_NOTE_ITEMS]
+    ]
 
 
 def _dedupe(values: Any) -> list[str]:
@@ -331,4 +379,4 @@ def _dedupe(values: Any) -> list[str]:
         if key not in seen:
             seen.add(key)
             output.append(value)
-    return output[:MAX_NOTE_ITEMS]
+    return output

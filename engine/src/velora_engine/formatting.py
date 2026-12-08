@@ -526,10 +526,16 @@ _CONTEXT_INSTRUCTION = re.compile(
 )
 
 
-def _format_entities(entities: list[dict[str, str]] | None) -> str | None:
-    """Project only bounded spelling data; legacy window/nearby prose is omitted."""
+def context_terms(
+    entities: list[dict[str, str]] | None, types: frozenset[str] = _CONTEXT_TYPES,
+) -> list[str]:
+    """Bounded, injection-screened screen spellings shared by every consumer.
+
+    The cleanup prompt, its divergence allow-list, native student vocabulary,
+    and STT hotwords must agree on which screen terms exist.
+    """
     if not isinstance(entities, list):
-        return None
+        return []
     seen: set[str] = set()
     terms: list[str] = []
     characters = 0
@@ -537,7 +543,7 @@ def _format_entities(entities: list[dict[str, str]] | None) -> str | None:
         if not isinstance(entity, dict):
             continue
         kind = entity.get("type")
-        if not isinstance(kind, str) or kind not in _CONTEXT_TYPES:
+        if not isinstance(kind, str) or kind not in types:
             continue
         value = entity.get("value")
         if not isinstance(value, str):
@@ -558,6 +564,28 @@ def _format_entities(entities: list[dict[str, str]] | None) -> str | None:
         seen.add(value.casefold())
         terms.append(value)
         characters += len(value)
+    return terms
+
+
+def cleanup_vocabulary(config: Config, mode: Mode, entities=None) -> list[str]:
+    """Exact spellings a cleanup request may introduce: personal vocabulary,
+    the resolved mode's vocabulary, then bounded screen terms.
+
+    The personal + mode order is the native student's trained contract. A
+    screen variant of a term the user already spelled is dropped.
+    """
+    out = list(dict.fromkeys(config.global_vocabulary + list(mode.vocabulary)))
+    seen = {term.casefold() for term in out}
+    for term in context_terms(entities):
+        if term.casefold() not in seen:
+            seen.add(term.casefold())
+            out.append(term)
+    return out
+
+
+def _format_entities(entities: list[dict[str, str]] | None) -> str | None:
+    """Project only bounded spelling data; legacy window/nearby prose is omitted."""
+    terms = context_terms(entities)
     if not terms:
         return None
     # JSON keeps tokens as data; no line structure or chat control marker from
