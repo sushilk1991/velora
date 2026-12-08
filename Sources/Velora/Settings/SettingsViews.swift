@@ -659,10 +659,15 @@ struct DictationSettingsView: View {
 struct ModelSettingsView: View {
     @ObservedObject private var interfaceLocale = InterfaceLocale.shared
     @ObservedObject var model: SettingsModel
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var storageUsed: String = Self.calculating
     @State private var cachedModels: [ModelStorage.CachedModel] = []
     @State private var removalCandidate: String?
+    @State private var restartCandidate: ModelDownload?
     @State private var speechFilter: SpeechFilter = .all
+    /// Snapshot fixtures only: stands in for the disk scan so offscreen
+    /// renders can show the "Downloaded" state. Production leaves it nil.
+    var previewCachedModels: [ModelStorage.CachedModel]?
 
     private enum SpeechFilter: String, CaseIterable, Identifiable {
         case all, downloaded
@@ -686,8 +691,16 @@ struct ModelSettingsView: View {
         let isRecommended: Bool
     }
 
+    /// The disk scan, or the snapshot fixture standing in for it.
+    private var knownCachedModels: [ModelStorage.CachedModel] { previewCachedModels ?? cachedModels }
+
+    private var storageCaption: String {
+        guard let previewCachedModels else { return storageUsed }
+        return Self.sizeLabel(previewCachedModels, empty: "No models downloaded")
+    }
+
     private var cachedByID: [String: ModelStorage.CachedModel] {
-        Dictionary(uniqueKeysWithValues: cachedModels.map { ($0.id, $0) })
+        Dictionary(uniqueKeysWithValues: knownCachedModels.map { ($0.id, $0) })
     }
 
     private var speechChoices: [Choice] {
@@ -791,11 +804,42 @@ struct ModelSettingsView: View {
             .union(model.downloads.protectedModels)
     }
 
-    private var hasActiveDownloadOrAlert: Bool {
-        !model.downloads.downloads.filter { $0.state != .ready }.isEmpty
-            || !model.downloads.pending.isEmpty
+    /// Failures the rows cannot resolve on their own. Progress lives inline
+    /// in each row, so the banner appears only when something needs a hand.
+    private var downloadAlerts: [ModelDownload] {
+        model.downloads.downloads.filter { item in
+            model.downloads.isUserVisibleFailure(item)
+                && model.downloads.abandoned[item.kind] != item.model
+        }
+    }
+
+    private var hasDownloadAlert: Bool {
+        !downloadAlerts.isEmpty
             || !model.downloads.selectionErrors.isEmpty
             || model.storageError != nil
+    }
+
+    /// The writing model serving now, counting the LFM3 default before the
+    /// engine names one.
+    private var activeWritingID: String {
+        let id = model.activeWritingModelID
+        if id.isEmpty, model.cleanupEnabled, model.smartWritingChoice == .fast {
+            return CleanupModel.recommendedFastID
+        }
+        return id
+    }
+
+    private func rowPhase(_ id: String, kind: DownloadKind) -> ModelRowPhase {
+        let active = kind == .stt ? model.sttModel : activeWritingID
+        let phase = model.downloads.rowPhase(
+            model: id, kind: kind, active: active, cached: cachedByID[id] != nil)
+        // Turning Smart Writing back on reloads the saved model: it is the
+        // pick in flight even though it already names the serving one.
+        if kind == .cleanup, phase == .active, model.downloads.pending[.cleanup] == id,
+           !model.cleanupLoaded {
+            return .loading
+        }
+        return phase
     }
 
     private var customSpeechPathActive: Bool {
@@ -804,7 +848,7 @@ struct ModelSettingsView: View {
 
     var body: some View {
         SettingsScrollCanvas {
-            if hasActiveDownloadOrAlert {
+            if hasDownloadAlert {
                 downloadBannerCard
             }
             SettingsColumnPair {
@@ -827,12 +871,23 @@ struct ModelSettingsView: View {
             } message: {
                 Text(L10n.text("Only inactive copies managed by Velora are removed. Shared Hub files and imported models stay on your Mac. You can download the model again later."))
             }
+            .alert(L10n.text("Restart Download?"), isPresented: Binding(
+                get: { restartCandidate != nil },
+                set: { if !$0 { restartCandidate = nil } })) {
+                    Button(L10n.text("Restart Download"), role: .destructive) {
+                        if let item = restartCandidate { model.downloads.request(item, .restart) }
+                        restartCandidate = nil
+                    }
+                    Button(L10n.text("Cancel"), role: .cancel) { restartCandidate = nil }
+                } message: {
+                    Text(L10n.text("Discard this attempt’s incomplete files. Completed files and installed models stay."))
+                }
     }
 
     private var speechModelsCard: some View {
         GroupCard(
             header: L10n.text("Speech models"),
-            headerCaption: storageUsed == Self.calculating ? nil : storageUsed,
+            headerCaption: storageCaption == Self.calculating ? nil : storageCaption,
             footer: "Models download once and run locally on this Mac. Switching languages picks the best default for that scope."
         ) {
             GroupRow(label: L10n.text("Languages")) {
@@ -844,7 +899,7 @@ struct ModelSettingsView: View {
                 .pickerStyle(.segmented)
                 .fixedSize()
             }
-            if !cachedModels.isEmpty {
+            if !knownCachedModels.isEmpty {
                 GroupDivider()
                 HStack {
                     Text(L10n.text("Choose a model"))
@@ -870,9 +925,7 @@ struct ModelSettingsView: View {
                     label: shortName(model.sttModel),
                     sub: L10n.text("Custom local Whisper weights in use.")
                 ) {
-                    Text(L10n.text("Active"))
-                        .font(.system(size: 12, weight: .medium))
-                        .foregroundStyle(VeloraBrand.accent)
+                    activeBadge(untilReady: model.downloads.pending[.stt] != nil)
                 }
             }
             let choices = visibleSpeechChoices
@@ -889,7 +942,7 @@ struct ModelSettingsView: View {
                     modelCatalogRow(
                         choice: choice,
                         kind: .stt,
-                        isSelected: choice.id == model.sttModel,
+                        phase: rowPhase(choice.id, kind: .stt),
                         disabled: !model.downloads.isCurrent && !model.sttEngineModels.isEmpty
                     ) {
                         model.setSpeechModel(choice.id)
@@ -902,7 +955,7 @@ struct ModelSettingsView: View {
     private var customAndStorageCard: some View {
         GroupCard(
             header: L10n.text("Files and cache"),
-            headerCaption: storageUsed
+            headerCaption: storageCaption
         ) {
             GroupRow(
                 label: L10n.text("Custom Whisper weights"),
@@ -939,9 +992,10 @@ struct ModelSettingsView: View {
                     kind: .cleanup,
                     // Fast also covers the default before the engine names a
                     // model, and LFM3 run through the old trial switch.
-                    isSelected: row.answer == .maxAccuracy
-                        ? model.isActiveWritingModel(row.choice.id)
-                        : model.smartWritingChoice == row.answer,
+                    phase: row.answer == .off
+                        ? (!model.cleanupEnabled && model.downloads.pending[.cleanup] == nil
+                           ? .active : .idle)
+                        : rowPhase(row.choice.id, kind: .cleanup),
                     disabled: row.answer != .off && writingDisabled
                 ) {
                     model.selectSmartWriting(row.answer)
@@ -959,7 +1013,7 @@ struct ModelSettingsView: View {
                     modelCatalogRow(
                         choice: choice,
                         kind: .cleanup,
-                        isSelected: model.isActiveWritingModel(choice.id),
+                        phase: rowPhase(choice.id, kind: .cleanup),
                         disabled: writingDisabled
                     ) {
                         model.selectWritingModel(choice.id)
@@ -992,26 +1046,22 @@ struct ModelSettingsView: View {
         }
     }
 
-    @ViewBuilder
+    /// Only what needs a decision: a failed or stalled download, a refused
+    /// switch, a storage error. In-progress work is told inside its row.
     private var downloadBannerCard: some View {
-        GroupCard(header: L10n.text("Active downloads")) {
+        GroupCard(header: L10n.text("Needs attention")) {
             VStack(alignment: .leading, spacing: VeloraSpacing.s) {
-                DownloadRecoveryView(state: model.downloads)
-                if let pending = model.downloads.pending[.stt] {
-                    Text("Preparing speech model: \(shortName(pending))…")
-                        .font(.caption).foregroundStyle(.secondary)
-                }
-                if let pending = model.downloads.pending[.cleanup] {
-                    Text("Preparing writing model: \(shortName(pending))…")
-                        .font(.caption).foregroundStyle(.secondary)
+                ForEach(downloadAlerts) { item in
+                    downloadAlertRow(item)
                 }
                 ForEach([DownloadKind.stt, .cleanup], id: \.rawValue) { kind in
-                    if let error = model.downloads.selectionErrors[kind] {
-                        Text(error).font(.caption).foregroundStyle(VeloraStatus.warningText)
+                    if let error = model.downloads.selectionErrors[kind],
+                       !downloadAlerts.contains(where: { $0.kind == kind }) {
+                        alertLine(error)
                     }
                 }
                 if let error = model.storageError {
-                    Text(error).font(.caption).foregroundStyle(VeloraStatus.warningText)
+                    alertLine(error)
                 }
             }
             .padding(.horizontal, 14)
@@ -1019,90 +1069,168 @@ struct ModelSettingsView: View {
         }
     }
 
+    private func alertLine(_ text: String) -> some View {
+        Label {
+            Text(text)
+                .font(.system(size: 12))
+                .foregroundStyle(.primary)
+                .fixedSize(horizontal: false, vertical: true)
+        } icon: {
+            Image(systemName: "exclamationmark.triangle.fill")
+                .foregroundStyle(VeloraStatus.warning)
+        }
+    }
+
+    private func downloadAlertRow(_ item: ModelDownload) -> some View {
+        HStack(alignment: .center, spacing: VeloraSpacing.m) {
+            VStack(alignment: .leading, spacing: 2) {
+                alertLine(L10n.format(
+                    item.state == .retry_wait ? "%@ paused, retrying shortly" : "%@ couldn’t finish",
+                    displayName(item.model, kind: item.kind)))
+                if let message = item.error?.message {
+                    Text(message)
+                        .font(.system(size: 11))
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .padding(.leading, 22)
+                }
+            }
+            Spacer(minLength: VeloraSpacing.s)
+            if item.retryAllowed {
+                Button(L10n.text("Retry")) { model.downloads.request(item, .retry) }
+                    .buttonStyle(.capsule)
+                    .disabled(!model.downloads.canAct(item, .retry))
+            }
+            if item.restartAllowed {
+                Button(L10n.text("Restart…")) { restartCandidate = item }
+                    .buttonStyle(.capsule)
+                    .disabled(!model.downloads.canAct(item, .restart))
+            }
+        }
+    }
+
+    private func displayName(_ id: String, kind: DownloadKind) -> String {
+        if kind == .stt {
+            if let engine = model.sttEngineModels.first(where: { $0.id == id }) { return engine.displayName }
+            if let catalog = STTModel.all.first(where: { $0.id == id }) { return catalog.displayName }
+        } else {
+            if let catalog = CleanupModel.catalog(id) { return catalog.displayName }
+            if let engine = model.cleanupEngineModels.first(where: { $0.id == id }) { return engine.displayName }
+        }
+        return shortName(id)
+    }
+
     // MARK: Model catalog row
 
     private func modelCatalogRow(
         choice: Choice,
         kind: DownloadKind,
-        isSelected: Bool,
+        phase: ModelRowPhase,
         disabled: Bool,
         onSelect: @escaping () -> Void
     ) -> some View {
         let cached = cachedByID[choice.id]
-        let download = model.downloads.downloads.first { $0.model == choice.id && $0.kind == kind }
         let canRemove = cached.map { ModelStorage.canRemove($0, protected: activeModelIDs) } ?? false
+        let isChosen = phase.isChosen
 
-        return HStack(alignment: .center, spacing: VeloraSpacing.s) {
-            Button(action: onSelect) {
-                HStack(alignment: .top, spacing: VeloraSpacing.m) {
-                    Image(systemName: isSelected ? "checkmark.circle.fill" : "circle")
-                        .font(.system(size: 14, weight: .medium))
-                        .foregroundStyle(isSelected
-                                         ? AnyShapeStyle(VeloraBrand.accent)
-                                         : AnyShapeStyle(.tertiary))
-                        .padding(.top, 1)
-                    VStack(alignment: .leading, spacing: 3) {
-                        HStack(spacing: 6) {
-                            Text(choice.name)
-                                .font(.system(size: 13, weight: isSelected ? .semibold : .regular))
-                                .foregroundStyle(.primary)
-                                .lineLimit(1)
-                            if choice.isRecommended {
-                                modelBadge("Recommended", tint: VeloraBrand.accent)
+        return VStack(alignment: .leading, spacing: 0) {
+            HStack(alignment: .center, spacing: VeloraSpacing.s) {
+                Button(action: onSelect) {
+                    HStack(alignment: .top, spacing: VeloraSpacing.m) {
+                        Image(systemName: isChosen ? "checkmark.circle.fill" : "circle")
+                            .font(.system(size: 14, weight: .medium))
+                            .foregroundStyle(isChosen
+                                             ? AnyShapeStyle(VeloraBrand.accent)
+                                             : AnyShapeStyle(.tertiary))
+                            .padding(.top, 1)
+                            .contentTransition(.symbolEffect(.replace))
+                        VStack(alignment: .leading, spacing: 3) {
+                            HStack(spacing: 6) {
+                                Text(choice.name)
+                                    .font(.system(size: 13, weight: isChosen ? .semibold : .regular))
+                                    .foregroundStyle(.primary)
+                                    .lineLimit(1)
+                                if choice.isRecommended {
+                                    modelBadge("Recommended", tint: VeloraBrand.accent)
+                                }
+                                if phase == .downloaded {
+                                    modelBadge("Downloaded", tint: .secondary)
+                                        .help(L10n.text("Already on this Mac. Switching is instant."))
+                                }
                             }
-                            if cached != nil && !isSelected {
-                                modelBadge("On Mac", tint: .secondary)
+                            if !choice.detail.isEmpty {
+                                Text(choice.detail)
+                                    .font(.system(size: 11))
+                                    .foregroundStyle(.secondary)
+                                    .fixedSize(horizontal: false, vertical: true)
                             }
                         }
-                        if !choice.detail.isEmpty {
-                            Text(choice.detail)
-                                .font(.system(size: 11))
-                                .foregroundStyle(.secondary)
-                                .fixedSize(horizontal: false, vertical: true)
-                        }
-                        if let download, download.state != .ready {
-                            downloadProgressLine(download)
-                        }
+                        Spacer(minLength: VeloraSpacing.s)
                     }
-                    Spacer(minLength: VeloraSpacing.s)
-                }
-                .contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
-            .disabled(disabled)
-
-            VStack(alignment: .trailing, spacing: 2) {
-                if !choice.size.isEmpty {
-                    Text(choice.size)
-                        .font(.system(size: 11.5).monospacedDigit())
-                        .foregroundStyle(.secondary)
-                }
-                if isSelected {
-                    Text(L10n.text("Active"))
-                        .font(.system(size: 10.5, weight: .medium))
-                        .foregroundStyle(VeloraBrand.accent)
-                }
-            }
-
-            if canRemove {
-                Button {
-                    removalCandidate = choice.id
-                } label: {
-                    Image(systemName: "trash")
-                        .font(.system(size: 11.5, weight: .medium))
-                        .foregroundStyle(.secondary)
-                        .frame(width: 24, height: 24)
-                        .contentShape(Rectangle())
+                    .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
-                .disabled(!model.downloads.isCurrent)
-                .help(L10n.text("Remove downloaded copy"))
-                .accessibilityLabel(L10n.format("Remove %@", choice.name))
+                .disabled(disabled)
+                .accessibilityAddTraits(isChosen ? .isSelected : [])
+
+                VStack(alignment: .trailing, spacing: 3) {
+                    if !choice.size.isEmpty {
+                        Text(choice.size)
+                            .font(.system(size: 11.5).monospacedDigit())
+                            .foregroundStyle(.secondary)
+                    }
+                    if phase == .active {
+                        activeBadge(untilReady: false)
+                    } else if phase == .activeUntilReady {
+                        activeBadge(untilReady: true)
+                    }
+                }
+
+                if canRemove {
+                    Button {
+                        removalCandidate = choice.id
+                    } label: {
+                        Image(systemName: "trash")
+                            .font(.system(size: 11.5, weight: .medium))
+                            .foregroundStyle(.secondary)
+                            .frame(width: 24, height: 24)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(!model.downloads.isCurrent)
+                    .help(L10n.text("Remove downloaded copy"))
+                    .accessibilityLabel(L10n.format("Remove %@", choice.name))
+                }
+            }
+            if phase.isInFlight || isFailure(phase) {
+                rowStatus(phase, kind: kind)
+                    .padding(.leading, 26)  // under the name, past the 14 pt mark + 12 pt gap
+                    .padding(.top, VeloraSpacing.s)
+                    .transition(.opacity)
             }
         }
         .padding(.horizontal, 14)
         .padding(.vertical, 10)
-        .background(isSelected ? VeloraBrand.accent.opacity(0.06) : Color.clear)
+        .background(isChosen ? VeloraBrand.accent.opacity(0.06) : Color.clear)
+        .animation(reduceMotion ? nil : VeloraMotion.quick, value: phase)
+    }
+
+    private func isFailure(_ phase: ModelRowPhase) -> Bool {
+        if case .failed = phase { return true }
+        return false
+    }
+
+    /// "Active" in accent; "Active until ready" quieter, on the row that
+    /// keeps serving dictation while the new pick gets ready.
+    private func activeBadge(untilReady: Bool) -> some View {
+        Text(L10n.text(untilReady ? "Active until ready" : "Active"))
+            .font(.system(size: 10.5, weight: .medium))
+            .foregroundStyle(untilReady ? AnyShapeStyle(.secondary) : AnyShapeStyle(VeloraBrand.accent))
+            .lineLimit(1)
+            .fixedSize()
+            .help(untilReady
+                  ? L10n.text("Dictation keeps using this model until the new one is ready.")
+                  : "")
     }
 
     private func modelBadge(_ text: String, tint: Color) -> some View {
@@ -1112,42 +1240,73 @@ struct ModelSettingsView: View {
             .padding(.horizontal, 6)
             .padding(.vertical, 1.5)
             .background(Capsule().fill(tint.opacity(0.14)))
+            .fixedSize()
     }
 
+    /// The selected row's own story: what is happening, how far along, how
+    /// long is left, and a way out.
     @ViewBuilder
-    private func downloadProgressLine(_ download: ModelDownload) -> some View {
-        switch download.state {
-        case .downloading:
+    private func rowStatus(_ phase: ModelRowPhase, kind: DownloadKind) -> some View {
+        let canCancel = model.canCancelPendingSelection(kind)
+        VStack(alignment: .leading, spacing: 5) {
             HStack(spacing: 6) {
-                if let fraction = download.fraction {
-                    ProgressView(value: fraction)
-                        .frame(maxWidth: 120)
-                    Text("\(Int((fraction * 100).rounded()))%")
-                        .font(.system(size: 10.5).monospacedDigit())
-                        .foregroundStyle(.secondary)
-                } else {
+                switch phase {
+                case .failed:
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .font(.system(size: 10))
+                        .foregroundStyle(VeloraStatus.warning)
+                case .downloading:
+                    EmptyView()
+                default:
                     ProgressView().controlSize(.mini)
-                    Text(L10n.text("Downloading…"))
-                        .font(.system(size: 10.5))
-                        .foregroundStyle(.secondary)
+                }
+                Text(Self.statusText(phase))
+                    .font(.system(size: 11, weight: .medium).monospacedDigit())
+                    .foregroundStyle(isFailure(phase)
+                                     ? AnyShapeStyle(VeloraStatus.warningText)
+                                     : AnyShapeStyle(VeloraBrand.accent))
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+                Spacer(minLength: VeloraSpacing.s)
+                if canCancel && phase.isInFlight {
+                    Button(L10n.text("Cancel")) { model.cancelPendingSelection(kind) }
+                        .buttonStyle(.plain)
+                        .font(.system(size: 11, weight: .medium))
+                        .foregroundStyle(VeloraBrand.link)
+                        .help(L10n.text("Stop switching and keep the current model."))
                 }
             }
-            .padding(.top, 2)
-        case .queued, .verifying, .loading, .retry_wait:
-            HStack(spacing: 6) {
-                ProgressView().controlSize(.mini)
-                Text(L10n.text(download.state == .loading ? "Loading…" : "Preparing…"))
-                    .font(.system(size: 10.5))
-                    .foregroundStyle(.secondary)
+            if case .downloading(let progress) = phase {
+                HStack(spacing: VeloraSpacing.s) {
+                    ThinProgressBar(fraction: progress.fraction)
+                    Text(progress.bytes)
+                        .font(.system(size: 10.5).monospacedDigit())
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                        .fixedSize()
+                }
             }
-            .padding(.top, 2)
-        case .failed:
-            Text(download.error?.message ?? L10n.text("Download failed"))
-                .font(.system(size: 10.5))
-                .foregroundStyle(VeloraStatus.warningText)
-                .padding(.top, 2)
-        case .ready:
-            EmptyView()
+        }
+        .accessibilityElement(children: .combine)
+    }
+
+    static func statusText(_ phase: ModelRowPhase) -> String {
+        let selected = L10n.text("Selected")
+        switch phase {
+        case .preparing:
+            return "\(selected) · \(L10n.text("Preparing download…"))"
+        case .downloading(let progress):
+            return "\(selected) · \(L10n.text("Downloading")) \(progress.summary)"
+        case .loading:
+            return "\(selected) · \(L10n.text("Loading into memory…"))"
+        case .retrying:
+            return "\(selected) · \(L10n.text("Connection interrupted, retrying…"))"
+        case .failed(let message):
+            return message
+        case .active: return L10n.text("Active")
+        case .activeUntilReady: return L10n.text("Active until ready")
+        case .downloaded: return L10n.text("Downloaded")
+        case .idle: return ""
         }
     }
 
@@ -1158,7 +1317,12 @@ struct ModelSettingsView: View {
     }
 
     private func refreshStorage() async {
-        let scanned = await ModelStorage.scan()
+        let scanned: [ModelStorage.CachedModel]
+        if let previewCachedModels {
+            scanned = previewCachedModels
+        } else {
+            scanned = await ModelStorage.scan()
+        }
         cachedModels = scanned
         storageUsed = Self.sizeLabel(scanned, empty: "No models downloaded")
     }
@@ -1167,6 +1331,28 @@ struct ModelSettingsView: View {
         let total = models.reduce(Int64(0)) { $0 + $1.bytes }
         if total == 0 { return empty }
         return ByteCountFormatter.string(fromByteCount: total, countStyle: .file)
+    }
+}
+
+/// A 4 pt progress track in the accent colour; a nil fraction draws the
+/// empty track (bytes are flowing but the total is unknown).
+struct ThinProgressBar: View {
+    let fraction: Double?
+
+    var body: some View {
+        GeometryReader { proxy in
+            ZStack(alignment: .leading) {
+                Capsule().fill(Color.primary.opacity(0.10))
+                if let fraction {
+                    Capsule()
+                        .fill(VeloraBrand.accent)
+                        .frame(width: max(4, proxy.size.width * min(max(fraction, 0), 1)))
+                }
+            }
+        }
+        .frame(height: 4)
+        .accessibilityElement()
+        .accessibilityValue(fraction.map { "\(Int(($0 * 100).rounded(.down)))%" } ?? "")
     }
 }
 

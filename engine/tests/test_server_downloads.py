@@ -1658,3 +1658,103 @@ async def test_selection_drain_reconnect(recovery, socket_engine, monkeypatch, s
             assert (await client.recv())["event"] == "pong"
     finally:
         client.writer.close()
+
+
+def _selection_loaders(recovery, monkeypatch, kind):
+    """Count primary loads per model for either kind."""
+    loads = []
+    if kind == "cleanup":
+        def cleanup(model, **kwargs):
+            async def load(prompt):
+                loads.append(model)
+            return SimpleNamespace(model_id=model, loaded=True, load_async=load,
+                                   aclose=AsyncMock())
+        monkeypatch.setattr(server, "CleanupProcess", cleanup)
+    else:
+        factory = server.create_backend
+
+        def speech(model, language):
+            backend = factory(model, language)
+            backend.load.side_effect = lambda: loads.append(model)
+            return backend
+        monkeypatch.setattr(server, "create_backend", speech)
+    return loads
+
+
+async def _selection_reply(client, request_id):
+    while True:
+        event = await client.recv()
+        if event["event"] in ("model_set", "error") and event.get("request_id") == request_id:
+            return event
+
+
+@pytest.mark.parametrize("kind", ["stt", "cleanup"])
+async def test_reselect_active_cancels_switch(recovery, socket_engine, monkeypatch, kind):
+    recovery.transfer.set()
+    client = await _connect(socket_engine)
+    await client.event("ready")
+    loads = _selection_loaders(recovery, monkeypatch, kind)
+    engine = recovery.engine
+    try:
+        await client.send(cmd="set_model", model="example/a", kind=kind, request_id="a")
+        assert (await _selection_reply(client, "a"))["event"] == "model_set"
+        active = engine.stt if kind == "stt" else engine.cleanup
+        assert loads == ["example/a"]
+
+        recovery.transfer.clear()
+        await client.send(cmd="set_model", model="example/b", kind=kind, request_id="b")
+        async with asyncio.timeout(1):
+            while not any(item["model"] == "example/b" and item["state"] == "downloading"
+                          for item in recovery.coordinator.snapshot()["downloads"]):
+                await asyncio.sleep(.001)
+        transfer = recovery.coordinator._entries[("example/b", kind)].task
+
+        # Cancel: the client re-selects the serving model.
+        await client.send(cmd="set_model", model="example/a", kind=kind, request_id="keep")
+        replies = {}
+        while len(replies) < 2:
+            event = await client.recv()
+            if event["event"] in ("model_set", "error") and event.get("request_id"):
+                replies[event["request_id"]] = event
+        assert replies["keep"]["event"] == "model_set"
+        assert replies["b"]["error"]["code"] == "model_selection_superseded"
+        assert transfer.cancelled()
+        assert (engine.stt if kind == "stt" else engine.cleanup) is active
+        assert loads == ["example/a"]  # no reload of the live model
+        item = next(item for item in recovery.coordinator.snapshot()["downloads"]
+                    if item["model"] == "example/b")
+        assert item["state"] == "failed" and item["error"]["code"] == "model_selection_superseded"
+
+        # Choosing the cancelled model again starts a fresh transfer.
+        recovery.transfer.set()
+        await client.send(cmd="set_model", model="example/b", kind=kind, request_id="b-again")
+        assert (await _selection_reply(client, "b-again"))["event"] == "model_set"
+        assert (engine.stt if kind == "stt" else engine.cleanup).model_id == "example/b"
+        assert recovery.calls.count(("example/b", False)) == 2
+        assert loads == ["example/a", "example/b"]
+    finally:
+        recovery.transfer.set()
+        client.writer.close()
+
+
+async def test_selection_download_error_then_retry(recovery, socket_engine):
+    recovery.transfer.set()
+    client = await _connect(socket_engine)
+    await client.event("ready")
+    target = "example/rejected"
+    recovery.failures.add(target)
+    try:
+        await client.send(cmd="set_model", model=target, kind="stt", request_id="first")
+        error = await _selection_reply(client, "first")
+        assert error["event"] == "error"
+        assert error["message"] == "set_model: Free disk space."
+        assert error["error"] == {"category": "disk", "code": "disk_full",
+                                  "message": "Free disk space.", "retryable": False}
+        # A failed model is not bricked: choosing it again retries.
+        recovery.failures.clear()
+        await client.send(cmd="set_model", model=target, kind="stt", request_id="again")
+        assert (await _selection_reply(client, "again"))["event"] == "model_set"
+        assert recovery.engine.stt.model_id == target
+        assert recovery.calls.count((target, False)) == 2
+    finally:
+        client.writer.close()

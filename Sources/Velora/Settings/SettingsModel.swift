@@ -422,8 +422,46 @@ final class SettingsModel: ObservableObject {
             cleanupModelOnEnable = nil
             return
         }
-        guard !isActiveWritingModel(id) || downloads.pending[.cleanup] != nil else { return }
+        if isActiveWritingModel(id) {
+            // Picking the serving row again while another loads means "keep this one".
+            if downloads.pending[.cleanup] != nil { cancelPendingSelection(.cleanup) }
+            return
+        }
         downloads.select(model: id, kind: .cleanup)
+    }
+
+    /// The writing model serving dictation now; empty when Smart Writing is
+    /// off or the engine has not named one yet.
+    var activeWritingModelID: String {
+        guard cleanupEnabled else { return "" }
+        return legacyNativeCleanup.enabled ? CleanupModel.recommendedFastID : cleanupModel
+    }
+
+    /// The model serving `kind`, which a cancelled switch reverts to.
+    func activeModelID(_ kind: DownloadKind) -> String {
+        kind == .stt ? sttModel : activeWritingModelID
+    }
+
+    /// Whether a Cancel can abandon the `kind` switch in flight: there must
+    /// be a different model serving to fall back on.
+    func canCancelPendingSelection(_ kind: DownloadKind) -> Bool {
+        guard let target = downloads.pending[kind] else { return false }
+        let active = activeModelID(kind)
+        return !active.isEmpty && active != target
+    }
+
+    /// Abandons the `kind` switch in flight. The serving model stays live
+    /// throughout, so dictation never notices.
+    func cancelPendingSelection(_ kind: DownloadKind) {
+        downloads.cancelSelection(kind, revertTo: activeModelID(kind))
+    }
+
+    /// Applies the "Faster local models are ready" answer: each choice goes
+    /// through the same `set_model` path as a Models-page click, so the page
+    /// shows the instant checkmark and inline progress for both.
+    func applyModelUpgrade(speech: String?, writing: String?) {
+        if let speech, !speech.isEmpty, speech != sttModel { setSpeechModel(speech) }
+        if let writing, !writing.isEmpty { selectWritingModel(writing) }
     }
 
     init(
@@ -613,7 +651,11 @@ final class SettingsModel: ObservableObject {
     }
 
     func setSpeechModel(_ id: String) {
-        guard id != sttModel || downloads.pending[.stt] != nil else { return }
+        if id == sttModel {
+            // Re-picking the serving model while another downloads cancels that switch.
+            if downloads.pending[.stt] != nil { cancelPendingSelection(.stt) }
+            return
+        }
         downloads.select(model: id, kind: .stt)
     }
 

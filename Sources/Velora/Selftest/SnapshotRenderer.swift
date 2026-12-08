@@ -31,6 +31,12 @@ enum SnapshotRenderer {
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
 
         DispatchQueue.main.async {
+            renderModelSwitch(into: dir)
+            // VELORA_SNAPSHOT_ONLY=model-switch renders just the new-models
+            // announcement and the Models page mid-switch.
+            if ProcessInfo.processInfo.environment["VELORA_SNAPSHOT_ONLY"] == "model-switch" {
+                exit(0)
+            }
             renderHUDStates(into: dir)
             renderSidebarRows(into: dir)
             renderUpdateWindow(into: dir)
@@ -262,6 +268,84 @@ enum SnapshotRenderer {
                 name: "Velora-9.9.9.dmg",
                 url: URL(string: "https://github.com/sushilk1991/velora/releases/download/v9.9.9/Velora-9.9.9.dmg")!,
                 size: 42))
+    }
+
+    // MARK: - Model switch
+
+    /// `model-upgrade-prompt.png`: the post-update announcement with both
+    /// cards. `settings-models-downloading.png`: Models mid-switch from
+    /// Whisper Turbo to Cohere Nano — the moved checkmark, inline progress
+    /// with time left and Cancel, "Active until ready" on the old row, and
+    /// "Downloaded" on a cached one.
+    @MainActor
+    private static func renderModelSwitch(into dir: URL) {
+        let turbo = "mlx-community/whisper-large-v3-turbo"
+        let offer = ModelUpgradePromptPolicy.offer(
+            onboardedBeforeLaunch: true, seenMilestone: nil, sttModel: turbo,
+            cleanupEnabled: true, cleanupModel: CleanupModel.maxAccuracy8BitID,
+            legacyNativeCleanup: false, languageScope: "english", ramGB: 16)!
+        let prompt = ModelUpgradePromptModel(offer: offer)
+        let promptView = NSHostingView(rootView: ModelUpgradePromptView(model: prompt))
+        let fitting = promptView.fittingSize
+        snapshot(promptView, size: NSSize(width: ModelUpgradePromptView.width, height: fitting.height),
+                 name: "model-upgrade-prompt", dir: dir)
+
+        let config = AppConfig.shared
+        let (savedSpeech, savedScope, savedWriting) = (config.sttModel, config.languageScope, config.cleanupEnabled)
+        // The full run renders every other pane after this; leave its fixtures as found.
+        defer {
+            config.sttModel = savedSpeech
+            config.languageScope = savedScope
+            config.cleanupEnabled = savedWriting
+        }
+        config.sttModel = turbo
+        config.languageScope = "english"
+        let dictionary = DictionaryRepository(deviceID: "snapshot-models")
+        let model = SettingsModel(
+            supervisor: nil, dictionary: dictionary,
+            dictionarySync: ICloudDictionarySync(repository: dictionary))
+        model.cleanupEnabled = true
+        let downloads = model.downloads
+        var clock = Date(timeIntervalSince1970: 1_000)
+        downloads.now = { clock }
+        downloads.connect()
+        func item(_ id: String, _ state: String, _ bytes: Int64, _ total: Int64?, kind: String = "stt",
+                  active: String?) -> [String: Any] {
+            ["model": id, "kind": kind, "revision": NSNull(), "attempt": "snapshot", "state": state,
+             "bytes_received": bytes, "bytes_total": total.map { $0 as Any } ?? NSNull(),
+             "retry_index": 0, "retry_at": NSNull(), "error": NSNull(), "resume": "none",
+             "retry_allowed": false, "restart_allowed": false,
+             "active_model": active.map { $0 as Any } ?? NSNull()]
+        }
+        func wire(_ items: [[String: Any]], _ sequence: Int) -> DownloadSnapshot {
+            DownloadSnapshot.parse(["event": "download_status", "schema": 1, "engine_id": "snapshot",
+                                    "sequence": sequence, "snapshot": true, "downloads": items])!
+        }
+        let lfm3 = CleanupModel.recommendedFastID
+        _ = downloads.apply(wire([
+            item(turbo, "ready", 1, 1, active: turbo),
+            item(lfm3, "ready", 1, 1, kind: "cleanup", active: lfm3),
+        ], 1))
+        RunLoop.current.run(until: Date(timeIntervalSinceNow: 0.2))
+        downloads.select(model: STTModel.cohereNanoID, kind: .stt)
+        for (step, bytes) in [Int64(20_000_000), 80_000_000, 142_000_000].enumerated() {
+            clock = clock.addingTimeInterval(1)
+            _ = downloads.apply(wire([
+                item(turbo, "ready", 1, 1, active: turbo),
+                item(lfm3, "ready", 1, 1, kind: "cleanup", active: lfm3),
+                item(STTModel.cohereNanoID, "downloading", bytes, 340_000_000, active: turbo),
+            ], step + 2))
+        }
+        let cached = [
+            ModelStorage.CachedModel(id: turbo, directory: URL(fileURLWithPath: "/tmp"), bytes: 1_600_000_000),
+            ModelStorage.CachedModel(id: "mlx-community/Qwen3-ASR-1.7B-4bit",
+                                     directory: URL(fileURLWithPath: "/tmp"), bytes: 1_600_000_000),
+            ModelStorage.CachedModel(id: lfm3, directory: URL(fileURLWithPath: "/tmp"), bytes: 1_100_000_000),
+        ]
+        let page = NSHostingView(rootView: ModelSettingsView(model: model, previewCachedModels: cached)
+            .background(VeloraPanel.canvas))
+        snapshot(page, size: NSSize(width: 980, height: 1180), name: "settings-models-downloading", dir: dir,
+                 settle: 1.2)  // the storage `.task` and download reconcile hop land first
     }
 
     // MARK: - Onboarding
@@ -719,7 +803,9 @@ enum SnapshotRenderer {
     // MARK: - Rendering
 
     @MainActor
-    private static func snapshot(_ view: NSView, size: NSSize, name: String, dir: URL) {
+    private static func snapshot(
+        _ view: NSView, size: NSSize, name: String, dir: URL, settle: TimeInterval = 0.3
+    ) {
         let window = NSWindow(
             contentRect: NSRect(origin: .zero, size: size),
             styleMask: [.borderless], backing: .buffered, defer: false)
@@ -727,7 +813,7 @@ enum SnapshotRenderer {
         window.backgroundColor = .windowBackgroundColor
         view.frame = NSRect(origin: .zero, size: size)
         window.contentView = view
-        RunLoop.current.run(until: Date(timeIntervalSinceNow: 0.3))
+        RunLoop.current.run(until: Date(timeIntervalSinceNow: settle))
         view.layoutSubtreeIfNeeded()
         write(view: view, to: dir.appendingPathComponent("\(name).png"))
     }

@@ -6,11 +6,13 @@ import fcntl
 import json
 import os
 import shutil
+import ssl
 import sys
 import time
 import urllib.error
 import urllib.request
 from contextlib import contextmanager
+from functools import lru_cache
 from dataclasses import asdict
 from pathlib import Path
 from http import HTTPStatus
@@ -29,6 +31,23 @@ _RETRY_STATUS = {
     HTTPStatus.SERVICE_UNAVAILABLE, HTTPStatus.GATEWAY_TIMEOUT,
 }
 _DISK_ERRNOS = {errno.ENOSPC, errno.EDQUOT, errno.EACCES, errno.EROFS, errno.EIO}
+# Default Python-urllib agents are throttled or rejected by some CDNs.
+_USER_AGENT = "Velora"
+
+
+@lru_cache(maxsize=1)
+def _ssl_context() -> ssl.SSLContext:
+    # Some Python builds ship OpenSSL without a reachable CA bundle; certifi
+    # keeps verification on rather than failing every HTTPS download.
+    paths = ssl.get_default_verify_paths()
+    if (os.environ.get("SSL_CERT_FILE") or os.environ.get("SSL_CERT_DIR")
+            or (paths.cafile and os.path.exists(paths.cafile))):
+        return ssl.create_default_context()
+    try:
+        import certifi
+    except ImportError:
+        return ssl.create_default_context()
+    return ssl.create_default_context(cafile=certifi.where())
 
 
 def _classify(error: Exception) -> dict:
@@ -116,12 +135,12 @@ def _transfer_file(cache, spec, file, url, etag, emit):
     # At most one safe fallback GET, not a hidden retry budget. A rejected Range
     # discards only this owned partial, then downloads the file from byte zero.
     for _ in range(_RANGE_REQUEST_LIMIT):
-        headers = {"Accept-Encoding": "identity"}
+        headers = {"Accept-Encoding": "identity", "User-Agent": _USER_AGENT}
         if offset:
             headers.update({"Range": f"bytes={offset}-", "If-Range": _etag_value(etag)})
         request = urllib.request.Request(url, headers=headers)
         try:
-            response = urllib.request.urlopen(request, timeout=_READ_S)
+            response = urllib.request.urlopen(request, timeout=_READ_S, context=_ssl_context())
         except urllib.error.HTTPError as error:
             if error.code != HTTPStatus.REQUESTED_RANGE_NOT_SATISFIABLE or not offset:
                 raise
@@ -329,12 +348,15 @@ def _run_native_lfm3(model: str, restart: bool, emit):
             emit({"event": "progress", "state": "verifying", "revision": None,
                   "bytes_received": file.size, "bytes_total": file.size, "resume": "completed_files"})
             return existing, None
+        # The pinned size is known before any redirect resolves; publish it so
+        # a slow release redirect never reads as "total unknown".
+        _progress(target, spec, emit, state="downloading")
         emit({"event": "phase", "state": "metadata"})
         # A 1-byte ranged GET, not HEAD: Python 3.12 urllib follows a HEAD
         # redirect as a full GET. The asset's total size must match the pin.
         request = urllib.request.Request(NATIVE_LFM3_URL, headers={
-            "Accept-Encoding": "identity", "Range": "bytes=0-0"})
-        with urllib.request.urlopen(request, timeout=_METADATA_S) as response:
+            "Accept-Encoding": "identity", "Range": "bytes=0-0", "User-Agent": _USER_AGENT})
+        with urllib.request.urlopen(request, timeout=_METADATA_S, context=_ssl_context()) as response:
             if response.status == HTTPStatus.PARTIAL_CONTENT:
                 total = response.headers.get("Content-Range", "").rpartition("/")[2]
             else:

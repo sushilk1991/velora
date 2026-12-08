@@ -285,6 +285,10 @@ enum Selftest {
         testOnboardingReturn()
         testLanguageScopeAndSTTDefaults()
         testScopeSelectionUsesNewAnswer()
+        testCohereNanoCatalog()
+        testDownloadProgressAndETA()
+        testOptimisticModelSelection()
+        testModelUpgradePromptPolicy()
         testSmartWritingSelection()
         testOnboardingSmartWriting()
         testOutputDucking()
@@ -13764,11 +13768,11 @@ enum Selftest {
 /// copy serves onboarding, which runs before the first status reply.
 private static func testLanguageScopeAndSTTDefaults() {
     expect(STTModel.recommended(languageScope: "english", ramGB: 8)
-           == "mlx-community/Qwen3-ASR-0.6B-8bit",
-           "the english scope picks the fast English tier at every RAM size")
+           == "handy-computer/cohere-transcribe-2.0-nano-gguf:Q4_K_M",
+           "the english scope picks Cohere Transcribe 2 Nano on an 8 GB Mac")
     expect(STTModel.recommended(languageScope: "english", ramGB: 128)
-           == "mlx-community/Qwen3-ASR-0.6B-8bit",
-           "the english scope favors fast Qwen at every RAM size")
+           == "handy-computer/cohere-transcribe-2.0-nano-gguf:Q4_K_M",
+           "the english scope picks Cohere Transcribe 2 Nano at every RAM size")
     expect(STTModel.recommended(languageScope: "multilingual", ramGB: 36)
            == "mlx-community/Qwen3-ASR-1.7B-4bit",
            "the multilingual scope uses Qwen3-ASR on roomy Macs")
@@ -13866,7 +13870,7 @@ private static func testLanguageScopeAndSTTDefaults() {
         englishModel.commitLanguageChoice()
         expect(!config.cleanupEnabled, "declining smart writing persists the no-writing-model startup path")
         expect(config.languageScope == "english"
-               && config.sttModel == "mlx-community/Qwen3-ASR-0.6B-8bit",
+               && config.sttModel == STTModel.cohereNanoID,
                "answering english switches to the recommended English model")
         config.onboardingComplete = true
         let rerun = OnboardingModel(now: Date.init, config: config, downloads: DownloadState())
@@ -13933,8 +13937,332 @@ private static func testScopeSelectionUsesNewAnswer() {
     settings.languageScope = "english"
     expect(commands.contains {
         $0["cmd"] as? String == "set_model"
-            && $0["model"] as? String == "mlx-community/Qwen3-ASR-0.6B-8bit"
+            && $0["model"] as? String == STTModel.cohereNanoID
     }, "a new English answer ignores the previous multilingual recommendation")
+}
+
+// MARK: - Cohere Nano catalog, download ETA, instant selection, upgrade prompt
+
+private static func testCohereNanoCatalog() {
+    let index = STTModel.all.firstIndex { $0.id == STTModel.cohereNanoID }
+    expect(STTModel.cohereNanoID == "handy-computer/cohere-transcribe-2.0-nano-gguf:Q4_K_M",
+           "the Cohere Nano ID matches the engine registry")
+    expect(index == 3 && STTModel.all[index ?? 0].displayName == "Cohere Transcribe 2 Nano"
+           && STTModel.all[index ?? 0].size == "0.34 GB",
+           "Cohere Nano follows Qwen3-ASR Max Accuracy, in the engine's order")
+    expect(STTModel.all[0].id == "mlx-community/Qwen3-ASR-1.7B-4bit",
+           "Qwen3-ASR stays the first, multilingual default")
+    expect(STTModel.isCurrentGeneration(STTModel.cohereNanoID)
+           && STTModel.isCurrentGeneration("mlx-community/Qwen3-ASR-0.6B-8bit")
+           && STTModel.isCurrentGeneration("mlx-community/Qwen3-ASR-1.7B-8bit"),
+           "Qwen3-ASR tiers (superseded IDs included) and Cohere Nano are current")
+    expect(!STTModel.isCurrentGeneration("mlx-community/whisper-large-v3-turbo")
+           && !STTModel.isCurrentGeneration("mlx-community/parakeet-tdt-0.6b-v3")
+           && !STTModel.isCurrentGeneration("ConwayResearch/Underdog-Bark-3.0"),
+           "Whisper, Parakeet and Bark predate the current generation")
+}
+
+private static func downloadingItem(
+    _ model: String, bytes: Int64, total: Int64?, attempt: String = "a1",
+    state: String = "downloading", active: String? = nil, error: [String: Any]? = nil
+) -> [String: Any] {
+    ["model": model, "kind": "stt", "revision": NSNull(), "attempt": attempt,
+     "state": state, "bytes_received": bytes, "bytes_total": total.map { $0 as Any } ?? NSNull(),
+     "retry_index": 0, "retry_at": NSNull(), "error": error.map { $0 as Any } ?? NSNull(),
+     "resume": "none", "retry_allowed": state == "failed", "restart_allowed": state == "failed",
+     "active_model": active.map { $0 as Any } ?? NSNull()]
+}
+
+private static func testDownloadProgressAndETA() {
+    let t0 = Date(timeIntervalSince1970: 1_000)
+    var estimator = DownloadRateEstimator(attempt: "a")
+    estimator.record(bytes: 0, at: t0)
+    expect(!estimator.hasEstimate, "one sample is not a rate")
+    estimator.record(bytes: 10_000_000, at: t0.addingTimeInterval(0.5))
+    expect(!estimator.hasEstimate, "no estimate inside the one-second warmup")
+    estimator.record(bytes: 20_000_000, at: t0.addingTimeInterval(1.0))
+    expect(estimator.hasEstimate && abs((estimator.bytesPerSecond ?? 0) - 20_000_000) < 1,
+           "steady 20 MB/s reads as 20 MB/s")
+    estimator.record(bytes: 30_000_000, at: t0.addingTimeInterval(2.0))
+    let smoothed = estimator.bytesPerSecond ?? 0
+    expect(smoothed < 20_000_000 && smoothed > 10_000_000,
+           "a slower interval pulls the rate down gradually, not all at once")
+    estimator.record(bytes: 5_000_000, at: t0.addingTimeInterval(3.0))
+    expect(!estimator.hasEstimate, "a rewound counter (file restart) restarts the estimate")
+
+    let text = DownloadProgressText(received: 140_000_000, total: 335_000_000,
+                                    bytesPerSecond: 10_000_000, hasSamples: true)
+    expect(text.percent == 41 && text.bytes == "140 / 335 MB",
+           "percent floors and bytes share the total's unit: \(text.bytes)")
+    expect(text.summary == "41% · ~20s left", "summary reads percent and time left: \(text.summary)")
+    let warming = DownloadProgressText(received: 1_000_000, total: 335_000_000,
+                                       bytesPerSecond: 10_000_000, hasSamples: false)
+    expect(warming.timeRemaining == "Calculating time…", "no time estimate before enough samples")
+    expect(DownloadProgressText.timeRemaining(125) == "~3m left"
+           && DownloadProgressText.timeRemaining(3_900) == "~1h 5m left"
+           && DownloadProgressText.timeRemaining(0.4) == "Almost done"
+           && DownloadProgressText.timeRemaining(12.2) == "~12s left",
+           "time left reads in seconds, minutes, then hours")
+    let large = DownloadProgressText(received: 400_000_000, total: 1_600_000_000,
+                                     bytesPerSecond: nil, hasSamples: false)
+    expect(large.bytes == "0.4 / 1.6 GB", "gigabyte totals use GB: \(large.bytes)")
+    let unknown = DownloadProgressText(received: 140_000_000, total: nil,
+                                       bytesPerSecond: nil, hasSamples: false)
+    expect(unknown.bytes == "140 MB" && unknown.percent == nil,
+           "an unknown total shows bytes received only")
+    let done = DownloadProgressText(received: 334_999_999, total: 335_000_000,
+                                    bytesPerSecond: 1, hasSamples: true)
+    expect(done.percent == 99, "a transfer never reads 100% before it finishes")
+
+    // The live state feeds its estimator from successive snapshots.
+    var clock = t0
+    let state = DownloadState()
+    state.now = { clock }
+    state.connect()
+    let model = STTModel.cohereNanoID
+    for (step, bytes) in [Int64(0), 50_000_000, 100_000_000].enumerated() {
+        clock = t0.addingTimeInterval(Double(step))
+        _ = state.apply(DownloadSnapshot.parse(recoveryWire(
+            [downloadingItem(model, bytes: bytes, total: 340_000_000)], boot: "eta", sequence: step + 1))!)
+    }
+    let item = state.downloads[0]
+    let progress = state.progress(for: item)
+    expect(progress?.secondsRemaining.map { abs($0 - 4.8) < 0.01 } == true,
+           "240 MB left at 50 MB/s is 4.8 s: \(String(describing: progress?.secondsRemaining))")
+    clock = t0.addingTimeInterval(3)
+    _ = state.apply(DownloadSnapshot.parse(recoveryWire(
+        [downloadingItem(model, bytes: 10_000_000, total: 340_000_000, attempt: "a2")],
+        boot: "eta", sequence: 4))!)
+    expect(state.progress(for: state.downloads[0])?.hasSamples == false,
+           "a new attempt starts its own estimate")
+}
+
+private static func testOptimisticModelSelection() {
+    let turbo = "mlx-community/whisper-large-v3-turbo"
+    let cohere = STTModel.cohereNanoID
+    let qwen = "mlx-community/Qwen3-ASR-1.7B-4bit"
+    var commands: [[String: Any]] = []
+    let state = DownloadState()
+    state.bind { commands.append($0) }
+    state.connect()
+    _ = state.apply(DownloadSnapshot.parse(recoveryWire(
+        [downloadingItem(turbo, bytes: 1, total: 1, state: "ready", active: turbo)],
+        boot: "pick", sequence: 1))!)
+    expect(state.rowPhase(model: turbo, kind: .stt, active: turbo, cached: true) == .active,
+           "the serving model reads Active")
+    expect(state.rowPhase(model: qwen, kind: .stt, active: turbo, cached: true) == .downloaded,
+           "a cached, unpicked model reads Downloaded")
+    expect(state.rowPhase(model: cohere, kind: .stt, active: turbo, cached: false) == .idle,
+           "an uncached, unpicked model carries no tag")
+
+    expect(state.select(model: cohere, kind: .stt), "a live engine accepts the pick")
+    expect(state.pending[.stt] == cohere && state.displayedSelection(.stt, active: turbo) == cohere,
+           "the checkmark moves on click, before any engine reply")
+    expect(commands.last?["cmd"] as? String == "set_model"
+           && commands.last?["model"] as? String == cohere, "the pick is sent as set_model")
+    expect(state.rowPhase(model: cohere, kind: .stt, active: turbo, cached: false) == .preparing,
+           "no bytes yet reads Preparing download")
+    expect(state.rowPhase(model: cohere, kind: .stt, active: turbo, cached: true) == .loading,
+           "a cached pick skips straight to Loading")
+    expect(state.rowPhase(model: turbo, kind: .stt, active: turbo, cached: true) == .activeUntilReady,
+           "the old model reads Active until ready")
+
+    _ = state.apply(DownloadSnapshot.parse(recoveryWire([
+        downloadingItem(turbo, bytes: 1, total: 1, state: "ready", active: turbo),
+        downloadingItem(cohere, bytes: 140_000_000, total: 340_000_000, active: turbo),
+    ], boot: "pick", sequence: 2))!)
+    let downloading = state.rowPhase(model: cohere, kind: .stt, active: turbo, cached: false)
+    if case .downloading(let progress) = downloading {
+        expect(progress.percent == 41 && progress.bytes == "140 / 340 MB",
+               "the picked row carries its own progress")
+    } else {
+        expect(false, "bytes arriving read as downloading, got \(downloading)")
+    }
+    expect(downloading.isChosen && downloading.isInFlight, "a downloading pick is checked and cancellable")
+    _ = state.apply(DownloadSnapshot.parse(recoveryWire([
+        downloadingItem(turbo, bytes: 1, total: 1, state: "ready", active: turbo),
+        downloadingItem(cohere, bytes: 340_000_000, total: 340_000_000, state: "loading", active: turbo),
+    ], boot: "pick", sequence: 3))!)
+    expect(state.rowPhase(model: cohere, kind: .stt, active: turbo, cached: false) == .loading,
+           "verifying and loading read Loading into memory")
+
+    // Cancel: the checkmark returns at once and the serving model is re-requested.
+    expect(!state.cancelSelection(.stt, revertTo: ""), "nothing to fall back on, no cancel")
+    expect(state.cancelSelection(.stt, revertTo: turbo), "a pick in flight can be cancelled")
+    expect(state.pending[.stt] == turbo && state.displayedSelection(.stt, active: turbo) == turbo,
+           "cancel moves the checkmark back immediately")
+    expect(commands.last?["model"] as? String == turbo && commands.last?["request_id"] != nil,
+           "cancel supersedes the pick with a tracked request for the serving model")
+    expect(state.rowPhase(model: turbo, kind: .stt, active: turbo, cached: true) == .active,
+           "the serving model reads Active again")
+    let superseded: [String: Any] = ["category": "cancelled", "code": "model_selection_superseded",
+                                     "message": "Model selection changed before adoption.", "retryable": false]
+    _ = state.apply(DownloadSnapshot.parse(recoveryWire([
+        downloadingItem(turbo, bytes: 1, total: 1, state: "ready", active: turbo),
+        downloadingItem(cohere, bytes: 340_000_000, total: 340_000_000, state: "failed",
+                        active: turbo, error: superseded),
+    ], boot: "pick", sequence: 4))!)
+    expect(!state.isUserVisibleFailure(state.downloads[1])
+           && state.rowPhase(model: cohere, kind: .stt, active: turbo, cached: true) == .downloaded,
+           "the supersession a Cancel causes is not shown as a failure")
+    state.reject(model: cohere, kind: .stt, requestID: "stale", message: "late")
+    expect(state.selectionErrors[.stt] == nil && state.pending[.stt] == turbo,
+           "a late reply for the cancelled pick changes nothing")
+    state.accept(model: turbo, kind: .stt, requestID: commands.last?["request_id"] as? String)
+    expect(state.pending[.stt] == nil, "the engine's model_set settles the revert")
+
+    // Re-pick, then live adoption settles it.
+    expect(state.select(model: cohere, kind: .stt), "the cancelled model can be picked again")
+    expect(state.abandoned[.stt] == nil, "picking again clears the cancelled mark")
+    _ = state.apply(DownloadSnapshot.parse(recoveryWire([
+        downloadingItem(turbo, bytes: 1, total: 1, state: "ready", active: cohere),
+        downloadingItem(cohere, bytes: 1, total: 1, attempt: "a2", state: "ready", active: cohere),
+    ], boot: "pick", sequence: 5))!)
+    expect(state.pending[.stt] == nil
+           && state.rowPhase(model: cohere, kind: .stt, active: cohere, cached: true) == .active,
+           "adoption settles the pick and the new model reads Active")
+    expect(state.rowPhase(model: turbo, kind: .stt, active: cohere, cached: true) == .downloaded,
+           "the previous model reads Downloaded: switching back is instant")
+
+    // Retry clears stale selection errors and renders inline download progress.
+    let lfm3 = CleanupModel.recommendedFastID
+    let qwen4B = CleanupModel.maxAccuracy8BitID
+    expect(state.select(model: lfm3, kind: .cleanup), "select LFM3 Fast")
+    let failedReq = commands.last?["request_id"] as? String ?? ""
+    state.reject(model: lfm3, kind: .cleanup, requestID: failedReq,
+                 message: "set_model: Connection interrupted. Retry the download.")
+    var failedLFM3 = downloadingItem(lfm3, bytes: 0, total: 1_099_627_136,
+                                     attempt: "lfm-1", state: "failed", active: qwen4B,
+                                     error: ["category": "network", "code": "network_error",
+                                             "message": "Connection interrupted. Retry the download.",
+                                             "retryable": true])
+    failedLFM3["kind"] = "cleanup"
+    failedLFM3["retry_allowed"] = true
+    _ = state.apply(DownloadSnapshot.parse(recoveryWire([failedLFM3], boot: "pick", sequence: 6))!)
+    expect(state.selectionErrors[.cleanup] != nil, "selection error is recorded before retry")
+    state.request(state.downloads[0], .retry)
+    expect(state.selectionErrors[.cleanup] == nil,
+           "clicking Retry clears stale set_model selection errors immediately")
+    var retryingLFM3 = downloadingItem(lfm3, bytes: 120_000_000, total: 1_099_627_136,
+                                       attempt: "lfm-2", state: "downloading", active: qwen4B)
+    retryingLFM3["kind"] = "cleanup"
+    _ = state.apply(DownloadSnapshot.parse(recoveryWire([retryingLFM3], boot: "pick", sequence: 7))!)
+    if case .downloading(let retryProgress) = state.rowPhase(model: lfm3, kind: .cleanup,
+                                                             active: qwen4B, cached: false) {
+        expect(retryProgress.percent == 10, "retrying download renders inline progress on its row")
+    } else {
+        expect(false, "expected retrying download row to be in .downloading phase")
+    }
+
+    // SettingsModel: re-picking the serving row while another loads is Cancel.
+    let config = AppConfig.shared
+    let originalModel = config.sttModel
+    defer { config.sttModel = originalModel }
+    config.sttModel = turbo
+    var sent: [[String: Any]] = []
+    let supervisor = EngineSupervisor.forSelftest(
+        commandSink: { sent.append($0) }, readyOverride: { false }, restartSink: {})
+    supervisor.simulateState(.connecting)
+    supervisor.engineClient(supervisor.client, didReceive: .downloadStatus(
+        DownloadSnapshot.parse(recoveryWire(
+            [downloadingItem(turbo, bytes: 1, total: 1, state: "ready", active: turbo)],
+            boot: "settings-pick"))!))
+    let fixture = DictionaryRepositoryFixture()
+    defer { fixture.remove(); supervisor.downloads.disconnect() }
+    let repository = makeSyncRepository(fixture)
+    let sync = ICloudDictionarySync(repository: repository, transport: FakeDictionarySyncTransport(),
+                                    identityURL: fixture.directory.appendingPathComponent("identity"))
+    let settings = SettingsModel(supervisor: supervisor, dictionary: repository, dictionarySync: sync)
+    settings.setSpeechModel(cohere)
+    expect(settings.downloads.pending[.stt] == cohere && settings.canCancelPendingSelection(.stt),
+           "Settings records the pick synchronously and offers Cancel")
+    settings.setSpeechModel(turbo)
+    expect(settings.downloads.pending[.stt] == turbo && !settings.canCancelPendingSelection(.stt)
+           && sent.last?["cmd"] as? String == "set_model" && sent.last?["model"] as? String == turbo,
+           "clicking the serving row cancels the switch")
+}
+
+private static func testModelUpgradePromptPolicy() {
+    let turbo = "mlx-community/whisper-large-v3-turbo"
+    let lfm3 = CleanupModel.recommendedFastID
+    let qwen4B = CleanupModel.maxAccuracy8BitID
+    func offer(
+        onboarded: Bool = true, seen: String? = nil, stt: String = turbo,
+        cleanup: Bool = true, writing: String? = CleanupModel.recommendedFastID,
+        legacy: Bool = false, scope: String = "english", ram: Double = 16
+    ) -> ModelUpgradeOffer? {
+        ModelUpgradePromptPolicy.offer(
+            onboardedBeforeLaunch: onboarded, seenMilestone: seen, sttModel: stt,
+            cleanupEnabled: cleanup, cleanupModel: writing, legacyNativeCleanup: legacy,
+            languageScope: scope, ramGB: ram)
+    }
+    expect(offer(onboarded: false) == nil, "a fresh install never sees the announcement")
+    expect(offer(stt: "mlx-community/Qwen3-ASR-1.7B-4bit", writing: lfm3) == nil,
+           "already on Qwen3-ASR and LFM3: nothing to offer")
+    expect(offer(stt: STTModel.cohereNanoID, writing: nil) == nil,
+           "Cohere Nano with the default writing model: nothing to offer")
+    expect(offer(stt: STTModel.cohereNanoID, cleanup: false, writing: qwen4B) == nil,
+           "Smart Writing off is not a writing upgrade")
+    expect(offer(stt: "/Users/me/ggml-large.bin", writing: lfm3) == nil,
+           "a custom local weights file is a deliberate choice, not an upgrade target")
+    expect(offer(stt: STTModel.cohereNanoID, writing: qwen4B, legacy: true) == nil,
+           "the old LFM3 trial switch already runs LFM3")
+
+    let english = offer()
+    expect(english?.offersSpeech == true && english?.offersWriting == false
+           && english?.recommendedSpeech == STTModel.cohereNanoID
+           && english?.speechOptions.map(\.id) == [STTModel.cohereNanoID, "mlx-community/Qwen3-ASR-1.7B-4bit"],
+           "Whisper Turbo in English gets the speech card with Cohere preselected")
+    let small = offer(scope: "multilingual", ram: 8)
+    expect(small?.recommendedSpeech == "mlx-community/Qwen3-ASR-0.6B-8bit",
+           "multilingual on an 8 GB Mac preselects Qwen3-ASR Fast")
+    expect(offer(scope: "multilingual", ram: 32)?.recommendedSpeech == "mlx-community/Qwen3-ASR-1.7B-4bit",
+           "multilingual on a roomy Mac preselects Qwen3-ASR")
+    let writingOnly = offer(stt: "mlx-community/Qwen3-ASR-1.7B-4bit", writing: qwen4B)
+    expect(writingOnly?.offersSpeech == false && writingOnly?.offersWriting == true,
+           "Qwen 4B gets only the Smart Writing card")
+    expect(offer(stt: "ConwayResearch/Underdog-Bark-3.0", writing: lfm3)?.offersSpeech == true
+           && offer(stt: "mlx-community/parakeet-tdt-0.6b-v3", writing: lfm3)?.offersSpeech == true,
+           "Bark and Parakeet get the speech card")
+
+    // The sheet's answers.
+    let both = ModelUpgradePromptModel(offer: offer(writing: qwen4B)!)
+    expect(both.offersKeepSpeech && both.plannedSpeech == STTModel.cohereNanoID
+           && both.plannedWriting == lfm3, "both cards preselect the recommended switches")
+    both.speechChoice = ModelUpgradePromptModel.keepSpeech
+    expect(both.plannedSpeech == nil && both.hasChange, "keeping speech still switches writing")
+    both.switchWriting = false
+    expect(!both.hasChange, "nothing chosen leaves nothing to switch")
+    expect(!ModelUpgradePromptModel(offer: english!).offersKeepSpeech,
+           "one card needs no Keep option: Keep Current covers it")
+    var switched: (String?, String?)?
+    var kept = false
+    let sheet = ModelUpgradePromptModel(offer: offer(writing: qwen4B)!)
+    sheet.onSwitch = { switched = ($0, $1) }
+    sheet.onKeep = { kept = true }
+    sheet.confirm()
+    sheet.keep()
+    expect(switched?.0 == STTModel.cohereNanoID && switched?.1 == lfm3 && kept,
+           "Switch & Download hands over both picks; Keep Current answers too")
+
+    // An answer persists per milestone and silences the prompt.
+    let directory = FileManager.default.temporaryDirectory
+        .appendingPathComponent("velora-upgrade-\(UUID().uuidString)", isDirectory: true)
+    try? FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: directory) }
+    let suite = "velora-upgrade-\(UUID().uuidString)"
+    let defaults = UserDefaults(suiteName: suite)!
+    defer { defaults.removePersistentDomain(forName: suite) }
+    let config = AppConfig(
+        defaults: defaults,
+        settingsFileURL: directory.appendingPathComponent("settings.json"),
+        engineConfigURL: directory.appendingPathComponent("config.json"),
+        registerDefaults: false)
+    expect(config.modelUpgradePromptSeenMilestone == nil, "a new Mac has not answered")
+    config.modelUpgradePromptSeenMilestone = ModelUpgradePromptPolicy.milestone
+    expect(offer(seen: config.modelUpgradePromptSeenMilestone) == nil,
+           "after Keep Current or Switch, the same milestone never shows again")
+    expect(offer(seen: "2025-older-milestone") != nil, "a later milestone may announce again")
 }
 
 /// Setup's Smart Writing answer. A first run writes it where the engine

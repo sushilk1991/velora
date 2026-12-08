@@ -2,6 +2,8 @@
 
 - Qwen3ASRBackend: mlx-audio — multilingual native PCM recognition with
   hotword biasing, shared pause segments and LocalAgreement previews.
+- TranscribeCppCohereBackend: transcribe.cpp — Cohere Transcribe 2 Nano in
+  clean style; same audio-only gating and lifecycle as Qwen3-ASR.
 - ParakeetBackend: parakeet-mlx — each pause-bounded segment is decoded whole
   DURING recording, so stop→transcript only decodes the tail.
 - WhisperBackend: mlx-whisper — accumulates PCM, batch-transcribes on stop,
@@ -1712,6 +1714,37 @@ class WhisperBackend:
                 log.exception("prompt-free whisper recovery decode failed")
         return text
 
+    def _speech_only_audio(
+        self, audio: np.ndarray, *, had_speech: bool | None,
+        ignore_stop_tail: bool,
+    ) -> np.ndarray | None:
+        """Audio trimmed to its speech-level span, or None when it has none.
+
+        For models that decode every sample they are handed (Qwen3-ASR,
+        Cohere): leading/trailing room tone and the stop-key click are cut
+        here instead of with text heuristics after the decode."""
+        if had_speech is None:
+            had_speech = self._span_had_speech
+        evidence = (audio[:-_STOP_NOISE_SAMPLES]
+                    if ignore_stop_tail and len(audio) > _STOP_NOISE_SAMPLES else audio)
+        reference = self._speech_reference()
+        if (not had_speech or len(audio) < MIN_FINAL_AUDIO_S * SAMPLE_RATE
+                or not _reaches_speech_level(evidence, reference)
+                or _is_room_tone(evidence, self._noise_floor())):
+            return None
+        # The stop-key tail stays only when it carries speech (a stop pressed
+        # mid-word); a click or room tone there is never decoded.
+        search = audio
+        if evidence is not audio and not _reaches_speech_level(
+                audio[-_STOP_NOISE_SAMPLES:], reference):
+            search = evidence
+        # Same adaptive level as SilenceTracker: 15% of speech, 0.003 floor.
+        bounds = _speech_bounds(search, max(_SPEECH_ACTIVE_RMS, 0.15 * reference))
+        if bounds is None:
+            return None
+        return audio[max(0, bounds[0] - _QWEN_SPEECH_PAD_SAMPLES):
+                     min(len(search), bounds[1] + _QWEN_SPEECH_PAD_SAMPLES)]
+
     def _strip_final_prompt_echo(self, text: str) -> str:
         stripped = strip_prompt_echo(text, self.initial_prompt, allow_trailing=True)
         if stripped != text.strip():
@@ -2023,8 +2056,12 @@ class WhisperBackend:
 # Qwen3-ASR decodes every sample it is handed: a 2.8 s flat 0.002 RMS tail
 # plus the stop-key click came back as invented trailing words ("So pretty.",
 # "and.") in the field (2026-12-07). Speech is padded on both sides so soft
-# onsets and word endings below the frame threshold are kept.
+# onsets and word endings below the frame threshold are kept. Cohere Nano
+# shares the same trim (_speech_only_audio).
 _QWEN_SPEECH_PAD_SAMPLES = int(0.2 * SAMPLE_RATE)
+# Cohere Nano decodes a dictation window in ~36 ms (M5 Max, Q4_K_M), so the
+# HUD preview can refresh at the shared floor's 0.25 s rather than Qwen's 0.35.
+_COHERE_PREVIEW_INTERVAL_S = 0.25
 
 
 def _speech_bounds(audio: np.ndarray, threshold: float) -> tuple[int, int] | None:
@@ -2083,27 +2120,10 @@ class Qwen3ASRBackend(WhisperBackend):
         self, audio: np.ndarray, *, had_speech: bool | None = None,
         ignore_stop_tail: bool = False,
     ) -> str:
-        if had_speech is None:
-            had_speech = self._span_had_speech
-        evidence = (audio[:-_STOP_NOISE_SAMPLES]
-                    if ignore_stop_tail and len(audio) > _STOP_NOISE_SAMPLES else audio)
-        reference = self._speech_reference()
-        if (not had_speech or len(audio) < MIN_FINAL_AUDIO_S * SAMPLE_RATE
-                or not _reaches_speech_level(evidence, reference)
-                or _is_room_tone(evidence, self._noise_floor())):
+        audio = self._speech_only_audio(
+            audio, had_speech=had_speech, ignore_stop_tail=ignore_stop_tail)
+        if audio is None:
             return ""
-        # The stop-key tail stays only when it carries speech (a stop pressed
-        # mid-word); a click or room tone there is never decoded.
-        search = audio
-        if evidence is not audio and not _reaches_speech_level(
-                audio[-_STOP_NOISE_SAMPLES:], reference):
-            search = evidence
-        # Same adaptive level as SilenceTracker: 15% of speech, 0.003 floor.
-        bounds = _speech_bounds(search, max(_SPEECH_ACTIVE_RMS, 0.15 * reference))
-        if bounds is None:
-            return ""
-        audio = audio[max(0, bounds[0] - _QWEN_SPEECH_PAD_SAMPLES):
-                      min(len(search), bounds[1] + _QWEN_SPEECH_PAD_SAMPLES)]
         if self._model is None:
             raise RuntimeError("Qwen3-ASR is not loaded")
         from .models import QWEN_ASR_LANGUAGES
@@ -2180,6 +2200,31 @@ class BarkBackend(ParakeetBackend):
         _clear_mlx_cache()
 
 
+_transcribe_cpp_logs_routed = False
+
+
+def _route_transcribe_cpp_logs() -> None:
+    """Send transcribe.cpp's native log through `logging`, chatter at DEBUG.
+
+    0.6.0 prints scheduler lines to stderr on every decode, and the app
+    captures engine stderr into engine.log: several lines a second at a
+    0.25 s preview cadence. Installed once, before the first model load.
+    """
+    global _transcribe_cpp_logs_routed
+    if _transcribe_cpp_logs_routed:
+        return
+    import transcribe_cpp
+
+    set_log_callback = getattr(transcribe_cpp, "set_log_callback", None)
+    if set_log_callback is None:
+        return
+    native_log = logging.getLogger("velora.transcribe_cpp")
+    levels = {2: logging.WARNING, 3: logging.ERROR}  # 1 info, 4 debug
+    set_log_callback(lambda level, message: native_log.log(
+        levels.get(level, logging.DEBUG), "%s", message.rstrip()))
+    _transcribe_cpp_logs_routed = True
+
+
 class TranscribeCppWhisperBackend(WhisperBackend):
     """Whisper Q8 through transcribe.cpp, retaining Velora's session logic."""
 
@@ -2199,6 +2244,7 @@ class TranscribeCppWhisperBackend(WhisperBackend):
         from .models import ensure_downloaded
 
         self._model_path = ensure_downloaded(self.model_id)
+        _route_transcribe_cpp_logs()
         t0 = time.perf_counter()
         self._native_model = Model(self._model_path)
         self._native_session = self._native_model.session()
@@ -2271,6 +2317,82 @@ class TranscribeCppWhisperBackend(WhisperBackend):
                 for segment in result.segments
             ],
         }
+
+
+class TranscribeCppCohereBackend(WhisperBackend):
+    """Cohere Transcribe 2 Nano through transcribe.cpp (Metal, else CPU).
+
+    Like Qwen3-ASR, only audio evidence gates decoding: the shared speech
+    trim drops room tone and the stop-key click, and Whisper's prompt-echo
+    and segment-quality heuristics are bypassed. `clean` style removes
+    fillers and false starts in the model itself. Cohere has no context
+    prompt or vocabulary, so this backend deliberately has no
+    set_vocabulary(); load failures surface instead of switching to a
+    1.6 GB Whisper download.
+    """
+
+    preview_interval_s = _COHERE_PREVIEW_INTERVAL_S
+
+    def __init__(self, model_id: str, language: str = "auto") -> None:
+        super().__init__(model_id, language)
+        self._native_model: Any = None
+        self._native_session: Any = None
+
+    def load(self) -> None:
+        from transcribe_cpp import Model
+
+        from .models import ensure_downloaded
+
+        self._model_path = ensure_downloaded(self.model_id)
+        _route_transcribe_cpp_logs()
+        t0 = time.perf_counter()
+        self._native_model = Model(self._model_path)
+        self._native_session = self._native_model.session()
+        self._loaded = True
+        log.info("transcribe.cpp cohere weights loaded %s in %.2fs",
+                 self.model_id, time.perf_counter() - t0)
+
+    def close(self) -> None:
+        """Release native handles explicitly on their owning STT thread."""
+        session, self._native_session = self._native_session, None
+        model, self._native_model = self._native_model, None
+        self._loaded = False
+        try:
+            if session is not None:
+                session.close()
+        finally:
+            if model is not None:
+                model.close()
+
+    def _release_decode_cache(self) -> None:
+        """Native decode owns no MLX buffers; close() releases its handles."""
+
+    def _language_hint(self) -> str | None:
+        from .models import COHERE_NANO_LANGUAGES
+
+        hint = (whisper_language(self.language) or "").lower()
+        # Unsupported hints (hi, ru, ...) fall back to auto-LID: the chat
+        # template rejects them outright.
+        return hint if hint in COHERE_NANO_LANGUAGES else None
+
+    def _decode(
+        self, audio: np.ndarray, *, had_speech: bool | None = None,
+        ignore_stop_tail: bool = False,
+    ) -> str:
+        audio = self._speech_only_audio(
+            audio, had_speech=had_speech, ignore_stop_tail=ignore_stop_tail)
+        if audio is None:
+            return ""
+        if self._native_session is None:
+            raise RuntimeError("Cohere Transcribe is not loaded")
+        result = self._native_session.run(
+            np.ascontiguousarray(audio, dtype=np.float32),
+            language=self._language_hint(), transcript_style="clean",
+        )
+        return (result.text or "").strip()
+
+    def _strip_final_prompt_echo(self, text: str) -> str:
+        return text.strip()
 
 
 class FakeBackend:
@@ -2373,7 +2495,7 @@ def fake_stt_enabled() -> bool:
 def create_backend(model_id: str, language: str = "auto") -> STTBackend:
     """Backend selection from config (and VELORA_FAKE_STT for tests).
 
-    Qwen3-ASR and Whisper honor `language` ("auto" → autodetect).
+    Qwen3-ASR, Cohere and Whisper honor `language` ("auto" → autodetect).
     """
     if fake_stt_enabled():
         return FakeBackend(model_id, language)
@@ -2386,6 +2508,8 @@ def create_backend(model_id: str, language: str = "auto") -> STTBackend:
         return BarkBackend(model_id, coreml=info.backend == "bark-coreml")
     if info is not None and info.backend == "transcribe-cpp":
         return TranscribeCppWhisperBackend(model_id, language)
+    if info is not None and info.backend == "transcribe-cpp-cohere":
+        return TranscribeCppCohereBackend(model_id, language)
     path = Path(model_id).expanduser()
     if path.is_file() and path.suffix.lower() in (".bin", ".gguf"):
         with path.open("rb") as handle:

@@ -53,6 +53,11 @@ struct STTModel: Identifiable, Equatable {
             languages: "Highest Qwen3-ASR accuracy. 30 languages and bilingual code-switching"
         ),
         STTModel(
+            id: cohereNanoID,
+            displayName: "Cohere Transcribe 2 Nano", size: "0.34 GB", speed: "Instant",
+            languages: "Fastest and most accurate for English and 13 European/Asian languages (~35 ms, 340 MB). For Hindi/Hinglish or custom dictionary hotwords, use Qwen3-ASR."
+        ),
+        STTModel(
             id: "mlx-community/whisper-large-v3-turbo",
             displayName: "Whisper Turbo",
             size: "1.6 GB", speed: "Fast", languages: "99 languages, including Hindi"
@@ -139,12 +144,24 @@ struct STTModel: Identifiable, Equatable {
         let scope = ["english", "multilingual"].contains(languageScope) ? languageScope : "multilingual"
         switch scope {
         case "english":
-            return "mlx-community/Qwen3-ASR-0.6B-8bit"
+            return cohereNanoID
         default:
             return ramGB >= 16
                 ? "mlx-community/Qwen3-ASR-1.7B-4bit"
                 : "mlx-community/Qwen3-ASR-0.6B-8bit"
         }
+    }
+
+    /// Cohere Transcribe 2 Nano, Q4_K_M GGUF: the English-only default. The
+    /// engine registry (`models.py`) carries the same ID.
+    static let cohereNanoID = "handy-computer/cohere-transcribe-2.0-nano-gguf:Q4_K_M"
+
+    /// Current-generation speech models: any Qwen3-ASR tier or Cohere Nano.
+    /// Anything else (Whisper, Parakeet, Bark) predates them.
+    static func isCurrentGeneration(_ id: String) -> Bool {
+        let resolved = superseded[id] ?? id
+        return resolved.hasPrefix("mlx-community/Qwen3-ASR-")
+            || resolved.hasPrefix("handy-computer/cohere-transcribe-")
     }
 
     static var defaultID: String {
@@ -372,6 +389,7 @@ final class AppConfig {
 
     private enum Key {
         static let onboardingComplete = "velora.onboardingComplete"
+        static let modelUpgradePromptSeen = "velora.modelUpgradePromptSeenMilestone"
         /// Legacy P0 curated-picker value (`HotkeyChoice` raw string).
         static let legacyHotkey = "velora.hotkey"
         /// Recorder-era hotkey (`Hotkey.defaultsRepresentation` dictionary).
@@ -985,6 +1003,20 @@ final class AppConfig {
     var onboardingComplete: Bool {
         get { readLocalSetting(\.onboardingComplete) }
         set { updateLocalSettings { $0.onboardingComplete = newValue } }
+    }
+
+    /// The newest "faster models are ready" announcement this Mac has
+    /// answered (`ModelUpgradePromptPolicy.milestone`). Machine-local on
+    /// purpose: each Mac has its own downloads to decide about.
+    var modelUpgradePromptSeenMilestone: String? {
+        get { defaults.string(forKey: Key.modelUpgradePromptSeen) }
+        set {
+            if let newValue {
+                defaults.set(newValue, forKey: Key.modelUpgradePromptSeen)
+            } else {
+                defaults.removeObject(forKey: Key.modelUpgradePromptSeen)
+            }
+        }
     }
 
     /// The dictation hotkey (recorder format; default Right Option).

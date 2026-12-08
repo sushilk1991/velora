@@ -33,6 +33,17 @@ WHISPER_CPP_TINY_EN_SHA256 = "921e4cf8686fdd993dcd081a5da5b6c365bfde1162e72b08d7
 WHISPER_CPP_BASE_EN_SHA256 = "a03779c86df3323075f5e796cb2ce5029f00ec8869eee3fdfb897afe36c6d002"
 WHISPER_CPP_BASE_SHA256 = "60ed5bc3dd14eea856493d334349b405782ddcaf0028d4b5df4088345fba2efe"
 WHISPER_CPP_SMALL_EN_SHA256 = "c6138d6d58ecc8322097e0f987c32f1be8bb0a18532a3f88f734d1bbf9c41e5d"
+# Cohere Transcribe 2 Nano (Apache-2.0) as a transcribe.cpp GGUF. SHA-256 is
+# the Hub LFS digest at the pinned revision, re-hashed locally (2026-12-08).
+COHERE_NANO_MODEL = "handy-computer/cohere-transcribe-2.0-nano-gguf:Q4_K_M"
+COHERE_NANO_REPO = "handy-computer/cohere-transcribe-2.0-nano-gguf"
+COHERE_NANO_FILE = "cohere-transcribe-2.0-nano-Q4_K_M.gguf"
+COHERE_NANO_REVISION = "e964315c3683c5c767418452ccce0819f455ac11"
+COHERE_NANO_SHA256 = "96685bb54510d43e6cd7c729d02931a232466721cc4de3cec5d5d4f3438bcf81"
+# Cohere's language hints; anything else decodes with automatic language ID.
+COHERE_NANO_LANGUAGES = frozenset({
+    "en", "es", "fr", "de", "it", "pt", "el", "nl", "pl", "zh", "ja", "ko", "vi", "ar",
+})
 # Native LFM3 writing model: Velora's own Q4_K_M fine-tune served by the
 # bundled velora-cleanup-native worker, not mlx-lm. One pinned GGUF downloads
 # from a GitHub release; native_runtime owns its SHA, size and local paths.
@@ -49,6 +60,7 @@ _SINGLE_FILE_MODELS = {
     WHISPER_CPP_BASE_EN: "ggml-base.en.bin",
     WHISPER_CPP_BASE: "ggml-base.bin",
     WHISPER_CPP_SMALL_EN: "ggml-small.en.bin",
+    COHERE_NANO_MODEL: COHERE_NANO_FILE,
 }
 # Model ids that are not themselves Hub repo ids (a colon selects one file
 # out of a many-model repository); ensure_downloaded downloads from here.
@@ -57,6 +69,7 @@ _SINGLE_FILE_REPOS = {
     WHISPER_CPP_BASE_EN: WHISPER_CPP_REPO,
     WHISPER_CPP_BASE: WHISPER_CPP_REPO,
     WHISPER_CPP_SMALL_EN: WHISPER_CPP_REPO,
+    COHERE_NANO_MODEL: COHERE_NANO_REPO,
 }
 _SINGLE_FILE_REVISIONS = {
     TRANSCRIBE_CPP_Q8_MODEL: TRANSCRIBE_CPP_Q8_REVISION,
@@ -64,6 +77,7 @@ _SINGLE_FILE_REVISIONS = {
     WHISPER_CPP_BASE_EN: WHISPER_CPP_REVISION,
     WHISPER_CPP_BASE: WHISPER_CPP_REVISION,
     WHISPER_CPP_SMALL_EN: WHISPER_CPP_REVISION,
+    COHERE_NANO_MODEL: COHERE_NANO_REVISION,
 }
 _SINGLE_FILE_SHA256 = {
     TRANSCRIBE_CPP_Q8_MODEL: TRANSCRIBE_CPP_Q8_SHA256,
@@ -71,6 +85,7 @@ _SINGLE_FILE_SHA256 = {
     WHISPER_CPP_BASE_EN: WHISPER_CPP_BASE_EN_SHA256,
     WHISPER_CPP_BASE: WHISPER_CPP_BASE_SHA256,
     WHISPER_CPP_SMALL_EN: WHISPER_CPP_SMALL_EN_SHA256,
+    COHERE_NANO_MODEL: COHERE_NANO_SHA256,
 }
 
 # whisper.cpp weights that decode English only. The `.en` models carry one
@@ -94,7 +109,7 @@ def is_english_only_whisper_cpp(model_id: str) -> bool:
         return True
     return Path(model_id).name.lower().endswith(".en.bin")
 
-# Dictation language scopes select accuracy or latency within Qwen3-ASR.
+# Dictation language scopes pick the default STT model (see _STT_TIERS).
 LANGUAGE_SCOPES = ("multilingual", "english")
 
 BARK_MODEL = "ConwayResearch/Underdog-Bark-3.0"
@@ -149,7 +164,7 @@ class ModelInfo:
     id: str
     name: str  # short title for the Models pane ("Whisper Turbo")
     kind: str  # "stt" | "cleanup"
-    backend: str  # qwen3_asr | parakeet | whisper | transcribe-cpp | bark | bark-coreml | mlx-lm
+    backend: str  # qwen3_asr | parakeet | whisper | transcribe-cpp | transcribe-cpp-cohere | bark | bark-coreml | mlx-lm
     size: str  # human-readable download size
     description: str
 
@@ -169,6 +184,11 @@ REGISTRY: list[ModelInfo] = [
         id=QWEN_ASR_ACCURACY_MODEL, name="Qwen3-ASR Max Accuracy", kind="stt", backend="qwen3_asr",
         size="1.8 GB",
         description="Highest Qwen3-ASR accuracy, with a larger download and memory footprint. 30 languages and bilingual code-switching.",
+    ),
+    ModelInfo(
+        id=COHERE_NANO_MODEL, name="Cohere Transcribe 2 Nano", kind="stt",
+        backend="transcribe-cpp-cohere", size="0.34 GB",
+        description="Fastest and most accurate for English and 13 European/Asian languages (~35 ms, 340 MB). For Hindi/Hinglish or custom dictionary hotwords, use Qwen3-ASR.",
     ),
     ModelInfo(
         id="mlx-community/whisper-large-v3-turbo",
@@ -402,10 +422,11 @@ def recommended_cleanup_model(ram_gb: float | None = None) -> str:
 
 
 # STT defaults by language scope, tiered by RAM (GB), best-that-fits first.
-# English favors latency; multilingual favors accuracy at 16 GB and above.
-# Both tiers support the same 30 languages and bilingual code-switching.
+# English: Cohere Nano on every Mac (owner bench, 47 English clips: 2.6% WER
+# at ~36 ms p50 vs Qwen3-ASR 1.7B-4bit's 4.1% at ~151 ms). Multilingual keeps
+# Qwen3-ASR: Cohere has no Hindi/Hinglish and no hotwords.
 _STT_TIERS: dict[str, list[tuple[int, str]]] = {
-    "english": [(0, QWEN_ASR_FAST_MODEL)],
+    "english": [(0, COHERE_NANO_MODEL)],
     "multilingual": [
         (16, QWEN_ASR_MODEL),
         (0, QWEN_ASR_FAST_MODEL),

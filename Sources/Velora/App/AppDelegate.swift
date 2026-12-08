@@ -1,4 +1,5 @@
 import AppKit
+import Combine
 import Foundation
 
 enum MeetingProcessingHUDPolicy {
@@ -179,6 +180,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var meetingNotesController: MeetingNotesWindowController?
     private var onboardingController: OnboardingWindowController?
     private var engineStarted = false
+    /// Captured before onboarding can flip it: only users who finished setup
+    /// on an earlier launch see the "faster models" announcement.
+    private var onboardedBeforeLaunch = false
+    private var modelUpgradeChecked = false
+    private var modelUpgradeController: ModelUpgradePromptWindowController?
+    private var modelUpgradeReadiness: AnyCancellable?
     private var hotkeyObserver: NSObjectProtocol?
     private var updateCheckObserver: NSObjectProtocol?
     private var accessibilityObserver: NSObjectProtocol?
@@ -220,6 +227,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         MainMenu.install(target: self, hotkeys: globalHotkeys)
         SettingsModel.applyAppearance(config.appearance)
 
+        onboardedBeforeLaunch = config.onboardingComplete
         config.ensureVeloraDirectory()
         // settings.json is the app source of truth. Re-project its engine-facing
         // subset on every launch so a directly-copied portable file takes effect.
@@ -1019,6 +1027,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             }
             controller.onComplete = { [weak self] in
                 guard let self else { return }
+                // A first run already picked today's models; the upgrade
+                // announcement is for installs that predate them.
+                if !self.onboardedBeforeLaunch {
+                    self.config.modelUpgradePromptSeenMilestone = ModelUpgradePromptPolicy.milestone
+                }
                 self.startEngineIfNeeded()
                 // Permissions may have just been granted; reinstall listeners
                 // so the event tap picks up the new grant.
@@ -1029,6 +1042,56 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             onboardingController = controller
         }
         onboardingController?.show(startingAt: step)
+    }
+
+    // MARK: - New models announcement
+
+    /// Once per launch, after the engine first reports ready: a short settle
+    /// lets the first status and download snapshots land, so the offer reads
+    /// the models actually serving.
+    private func scheduleModelUpgradePrompt() {
+        guard !modelUpgradeChecked else { return }
+        modelUpgradeChecked = true
+        DispatchQueue.main.asyncAfter(deadline: .now() + 2) { [weak self] in
+            self?.presentModelUpgradePromptIfNeeded()
+        }
+    }
+
+    private func presentModelUpgradePromptIfNeeded() {
+        guard modelUpgradeController == nil, onboardingController?.window?.isVisible != true,
+              let offer = ModelUpgradePromptPolicy.offer(
+                onboardedBeforeLaunch: onboardedBeforeLaunch,
+                seenMilestone: config.modelUpgradePromptSeenMilestone,
+                sttModel: config.sttModel,
+                cleanupEnabled: config.cleanupEnabled,
+                cleanupModel: config.cleanupModel,
+                legacyNativeCleanup: config.legacyNativeCleanupEnabled,
+                languageScope: config.languageScope,
+                ramGB: Double(ProcessInfo.processInfo.physicalMemory) / 1_073_741_824)
+        else { return }
+        let model = ModelUpgradePromptModel(offer: offer, engineReady: supervisor.downloads.isCurrent)
+        modelUpgradeReadiness = supervisor.downloads.$isCurrent
+            .receive(on: DispatchQueue.main)
+            .sink { [weak model] in model?.engineReady = $0 }
+        let controller = ModelUpgradePromptWindowController(model: model)
+        model.onSwitch = { [weak self] speech, writing in
+            guard let self else { return }
+            self.config.modelUpgradePromptSeenMilestone = ModelUpgradePromptPolicy.milestone
+            self.sharedSettingsModel().applyModelUpgrade(speech: speech, writing: writing)
+            self.modelUpgradeController?.close()
+            self.showSettings(selecting: .models)
+        }
+        model.onKeep = { [weak self] in
+            self?.config.modelUpgradePromptSeenMilestone = ModelUpgradePromptPolicy.milestone
+            self?.modelUpgradeController?.close()
+        }
+        controller.onClose = { [weak self] in
+            self?.modelUpgradeController = nil
+            self?.modelUpgradeReadiness = nil
+        }
+        modelUpgradeController = controller
+        veloraLog("Velora: offering faster models (speech=\(offer.offersSpeech) writing=\(offer.offersWriting))")
+        controller.present()
     }
 
     private func sharedSettingsModel() -> SettingsModel {
@@ -1162,6 +1225,7 @@ extension AppDelegate: EngineSupervisorDelegate {
             // Engine startup can migrate legacy app assignments. Refresh after
             // that work so the listening HUD and final engine mode stay equal.
             ModeApplicationIndex.shared.reload()
+            scheduleModelUpgradePrompt()
         }
         dictation.handleEngineStateChange(state)
         transcriber.handleEngineStateChange(state)

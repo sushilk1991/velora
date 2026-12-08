@@ -444,7 +444,7 @@ struct OnboardingView: View {
                 .pickerStyle(.segmented)
                 .frame(width: OnboardingLayout.contentWidth)
                 Text(L10n.text(model.languageScope == "english"
-                     ? "Fastest. Uses Qwen3-ASR Fast, a smaller download."
+                     ? "Fastest. Uses Cohere Transcribe 2 Nano (~35 ms, 340 MB)."
                      : "Recommended. Mix English, Spanish, Hindi, and 27 more languages in one dictation."))
                     .font(.system(size: 12))
                     .foregroundStyle(.secondary)

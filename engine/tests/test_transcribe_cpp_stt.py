@@ -41,8 +41,8 @@ def test_pinned_transcribe_cpp_runtime_exports_the_adapter_contract():
         family=options,
     )
 
-    assert transcribe_cpp.__version__ == "0.1.3"
-    assert transcribe_cpp.native_version() == "0.1.3"
+    assert transcribe_cpp.__version__ == "0.6.0"
+    assert transcribe_cpp.native_version() == "0.6.0"
     assert transcribe_cpp.native_commit() != "unknown"
     assert transcribe_cpp.native_provider() == "transcribe-cpp-native"
 

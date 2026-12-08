@@ -15,6 +15,7 @@ import pytest
 from velora_engine import quant_cache
 from velora_engine.config import Config
 from velora_engine.models import (
+    COHERE_NANO_MODEL,
     LANGUAGE_SCOPES,
     QWEN_ASR_MODEL,
     QWEN_ASR_FAST_MODEL,
@@ -42,9 +43,9 @@ def _mlx_importable() -> bool:
 # ---- language-scope defaults -----------------------------------------------
 
 
-def test_recommended_stt_english_uses_fast_qwen_at_every_ram():
+def test_recommended_stt_english_uses_cohere_nano_at_every_ram():
     for ram in (4, 8, 16, 36, 128):
-        assert recommended_stt_model("english", ram) == QWEN_ASR_FAST_MODEL
+        assert recommended_stt_model("english", ram) == COHERE_NANO_MODEL
 
 
 def test_recommended_stt_multilingual_tiers_by_ram():

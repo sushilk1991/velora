@@ -168,7 +168,16 @@ class DownloadCoordinator:
         if entry.result:
             return entry.result
         # A caller's cancellation must not cancel the shared transfer for others.
-        return await asyncio.shield(entry.task)
+        try:
+            return await asyncio.shield(entry.task)
+        except asyncio.CancelledError:
+            # supersede_inflight stops the shared transfer itself and records
+            # why first; report that outcome rather than a caller cancellation.
+            caller = asyncio.current_task()
+            if (entry.error is not None and entry.task.cancelled()
+                    and not (caller is not None and caller.cancelling())):
+                raise entry.error from None
+            raise
 
     async def remove(self, model: str) -> int:
         if self._closed or model in self._removals:
@@ -217,6 +226,24 @@ class DownloadCoordinator:
             # retry accepts immediately; observe detached failures to avoid task warnings.
             entry.task.add_done_callback(self._observe)
             return self.snapshot()
+
+    async def supersede_inflight(self, keep_model: str, kind: str) -> None:
+        """Stop every other running transfer of `kind`.
+
+        Re-selecting the serving model abandons any switch in flight; leaving
+        its transfer running would keep pulling gigabytes nobody will load.
+        """
+        async with self._control:
+            for (model, entry_kind), entry in list(self._entries.items()):
+                if (entry_kind != kind or model == keep_model
+                        or entry.task is None or entry.task.done()):
+                    continue
+                error = _error("cancelled", "model_selection_superseded",
+                               "Model selection changed before adoption. Retry to select it again.")
+                # Record before stopping: waiters wake on the stop and read it.
+                entry.error = error
+                await self._stop_entry(entry)
+                self._update(entry, state="failed", retry_at=None, error=error.error)
 
     @staticmethod
     def _observe(task):

@@ -1,12 +1,18 @@
 // Interface essentials. Missing translations fall back to English.
+"%@ couldn’t finish" = "%@ couldn’t finish";
+"%@ paused, retrying shortly" = "%@ paused, retrying shortly";
 "%@ shortcut" = "%@ shortcut";
 "0:08" = "0:08";
+"39% faster than Whisper Turbo, 30 languages incl. Hindi & Hinglish" = "39% faster than Whisper Turbo, 30 languages incl. Hindi & Hinglish";
+"4–6× faster, 1/3 the memory. Covers 90% of dictation, Action Mode, and meetings." = "4–6× faster, 1/3 the memory. Covers 90% of dictation, Action Mode, and meetings.";
 "A few short steps, about two minutes." = "A few short steps, about two minutes.";
 "A quick tap locks recording on; tap again to finish." = "A quick tap locks recording on; tap again to finish.";
 "Accessibility" = "Accessibility";
 "Action Mode" = "Action Mode";
 "Action Mode needs Accessibility permission and runs entirely on this Mac." = "Action Mode needs Accessibility permission and runs entirely on this Mac.";
 "Action Mode result" = "Action Mode result";
+"Active" = "Active";
+"Active until ready" = "Active until ready";
 "Add smart writing" = "Add smart writing";
 "Advanced" = "Advanced";
 "Allow Access" = "Allow Access";
@@ -15,6 +21,8 @@
 "Allow Local Screen Text Recognition…" = "Allow Local Screen Text Recognition…";
 "Allow local CLI and agents" = "Allow local CLI and agents";
 "Allow the microphone" = "Allow the microphone";
+"Almost done" = "Almost done";
+"Already on this Mac. Switching is instant." = "Already on this Mac. Switching is instant.";
 "Always" = "Always";
 "Animated pill preview, microphone off" = "Animated pill preview, microphone off";
 "Appearance" = "Appearance";
@@ -23,6 +31,7 @@
 "Automatic punctuation" = "Automatic punctuation";
 "Automatic uses Velora's existing memory policy. Keep ready avoids idle unloading. Save memory releases the writing model while idle; the next writing task reloads it and may take longer. Speech models are unaffected." = "Automatic uses Velora's existing memory policy. Keep ready avoids idle unloading. Save memory releases the writing model while idle; the next writing task reloads it and may take longer. Speech models are unaffected.";
 "Built with parakeet-mlx, mlx-whisper, and mlx-lm." = "Built with parakeet-mlx, mlx-whisper, and mlx-lm.";
+"Calculating time…" = "Calculating time…";
 "Cancel" = "Cancel";
 "Cancel Transcription" = "Cancel Transcription";
 "Changes menus and settings. Dictation language is set separately." = "Changes menus and settings. Dictation language is set separately.";
@@ -42,6 +51,7 @@
 "Click the box, hold %@, and say anything." = "Click the box, hold %@, and say anything.";
 "Click to start dictation" = "Click to start dictation";
 "Click to stop dictation" = "Click to stop dictation";
+"Connection interrupted, retrying…" = "Connection interrupted, retrying…";
 "Continue" = "Continue";
 "Continue in the Background" = "Continue in the Background";
 "Copy As Heard (Original)" = "Copy As Heard (Original)";
@@ -49,12 +59,14 @@
 "Dark" = "Dark";
 "Delivery" = "Delivery";
 "Dictation" = "Dictation";
+"Dictation keeps using this model until the new one is ready." = "Dictation keeps using this model until the new one is ready.";
 "Dictation works with no internet. Velora goes online only for setup, model downloads, update checks, and syncing your Dictionary through iCloud." = "Dictation works with no internet. Velora goes online only for setup, model downloads, update checks, and syncing your Dictionary through iCloud.";
 "Dictionary" = "Dictionary";
 "Discard Meeting Recording…" = "Discard Meeting Recording…";
 "Discard changes" = "Discard changes";
 "Discard meeting recording" = "Discard meeting recording";
 "Discard meeting recording…" = "Discard meeting recording…";
+"Discard this attempt’s incomplete files. Completed files and installed models stay." = "Discard this attempt’s incomplete files. Completed files and installed models stay.";
 "Dismiss meeting suggestion" = "Dismiss meeting suggestion";
 "Don't Save" = "Don't Save";
 "Done" = "Done";
@@ -63,6 +75,9 @@
 "Download size" = "Download size";
 "Download status" = "Download status";
 "Download support for 99 languages, including Hindi. Choose this if you mix languages." = "Download support for 99 languages, including Hindi. Choose this if you mix languages.";
+"Downloaded" = "Downloaded";
+"Downloading" = "Downloading";
+"Downloads run in the background. Your current models keep working until the new ones are ready." = "Downloads run in the background. Your current models keep working until the new ones are ready.";
 "Duck other audio" = "Duck other audio";
 "EXPERIMENTAL" = "EXPERIMENTAL";
 "Edit selected text" = "Edit selected text";
@@ -80,6 +95,8 @@
 "Export failed: %@" = "Export failed: %@";
 "Export…" = "Export…";
 "Fast dictation" = "Fast dictation";
+"Faster local models are ready" = "Faster local models are ready";
+"Fastest. Uses Cohere Transcribe 2 Nano (~35 ms, 340 MB)." = "Fastest. Uses Cohere Transcribe 2 Nano (~35 ms, 340 MB).";
 "Finish" = "Finish";
 "General" = "General";
 "Get Started" = "Get Started";
@@ -103,9 +120,12 @@
 "Input Monitoring" = "Input Monitoring";
 "Installed only" = "Installed only";
 "Interface language" = "Interface language";
+"Keep Current" = "Keep Current";
 "Keep Recording" = "Keep Recording";
 "Keep audio recordings" = "Keep audio recordings";
+"Keep current speech model" = "Keep current speech model";
 "Keep recording meeting" = "Keep recording meeting";
+"LFM3 Fast" = "LFM3 Fast";
 "LFM3 Native — Experimental" = "LFM3 Native — Experimental";
 "Language" = "Language";
 "Languages you dictate" = "Languages you dictate";
@@ -116,6 +136,7 @@
 "Light" = "Light";
 "Listening" = "Listening";
 "Listening…" = "Listening…";
+"Loading into memory…" = "Loading into memory…";
 "Local mic + Mac audio · Tell everyone" = "Local mic + Mac audio · Tell everyone";
 "Lowers the system volume to a third, then restores it. Music and Spotify still pause." = "Lowers the system volume to a third, then restores it. Music and Spotify still pause.";
 "Meeting" = "Meeting";
@@ -127,6 +148,7 @@
 "Models" = "Models";
 "Modes" = "Modes";
 "Name" = "Name";
+"Needs attention" = "Needs attention";
 "Never" = "Never";
 "No models match. Clear the search or show all models." = "No models match. Clear the search or show all models.";
 "Not Now" = "Not Now";
@@ -148,6 +170,7 @@
 "Pick your dictation key" = "Pick your dictation key";
 "Pill" = "Pill";
 "Play sounds" = "Play sounds";
+"Preparing download…" = "Preparing download…";
 "Press Escape to cancel the running action" = "Press Escape to cancel the running action";
 "Press your shortcut and speak, anywhere you can type. Esc cancels." = "Press your shortcut and speak, anywhere you can type. Esc cancels.";
 "Preview error" = "Preview error";
@@ -171,6 +194,9 @@
 "Remove hesitations" = "Remove hesitations";
 "Removes standalone um and uh in Fast dictation. As Heard, quoted text, and technical modes keep their words." = "Removes standalone um and uh in Fast dictation. As Heard, quoted text, and technical modes keep their words.";
 "Replace your Velora settings?" = "Replace your Velora settings?";
+"Restart Download" = "Restart Download";
+"Restart Download?" = "Restart Download?";
+"Restart…" = "Restart…";
 "Restore dictation shortcut defaults" = "Restore dictation shortcut defaults";
 "Result" = "Result";
 "Retry" = "Retry";
@@ -182,6 +208,7 @@
 "Screen context" = "Screen context";
 "Search models or languages" = "Search models or languages";
 "Second dictation shortcut" = "Second dictation shortcut";
+"Selected" = "Selected";
 "Settings" = "Settings";
 "Settings exported" = "Settings exported";
 "Settings file" = "Settings file";
@@ -206,6 +233,7 @@
 "Sound set" = "Sound set";
 "Sound volume" = "Sound volume";
 "Spanish" = "Spanish";
+"Speech" = "Speech";
 "Speech Recognition" = "Speech Recognition";
 "Speech model" = "Speech model";
 "Start Dictation" = "Start Dictation";
@@ -216,8 +244,10 @@
 "Stop Dictation" = "Stop Dictation";
 "Stop meeting and create notes" = "Stop meeting and create notes";
 "Stop meeting recording" = "Stop meeting recording";
+"Stop switching and keep the current model." = "Stop switching and keep the current model.";
 "Storage" = "Storage";
 "Stream Typing" = "Stream Typing";
+"Switch & Download" = "Switch & Download";
 "System" = "System";
 "System Default" = "System Default";
 "Terminals" = "Terminals";
@@ -226,6 +256,7 @@
 "These are provisional words…" = "These are provisional words…";
 "This isn't a valid Velora settings file." = "This isn't a valid Velora settings file.";
 "This settings file uses version %@, which this version of Velora can't import." = "This settings file uses version %@, which this version of Velora can't import.";
+"This update brings smaller models that transcribe and write several times faster on this Mac, still fully on-device." = "This update brings smaller models that transcribe and write several times faster on this Mac, still fully on-device.";
 "Toggle" = "Toggle";
 "Tools" = "Tools";
 "Transcribe Audio File…" = "Transcribe Audio File…";
@@ -233,6 +264,7 @@
 "Try Again" = "Try Again";
 "Try it out" = "Try it out";
 "LFM3 handles every writing task and never switches models automatically. It is tuned for dictation; editing, translation, and other instructions may be less reliable. Review experimental output." = "LFM3 handles every writing task and never switches models automatically. It is tuned for dictation; editing, translation, and other instructions may be less reliable. Review experimental output.";
+"Up to 7× faster for English & Spanish, 2.5% WER" = "Up to 7× faster for English & Spanish, 2.5% WER";
 "Updates" = "Updates";
 "Use a compact English model. Add other languages later." = "Use a compact English model. Add other languages later.";
 "Use a second dictation shortcut" = "Use a second dictation shortcut";
@@ -251,6 +283,7 @@
 "View Release History…" = "View Release History…";
 "Voice Edit" = "Voice Edit";
 "Voice commands" = "Voice commands";
+"Waiting for the model engine…" = "Waiting for the model engine…";
 "When pressed" = "When pressed";
 "While recording" = "While recording";
 "While you dictate, Velora reads text near the cursor to spell names and terms right, and has no switch to turn this off. Nothing it reads is saved, password fields are skipped, and Screen Recording only adds on-device reading of text in images." = "While you dictate, Velora reads text near the cursor to spell names and terms right, and has no switch to turn this off. Nothing it reads is saved, password fields are skipped, and Screen Recording only adds on-device reading of text in images.";
@@ -262,6 +295,9 @@
 "You talk. Velora types" = "You talk. Velora types";
 "You're set up." = "You're set up.";
 "Your voice stays on this Mac" = "Your voice stays on this Mac";
+"~%@h %@m left" = "~%@h %@m left";
+"~%@m left" = "~%@m left";
+"~%@s left" = "~%@s left";
 "~/.velora/settings.json" = "~/.velora/settings.json";
 "· Learned" = "· Learned";
 "⌘," = "⌘,";

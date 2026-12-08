@@ -566,3 +566,26 @@ async def test_snapshot_schema_exact(monkeypatch, tmp_path, adoption):
     item["state"] = "failed"
     assert coordinator.snapshot()["downloads"][0]["state"] == expected_state
     await coordinator.close()
+
+
+async def test_supersede_stops_worker(monkeypatch, tmp_path):
+    pid_file = tmp_path / "pid"
+    set_worker(monkeypatch, f'import os,time; open({str(pid_file)!r},"w").write(str(os.getpid())); time.sleep(60)')
+    coordinator = DownloadCoordinator(cache_root=tmp_path)
+    pending = asyncio.create_task(coordinator.ensure("example/model", "stt"))
+    for _ in range(200):
+        if pid_file.exists():
+            break
+        await asyncio.sleep(.01)
+    pid = int(pid_file.read_text())
+    await coordinator.supersede_inflight("example/active", "stt")
+    # The waiter learns why the shared transfer stopped, not a bare cancel.
+    with pytest.raises(DownloadError) as failure:
+        await pending
+    assert failure.value.code == "model_selection_superseded"
+    with pytest.raises(ProcessLookupError):
+        os.kill(pid, 0)
+    item = coordinator.snapshot()["downloads"][0]
+    assert item["state"] == "failed" and item["retry_allowed"] is True
+    assert item["error"]["code"] == "model_selection_superseded"
+    await coordinator.close()

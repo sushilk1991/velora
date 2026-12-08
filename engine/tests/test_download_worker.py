@@ -558,3 +558,35 @@ def test_lfm3_reuses_verified_trial_weights_offline(lfm3_release):
     assert not models.is_cached(models.NATIVE_LFM3_MODEL)
     with models.installed_only(), pytest.raises(FileNotFoundError):
         models.ensure_downloaded(models.NATIVE_LFM3_MODEL)
+
+
+def test_lfm3_total_known_before_redirect(lfm3_release):
+    from velora_engine import models
+    from velora_engine.download_worker import _run
+
+    home, state = lfm3_release
+    seen = []
+    _run(models.NATIVE_LFM3_MODEL, home, False,
+         lambda event: seen.append((event, state["probes"])))
+    first, probes = next((event, probes) for event, probes in seen if event["event"] == "progress")
+    assert probes == 0  # published before the release redirect resolves
+    assert first["state"] == "downloading" and first["bytes_total"] == len(_LFM3)
+    assert state["gets"][-1]["User-Agent"] == "Velora"
+
+
+def test_ssl_context_falls_back_to_certifi(monkeypatch, tmp_path):
+    import ssl
+    import certifi
+    from velora_engine import download_worker
+
+    monkeypatch.delenv("SSL_CERT_FILE", raising=False)
+    monkeypatch.delenv("SSL_CERT_DIR", raising=False)
+    paths = ssl.get_default_verify_paths()._replace(cafile=None)
+    monkeypatch.setattr(ssl, "get_default_verify_paths", lambda: paths)
+    calls = []
+    monkeypatch.setattr(ssl, "create_default_context", lambda **kw: calls.append(kw) or kw)
+    download_worker._ssl_context.cache_clear()
+    try:
+        assert download_worker._ssl_context() == {"cafile": certifi.where()}
+    finally:
+        download_worker._ssl_context.cache_clear()

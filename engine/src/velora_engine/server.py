@@ -1352,9 +1352,20 @@ class Engine:
         native_cleanup = lfm3_cleanup or (kind == "cleanup" and self.config.experimental_native_cleanup
                                           and origin is not _ModelJobOrigin.selection)
         try:
+            if (origin is _ModelJobOrigin.selection
+                    and self._serving_model(model, kind, native_cleanup)
+                    and await self._keep_serving_model(model, kind, generation, native_cleanup)):
+                return None
             # A trial kit carries its own weights; LFM3 Fast acquires its
             # pinned GGUF through the same progress/retry coordinator.
             if not fake_stt_enabled() and (lfm3_cleanup or not native_cleanup):
+                if origin is _ModelJobOrigin.selection:
+                    # Choosing a failed or superseded model again is the retry.
+                    item = next((item for item in self._downloads.snapshot()["downloads"]
+                                 if item["model"] == model and item["kind"] == kind), None)
+                    if item is not None and item["state"] == "failed":
+                        await self._downloads.retry(model, kind, item["attempt"])
+                        await self._publish_downloads()
                 result = await self._downloads.ensure(model, kind)
                 await self._publish_downloads()
             if (result is not None and not Path(model).expanduser().exists()
@@ -1484,9 +1495,52 @@ class Engine:
             if retry_cleanup and not self.shutdown.is_set():
                 self._start_cleanup_retry()
             if failure is not None:
-                await self._reply_model_selection(model, kind, generation,
-                    SET_MODEL_SHUTTING_DOWN if self.shutdown.is_set()
-                    else "set_model: Model could not be loaded. Retry or choose another model.")
+                if self.shutdown.is_set():
+                    await self._reply_model_selection(model, kind, generation,
+                                                      SET_MODEL_SHUTTING_DOWN)
+                elif isinstance(failure, DownloadError):
+                    # Coordinator messages are fixed strings, never exception text.
+                    await self._reply_model_selection(model, kind, generation,
+                        f"set_model: {failure.error['message']}", failure.error)
+                else:
+                    await self._reply_model_selection(model, kind, generation,
+                        "set_model: Model could not be loaded. Retry or choose another model.")
+
+    def _serving_model(self, model: str, kind: str, native_cleanup: bool) -> bool:
+        if kind == "stt":
+            return (self.stt is not None and self.stt.model_id == model
+                    and self.stt_ready.is_set())
+        # Leaving the native trial for the same model must still reload it.
+        return (self.cleanup is not None and self.cleanup.model_id == model
+                and bool(getattr(self.cleanup, "loaded", False))
+                and native_cleanup == isinstance(self.cleanup, NativeCleanupRouter))
+
+    async def _keep_serving_model(self, model: str, kind: str, generation: int,
+                                  native_cleanup: bool) -> bool:
+        """Re-select the live model without reloading it.
+
+        This is how a client cancels a pending switch: the abandoned transfer
+        stops now instead of finishing a download nobody will load. Returns
+        False when the live model changed meanwhile, so the caller loads it.
+        """
+        async with self._adoption_lock:
+            if self.shutdown.is_set():
+                raise RuntimeError(SET_MODEL_SHUTTING_DOWN)
+            if self._model_generation.get(kind) != generation:
+                raise _ModelSuperseded("model selection superseded")
+            if not self._serving_model(model, kind, native_cleanup):
+                return False
+            self.config.reload()
+            if kind == "stt":
+                if self.config.stt_model != model:
+                    self._save_model_choice("stt_model", model)
+            elif (self.config.cleanup_model != model
+                  or self.config.experimental_native_cleanup):
+                self._save_model_choice("cleanup_model", model, native_selected=False)
+            await self._downloads.supersede_inflight(model, kind)
+            await self._publish_downloads()
+            await self._reply_model_selection(model, kind, generation)
+            return True
 
     async def _cmd_download_retry(self, msg: dict[str, Any]) -> None:
         model, kind, attempt = (msg.get(key) for key in ("model", "kind", "attempt"))
