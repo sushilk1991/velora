@@ -19,6 +19,8 @@ final class StreamedClipPlayer {
         let rate = file.processingFormat.sampleRate
         duration = rate > 0 ? Double(file.length) / rate : 0
         engine.attach(node)
+        // Xcode 26 SDKs cannot name the throwing macOS 27 playback APIs.
+        #if compiler(>=6.4)
         do {
             if #available(macOS 27.0, *) {
                 try engine.connectNode(node, to: engine.mainMixerNode, format: file.processingFormat)
@@ -29,17 +31,24 @@ final class StreamedClipPlayer {
             NSLog("Velora: cannot route %@ through the audio engine (%@)", url.lastPathComponent, "\(error)")
             return nil
         }
+        #else
+        engine.connect(node, to: engine.mainMixerNode, format: file.processingFormat)
+        #endif
         node.scheduleFile(file, at: nil)
     }
 
     func play() {
         do {
             try engine.start()
+            #if compiler(>=6.4)
             if #available(macOS 27.0, *) {
                 try node.playAudio()
             } else {
                 node.play()
             }
+            #else
+            node.play()
+            #endif
         } catch {
             NSLog("Velora: streamed clip playback failed (%@)", "\(error)")
         }
