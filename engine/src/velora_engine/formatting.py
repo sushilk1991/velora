@@ -629,9 +629,9 @@ def _append_contextual_prompt_parts(
     vocab = list(dict.fromkeys(config.global_vocabulary + mode.vocabulary))
     if vocab:
         parts.append(
-            "Vocabulary — proper nouns and jargon the user commonly says. A "
-            "transcript word that sounds like one of these is almost certainly "
-            "that term — use this exact spelling: " + ", ".join(vocab)
+            "Vocabulary — proper nouns and jargon the user commonly says. "
+            "Use a spelling only when the surrounding words support it. "
+            "Keep the transcript wording when uncertain: " + ", ".join(vocab)
         )
     soft = getattr(config, "soft_corrections", None) or {}
     if soft:
