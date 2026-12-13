@@ -282,10 +282,29 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
         return window
     }
 
+    /// Pure collection-behavior rule for `presentShell`, testable without WindowServer.
+    static func shellCollectionBehavior(
+        fromFullScreen: Bool,
+        existing: NSWindow.CollectionBehavior
+    ) -> NSWindow.CollectionBehavior {
+        var behavior = existing
+        if fromFullScreen {
+            // Never drag the main window into a foreign full-screen Space:
+            // let macOS switch to Desktop so the window and its NSMenu
+            // dropdowns render cleanly.
+            behavior.remove([.moveToActiveSpace, .canJoinAllSpaces, .fullScreenAuxiliary])
+        } else {
+            behavior.insert(.moveToActiveSpace)
+        }
+        return behavior
+    }
+
     /// Shared show sequence for the main, Settings, and About windows.
     /// Accessory apps can swallow `makeKeyAndOrderFront` until the window is
     /// on screen — grey traffic lights on a front window were the symptom
-    /// (see VisibleAlert). Order regardless, then activate, then key.
+    /// (see VisibleAlert). When invoked from a foreign full-screen Space,
+    /// omit `.moveToActiveSpace` and `orderFrontRegardless()` so macOS moves
+    /// to Desktop instead of floating the window over the full-screen app.
     static func presentShell(
         _ controller: NSWindowController,
         holding holds: inout Bool
@@ -293,18 +312,22 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
         guard let window = controller.window else {
             return
         }
+        let fromFullScreen = AppActivation.isForeignFrontmostAppFullScreen()
         if !holds {
             holds = true
             AppActivation.acquireRegular(for: window)
         } else {
             AppActivation.ensureRegular()
         }
-        window.collectionBehavior.insert(.moveToActiveSpace)
+        window.collectionBehavior = shellCollectionBehavior(
+            fromFullScreen: fromFullScreen, existing: window.collectionBehavior)
         if window.isMiniaturized {
             window.deminiaturize(nil)
         }
         controller.showWindow(nil)
-        window.orderFrontRegardless()
+        if !fromFullScreen {
+            window.orderFrontRegardless()
+        }
         NSApp.activate(ignoringOtherApps: true)
         window.makeKeyAndOrderFront(nil)
     }

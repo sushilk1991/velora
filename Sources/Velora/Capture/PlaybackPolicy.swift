@@ -21,6 +21,11 @@ enum PlaybackDecision: String, Equatable {
 struct PlaybackPlan: Equatable {
     let decision: PlaybackDecision
     let reason: String
+    /// When true, wait until microphone capture has opened and settled the
+    /// audio route before applying the lever. Used for shared Bluetooth
+    /// headsets (AirPods) so ducking applies to HFP after the A2DP → HFP
+    /// profile switch instead of ducking A2DP and getting overwritten by HFP.
+    var deferUntilCaptureStarts: Bool = false
 
     static func none(_ reason: String) -> PlaybackPlan {
         PlaybackPlan(decision: .none, reason: reason)
@@ -114,14 +119,20 @@ enum PlaybackPolicy {
             return .none("nothing else is playing")
         }
 
-        // 4. Shared headset / same mic+output device: never pause or muffle.
+        // 4. Shared headset / same mic+output device: never pause or muffle,
+        //    and wait until the Bluetooth mic has settled into HFP before
+        //    lowering/muting so the A2DP → HFP switch does not override it.
         if evidence.micIsOutputDevice || evidence.micAndOutputBothBluetooth {
             if wanted == .mute {
                 return PlaybackPlan(
                     decision: .mute,
-                    reason: "muting shared playback device while recording")
+                    reason: "muting shared playback device while recording",
+                    deferUntilCaptureStarts: true)
             }
-            return lowerPlan(evidence, "the dictation microphone is the playback device")
+            return lowerPlan(
+                evidence,
+                "the dictation microphone is the playback device",
+                deferUntilCaptureStarts: true)
         }
 
         // 5. Apply the requested behavior.
@@ -144,11 +155,15 @@ enum PlaybackPolicy {
 
     /// Lowering needs a device that will accept it; without one the honest
     /// answer is to do nothing rather than fall back to a pause.
-    private static func lowerPlan(_ evidence: Evidence, _ reason: String) -> PlaybackPlan {
+    private static func lowerPlan(
+        _ evidence: Evidence, _ reason: String, deferUntilCaptureStarts: Bool = false
+    ) -> PlaybackPlan {
         guard evidence.outputVolume != nil else {
             return .none("\(reason), but the output has no settable volume")
         }
-        return PlaybackPlan(decision: .lower, reason: reason)
+        return PlaybackPlan(
+            decision: .lower, reason: reason,
+            deferUntilCaptureStarts: deferUntilCaptureStarts)
     }
 
     private static func pausePlan(_ evidence: Evidence, _ reason: String) -> PlaybackPlan {
@@ -227,6 +242,7 @@ final class DictationPlayback {
     private let ducking: OutputDuckingController
     private let muffle: AudioMuffleControlling
     private var takeGeneration: UInt64 = 0
+    private var pendingDeferredPlan: PlaybackPlan?
     private(set) var applied: PlaybackDecision = .none
     private(set) var lastPlan: PlaybackPlan?
 
@@ -242,11 +258,28 @@ final class DictationPlayback {
 
     func apply(_ plan: PlaybackPlan) {
         takeGeneration &+= 1
-        let activeGeneration = takeGeneration
+        pendingDeferredPlan = nil
         lastPlan = plan
         if let release = PlaybackLevers.releaseBefore(plan.decision, active: applied) {
             releaseLever(release)
         }
+        if plan.deferUntilCaptureStarts, plan.decision != .none {
+            pendingDeferredPlan = plan
+            veloraLog("Velora: playback \(plan.decision.rawValue) (deferred until mic settles) — \(plan.reason)")
+            return
+        }
+        engage(plan, generation: takeGeneration)
+    }
+
+    /// Engages a deferred playback plan once microphone capture is live and the
+    /// Bluetooth headset route has settled into HFP.
+    func applyDeferredAfterCaptureStart() {
+        guard let plan = pendingDeferredPlan else { return }
+        pendingDeferredPlan = nil
+        engage(plan, generation: takeGeneration)
+    }
+
+    private func engage(_ plan: PlaybackPlan, generation activeGeneration: UInt64) {
         switch plan.decision {
         case .none:
             break
@@ -284,6 +317,7 @@ final class DictationPlayback {
     /// restores whichever lever was active.
     func restore() {
         takeGeneration &+= 1
+        pendingDeferredPlan = nil
         muffle.stopMuffling()
         media.restoreAfterDictation()
         ducking.restoreAfterDictation()
@@ -293,6 +327,7 @@ final class DictationPlayback {
     /// Action Mode is about to change playback deliberately — release immediately.
     func restoreBeforeAction() {
         takeGeneration &+= 1
+        pendingDeferredPlan = nil
         muffle.stopImmediatelyForTermination()
         media.restoreBeforeAction()
         ducking.restoreAfterDictation()
@@ -301,6 +336,7 @@ final class DictationPlayback {
 
     func restoreForTermination() {
         takeGeneration &+= 1
+        pendingDeferredPlan = nil
         muffle.stopImmediatelyForTermination()
         media.restoreImmediatelyForTermination()
         ducking.restoreImmediatelyForTermination()

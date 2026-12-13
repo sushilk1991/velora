@@ -132,7 +132,7 @@ enum AppActivation {
         trackedWindows = trackedWindows.filter { $0.value.window != nil }
     }
 
-    private static func isForeignFrontmostAppFullScreen() -> Bool {
+    static func isForeignFrontmostAppFullScreen() -> Bool {
         guard let front = NSWorkspace.shared.frontmostApplication else { return false }
         let ownPID = ProcessInfo.processInfo.processIdentifier
         guard front.processIdentifier != ownPID else { return false }

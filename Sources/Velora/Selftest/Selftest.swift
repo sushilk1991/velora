@@ -1113,6 +1113,18 @@ enum Selftest {
                 windowSize: CGSize(width: 1440, height: 900),
                 screenSizes: [CGSize(width: 3360, height: 1890), CGSize(width: 1440, height: 900)]),
             "full-screen window on secondary display is detected")
+        let fullScreenBehavior = MainWindowController.shellCollectionBehavior(
+            fromFullScreen: true,
+            existing: [.moveToActiveSpace, .fullScreenAuxiliary, .managed])
+        expect(!fullScreenBehavior.contains(.moveToActiveSpace)
+               && !fullScreenBehavior.contains(.fullScreenAuxiliary)
+               && !fullScreenBehavior.contains(.canJoinAllSpaces),
+               "opening Settings from a full-screen Space strips active-space flags so macOS moves to Desktop")
+        let desktopBehavior = MainWindowController.shellCollectionBehavior(
+            fromFullScreen: false,
+            existing: [.managed])
+        expect(desktopBehavior.contains(.moveToActiveSpace),
+               "opening Settings from a Desktop Space keeps moveToActiveSpace")
     }
 
     private static func testUpdateChecker() {
@@ -14427,6 +14439,26 @@ private static func testOutputDucking() {
     freshDuck.restoreAfterDictation()
     expect(fresh.writes.isEmpty, "restoring without a duck writes nothing")
 
+    // Quantized 1/16-step Bluetooth volume (AirPods): duck readback matches
+    // the quantized level so restore puts back the original volume, while a
+    // real manual 1-notch press (0.0625) is still respected.
+    let quantized = RecordingOutputVolume(scalar: 0.5, stepSize: 1.0 / 16.0)
+    let quantizedDuck = OutputDuckingController(volume: quantized)
+    quantizedDuck.duckForDictation()
+    expect(quantizedDuck.isDucked && abs((quantized.scalar ?? 0) - 0.1875) < 0.001,
+           "quantized Bluetooth output settles onto the nearest 1/16 volume step")
+    quantizedDuck.restoreAfterDictation()
+    expect(!quantizedDuck.isDucked && abs((quantized.scalar ?? 0) - 0.5) < 0.001,
+           "restore succeeds after Bluetooth volume quantization")
+
+    quantizedDuck.duckForDictation()
+    quantized.scalar = 0.25 // User pressed volume up one notch (+0.0625).
+    let quantizedWritesBeforeRestore = quantized.writes.count
+    quantizedDuck.restoreAfterDictation()
+    expect(quantized.writes.count == quantizedWritesBeforeRestore
+           && abs((quantized.scalar ?? 0) - 0.25) < 0.001,
+           "a real 1-notch manual adjustment on AirPods is still respected")
+
     // Mute/unmute lease works on the original device and respects manual unmute.
     let muteVol = RecordingOutputVolume(scalar: 0.8)
     let muteCtrl = OutputDuckingController(volume: muteVol)
@@ -14451,24 +14483,30 @@ private final class RecordingOutputVolume: OutputVolumeControlling {
     var muted: Bool
     var settable: Bool
     var muteSettable: Bool
+    var stepSize: Float?
     private(set) var writes: [Float] = []
     private(set) var muteWrites: [Bool] = []
     private(set) var writeDevices: [AudioObjectID] = []
     var device: AudioObjectID = 1
 
-    init(scalar: Float?, muted: Bool = false, settable: Bool = true, muteSettable: Bool = true) {
+    init(
+        scalar: Float?, muted: Bool = false, settable: Bool = true,
+        muteSettable: Bool = true, stepSize: Float? = nil
+    ) {
         self.scalar = scalar
         self.muted = muted
         self.settable = settable
         self.muteSettable = muteSettable
+        self.stepSize = stepSize
     }
 
     func defaultDevice() -> AudioObjectID? { device }
     func readVolume(device: AudioObjectID) -> Float? { scalar }
     func writeVolume(_ value: Float, device: AudioObjectID) -> Bool {
         guard settable else { return false }
-        scalar = value
-        writes.append(value)
+        let applied = stepSize.map { step in (value / step).rounded() * step } ?? value
+        scalar = applied
+        writes.append(applied)
         writeDevices.append(device)
         return true
     }
@@ -16838,12 +16876,14 @@ private final class RecordingOutputVolume: OutputVolumeControlling {
         let headset = Evidence(
             soundWhileRecording: .muffle, supportsMuffle: true,
             micIsOutputDevice: true, dedicatedPlayerCount: 1)
-        expect(decide(headset) == .lower,
-               "a headset that is also the microphone falls back from Muffle to Lower")
-        expect(decide(Evidence(
-                   soundWhileRecording: .muffle, supportsMuffle: true,
-                   micAndOutputBothBluetooth: true, dedicatedPlayerCount: 1)) == .lower,
-               "two Bluetooth device objects for one headset fall back from Muffle to Lower")
+        let headsetPlan = PlaybackPolicy.decide(headset)
+        expect(headsetPlan.decision == .lower && headsetPlan.deferUntilCaptureStarts,
+               "a headset that is also the microphone falls back from Muffle to deferred Lower")
+        let twoBTPlan = PlaybackPolicy.decide(Evidence(
+            soundWhileRecording: .muffle, supportsMuffle: true,
+            micAndOutputBothBluetooth: true, dedicatedPlayerCount: 1))
+        expect(twoBTPlan.decision == .lower && twoBTPlan.deferUntilCaptureStarts,
+               "two Bluetooth device objects for one headset defer Lower until HFP settles")
         expect(decide(Evidence(
                    override: .pause, micIsOutputDevice: true,
                    dedicatedPlayerCount: 1)) == .lower,
@@ -17001,26 +17041,59 @@ private final class RecordingOutputVolume: OutputVolumeControlling {
         let unityRMS = sqrt(0.5)
         let bassGain = measureRMS(frequencyHz: 90.0) / unityRMS
         let speechGain = measureRMS(frequencyHz: 2_500.0) / unityRMS
-        expect(bassGain > 0.50 && bassGain < 0.66,
-               "muffle preserves warm 90 Hz bass near 0.60x gain (got \(bassGain))")
+        expect(bassGain > 0.42 && bassGain < 0.58,
+               "muffle preserves warm 90 Hz bass near 0.50x gain (got \(bassGain))")
         expect(speechGain < 0.02,
                "muffle attenuates 2.5 kHz vocal band by >34 dB (got \(speechGain))")
 
         // Attack and release ramps progress smoothly from 0 -> 1 -> 0.
         filter.reset(mix: 0.0, target: 1.0)
-        for _ in 0..<Int(sampleRate * 0.20) {
+        for _ in 0..<Int(sampleRate * 0.32) {
             _ = filter.processStereo(left: 0.25, right: -0.25)
         }
-        expect(filter.mixProgress >= 0.999, "attack ramp reaches full muffle within 200 ms")
+        expect(filter.mixProgress >= 0.999, "attack sweep reaches full muffle within 320 ms")
         filter.setTargetMix(0.0)
-        for _ in 0..<Int(sampleRate * 0.25) {
+        for _ in 0..<Int(sampleRate * 0.42) {
             _ = filter.processStereo(left: 0.25, right: -0.25)
         }
-        expect(filter.isFullyDry, "release ramp returns cleanly to dry within 250 ms")
+        expect(filter.isFullyDry, "release sweep returns cleanly to open within 420 ms")
+
+        // The sweep never steps: on a steady 200 Hz tone (inside the pass band
+        // the whole way), consecutive samples change by no more than the tone's
+        // own slope allows. A crossfade or coefficient jump would spike here.
+        do {
+            var sweep = MuffleLowPassFilter(sampleRate: sampleRate)
+            sweep.reset(mix: 0, target: 0)
+            let tone = { (i: Int) in Float(0.5 * sin(2.0 * Double.pi * 200.0 * Double(i) / sampleRate)) }
+            for i in 0..<4_800 { _ = sweep.processStereo(left: tone(i), right: tone(i)) }
+            sweep.setTargetMix(1.0)
+            var previous = sweep.processStereo(left: tone(4_800), right: tone(4_800)).0
+            var worstStep: Float = 0
+            for i in 4_801..<(4_800 + Int(sampleRate * 0.5)) {
+                let out = sweep.processStereo(left: tone(i), right: tone(i)).0
+                worstStep = max(worstStep, abs(out - previous))
+                previous = out
+            }
+            // 0.5 * 2π * 200 / 48k ≈ 0.0131 per sample for the input itself.
+            expect(worstStep < 0.016,
+                   "the muffle sweep has no clicks on a steady tone (worst step \(worstStep))")
+        }
+
+        // The takeover fade-in starts from silence and reaches unity in 40 ms.
+        do {
+            var fade = MuffleLowPassFilter(sampleRate: sampleRate)
+            fade.reset(mix: 0, target: 0, fadeIn: true)
+            let first = fade.processStereo(left: 0.5, right: 0.5).0
+            for _ in 0..<Int(sampleRate * 0.045) { _ = fade.processStereo(left: 0.5, right: 0.5) }
+            expect(abs(first) < 0.001 && abs(fade.outputGain - 1) < 1e-9,
+                   "the takeover fades in from silence to full level within 45 ms")
+        }
 
         // Non-finite input samples are sanitized without poisoning filter state.
         let (nanL, nanR) = filter.processStereo(left: .nan, right: .infinity)
-        expect(nanL == 0 && nanR == 0, "non-finite samples never leak into output")
+        let (afterL, afterR) = filter.processStereo(left: 0.1, right: 0.1)
+        expect(nanL.isFinite && nanR.isFinite && afterL.isFinite && afterR.isFinite,
+               "non-finite samples never leak into output or filter state")
 
         // Buffer processing supports interleaved stereo + silent probe mode.
         var inSamples: [Float] = [0.5, -0.5, 0.25, -0.25, 0.1, -0.1, 0.0, 0.0]
@@ -17051,7 +17124,6 @@ private final class RecordingOutputVolume: OutputVolumeControlling {
     private static func testDictationPlaybackFallback() {
         final class FakeMuffle: AudioMuffleControlling {
             var shouldStart = true
-            var isMuffling = false
             var startCount = 0
             var stopCount = 0
             var immediateStopCount = 0
@@ -17060,18 +17132,11 @@ private final class RecordingOutputVolume: OutputVolumeControlling {
             func startMuffling(onFallback: @escaping () -> Void) -> Bool {
                 startCount += 1
                 guard shouldStart else { return false }
-                isMuffling = true
                 lastFallback = onFallback
                 return true
             }
-            func stopMuffling() {
-                stopCount += 1
-                isMuffling = false
-            }
-            func stopImmediatelyForTermination() {
-                immediateStopCount += 1
-                isMuffling = false
-            }
+            func stopMuffling() { stopCount += 1 }
+            func stopImmediatelyForTermination() { immediateStopCount += 1 }
         }
 
         let media = MediaPlaybackCoordinator(
@@ -17125,7 +17190,29 @@ private final class RecordingOutputVolume: OutputVolumeControlling {
         noMutePlayback.apply(PlaybackPlan(decision: .mute, reason: "test"))
         expect(noMutePlayback.applied == .lower && noMuteDuck.isDucked,
                "mute falls back to Lower when the device has no mute control")
-        noMutePlayback.restore()
+        // 5. Deferred shared-headset duck waits until capture opens HFP, and
+        //    cancels cleanly if restore() arrives before capture starts.
+        let btVol = RecordingOutputVolume(scalar: 0.5625, stepSize: 1.0 / 16.0)
+        let btDuck = OutputDuckingController(volume: btVol)
+        let btPlayback = DictationPlayback(media: media, ducking: btDuck, muffle: FakeMuffle())
+        btPlayback.apply(PlaybackPlan(
+            decision: .lower, reason: "headset", deferUntilCaptureStarts: true))
+        expect(!btDuck.isDucked && btVol.writes.isEmpty,
+               "deferred headset plan does not duck A2DP before mic capture starts")
+        btPlayback.applyDeferredAfterCaptureStart()
+        expect(btPlayback.applied == .lower && btDuck.isDucked,
+               "deferred headset plan ducks once HFP capture is live")
+        btPlayback.restore()
+        expect(!btDuck.isDucked && abs((btVol.scalar ?? 0) - 0.5625) < 0.001,
+               "deferred headset restore puts back the exact HFP volume")
+
+        btPlayback.apply(PlaybackPlan(
+            decision: .lower, reason: "headset", deferUntilCaptureStarts: true))
+        let writesBeforeAbort = btVol.writes.count
+        btPlayback.restore()
+        btPlayback.applyDeferredAfterCaptureStart()
+        expect(!btDuck.isDucked && btVol.writes.count == writesBeforeAbort,
+               "cancelling before capture starts drops the deferred headset duck")
     }
 
     /// The dead-input rescue only fires on the exact evidence it needs, once.

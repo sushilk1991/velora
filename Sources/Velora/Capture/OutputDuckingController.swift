@@ -94,6 +94,10 @@ struct SystemOutputVolume: OutputVolumeControlling {
 /// mute adjustment the user made while recording. Calls belong to the main queue.
 final class OutputDuckingController {
     static let duckFraction: Float = 1.0 / 3.0
+    /// Half of a 1/16 (0.0625) Bluetooth/macOS volume notch plus margin:
+    /// absorbs hardware quantization on AirPods while still respecting a
+    /// real manual volume key press (>= 0.0625).
+    static let manualChangeTolerance: Float = 0.035
 
     private enum Lease {
         case volume(device: AudioObjectID, original: Float, ducked: Float)
@@ -122,7 +126,11 @@ final class OutputDuckingController {
               current.isFinite, current > 0, current <= 1 else { return }
         let ducked = current * Self.duckFraction
         guard volume.writeVolume(ducked, device: device) else { return }
-        lease = .volume(device: device, original: current, ducked: ducked)
+        // Bluetooth headsets (e.g. AirPods) quantize VirtualMainVolume to 1/16
+        // steps. Read back what the device actually settled to so restore knows
+        // the true baseline instead of misreading quantization as a manual edit.
+        let settled = volume.readVolume(device: device) ?? ducked
+        lease = .volume(device: device, original: current, ducked: settled)
     }
 
     func muteForDictation() {
@@ -142,7 +150,7 @@ final class OutputDuckingController {
         case .volume(let device, let original, let ducked):
             // Do not undo a manual volume change, or act on a vanished device.
             guard let current = volume.readVolume(device: device),
-                  abs(current - ducked) < 0.005 else { return }
+                  abs(current - ducked) < Self.manualChangeTolerance else { return }
             volume.writeVolume(original, device: device)
         case .muted(let device):
             // Only unmute if still muted (respect a manual unmute mid-take).

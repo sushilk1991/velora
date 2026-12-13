@@ -238,8 +238,11 @@ final class BluetoothStereoHFPController {
                 mElement: kAudioObjectPropertyElementMain)
             if AudioObjectHasProperty(device, &address) {
                 var settable = DarwinBoolean(false)
+                var size: UInt32 = 0
                 if AudioObjectIsPropertySettable(device, &address, &settable) == noErr,
-                   settable.boolValue {
+                   settable.boolValue,
+                   AudioObjectGetPropertyDataSize(device, &address, 0, nil, &size) == noErr,
+                   size == UInt32(MemoryLayout<UInt32>.size) {
                     return true
                 }
             }
@@ -249,7 +252,7 @@ final class BluetoothStereoHFPController {
 
     private func writeStereoHFP(device: AudioDeviceID, enabled: Bool) -> Bool {
         var value: UInt32 = enabled ? 1 : 0
-        let size = UInt32(MemoryLayout<UInt32>.size)
+        let expectedSize = UInt32(MemoryLayout<UInt32>.size)
         for scope in [kAudioObjectPropertyScopeGlobal, kAudioDevicePropertyScopeOutput] {
             var address = AudioObjectPropertyAddress(
                 mSelector: Self.stereoHFPSelector,
@@ -257,9 +260,12 @@ final class BluetoothStereoHFPController {
                 mElement: kAudioObjectPropertyElementMain)
             guard AudioObjectHasProperty(device, &address) else { continue }
             var settable = DarwinBoolean(false)
+            var size: UInt32 = 0
             guard AudioObjectIsPropertySettable(device, &address, &settable) == noErr,
-                  settable.boolValue else { continue }
-            if AudioObjectSetPropertyData(device, &address, 0, nil, size, &value) == noErr {
+                  settable.boolValue,
+                  AudioObjectGetPropertyDataSize(device, &address, 0, nil, &size) == noErr,
+                  size == expectedSize else { continue }
+            if AudioObjectSetPropertyData(device, &address, 0, nil, expectedSize, &value) == noErr {
                 return true
             }
         }

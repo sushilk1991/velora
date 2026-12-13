@@ -2712,6 +2712,10 @@ final class DictationController: NSObject {
                 self.showError(error.localizedDescription)
             case .success:
                 self.recordingStart = Date()
+                // Shared Bluetooth headsets defer ducking until the mic has
+                // opened and switched into HFP so the profile switch does not
+                // jump volume back up.
+                self.playback.applyDeferredAfterCaptureStart()
                 self.hud.model.levels.reset()
                 self.hud.model.recordingStart = self.recordingStart
                 self.hud.model.activeInputBadge = BluetoothBadgeLabel.label(

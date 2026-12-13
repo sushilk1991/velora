@@ -13,7 +13,6 @@ extension Notification.Name {
 /// Narrow seam around real-time system-audio muffling so `DictationPlayback`
 /// and selftests can verify fallback and cancellation without touching Core Audio.
 protocol AudioMuffleControlling: AnyObject {
-    var isMuffling: Bool { get }
     /// Engages muffling for the active dictation take. Returns `false` if
     /// muffling cannot start at all; otherwise invokes `onFallback` on the main
     /// queue if permission is denied or the audio pipeline fails mid-take.
@@ -31,11 +30,20 @@ protocol AudioMuffleControlling: AnyObject {
 /// vocals, cymbals, and speech-band mids far out of the way. Uses `Double`
 /// coefficients and Direct Form II Transposed state so low cutoffs remain
 /// numerically clean up to 192 kHz.
+///
+/// The transition sweeps the cutoff down from near-transparent (18 kHz) on a
+/// log scale instead of crossfading dry against filtered audio: a crossfade
+/// sums two signals with different phase and sounds like a swoosh or flutter.
+/// A short output fade-in masks the instant the tap takes over playback.
 struct MuffleLowPassFilter {
     static let defaultCutoffHz: Double = 350.0
-    static let defaultMuffleGain: Double = 0.60
-    static let attackSeconds: Double = 0.15
-    static let releaseSeconds: Double = 0.20
+    static let defaultMuffleGain: Double = 0.50
+    static let openCutoffHz: Double = 18_000.0
+    static let attackSeconds: Double = 0.30
+    static let releaseSeconds: Double = 0.40
+    static let fadeInSeconds: Double = 0.04
+    /// Coefficients are recomputed this often during a sweep, not every sample.
+    private static let coefficientInterval = 16
 
     private struct Biquad {
         var b0: Double = 1
@@ -92,6 +100,10 @@ struct MuffleLowPassFilter {
     private var rightStage2 = Biquad()
     private var attackStep: Double = 0
     private var releaseStep: Double = 0
+    private var fadeInStep: Double = 1
+    private var fadeInProgress: Double = 1
+    private var appliedProgress: Double = -1
+    private var samplesUntilUpdate = 0
 
     init(
         sampleRate: Double = 48_000,
@@ -106,21 +118,58 @@ struct MuffleLowPassFilter {
 
     mutating func reconfigure(sampleRate: Double) {
         self.sampleRate = max(8_000, sampleRate)
-        leftStage1.configureLowPass(cutoffHz: cutoffHz, sampleRate: self.sampleRate)
-        leftStage2.configureLowPass(cutoffHz: cutoffHz, sampleRate: self.sampleRate)
-        rightStage1.configureLowPass(cutoffHz: cutoffHz, sampleRate: self.sampleRate)
-        rightStage2.configureLowPass(cutoffHz: cutoffHz, sampleRate: self.sampleRate)
         attackStep = 1.0 / max(1.0, self.sampleRate * Self.attackSeconds)
         releaseStep = 1.0 / max(1.0, self.sampleRate * Self.releaseSeconds)
+        fadeInStep = 1.0 / max(1.0, self.sampleRate * Self.fadeInSeconds)
+        appliedProgress = -1
+        applyCoefficients()
     }
 
-    mutating func reset(mix: Double = 0, target: Double = 0) {
+    mutating func reset(mix: Double = 0, target: Double = 0, fadeIn: Bool = false) {
         leftStage1.reset()
         leftStage2.reset()
         rightStage1.reset()
         rightStage2.reset()
         mixProgress = max(0, min(1, mix))
         targetMix = max(0, min(1, target))
+        fadeInProgress = fadeIn ? 0 : 1
+        appliedProgress = -1
+        applyCoefficients()
+    }
+
+    /// Fades the output in from silence, for the moment the tap takes over.
+    mutating func startFadeIn() {
+        fadeInProgress = 0
+    }
+
+    var outputGain: Double { 0.5 - 0.5 * cos(fadeInProgress * Double.pi) }
+
+    @inline(__always)
+    private static func shaped(_ progress: Double) -> Double {
+        // Quarter-sine ease-out: begins rolling off immediately from sample 0
+        // without a flat full-volume plateau (important on high-latency
+        // Bluetooth outputs like AirPods), eases softly into and out of full
+        // muffle, and is continuous if direction reverses mid-sweep.
+        let clamped = max(0, min(1, progress))
+        return sin(clamped * Double.pi * 0.5)
+    }
+
+    /// Cutoff for the current envelope position, swept on a log scale.
+    private var currentCutoffHz: Double {
+        let open = min(Self.openCutoffHz, sampleRate * 0.45)
+        let closed = min(cutoffHz, open)
+        let shapedProgress = Self.shaped(mixProgress)
+        return exp(log(open) + (log(closed) - log(open)) * shapedProgress)
+    }
+
+    private mutating func applyCoefficients() {
+        guard appliedProgress != mixProgress else { return }
+        appliedProgress = mixProgress
+        let cutoff = currentCutoffHz
+        leftStage1.configureLowPass(cutoffHz: cutoff, sampleRate: sampleRate)
+        leftStage2.configureLowPass(cutoffHz: cutoff, sampleRate: sampleRate)
+        rightStage1.configureLowPass(cutoffHz: cutoff, sampleRate: sampleRate)
+        rightStage2.configureLowPass(cutoffHz: cutoff, sampleRate: sampleRate)
     }
 
     mutating func setTargetMix(_ target: Double) {
@@ -142,17 +191,20 @@ struct MuffleLowPassFilter {
         } else if mixProgress > targetMix {
             mixProgress = max(targetMix, mixProgress - releaseStep)
         }
+        if fadeInProgress < 1 {
+            fadeInProgress = min(1, fadeInProgress + fadeInStep)
+        }
+        samplesUntilUpdate -= 1
+        if samplesUntilUpdate <= 0 {
+            samplesUntilUpdate = Self.coefficientInterval
+            applyCoefficients()
+        }
 
-        // Raised-cosine shaping gives a velvety transition with zero derivative
-        // discontinuities at the endpoints.
-        let wet = 0.5 - 0.5 * cos(mixProgress * Double.pi)
-        let dry = 1.0 - wet
-
-        let filtL = leftStage2.process(leftStage1.process(inL)) * muffleGain
-        let filtR = rightStage2.process(rightStage1.process(inR)) * muffleGain
-
-        let outL = dry * inL + wet * filtL
-        let outR = dry * inR + wet * filtR
+        // Level follows the same curve as the cutoff, so the music dims as it
+        // darkens, with no step at either end.
+        let level = (1.0 - Self.shaped(mixProgress) * (1.0 - muffleGain)) * outputGain
+        let outL = leftStage2.process(leftStage1.process(inL)) * level
+        let outR = rightStage2.process(rightStage1.process(inR)) * level
         return (Self.clampSample(outL), Self.clampSample(outR))
     }
 
@@ -361,9 +413,19 @@ final class CoreAudioMuffleController: AudioMuffleControlling {
     /// How long to wait for non-zero audio from the tap before treating silence
     /// (while other apps are still playing) as missing System Audio Recording access.
     private static let audioProbeTimeout: TimeInterval = 0.40
-    /// Slight margin past `MuffleLowPassFilter.releaseSeconds` (200 ms) so the
-    /// fade-back finishes cleanly before the tap and aggregate device are destroyed.
-    private static let fadeOutTeardownDelay: TimeInterval = 0.24
+    /// Once access is known, how long a muted tap may deliver only silence
+    /// before Velora hands playback back. Handing back silence is inaudible.
+    private static let mutedSilenceTimeout: TimeInterval = 1.0
+    /// Slight margin past `MuffleLowPassFilter.releaseSeconds` so the fade-back
+    /// finishes cleanly before the tap and aggregate device are destroyed.
+    private static let fadeOutTeardownDelay: TimeInterval = 0.48
+    /// Set after the tap has delivered real audio once. Later takes create the
+    /// tap already muted, so playback changes hands once instead of twice.
+    private static let verifiedDefaultsKey = "VeloraMuffleSystemAudioVerified"
+    private static var systemAudioVerified: Bool {
+        get { UserDefaults.standard.bool(forKey: verifiedDefaultsKey) }
+        set { UserDefaults.standard.set(newValue, forKey: verifiedDefaultsKey) }
+    }
 
     private enum Mode: Int32 {
         case inactive = 0
@@ -406,21 +468,6 @@ final class CoreAudioMuffleController: AudioMuffleControlling {
     private var outputAliveListenerBlock: AudioObjectPropertyListenerBlock?
     private var sleepObserver: NSObjectProtocol?
 
-    /// Read from main queue via atomic-ish flag updated on main / lock.
-    private let activeFlagLock = NSLock()
-    private var _isMuffling = false
-    var isMuffling: Bool {
-        activeFlagLock.lock()
-        defer { activeFlagLock.unlock() }
-        return _isMuffling
-    }
-
-    private func setIsMuffling(_ value: Bool) {
-        activeFlagLock.lock()
-        _isMuffling = value
-        activeFlagLock.unlock()
-    }
-
     /// Remember whether this session has already notified Settings about permission.
     private var lastReportedNeedsPermission: Bool?
 
@@ -429,7 +476,6 @@ final class CoreAudioMuffleController: AudioMuffleControlling {
     }
 
     func startMuffling(onFallback: @escaping () -> Void) -> Bool {
-        setIsMuffling(true)
         controlQueue.async { [weak self] in
             self?.startOnControlQueue(onFallback: onFallback)
         }
@@ -437,14 +483,12 @@ final class CoreAudioMuffleController: AudioMuffleControlling {
     }
 
     func stopMuffling() {
-        setIsMuffling(false)
         controlQueue.async { [weak self] in
             self?.beginReleaseOnControlQueue()
         }
     }
 
     func stopImmediatelyForTermination() {
-        setIsMuffling(false)
         controlQueue.sync {
             generation &+= 1
             active = false
@@ -478,7 +522,10 @@ final class CoreAudioMuffleController: AudioMuffleControlling {
             rt.lock.unlock()
         }
 
-        guard buildAndStartPipelineLocked(initialMix: 0, runGeneration: runGeneration) else {
+        let startMuted = Self.systemAudioVerified
+        guard buildAndStartPipelineLocked(
+            startMuted: startMuted, initialMix: 0, runGeneration: runGeneration)
+        else {
             triggerFallbackLocked(
                 runGeneration: runGeneration,
                 reason: "could not create Core Audio muffle tap or aggregate device",
@@ -486,7 +533,11 @@ final class CoreAudioMuffleController: AudioMuffleControlling {
             return
         }
 
-        scheduleAudioProbeTimeoutLocked(runGeneration: runGeneration)
+        if startMuted {
+            scheduleMutedSilenceCheckLocked(runGeneration: runGeneration)
+        } else {
+            scheduleAudioProbeTimeoutLocked(runGeneration: runGeneration)
+        }
     }
 
     private func beginReleaseOnControlQueue() {
@@ -531,6 +582,7 @@ final class CoreAudioMuffleController: AudioMuffleControlling {
     // MARK: - Core Audio pipeline construction
 
     private func buildAndStartPipelineLocked(
+        startMuted: Bool,
         initialMix: Double,
         runGeneration: UInt64
     ) -> Bool {
@@ -550,8 +602,10 @@ final class CoreAudioMuffleController: AudioMuffleControlling {
         let description = CATapDescription(stereoGlobalTapButExcludeProcesses: excluded)
         description.name = "Velora Audio Muffle"
         description.isPrivate = true
-        // Start unmuted while probing so denied TCC permission never silences the user's audio.
-        description.muteBehavior = initialMix > 0 ? .mutedWhenTapped : .unmuted
+        // Unmuted only until access is first proven, so denied permission never
+        // silences the user's audio. Afterwards the tap starts muted: changing
+        // the mute behavior of a running tap glitches the output.
+        description.muteBehavior = startMuted ? .mutedWhenTapped : .unmuted
         if #available(macOS 26.0, *),
            let bundleID = Bundle.main.bundleIdentifier, !bundleID.isEmpty {
             description.bundleIDs = [bundleID]
@@ -567,7 +621,9 @@ final class CoreAudioMuffleController: AudioMuffleControlling {
         tapDescription = description
 
         guard let tapUID = Self.stringProperty(newTap, selector: kAudioTapPropertyUID),
-              Self.tapUsesFloat32PCM(newTap)
+              Self.isFloat32PCM(
+                  newTap, selector: kAudioTapPropertyFormat,
+                  scope: kAudioObjectPropertyScopeGlobal)
         else {
             veloraLog("Velora: muffle tap format is not Float32 PCM")
             teardownPipelineLocked()
@@ -618,7 +674,9 @@ final class CoreAudioMuffleController: AudioMuffleControlling {
         let aggOutputBuffers = Self.streamBufferCount(
             newAggregate, scope: kAudioDevicePropertyScopeOutput)
         guard tapInputBuffers > 0, aggOutputBuffers > 0,
-              Self.deviceOutputUsesFloat32PCM(newAggregate) else {
+              Self.isFloat32PCM(
+                  newAggregate, selector: kAudioDevicePropertyStreamFormat,
+                  scope: kAudioDevicePropertyScopeOutput) else {
             veloraLog(
                 "Velora: muffle aggregate stream layout unusable (in=\(totalAggregateInputBuffers) subIn=\(subDeviceInputBuffers) out=\(aggOutputBuffers))")
             teardownPipelineLocked()
@@ -631,11 +689,12 @@ final class CoreAudioMuffleController: AudioMuffleControlling {
 
         rt.lock.lock()
         rt.filter.reconfigure(sampleRate: sampleRate)
-        rt.filter.reset(mix: initialMix, target: initialMix > 0 ? 1.0 : 0.0)
+        rt.filter.reset(
+            mix: initialMix, target: startMuted ? 1.0 : 0.0, fadeIn: startMuted)
         rt.inputBufferOffset = subDeviceInputBuffers
         rt.inputBufferCount = tapInputBuffers
-        rt.mode = initialMix > 0 ? .muffling : .probing
-        rt.signaledAudioObserved = initialMix > 0
+        rt.mode = startMuted ? .muffling : .probing
+        rt.signaledAudioObserved = false
         rt.lock.unlock()
 
         var proc: AudioDeviceIOProcID?
@@ -719,9 +778,9 @@ final class CoreAudioMuffleController: AudioMuffleControlling {
             writeSilence: writeSilence)
 
         var shouldEngageMuffle = false
-        if mode == .probing, !rt.signaledAudioObserved, peak > 1e-6 {
+        if !rt.signaledAudioObserved, peak > 1e-6 {
             rt.signaledAudioObserved = true
-            shouldEngageMuffle = true
+            shouldEngageMuffle = mode == .probing
         }
         rt.lock.unlock()
 
@@ -741,11 +800,12 @@ final class CoreAudioMuffleController: AudioMuffleControlling {
         probeWorkItem?.cancel()
         probeWorkItem = nil
 
-        // Switch RT to dry-to-muffled crossfade just before muting the tapped
-        // streams so there is never a silent gap during handoff.
+        // Switch RT to the muffle sweep just before muting the tapped streams,
+        // and fade our output in so the handoff has no hard edge.
         rt.lock.lock()
         rt.mode = .muffling
         rt.filter.setTargetMix(1.0)
+        rt.filter.startFadeIn()
         rt.lock.unlock()
 
         description.muteBehavior = .mutedWhenTapped
@@ -757,8 +817,32 @@ final class CoreAudioMuffleController: AudioMuffleControlling {
             return
         }
 
+        Self.systemAudioVerified = true
         publishPermissionState(needsPermission: false)
         veloraLog("Velora: muffle active (system audio observed)")
+    }
+
+    /// A muted tap that never delivers audio is either a quiet source (a paused
+    /// video still holding its stream) or revoked access. Either way, hand
+    /// playback back without falling back to Lower: the handoff is silent.
+    private func scheduleMutedSilenceCheckLocked(runGeneration: UInt64) {
+        probeWorkItem?.cancel()
+        let work = DispatchWorkItem { [weak self] in
+            guard let self, self.active, self.generation == runGeneration else { return }
+            self.rt.lock.lock()
+            let observed = self.rt.signaledAudioObserved
+            self.rt.lock.unlock()
+            guard !observed else {
+                self.publishPermissionState(needsPermission: false)
+                return
+            }
+            veloraLog("Velora: muffle released — the tap stayed silent")
+            self.active = false
+            self.fallbackHandler = nil
+            self.teardownPipelineLocked()
+        }
+        probeWorkItem = work
+        controlQueue.asyncAfter(deadline: .now() + Self.mutedSilenceTimeout, execute: work)
     }
 
     private func scheduleAudioProbeTimeoutLocked(runGeneration: UInt64) {
@@ -770,18 +854,21 @@ final class CoreAudioMuffleController: AudioMuffleControlling {
             self.rt.lock.unlock()
             guard stillProbing else { return }
 
-            // Only treat sustained digital silence as a permission block when
-            // Core Audio still shows another process actively outputting audio.
-            let stillPlaying = !MediaPlaybackSystem.snapshot().allPlaying.isEmpty
-            if stillPlaying {
+            // A browser keeps its stream open, writing zeros, while a video is
+            // paused, so silence alone does not prove missing access. Only a
+            // dedicated player (Music, Spotify) playing is strong enough.
+            let snapshot = MediaPlaybackSystem.snapshot()
+            if !snapshot.playing.isEmpty {
                 self.triggerFallbackLocked(
                     runGeneration: runGeneration,
-                    reason: "tap delivered silence while audio was playing (System Audio Recording permission likely off)",
+                    reason: "tap delivered silence while a player was playing (System Audio Recording permission likely off)",
                     needsPermission: true)
             } else {
-                // Playback stopped on its own before the probe finished; release cleanly.
+                // Nothing audible to muffle; the tap was never muted, so
+                // releasing it changes nothing the user can hear.
+                veloraLog("Velora: muffle released — no audible playback")
                 self.active = false
-                self.setIsMuffling(false)
+                self.fallbackHandler = nil
                 self.teardownPipelineLocked()
             }
         }
@@ -801,7 +888,6 @@ final class CoreAudioMuffleController: AudioMuffleControlling {
         fallbackHandler = nil
         cancelPendingWorkLocked()
         teardownPipelineLocked()
-        setIsMuffling(false)
         if let needsPermission {
             publishPermissionState(needsPermission: needsPermission)
         }
@@ -871,7 +957,6 @@ final class CoreAudioMuffleController: AudioMuffleControlling {
                 veloraLog("Velora: releasing muffle tap before system sleep")
                 self.active = false
                 self.fallbackHandler = nil
-                self.setIsMuffling(false)
                 self.cancelPendingWorkLocked()
                 self.teardownPipelineLocked()
             }
@@ -926,6 +1011,7 @@ final class CoreAudioMuffleController: AudioMuffleControlling {
         rt.lock.unlock()
 
         guard buildAndStartPipelineLocked(
+            startMuted: wasMuffling,
             initialMix: wasMuffling ? 1.0 : 0.0,
             runGeneration: runGeneration)
         else {
@@ -1022,28 +1108,18 @@ final class CoreAudioMuffleController: AudioMuffleControlling {
         return Int(list.pointee.mNumberBuffers)
     }
 
-    private static func tapUsesFloat32PCM(_ tapID: AudioObjectID) -> Bool {
+    private static func isFloat32PCM(
+        _ object: AudioObjectID,
+        selector: AudioObjectPropertySelector,
+        scope: AudioObjectPropertyScope
+    ) -> Bool {
         var address = AudioObjectPropertyAddress(
-            mSelector: kAudioTapPropertyFormat,
-            mScope: kAudioObjectPropertyScopeGlobal,
+            mSelector: selector,
+            mScope: scope,
             mElement: kAudioObjectPropertyElementMain)
         var format = AudioStreamBasicDescription()
         var size = UInt32(MemoryLayout<AudioStreamBasicDescription>.size)
-        guard AudioObjectGetPropertyData(tapID, &address, 0, nil, &size, &format) == noErr
-        else { return false }
-        return format.mFormatID == kAudioFormatLinearPCM
-            && (format.mFormatFlags & kAudioFormatFlagIsFloat) != 0
-            && format.mBitsPerChannel == 32
-    }
-
-    private static func deviceOutputUsesFloat32PCM(_ device: AudioObjectID) -> Bool {
-        var address = AudioObjectPropertyAddress(
-            mSelector: kAudioDevicePropertyStreamFormat,
-            mScope: kAudioDevicePropertyScopeOutput,
-            mElement: kAudioObjectPropertyElementMain)
-        var format = AudioStreamBasicDescription()
-        var size = UInt32(MemoryLayout<AudioStreamBasicDescription>.size)
-        guard AudioObjectGetPropertyData(device, &address, 0, nil, &size, &format) == noErr
+        guard AudioObjectGetPropertyData(object, &address, 0, nil, &size, &format) == noErr
         else { return false }
         return format.mFormatID == kAudioFormatLinearPCM
             && (format.mFormatFlags & kAudioFormatFlagIsFloat) != 0
@@ -1118,7 +1194,6 @@ final class CoreAudioMuffleController: AudioMuffleControlling {
 
 /// Fallback implementation for macOS 14.0–14.1 (and selftests that don't want hardware taps).
 final class UnavailableAudioMuffleController: AudioMuffleControlling {
-    var isMuffling: Bool { false }
     func startMuffling(onFallback: @escaping () -> Void) -> Bool { false }
     func stopMuffling() {}
     func stopImmediatelyForTermination() {}
