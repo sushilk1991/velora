@@ -19130,6 +19130,37 @@ private final class RecordingOutputVolume: OutputVolumeControlling {
         expect(sendDelegate.inRecordingSendCount == 1,
                "Send-while-recording dispatches once per press")
 
+        // Repeated Space taps while staying armed dispatch once per tap.
+        sendMonitor.setInRecordingSendActive(true, holdModifierMask: 0)
+        expect(sendMonitor.handleKeyDown(keyCode: 49, flags: 0, isRepeat: false),
+               "second message Space press is swallowed while recording stays open")
+        expect(sendMonitor.handleKeyUp(keyCode: 49),
+               "second message Space keyUp is swallowed")
+        expect(sendMonitor.handleKeyDown(keyCode: 49, flags: 0, isRepeat: false),
+               "third message Space press is swallowed while recording stays open")
+        expect(sendMonitor.handleKeyUp(keyCode: 49),
+               "third message Space keyUp is swallowed")
+        sendMonitor.setInRecordingSendActive(false)
+        RunLoop.main.run(until: Date().addingTimeInterval(0.05))
+        expect(sendDelegate.inRecordingSendCount == 3,
+               "continuous Space-send dispatches every tap until recording ends")
+
+        // HUDModel continuous Space-send state resets cleanly per message and session.
+        let sendHUD = HUDModel()
+        sendHUD.beginSession(context: HUDSessionContext(
+            appIcon: nil, modeName: "Chat", livePreview: true, sendShortcutLabel: "Space"))
+        sendHUD.liveConfirmed = "hello"
+        sendHUD.inRecordingSendPendingCount = 1
+        sendHUD.flashInRecordingSend("Sent", duration: 10)
+        expect(sendHUD.inRecordingSendFlash == "Sent",
+               "HUDModel stores mid-recording send confirmation flash")
+        sendHUD.resetLiveWordsForNextMessage(startedAt: Date())
+        expect(sendHUD.liveTranscript.isEmpty && sendHUD.inRecordingSendPendingCount == 1,
+               "splitting a message clears live words while preserving pending send count")
+        sendHUD.beginSession(context: nil)
+        expect(sendHUD.inRecordingSendPendingCount == 0 && sendHUD.inRecordingSendFlash == nil,
+               "starting a new session clears mid-recording send indicators")
+
         // Lifting a held Push-to-Talk modifier emits keyReleased, which must not
         // advance selectionSnapshot() used across the post-paste Send settle window.
         let selBeforeRelease = UserInputActivity.selectionSnapshot()

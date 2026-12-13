@@ -1685,7 +1685,7 @@ struct ShortcutsSettingsView: View {
             GroupDivider()
             SettingsToggleRow(
                 title: "Send while recording",
-                subtitle: "Press during any dictation to finish, paste, and send. Swallowed while recording so it never types into your app.",
+                subtitle: "Press during dictation to clean up, paste, and send what you've said so far while keeping the mic open for your next message. Swallowed while recording so it never types into your app.",
                 isOn: $model.sendWhileRecordingEnabled)
             if model.sendWhileRecordingEnabled {
                 GroupDivider()

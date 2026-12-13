@@ -412,30 +412,64 @@ struct HUDView: View {
                             Capsule().fill(VeloraStatus.warning.opacity(0.16))
                         )
                 } else if isListening, let sendLabel = context?.sendShortcutLabel, !sendLabel.isEmpty {
-                    HStack(spacing: 5) {
-                        Text(L10n.text("Send"))
-                            .font(.system(size: 11, weight: .semibold))
-                            .foregroundStyle(VeloraBrand.skyLink.color)
-                        Text(sendLabel)
-                            .font(.system(size: 9.5, weight: .semibold, design: .rounded))
-                            .foregroundStyle(hudPrimaryText)
-                            .padding(.horizontal, 5)
-                            .padding(.vertical, 1.5)
-                            .background(
-                                RoundedRectangle(cornerRadius: 4, style: .continuous)
-                                    .fill(Color.white.opacity(0.14))
-                            )
+                    if model.inRecordingSendPendingCount > 0 {
+                        HStack(spacing: 4) {
+                            Image(systemName: "paperplane.fill")
+                                .font(.system(size: 9.5, weight: .semibold))
+                            Text(L10n.text("Sending…"))
+                                .font(.system(size: 10.5, weight: .semibold))
+                        }
+                        .foregroundStyle(VeloraBrand.skyLink.color)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 3)
+                        .background(
+                            Capsule().fill(VeloraBrand.sky.color.opacity(0.18))
+                        )
+                        .overlay(
+                            Capsule().strokeBorder(VeloraBrand.sky.color.opacity(0.38), lineWidth: 1)
+                        )
+                    } else if let flash = model.inRecordingSendFlash {
+                        HStack(spacing: 4) {
+                            Image(systemName: "checkmark")
+                                .font(.system(size: 9.5, weight: .bold))
+                            Text(L10n.text(flash))
+                                .font(.system(size: 10.5, weight: .semibold))
+                        }
+                        .foregroundStyle(VeloraStatus.success)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 3)
+                        .background(
+                            Capsule().fill(VeloraStatus.success.opacity(0.16))
+                        )
+                        .overlay(
+                            Capsule().strokeBorder(VeloraStatus.success.opacity(0.36), lineWidth: 1)
+                        )
+                    } else {
+                        HStack(spacing: 5) {
+                            Text(L10n.text("Send"))
+                                .font(.system(size: 11, weight: .semibold))
+                                .foregroundStyle(VeloraBrand.skyLink.color)
+                            Text(sendLabel)
+                                .font(.system(size: 9.5, weight: .semibold, design: .rounded))
+                                .foregroundStyle(hudPrimaryText)
+                                .padding(.horizontal, 5)
+                                .padding(.vertical, 1.5)
+                                .background(
+                                    RoundedRectangle(cornerRadius: 4, style: .continuous)
+                                        .fill(Color.white.opacity(0.14))
+                                )
+                        }
+                        .padding(.horizontal, 7)
+                        .padding(.vertical, 3)
+                        .background(
+                            RoundedRectangle(cornerRadius: 7, style: .continuous)
+                                .fill(VeloraBrand.sky.color.opacity(0.16))
+                        )
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 7, style: .continuous)
+                                .strokeBorder(VeloraBrand.sky.color.opacity(0.34), lineWidth: 0.75)
+                        )
                     }
-                    .padding(.horizontal, 7)
-                    .padding(.vertical, 3)
-                    .background(
-                        RoundedRectangle(cornerRadius: 7, style: .continuous)
-                            .fill(VeloraBrand.sky.color.opacity(0.16))
-                    )
-                    .overlay(
-                        RoundedRectangle(cornerRadius: 7, style: .continuous)
-                            .strokeBorder(VeloraBrand.sky.color.opacity(0.34), lineWidth: 0.75)
-                    )
                 }
                 Text(L10n.text("Esc"))
                     .font(.system(size: 10, weight: .medium, design: .rounded))

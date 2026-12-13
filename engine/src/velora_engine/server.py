@@ -17,6 +17,7 @@ import argparse
 import asyncio
 from bisect import bisect_right
 import contextlib
+import copy
 import ctypes
 import json
 import logging
@@ -764,10 +765,14 @@ class Engine:
         self._start_wait_deadline: float | None = None
         self._start_task: asyncio.Task[None] | None = None
         self._start_session_id: str | None = None
+        self._start_context: dict[str, Any] = {}
         self._start_audio: list[bytes] = []
         self._start_audio_samples = 0
         self._start_stop: dict[str, Any] | None = None
         self._start_spool: ActiveAudioSpool | None = None
+        # Lossless FIFO queue of continuation segments created by `split`
+        # (Send while recording) while an earlier segment is still finalizing.
+        self._pending_segments: list[dict[str, Any]] = []
         # File transcription (background job). Unlike reprocess it does NOT
         # block dictation: the job yields between chunks whenever a live
         # session is active, so the hotkey always wins.
@@ -2110,6 +2115,8 @@ class Engine:
                     await self._start_task
                 self._start_task = None
                 self._start_session_id = None
+                self._start_context = {}
+            self._discard_pending_segments()
         with contextlib.suppress(Exception):
             writer.close()
         session = self.session
@@ -2197,6 +2204,22 @@ class Engine:
         if frame_type == protocol.FRAME_AUDIO:
             if self.shutdown.is_set():
                 return
+            if self._pending_segments:
+                tail = self._pending_segments[-1]
+                try:
+                    chunk = pcm_from_payload(payload)
+                except ValueError as exc:
+                    await self._error(f"bad audio frame: {exc}", tail["session"])
+                    return
+                limit = int(self.config.max_recording_s * SAMPLE_RATE)
+                if tail["stop_msg"] is None and tail["samples"] < limit:
+                    chunk = chunk[:limit - tail["samples"]]
+                    tail["audio"].append(chunk.tobytes())
+                    tail["samples"] += len(chunk)
+                    if tail["spool"] is not None and not tail["spool"].append(chunk):
+                        tail["spool"].close()
+                        tail["spool"] = None
+                return
             if self._start_task is not None:
                 # Start can wait for one recovery window. Keep incoming PCM
                 # behind that admission fence, capped by recording duration.
@@ -2241,16 +2264,24 @@ class Engine:
             return
         try:
             if cmd == "start":
-                if self._start_task is not None:
+                if self._start_task is not None or self._pending_segments:
                     await self._error("busy starting a dictation", msg.get("session"))
                 else:
                     self._start_session_id = str(msg.get("session") or uuid.uuid4())
                     msg["session"] = self._start_session_id
+                    ctx = msg.get("context")
+                    self._start_context = copy.deepcopy(ctx) if isinstance(ctx, dict) else {}
                     if self.config.save_audio:
                         self._start_spool = self.audio.begin_active(self._start_session_id)
                     self._start_task = asyncio.create_task(self._start_and_drain(msg))
+            elif cmd == "split":
+                await self._cmd_split(msg)
             elif cmd == "stop":
-                if self._start_task is not None and msg.get("session") == self._start_session_id:
+                if (self._pending_segments
+                        and self._pending_segments[-1]["session"] == msg.get("session")
+                        and self._pending_segments[-1]["stop_msg"] is None):
+                    self._pending_segments[-1]["stop_msg"] = msg
+                elif self._start_task is not None and msg.get("session") == self._start_session_id:
                     self._start_stop = msg
                     bound = self._reprocess_window_bound_s if self._reprocessing else None
                     if self._start_wait_deadline is not None or bound is not None:
@@ -2264,7 +2295,9 @@ class Engine:
                 else:
                     await self._cmd_stop(msg)
             elif cmd == "cancel":
-                if self._start_task is not None and msg.get("session") == self._start_session_id:
+                if await self._cancel_pending_segment(msg.get("session")):
+                    pass
+                elif self._start_task is not None and msg.get("session") == self._start_session_id:
                     if self._starting_session is not None:
                         self._starting_session.admission_cancel.set()
                     self._start_task.cancel()
@@ -2434,6 +2467,7 @@ class Engine:
                 self._start_wait_deadline = None
                 self._start_task = None
                 self._start_session_id = None
+                self._start_context = {}
 
     async def _cmd_start(self, msg: dict[str, Any]) -> bool:
         if not self.stt_ready.is_set() or self._adopting or self._stt_quarantined:
@@ -3528,15 +3562,125 @@ class Engine:
                 self._finalizing = False
                 self._finalizing_session_id = None
                 self._finalizing_session = None
-            self._resume_cleanup_recovery()
-            self._recovery_paused = False
-            self._schedule_mining()
-            self._start_next_recovery()
+            promoted = self._promote_next_pending_segment()
+            if not promoted:
+                self._resume_cleanup_recovery()
+                self._recovery_paused = False
+                self._schedule_mining()
+                self._start_next_recovery()
             if session.cancelled:
                 self._restart_if_cleanup_unhealthy()
             # After `_finalizing` clears, so the next start is never refused
             # while this waits.
             await self._settle_cleanup_warmup(session)
+
+    def _new_pending_segment(
+        self, session_id: str, context: dict[str, Any]
+    ) -> dict[str, Any]:
+        spool = self.audio.begin_active(session_id) if self.config.save_audio else None
+        return {
+            "session": session_id,
+            "context": copy.deepcopy(context),
+            "audio": [],
+            "samples": 0,
+            "spool": spool,
+            "stop_msg": None,
+        }
+
+    def _discard_pending_segments(self) -> None:
+        for seg in self._pending_segments:
+            if seg["spool"] is not None:
+                self.audio.discard_active(seg["spool"])
+                seg["spool"] = None
+        self._pending_segments.clear()
+
+    async def _cancel_pending_segment(self, requested: Any) -> bool:
+        if not isinstance(requested, str) or not requested:
+            return False
+        for idx, seg in enumerate(self._pending_segments):
+            if seg["session"] == requested:
+                removed = self._pending_segments.pop(idx)
+                if removed["spool"] is not None:
+                    self.audio.discard_active(removed["spool"])
+                    removed["spool"] = None
+                await self._send({"event": "cancelled", "session": requested})
+                return True
+        return False
+
+    async def _cmd_split(self, msg: dict[str, Any]) -> None:
+        """Finalize the current segment while seamlessly continuing capture into
+        `next_session` without closing the microphone or dropping audio frames."""
+        req_session = msg.get("session")
+        next_session = msg.get("next_session")
+        if (not isinstance(req_session, str) or not req_session
+                or not isinstance(next_session, str) or not next_session
+                or req_session == next_session):
+            await self._error("split: invalid session ids", req_session if isinstance(req_session, str) else None)
+            return
+
+        stop_msg: dict[str, Any] = {"cmd": "stop", "session": req_session}
+        if isinstance(msg.get("entities"), list):
+            stop_msg["entities"] = msg["entities"]
+
+        # Case 1: splitting the currently open tail segment queued behind an
+        # in-flight finalization (rapid multi-message Space taps).
+        if (self._pending_segments
+                and self._pending_segments[-1]["session"] == req_session
+                and self._pending_segments[-1]["stop_msg"] is None):
+            tail = self._pending_segments[-1]
+            tail["stop_msg"] = stop_msg
+            self._pending_segments.append(
+                self._new_pending_segment(next_session, tail["context"])
+            )
+            return
+
+        # Case 2: splitting a session whose `_start_and_drain` is still admitting.
+        if (not self._pending_segments
+                and self._start_task is not None
+                and self._start_session_id == req_session
+                and self._start_stop is None):
+            self._start_stop = stop_msg
+            self._pending_segments.append(
+                self._new_pending_segment(next_session, self._start_context)
+            )
+            return
+
+        # Case 3: splitting the live active session.
+        if (not self._pending_segments
+                and self.session is not None
+                and self.session.id == req_session):
+            base_context = copy.deepcopy(self.session.context)
+            self._pending_segments.append(
+                self._new_pending_segment(next_session, base_context)
+            )
+            await self._cmd_stop(stop_msg)
+            return
+
+        await self._error("split: no active session", req_session)
+
+    def _promote_next_pending_segment(self) -> bool:
+        """Synchronously hand off the next queued segment to `_start_and_drain`
+        with zero await gap so incoming PCM frames never drop during promotion."""
+        if (not self._pending_segments
+                or self.shutdown.is_set()
+                or self.writer is None
+                or self._start_task is not None
+                or self.session is not None):
+            return False
+        seg = self._pending_segments.pop(0)
+        self._start_session_id = seg["session"]
+        self._start_context = seg["context"]
+        self._start_audio = seg["audio"]
+        self._start_audio_samples = seg["samples"]
+        self._start_spool = seg["spool"]
+        self._start_stop = seg["stop_msg"]
+        start_msg = {
+            "cmd": "start",
+            "session": seg["session"],
+            "context": seg["context"],
+        }
+        self._start_task = asyncio.create_task(self._start_and_drain(start_msg))
+        return True
 
     async def _finalize_session_inner(self, session: Session, auto_stopped: bool = False) -> None:
         t_stop = time.perf_counter()

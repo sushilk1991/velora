@@ -262,6 +262,14 @@ final class ContextGlossarySession {
         }
     }
 
+    /// Non-destructive snapshot for mid-recording sends so later messages in
+    /// the same take keep the gathered screen glossary.
+    func peek() -> [ContextEntity] {
+        lock.lock()
+        defer { lock.unlock() }
+        return result
+    }
+
     /// No join, semaphore wait, or reader call is permitted on the stop path.
     func take() -> [ContextEntity] {
         lock.lock()

@@ -531,6 +531,24 @@ final class DictationController: NSObject {
     private var autoSendSession: String?
     /// Set for ordinary dictation takes (excludes Edit, Action, Stream, External, and explicit modes).
     private var ordinaryDictationSession: String?
+    /// One mid-recording message split by the Send key (Space) while the mic
+    /// stays open for the next message.
+    private struct InFlightSendSegment {
+        let session: String
+        let context: AppContext?
+        let deliveryMode: DictationDelivery
+        var rawTranscript: String?
+        var sttMs: Int?
+        let durationMs: Int?
+    }
+    /// Mid-recording Space-sent segments awaiting their engine `final`.
+    private var inFlightSendSegments: [InFlightSendSegment] = []
+    /// Serializes paste+Return deliveries so rapid Space taps never interleave
+    /// clipboard writes or collide with the final take's insertion.
+    private var sendDeliveryQueue: [(@escaping () -> Void) -> Void] = []
+    private var deliveringSendSegment = false
+    /// How many mid-recording Space sends fired during the current take.
+    private var sentSegmentCountInTake = 0
     /// Strict modifier bit(s) held by the hotkey that started the active ordinary take
     /// so `HotkeyMonitor` can mask them when matching bare Space/Return during recording.
     private var activeRecordingHoldModifierMask: UInt64 = 0
@@ -2580,6 +2598,7 @@ final class DictationController: NSObject {
         sessionShowsLiveWords = ordinaryTake && (config.showLiveWords || autoSend)
         autoSendSession = autoSend ? sessionID : nil
         ordinaryDictationSession = ordinaryTake ? sessionID : nil
+        sentSegmentCountInTake = 0
         let targetApp = external
             ? nil
             : sessionIntent.targetApp(
@@ -2951,6 +2970,9 @@ final class DictationController: NSObject {
         // (the user explicitly gave up on it).
         cancelledSessionID = sessionID
         autoSendSession = nil
+        sentSegmentCountInTake = 0
+        hud.model.inRecordingSendPendingCount = inFlightSendSegments.count
+        hud.model.clearInRecordingSendFlash()
         cancelStreamDraft()
         stopAfterCaptureStarts = false
         editSession?.selection.discardMutableIdentity()
@@ -3139,6 +3161,11 @@ final class DictationController: NSObject {
             }
 
         case .transcript(let session, let raw, let ms):
+            if let idx = inFlightSendSegments.firstIndex(where: { $0.session == session }) {
+                inFlightSendSegments[idx].rawTranscript = raw
+                inFlightSendSegments[idx].sttMs = ms > 0 ? ms : nil
+                return
+            }
             guard session == sessionID else { return }
             rawTranscript = raw
             sttMs = ms > 0 ? ms : nil
@@ -3168,6 +3195,22 @@ final class DictationController: NSObject {
             let cleanupWallMs, let cleanupApplied, let totalMs, let audio,
             let autoStopped, let gapCount, let gapSeconds
         ):
+            if let idx = inFlightSendSegments.firstIndex(where: { $0.session == session }) {
+                let segment = inFlightSendSegments.remove(at: idx)
+                hud.model.inRecordingSendPendingCount = inFlightSendSegments.count
+                let effectiveRaw = raw.isEmpty ? (segment.rawTranscript ?? text) : raw
+                handleInRecordingSendFinal(
+                    segment: segment,
+                    text: text,
+                    raw: effectiveRaw,
+                    mode: mode,
+                    cleanupMs: cleanupMs,
+                    cleanupApplied: cleanupApplied,
+                    cleanupWallMs: cleanupWallMs,
+                    totalMs: totalMs,
+                    audio: audio)
+                return
+            }
             // Honor a valid final for the CURRENT session even if phase drifted
             // from .transcribing — a missed hotkeyUp can leave us in .recording,
             // or a timeout can have reset us to .idle. The only final we refuse
@@ -3304,12 +3347,25 @@ final class DictationController: NSObject {
                     audio: audio)
                 return
             }
-            finishInsertion(
-                text: text, raw: effectiveRaw,
-                mode: mode, cleanupMs: cleanupMs, cleanupApplied: cleanupApplied,
-                cleanupWallMs: cleanupWallMs, finalizationMs: totalMs, audio: audio,
-                allowAutomaticInsertion: !arrivedTooLate)
-            schedulePendingRecordingLimitNotice()
+            if deliveringSendSegment || !sendDeliveryQueue.isEmpty {
+                enqueueSendDelivery { [weak self] done in
+                    guard let self else { done(); return }
+                    self.finishInsertion(
+                        text: text, raw: effectiveRaw,
+                        mode: mode, cleanupMs: cleanupMs, cleanupApplied: cleanupApplied,
+                        cleanupWallMs: cleanupWallMs, finalizationMs: totalMs, audio: audio,
+                        allowAutomaticInsertion: !arrivedTooLate)
+                    self.schedulePendingRecordingLimitNotice()
+                    done()
+                }
+            } else {
+                finishInsertion(
+                    text: text, raw: effectiveRaw,
+                    mode: mode, cleanupMs: cleanupMs, cleanupApplied: cleanupApplied,
+                    cleanupWallMs: cleanupWallMs, finalizationMs: totalMs, audio: audio,
+                    allowAutomaticInsertion: !arrivedTooLate)
+                schedulePendingRecordingLimitNotice()
+            }
 
         case .reprocessed(
             let id, _, let raw, let text, let mode, _,
@@ -3412,6 +3468,16 @@ final class DictationController: NSObject {
             }
 
         case .error(let session, let message):
+            if let session,
+               let idx = inFlightSendSegments.firstIndex(where: { $0.session == session }) {
+                inFlightSendSegments.remove(at: idx)
+                hud.model.inRecordingSendPendingCount = inFlightSendSegments.count
+                NSLog("Velora: mid-recording send segment %@ failed: %@", session, message)
+                if isRecording {
+                    hud.model.flashInRecordingSend("Send failed")
+                }
+                break
+            }
             // Only errors scoped to the active session may end the dictation;
             // global or foreign-session errors are logged and ignored.
             if session == sessionID, phase != .idle {
@@ -3444,6 +3510,12 @@ final class DictationController: NSObject {
             cancelGraceTimer?.invalidate()
             cancelGraceTimer = nil
             interruptedRows.removeAll()
+            inFlightSendSegments.removeAll()
+            sendDeliveryQueue.removeAll()
+            deliveringSendSegment = false
+            sentSegmentCountInTake = 0
+            hud.model.inRecordingSendPendingCount = 0
+            hud.model.clearInRecordingSendFlash()
             guard phase != .idle else { return }
             if pendingEdit != nil {
                 cancelPendingEditForError("Engine restarting")
@@ -3678,6 +3750,16 @@ final class DictationController: NSObject {
         }
 
         if let message = emptyFinalMessage(for: trimmed) {
+            if sentSegmentCountInTake > 0 {
+                // User already sent one or more messages via Space during this
+                // take and then pressed the dictation hotkey to finish without
+                // speaking anything further — close cleanly with no error.
+                sentSegmentCountInTake = 0
+                ackFinalAudio(audio, session: sessionID)
+                phase = .idle
+                hud.transition(to: .hidden(.cancel))
+                return
+            }
             // A real recording that survives to `final` must never disappear
             // without feedback. The engine already retried recoverable prompt
             // hallucinations; retain archived audio so History can reprocess it.
@@ -3691,6 +3773,7 @@ final class DictationController: NSObject {
             showError(finalNotice(message), cue: DictationOutputFailure.cue(for: message))
             return
         }
+        sentSegmentCountInTake = 0
 
         // Clipboard delivery is the invariant; synthetic paste/typing is only
         // the convenience layer. Staging here covers own-window, paste,
@@ -4561,21 +4644,178 @@ extension DictationController: HotkeyMonitorDelegate {
 
     func inRecordingSendPressed() {
         guard isOrdinaryDictationEligibleForInRecordingSend else { return }
-        autoSendSession = sessionID
-        let guarded = AutoSendPolicy.isBlocked(
-            bundleID: sessionContext?.bundleID,
-            blockedApps: config.autoSendBlockedApps)
-        if let previous = hud.model.sessionContext {
-            hud.model.sessionContext = HUDSessionContext(
-                appIcon: previous.appIcon,
-                modeName: previous.modeName,
-                livePreview: previous.livePreview,
-                autoSend: true,
-                autoSendGuarded: guarded,
-                sendShortcutLabel: nil)
+        let finishedSession = sessionID
+        let nextSession = UUID().uuidString
+        let segment = InFlightSendSegment(
+            session: finishedSession,
+            context: sessionContext,
+            deliveryMode: sessionDeliveryPreference,
+            rawTranscript: rawTranscript,
+            sttMs: sttMs,
+            durationMs: elapsedRecordingMs)
+        inFlightSendSegments.append(segment)
+        sentSegmentCountInTake += 1
+
+        var splitCmd: [String: Any] = [
+            "cmd": "split",
+            "session": finishedSession,
+            "next_session": nextSession,
+        ]
+        let glossary = glossarySession.peek()
+        if !glossary.isEmpty {
+            splitCmd["entities"] = glossary.map { $0.payload }
         }
-        NSLog("Velora: in-recording Send pressed — finishing session=%@ with auto-send", sessionID)
-        stopAndTranscribe()
+        supervisor.send(splitCmd)
+
+        // Keep microphone capture, Muffle, and the listening HUD running
+        // continuously while advancing to the next message's session ID.
+        sessionID = nextSession
+        ordinaryDictationSession = nextSession
+        takeLevelSession = nextSession
+        rawTranscript = nil
+        sttMs = nil
+        let nextStart = Date()
+        recordingStart = nextStart
+        hud.model.resetLiveWordsForNextMessage(startedAt: nextStart)
+        hud.model.inRecordingSendPendingCount = inFlightSendSegments.count
+        sounds.play(.preStop)
+        syncInRecordingSendMonitor()
+        NSLog(
+            "Velora: in-recording Send pressed — split %@ -> %@ (continuing recording)",
+            finishedSession, nextSession)
+    }
+
+    private func enqueueSendDelivery(_ work: @escaping (@escaping () -> Void) -> Void) {
+        sendDeliveryQueue.append(work)
+        drainSendDeliveryQueue()
+    }
+
+    private func drainSendDeliveryQueue() {
+        guard !deliveringSendSegment, !sendDeliveryQueue.isEmpty else { return }
+        deliveringSendSegment = true
+        let next = sendDeliveryQueue.removeFirst()
+        next { [weak self] in
+            guard let self else { return }
+            self.deliveringSendSegment = false
+            self.drainSendDeliveryQueue()
+        }
+    }
+
+    private func handleInRecordingSendFinal(
+        segment: InFlightSendSegment,
+        text: String,
+        raw: String,
+        mode: String?,
+        cleanupMs: Int?,
+        cleanupApplied: Bool?,
+        cleanupWallMs: Int?,
+        totalMs: Int?,
+        audio: String?
+    ) {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else {
+            ackFinalAudio(audio, session: segment.session)
+            return
+        }
+
+        // Preserve History with the segment's own timing/STT stats.
+        let savedRaw = rawTranscript
+        let savedStt = sttMs
+        let savedDuration = recordingDurationMs
+        rawTranscript = segment.rawTranscript ?? raw
+        sttMs = segment.sttMs
+        recordingDurationMs = segment.durationMs
+        recordHistory(
+            text: text, raw: raw, context: segment.context, mode: mode,
+            cleanupMs: cleanupMs, cleanupApplied: cleanupApplied,
+            cleanupWallMs: cleanupWallMs, finalizationMs: totalMs, audio: audio)
+        rawTranscript = savedRaw
+        sttMs = savedStt
+        recordingDurationMs = savedDuration
+        ackFinalAudio(audio, session: segment.session)
+
+        let autoSendDecision = AutoSendPolicy.decide(
+            requested: true,
+            deliveryMode: segment.deliveryMode,
+            targetBundleID: segment.context?.bundleID,
+            targetAppName: segment.context?.appName,
+            blockedApps: config.autoSendBlockedApps,
+            sendKey: config.autoSendKey,
+            allowAutomaticInsertion: true,
+            isVoiceCommand: false,
+            textIsEmpty: false)
+
+        enqueueSendDelivery { [weak self] done in
+            guard let self else { done(); return }
+            self.inserter.stageFinalOutput(
+                text,
+                restoringPreviousClipboard: segment.deliveryMode == .pasteAndRestore)
+            guard Permissions.accessibilityGranted, TextInserter.canPostEvents,
+                  TextInserter.deliveryAllowed(
+                      targetBundleID: segment.context?.bundleID,
+                      targetElement: nil)
+            else {
+                self.sounds.play(.error)
+                if self.isRecording {
+                    self.hud.model.flashInRecordingSend("Copied")
+                }
+                done()
+                return
+            }
+            self.inserter.insert(
+                text,
+                targetBundleID: segment.context?.bundleID,
+                mode: mode,
+                expectedTargetElement: nil
+            ) { [weak self] inserted in
+                guard let self else { done(); return }
+                guard inserted else {
+                    self.sounds.play(.error)
+                    if self.isRecording {
+                        self.hud.model.flashInRecordingSend("Copied")
+                    }
+                    done()
+                    return
+                }
+                self.inserter.restoreClipboardAfterSuccessfulDelivery()
+                self.lastInsertion = (bundleID: segment.context?.bundleID, at: Date())
+                NotificationCenter.default.post(name: .veloraDictationInserted, object: text)
+
+                switch autoSendDecision {
+                case .send(let sendKey):
+                    let generationBeforeSettle = UserInputActivity.selectionSnapshot()
+                    let settle = AutoSendPolicy.settleDelay(
+                        targetBundleID: segment.context?.bundleID,
+                        typingFallbackApps: self.config.typingFallbackApps)
+                    DispatchQueue.main.asyncAfter(deadline: .now() + settle) { [weak self] in
+                        guard let self else { done(); return }
+                        let safeToSend = UserInputActivity.selectionSnapshot() == generationBeforeSettle
+                            && TextInserter.deliveryAllowed(
+                                targetBundleID: segment.context?.bundleID,
+                                targetElement: nil)
+                        if safeToSend, self.inserter.pressKey(36, flags: sendKey.cgFlags) {
+                            self.inserter.resetContinuationContext()
+                            self.sounds.play(.stop)
+                            if self.isRecording {
+                                self.hud.model.flashInRecordingSend("Sent")
+                            }
+                        } else {
+                            self.sounds.play(.stop)
+                            if self.isRecording {
+                                self.hud.model.flashInRecordingSend("Pasted")
+                            }
+                        }
+                        done()
+                    }
+                case .blockedByApp, .skipped:
+                    self.sounds.play(.stop)
+                    if self.isRecording {
+                        self.hud.model.flashInRecordingSend("Pasted")
+                    }
+                    done()
+                }
+            }
+        }
     }
 
     private var isOrdinaryDictationEligibleForInRecordingSend: Bool {

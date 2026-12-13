@@ -189,6 +189,12 @@ final class HUDModel: ObservableObject {
     /// detected, driving the draining bar and live label in `meetingEnd`.
     @Published var meetingEndCountdownRemaining: Int?
     @Published var meetingEndCountdownTotal: Int = 15
+    /// Number of mid-recording Space-sent messages currently finalizing.
+    @Published var inRecordingSendPendingCount: Int = 0
+    /// Brief confirmation chip shown in the listening HUD after a mid-recording
+    /// message is sent (auto-clears while recording continues).
+    @Published var inRecordingSendFlash: String?
+    private var inRecordingSendFlashWork: DispatchWorkItem?
     /// Waveform levels (not @Published — the Canvas polls it every frame via
     /// TimelineView; publishing per audio buffer would churn SwiftUI).
     let levels = WaveformLevelStore()
@@ -220,6 +226,33 @@ final class HUDModel: ObservableObject {
         transcribeProgress = "Transcribing…"
         showsMultiStepProgress = false
         activeInputBadge = nil
+        inRecordingSendPendingCount = 0
+        clearInRecordingSendFlash()
+    }
+
+    /// Clears provisional words when Space splits a message mid-recording while
+    /// keeping the listening HUD alive for the next message.
+    func resetLiveWordsForNextMessage(startedAt: Date) {
+        liveConfirmed = ""
+        liveTentative = ""
+        liveTranscript = ""
+        recordingStart = startedAt
+    }
+
+    func flashInRecordingSend(_ label: String, duration: TimeInterval = 1.1) {
+        inRecordingSendFlashWork?.cancel()
+        inRecordingSendFlash = label
+        let work = DispatchWorkItem { [weak self] in
+            self?.inRecordingSendFlash = nil
+        }
+        inRecordingSendFlashWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + duration, execute: work)
+    }
+
+    func clearInRecordingSendFlash() {
+        inRecordingSendFlashWork?.cancel()
+        inRecordingSendFlashWork = nil
+        inRecordingSendFlash = nil
     }
 
     private func resetElapsedTimer() {
