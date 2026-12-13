@@ -120,9 +120,8 @@ extension SettingsDocument {
         var vocabularyMining: Bool
         var smartTerminal: Bool
         var voiceCommands: Bool
-        /// Lower the system output volume to a third while recording, then
-        /// restore it (opt-in; Music/Spotify pause handling is independent).
-        var duckOtherAudio: Bool
+        /// What Velora does to background playback while recording dictation.
+        var soundWhileRecording: SoundWhileRecording
         var typingFallbackApps: [String]
         var typingWordsPerMinute: Int
 
@@ -135,12 +134,12 @@ extension SettingsDocument {
             vocabularyMining: true,
             smartTerminal: true,
             voiceCommands: true,
-            duckOtherAudio: false,
+            soundWhileRecording: .muffle,
             typingFallbackApps: AppConfig.defaultTypingFallbackApps,
             typingWordsPerMinute: 40)
 
-        // `duckOtherAudio` arrived after 0.30 — settings.json files written by
-        // older builds lack the key and must keep importing as off.
+        // `soundWhileRecording` replaced `duckOtherAudio` — settings.json files
+        // written by older builds lack the key and adopt the new `.muffle` default.
         init(
             language: String,
             autoPunctuation: Bool,
@@ -150,7 +149,7 @@ extension SettingsDocument {
             vocabularyMining: Bool,
             smartTerminal: Bool,
             voiceCommands: Bool,
-            duckOtherAudio: Bool,
+            soundWhileRecording: SoundWhileRecording = .muffle,
             typingFallbackApps: [String],
             typingWordsPerMinute: Int
         ) {
@@ -162,7 +161,7 @@ extension SettingsDocument {
             self.vocabularyMining = vocabularyMining
             self.smartTerminal = smartTerminal
             self.voiceCommands = voiceCommands
-            self.duckOtherAudio = duckOtherAudio
+            self.soundWhileRecording = soundWhileRecording
             self.typingFallbackApps = typingFallbackApps
             self.typingWordsPerMinute = typingWordsPerMinute
         }
@@ -183,7 +182,8 @@ extension SettingsDocument {
             vocabularyMining = try container.decode(Bool.self, forKey: .vocabularyMining)
             smartTerminal = try container.decode(Bool.self, forKey: .smartTerminal)
             voiceCommands = try container.decode(Bool.self, forKey: .voiceCommands)
-            duckOtherAudio = try container.decodeIfPresent(Bool.self, forKey: .duckOtherAudio) ?? false
+            soundWhileRecording = try container.decodeIfPresent(
+                SoundWhileRecording.self, forKey: .soundWhileRecording) ?? .muffle
             typingFallbackApps = try container.decode([String].self, forKey: .typingFallbackApps)
             typingWordsPerMinute = try container.decode(Int.self, forKey: .typingWordsPerMinute)
         }
@@ -776,6 +776,51 @@ enum DictationDelivery: String, Codable, CaseIterable, Identifiable {
         case .pasteAndKeep: return "Paste and keep on clipboard"
         case .pasteAndRestore: return "Paste and restore clipboard"
         case .copyOnly: return "Copy only"
+        }
+    }
+}
+
+/// What Velora does to background media while foreground dictation owns the mic.
+enum SoundWhileRecording: String, Codable, CaseIterable, Identifiable {
+    case muffle = "muffle"
+    case lower = "lower"
+    case pause = "pause"
+    case mute = "mute"
+    case keepPlaying = "keep_playing"
+
+    var id: Self { self }
+
+    static var supportsMuffle: Bool {
+        if #available(macOS 14.2, *) { return true }
+        return false
+    }
+
+    static var availableCases: [SoundWhileRecording] {
+        supportsMuffle ? allCases : allCases.filter { $0 != .muffle }
+    }
+
+    var title: String {
+        switch self {
+        case .muffle: return "Muffle"
+        case .lower: return "Lower"
+        case .pause: return "Pause"
+        case .mute: return "Mute"
+        case .keepPlaying: return "Keep Playing"
+        }
+    }
+
+    var subtitle: String {
+        switch self {
+        case .muffle:
+            return "Keeps just the beat and bass under your voice. Falls back to Lower on shared Bluetooth headsets or without System Audio Recording."
+        case .lower:
+            return "Lowers system volume while recording, then restores it."
+        case .pause:
+            return "Pauses Music or Spotify while recording, then resumes playback."
+        case .mute:
+            return "Mutes system output while recording, then unmutes it."
+        case .keepPlaying:
+            return "Leaves background audio untouched while recording."
         }
     }
 }

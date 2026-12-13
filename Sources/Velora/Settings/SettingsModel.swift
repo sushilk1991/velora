@@ -148,6 +148,7 @@ final class SettingsModel: ObservableObject {
     private var statusObserver: NSObjectProtocol?
     private var engineStateObserver: NSObjectProtocol?
     private var hudPrefsObserver: NSObjectProtocol?
+    private var mufflePermissionObserver: NSObjectProtocol?
     private var updateStateObserver: NSObjectProtocol?
     private var updateCheckObserver: NSObjectProtocol?
     let dictionary: DictionaryRepository
@@ -515,7 +516,7 @@ final class SettingsModel: ObservableObject {
         keyboardSpeechRoutes = config.keyboardSpeechRoutes
         cleanupMemoryPolicy = config.cleanupMemoryPolicy
         cleanupIdleMinutes = config.cleanupIdleMinutes
-        duckOtherAudio = config.duckOtherAudio
+        soundWhileRecording = config.soundWhileRecording
         autoPunctuation = config.autoPunctuation
         romanizeOutput = config.romanizeOutput
         learnFromEdits = config.learnFromEdits
@@ -583,6 +584,13 @@ final class SettingsModel: ObservableObject {
                 self.inputDeviceUID = self.config.inputDeviceUID
             }
             self.syncingHUDPrefs = false
+        }
+        mufflePermissionObserver = NotificationCenter.default.addObserver(
+            forName: .veloraMufflePermissionStateChanged, object: nil, queue: .main
+        ) { [weak self] note in
+            if let needs = note.userInfo?["needsPermission"] as? Bool {
+                self?.muffleNeedsSystemAudioPermission = needs
+            }
         }
         // Consume the emitted array: @Published fires during willSet, when
         // dictionary.rows still holds the previous value.
@@ -663,6 +671,7 @@ final class SettingsModel: ObservableObject {
         if let statusObserver { NotificationCenter.default.removeObserver(statusObserver) }
         if let engineStateObserver { NotificationCenter.default.removeObserver(engineStateObserver) }
         if let hudPrefsObserver { NotificationCenter.default.removeObserver(hudPrefsObserver) }
+        if let mufflePermissionObserver { NotificationCenter.default.removeObserver(mufflePermissionObserver) }
         if let updateStateObserver { NotificationCenter.default.removeObserver(updateStateObserver) }
         if let updateCheckObserver { NotificationCenter.default.removeObserver(updateCheckObserver) }
     }
@@ -717,7 +726,7 @@ final class SettingsModel: ObservableObject {
         cleanupEnabled = imported.engine.cleanupEnabled
         autoPunctuation = imported.dictation.autoPunctuation
         saveAudio = imported.dictation.saveAudio
-        duckOtherAudio = imported.dictation.duckOtherAudio
+        soundWhileRecording = imported.dictation.soundWhileRecording
         languageScope = imported.models.languageScope
         followKeyboardLanguage = imported.models.followKeyboardLanguage
         keyboardSpeechRoutes = imported.models.keyboardRoutes
@@ -1326,13 +1335,19 @@ final class SettingsModel: ObservableObject {
     /// reply (nil before the first reply lands).
     @Published private(set) var recommendedSTTModel: String?
 
-    /// Lower the system output volume while recording (opt-in).
-    @Published var duckOtherAudio: Bool = false {
+    /// What Velora does to background media while recording dictation (default: Muffle).
+    @Published var soundWhileRecording: SoundWhileRecording = .muffle {
         didSet {
-            guard !applyingImportedSettings, duckOtherAudio != oldValue else { return }
-            config.duckOtherAudio = duckOtherAudio
+            guard !applyingImportedSettings, soundWhileRecording != oldValue else { return }
+            config.soundWhileRecording = soundWhileRecording
+            if soundWhileRecording != .muffle {
+                muffleNeedsSystemAudioPermission = false
+            }
         }
     }
+
+    /// True after Muffle falls back to Lower because System Audio Recording access is off.
+    @Published var muffleNeedsSystemAudioPermission: Bool = false
 
     // MARK: - Shortcuts
 

@@ -125,7 +125,9 @@ enum DictationE2E {
                     hud: HUDPanel(pillEnabled: { false }), history: history,
                     sounds: SoundPlayer(cues: []), dictionary: DictionaryRepository(),
                     pasteboard: pasteboard, capture: AudioCapture(source: source),
-                    mediaPlayback: media, micAuthorized: { true }, secureInputActive: { false })
+                    mediaPlayback: media,
+                    audioMuffle: UnavailableAudioMuffleController(),
+                    micAuthorized: { true }, secureInputActive: { false })
                 self.controller = controller
                 controller.toggleFromHome()
                 try await finishTake(controller, source: source)

@@ -284,12 +284,43 @@ NATIVE_RUNTIME_PY=engine/src/velora_engine/native_runtime.py
 NATIVE_BINARY_PIN="$(sed -n 's/^BINARY_SHA256 = "\([0-9a-f]\{64\}\)"$/\1/p' "$NATIVE_RUNTIME_PY")"
 NATIVE_SUPERVISOR_PIN="$(sed -n 's/^SUPERVISOR_SHA256 = "\([0-9a-f]\{64\}\)"$/\1/p' "$NATIVE_RUNTIME_PY")"
 NATIVE_SRC=""
+NATIVE_SRC_VERIFIED_SIGNED=0
 for candidate in build/native/velora-cleanup-native /tmp/velora-native-research/build/velora-cleanup-native; do
   if [[ -f "$candidate" ]]; then NATIVE_SRC="$candidate"; break; fi
 done
+if [[ -z "$NATIVE_SRC" ]]; then
+  SIGNED_NATIVE_DIR="${VELORA_SIGNED_NATIVE_DIR:-/Applications/Velora.app/Contents/Resources/native}"
+  if [[ -f "$SIGNED_NATIVE_DIR/velora-cleanup-native" && -f "$SIGNED_NATIVE_DIR/manifest.json" ]]; then
+    if python3 - "$SIGNED_NATIVE_DIR" "$NATIVE_BINARY_PIN" "$NATIVE_SUPERVISOR_PIN" <<'PY'
+import hashlib, json, pathlib, sys
+root, bin_pin, sup_pin = pathlib.Path(sys.argv[1]), sys.argv[2], sys.argv[3]
+manifest = json.loads((root / "manifest.json").read_text())
+actual = hashlib.sha256((root / "velora-cleanup-native").read_bytes()).hexdigest()
+ok = (
+    manifest.get("schema") == 1
+    and manifest.get("binary_sha256") == bin_pin
+    and manifest.get("supervisor_sha256") == sup_pin
+    and manifest.get("signed_binary_sha256") == actual
+)
+sys.exit(0 if ok else 1)
+PY
+    then
+      if codesign --verify --strict "$SIGNED_NATIVE_DIR/velora-cleanup-native" >/dev/null 2>&1; then
+        SIGNED_SIG="$(codesign -dvvv "$SIGNED_NATIVE_DIR/velora-cleanup-native" 2>&1)"
+        if grep -q '^Authority=Developer ID Application:' <<< "$SIGNED_SIG" \
+           && validate_signature_team_value "$(sed -n 's/^TeamIdentifier=//p' <<< "$SIGNED_SIG" | head -n 1)" >/dev/null 2>&1 \
+           && "$SIGNED_NATIVE_DIR/velora-cleanup-native" --selftest >/dev/null 2>&1; then
+          NATIVE_SRC="$SIGNED_NATIVE_DIR/velora-cleanup-native"
+          NATIVE_SRC_VERIFIED_SIGNED=1
+        fi
+      fi
+    fi
+  fi
+fi
 NATIVE_DIR="$APP/Contents/Resources/native"
 if [[ -n "$NATIVE_SRC" ]]; then
-  if [[ "$(shasum -a 256 "$NATIVE_SRC" | awk '{print $1}')" != "$NATIVE_BINARY_PIN" ]]; then
+  if [[ "$NATIVE_SRC_VERIFIED_SIGNED" != "1" ]] \
+     && [[ "$(shasum -a 256 "$NATIVE_SRC" | awk '{print $1}')" != "$NATIVE_BINARY_PIN" ]]; then
     echo "ERROR: $NATIVE_SRC is not the native worker pinned in $NATIVE_RUNTIME_PY" >&2
     exit 1
   fi

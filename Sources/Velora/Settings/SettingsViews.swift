@@ -500,11 +500,53 @@ struct DictationSettingsView: View {
                 )
             }
             GroupDivider()
-            SettingsToggleRow(
-                title: "Quiet other audio while recording",
-                subtitle: "Lowers volume on shared Bluetooth headsets and other audio; pauses Music or Spotify.",
-                isOn: $model.duckOtherAudio)
+            soundWhileRecordingRow
         }
+    }
+
+    private var effectiveSoundWhileRecording: SoundWhileRecording {
+        if model.soundWhileRecording == .muffle && !SoundWhileRecording.supportsMuffle {
+            return .lower
+        }
+        return model.soundWhileRecording
+    }
+
+    private var soundWhileRecordingRow: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(alignment: .center, spacing: VeloraSpacing.m) {
+                Text(L10n.text("Sound while recording"))
+                    .font(.system(size: 13))
+                Spacer(minLength: VeloraSpacing.s)
+                CapsuleOptionMenu(
+                    L10n.text("Sound while recording"),
+                    value: L10n.text(effectiveSoundWhileRecording.title),
+                    selection: $model.soundWhileRecording,
+                    items: SoundWhileRecording.availableCases.map {
+                        CapsuleMenuItem($0, title: L10n.text($0.title))
+                    }
+                )
+            }
+            Text(L10n.text(effectiveSoundWhileRecording.subtitle))
+                .font(.system(size: 11))
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+            if effectiveSoundWhileRecording == .muffle && model.muffleNeedsSystemAudioPermission {
+                HStack(spacing: VeloraSpacing.s) {
+                    Text(L10n.text("System Audio Recording is off — using Lower until allowed."))
+                        .font(.system(size: 11))
+                        .foregroundStyle(.orange)
+                        .fixedSize(horizontal: false, vertical: true)
+                    Spacer(minLength: VeloraSpacing.xs)
+                    Button(L10n.text("Open System Settings")) {
+                        Permissions.openScreenRecordingSettings()
+                    }
+                    .controlSize(.small)
+                }
+                .padding(.top, 2)
+            }
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, VeloraSpacing.s)
     }
 
     private var deliveryCard: some View {

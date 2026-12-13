@@ -326,6 +326,8 @@ enum Selftest {
         testMicrophoneSwapAndRouteStamp()
         testDefaultInputHotSwap()
         testPlaybackPolicy()
+        testMuffleLowPassFilter()
+        testDictationPlaybackFallback()
         testAppIdentity()
         testDeadInputRescue()
         testMicrophonePreferencePersistence()
@@ -13791,30 +13793,33 @@ private static func testLanguageScopeAndSTTDefaults() {
     do {
         // New keys round-trip through the portable document.
         var document = SettingsDocument.defaults
+        expect(document.settings.dictation.soundWhileRecording == .muffle,
+               "fresh installs default sound while recording to Muffle")
         document.settings.models.languageScope = "english"
-        document.settings.dictation.duckOtherAudio = true
+        document.settings.dictation.soundWhileRecording = .keepPlaying
         let data = try SettingsDocumentCodec.encode(document)
         let decoded = try SettingsDocumentCodec.decode(data)
         expect(decoded.settings.models.languageScope == "english"
-               && decoded.settings.dictation.duckOtherAudio,
-               "language scope and audio ducking round-trip the settings document")
+               && decoded.settings.dictation.soundWhileRecording == .keepPlaying,
+               "language scope and sound while recording round-trip the settings document")
 
-        // Files written before these keys existed decode with the behavior
-        // they were written with: multilingual, ducking off.
+        // Files written before these keys existed decode as multilingual with
+        // Muffle enabled by default (ignoring legacy duck_other_audio).
         var root = try JSONSerialization.jsonObject(with: data) as? [String: Any] ?? [:]
         var settings = root["settings"] as? [String: Any] ?? [:]
         var models = settings["models"] as? [String: Any] ?? [:]
         var dictation = settings["dictation"] as? [String: Any] ?? [:]
         models.removeValue(forKey: "language_scope")
-        dictation.removeValue(forKey: "duck_other_audio")
+        dictation.removeValue(forKey: "sound_while_recording")
+        dictation["duck_other_audio"] = false
         settings["models"] = models
         settings["dictation"] = dictation
         root["settings"] = settings
         let legacy = try SettingsDocumentCodec.decode(
             JSONSerialization.data(withJSONObject: root))
         expect(legacy.settings.models.languageScope == "multilingual"
-               && !legacy.settings.dictation.duckOtherAudio,
-               "older settings files decode as multilingual with ducking off")
+               && legacy.settings.dictation.soundWhileRecording == .muffle,
+               "older settings files decode as multilingual with Muffle on by default")
 
         // An invalid scope never imports.
         models["language_scope"] = "martian"
@@ -13830,7 +13835,7 @@ private static func testLanguageScopeAndSTTDefaults() {
     }
 
     // The scope is projected to the engine config like the other app-owned
-    // keys; ducking is app-side behavior and never projected.
+    // keys; soundWhileRecording is app-side behavior and never projected.
     do {
         let directory = FileManager.default.temporaryDirectory
             .appendingPathComponent("velora-selftest-scope-\(UUID().uuidString)")
@@ -13840,15 +13845,17 @@ private static func testLanguageScopeAndSTTDefaults() {
         let config = AppConfig(
             defaults: defaults, settingsFileURL: settingsURL,
             engineConfigURL: engineURL, registerDefaults: false)
+        expect(config.soundWhileRecording == .muffle,
+               "AppConfig defaults soundWhileRecording to Muffle")
         config.languageScope = "english"
-        config.duckOtherAudio = true
+        config.soundWhileRecording = .lower
         expect(config.writeEngineConfig(), "engine config write succeeds")
         let payload = try JSONSerialization.jsonObject(
             with: Data(contentsOf: engineURL)) as? [String: Any]
         expect(payload?["language_scope"] as? String == "english",
                "the language scope is projected into config.json")
-        expect(payload?["duck_other_audio"] == nil,
-               "audio ducking stays app-side — it never reaches the engine config")
+        expect(payload?["sound_while_recording"] == nil && payload?["duck_other_audio"] == nil,
+               "sound while recording stays app-side — it never reaches the engine config")
 
         // The onboarding choice runs through the same store: the scope is
         // persisted and the recommended model adopted. A fresh install
@@ -14419,6 +14426,23 @@ private static func testOutputDucking() {
     let freshDuck = OutputDuckingController(volume: fresh)
     freshDuck.restoreAfterDictation()
     expect(fresh.writes.isEmpty, "restoring without a duck writes nothing")
+
+    // Mute/unmute lease works on the original device and respects manual unmute.
+    let muteVol = RecordingOutputVolume(scalar: 0.8)
+    let muteCtrl = OutputDuckingController(volume: muteVol)
+    muteCtrl.muteForDictation()
+    expect(muteCtrl.isMutedByDictation && muteVol.muted,
+           "muteForDictation mutes the active output")
+    muteCtrl.restoreAfterDictation()
+    expect(!muteCtrl.isMutedByDictation && !muteVol.muted,
+           "restoreAfterDictation unmutes the output")
+
+    muteCtrl.muteForDictation()
+    muteVol.muted = false // User manually unmuted mid-take.
+    let muteWritesBeforeRestore = muteVol.muteWrites.count
+    muteCtrl.restoreAfterDictation()
+    expect(muteVol.muteWrites.count == muteWritesBeforeRestore,
+           "restore respects a manual unmute during dictation")
 }
 
 /// Reference-type fake so the controller's writes are observable.
@@ -14426,14 +14450,17 @@ private final class RecordingOutputVolume: OutputVolumeControlling {
     var scalar: Float?
     var muted: Bool
     var settable: Bool
+    var muteSettable: Bool
     private(set) var writes: [Float] = []
+    private(set) var muteWrites: [Bool] = []
     private(set) var writeDevices: [AudioObjectID] = []
     var device: AudioObjectID = 1
 
-    init(scalar: Float?, muted: Bool = false, settable: Bool = true) {
+    init(scalar: Float?, muted: Bool = false, settable: Bool = true, muteSettable: Bool = true) {
         self.scalar = scalar
         self.muted = muted
         self.settable = settable
+        self.muteSettable = muteSettable
     }
 
     func defaultDevice() -> AudioObjectID? { device }
@@ -14446,6 +14473,13 @@ private final class RecordingOutputVolume: OutputVolumeControlling {
         return true
     }
     func isMuted(device: AudioObjectID) -> Bool? { muted }
+    func writeMuted(_ value: Bool, device: AudioObjectID) -> Bool {
+        guard muteSettable else { return false }
+        muted = value
+        muteWrites.append(value)
+        writeDevices.append(device)
+        return true
+    }
 
     var lastWritten: Float? { writes.last }
 }
@@ -15057,7 +15091,7 @@ private final class RecordingOutputVolume: OutputVolumeControlling {
             supervisor: supervisor, contextTracker: AppContextTracker(), hud: hud,
             history: history,
             sounds: SoundPlayer(cues: []), dictionary: makeSyncRepository(fixture),
-            pasteboard: pasteboard)
+            pasteboard: pasteboard, audioMuffle: UnavailableAudioMuffleController())
         var starts = 0
         controller.recordingBlockReason = {
             starts += 1
@@ -15302,7 +15336,9 @@ private final class RecordingOutputVolume: OutputVolumeControlling {
             supervisor: supervisor, contextTracker: AppContextTracker(), hud: hud,
             history: history, sounds: SoundPlayer(cues: []),
             dictionary: makeSyncRepository(fixture), pasteboard: pasteboard,
-            capture: capture, mediaPlayback: playback, micAuthorized: { true },
+            capture: capture, mediaPlayback: playback,
+            audioMuffle: UnavailableAudioMuffleController(),
+            micAuthorized: { true },
             secureInputActive: { secureInput },
             recordingLimit: { maxSeconds }, now: { clock },
             scheduleGrace: { delay, action in
@@ -16749,7 +16785,7 @@ private final class RecordingOutputVolume: OutputVolumeControlling {
                "one switch at a time: a second notification waits for the first")
     }
 
-    /// V-22: every row of the playback table, in the order that matters.
+    /// V-22 + Muffle: every row of the playback table, in the order that matters.
     private static func testPlaybackPolicy() {
         typealias Evidence = PlaybackPolicy.Evidence
         typealias Override = PlaybackPolicy.Override
@@ -16757,88 +16793,123 @@ private final class RecordingOutputVolume: OutputVolumeControlling {
             PlaybackPolicy.decide(evidence).decision
         }
 
-        // 1. A mode that wants its audio untouched outranks everything, even a
-        //    headset that is also the microphone.
+        // 1. Keep Playing (by mode override or user preference) always wins.
         expect(
             decide(Evidence(
                 override: .keepPlaying, micIsOutputDevice: true,
                 dedicatedPlayerCount: 1)) == .none,
-            "keepPlaying keeps other audio playing, whatever the hardware")
+            "mode keepPlaying keeps other audio playing, whatever the hardware")
+        expect(
+            decide(Evidence(
+                soundWhileRecording: .keepPlaying, micIsOutputDevice: true,
+                dedicatedPlayerCount: 1)) == .none,
+            "user Keep Playing keeps other audio playing, whatever the hardware")
 
-        // 2. Silent output has nothing to quiet.
+        // 2. Silent output or no active background audio has nothing to touch.
         expect(decide(Evidence(outputMuted: true, dedicatedPlayerCount: 1)) == .none,
                "a muted output is left alone")
         expect(decide(Evidence(outputVolume: 0, dedicatedPlayerCount: 1)) == .none,
                "an output at zero volume is left alone")
+        expect(decide(Evidence(soundWhileRecording: .muffle)) == .none,
+               "muffle does nothing when no other process is outputting audio")
+        expect(decide(Evidence(soundWhileRecording: .lower)) == .none,
+               "lower does nothing when no other process is outputting audio")
 
-        // 3. The headline row: the headset is also the microphone. Lower, never
-        //    pause: the route change is the problem, not the music.
-        let headset = Evidence(
-            micIsOutputDevice: true, dedicatedPlayerCount: 1, otherAudioCount: 0)
-        expect(decide(headset) == .lower,
-               "a headset that is also the microphone is lowered, never paused")
+        // 3. Muffle (the default on macOS 14.2+) works for any app: dedicated
+        //    players, browsers, videos, or multiple sources at once.
         expect(decide(Evidence(
+                   soundWhileRecording: .muffle, supportsMuffle: true,
+                   dedicatedPlayerCount: 1)) == .muffle,
+               "muffle handles a dedicated player without pausing it")
+        expect(decide(Evidence(
+                   soundWhileRecording: .muffle, supportsMuffle: true,
+                   otherAudioCount: 1, onlyBrowserAudio: true)) == .muffle,
+               "muffle handles YouTube or browser audio without pausing it")
+        expect(decide(Evidence(
+                   soundWhileRecording: .muffle, supportsMuffle: true,
+                   dedicatedPlayerCount: 1, otherAudioCount: 1)) == .muffle,
+               "muffle handles multiple audio sources at once")
+        expect(decide(Evidence(
+                   soundWhileRecording: .muffle, supportsMuffle: false,
+                   otherAudioCount: 1)) == .lower,
+               "muffle falls back to Lower on macOS versions older than 14.2")
+
+        // 4. Shared headset / same mic+output device: never pause or muffle.
+        let headset = Evidence(
+            soundWhileRecording: .muffle, supportsMuffle: true,
+            micIsOutputDevice: true, dedicatedPlayerCount: 1)
+        expect(decide(headset) == .lower,
+               "a headset that is also the microphone falls back from Muffle to Lower")
+        expect(decide(Evidence(
+                   soundWhileRecording: .muffle, supportsMuffle: true,
                    micAndOutputBothBluetooth: true, dedicatedPlayerCount: 1)) == .lower,
-               "two Bluetooth device objects for one headset still lower, never pause")
+               "two Bluetooth device objects for one headset fall back from Muffle to Lower")
         expect(decide(Evidence(
                    override: .pause, micIsOutputDevice: true,
                    dedicatedPlayerCount: 1)) == .lower,
                "the headset rule outranks a mode that asks for a pause")
         expect(decide(Evidence(
+                   soundWhileRecording: .mute, micIsOutputDevice: true,
+                   dedicatedPlayerCount: 1)) == .mute,
+               "explicit Mute still mutes a shared headset without changing route")
+        expect(decide(Evidence(
                    outputVolume: nil, micIsOutputDevice: true,
                    dedicatedPlayerCount: 1)) == .none,
                "without a settable volume nothing is lowered and nothing is paused")
 
-        // 4. Mode preferences, still subject to the rules above.
-        expect(decide(Evidence(override: .lower, otherAudioCount: 1)) == .lower,
-               "a mode that asks to lower, lowers")
+        // 5. Lower and Mute behaviors.
+        expect(decide(Evidence(soundWhileRecording: .lower, otherAudioCount: 1)) == .lower,
+               "Lower ducks active background audio")
         expect(decide(Evidence(
-                   override: .pause, dedicatedPlayerCount: 1)) == .pause,
-               "a mode that asks to pause, pauses one dedicated player")
-        expect(decide(Evidence(override: .pause)) == .none,
-               "a mode that asks to pause with no player playing does nothing")
+                   soundWhileRecording: .lower, outputVolume: nil,
+                   otherAudioCount: 1)) == .none,
+               "Lower skips outputs with no settable volume")
+        expect(decide(Evidence(soundWhileRecording: .mute, otherAudioCount: 1)) == .mute,
+               "Mute mutes active background audio")
 
-        // 5. One dedicated player and nothing else.
-        expect(decide(Evidence(dedicatedPlayerCount: 1)) == .pause,
-               "one dedicated player is paused")
-        expect(decide(Evidence(dedicatedPlayerCount: 2)) == .none,
-               "two players are left alone: a global media key is ambiguous")
-        expect(decide(Evidence(dedicatedPlayerCount: 1, otherAudioCount: 1)) == .none,
-               "a player next to other audio is left alone")
-
-        // 6. Browser and call audio is never touched.
-        expect(decide(Evidence(otherAudioCount: 1, onlyBrowserAudio: true)) == .none,
-               "browser audio is never paused or ducked")
+        // 6. Pause stays conservative: one unambiguous dedicated player only.
         expect(decide(Evidence(
-                   otherAudioCount: 1, onlyBrowserAudio: true,
-                   quietOtherAudio: true)) == .none,
-               "quiet other audio does not reach browser or call audio")
-        expect(decide(Evidence(dedicatedPlayerCount: 1, snapshotComplete: false)) == .none,
-               "an unreadable audio state is never paused")
-
-        // 7. Fallback: the user's preference, for audio that is neither a
-        //    dedicated player nor a browser.
-        expect(decide(Evidence(otherAudioCount: 1, quietOtherAudio: true)) == .lower,
-               "quiet other audio lowers audio it cannot identify")
-        expect(decide(Evidence(otherAudioCount: 1, quietOtherAudio: false)) == .none,
-               "with quiet other audio off, unidentified audio is left alone")
+                   soundWhileRecording: .pause, dedicatedPlayerCount: 1)) == .pause,
+               "Pause pauses one dedicated player")
         expect(decide(Evidence(
-                   outputVolume: nil, otherAudioCount: 1, quietOtherAudio: true)) == .none,
-               "quiet other audio cannot lower an output with no settable volume")
+                   soundWhileRecording: .pause, dedicatedPlayerCount: 2)) == .none,
+               "Pause leaves two players alone: a global media key is ambiguous")
+        expect(decide(Evidence(
+                   soundWhileRecording: .pause, dedicatedPlayerCount: 1,
+                   otherAudioCount: 1)) == .none,
+               "Pause leaves a player next to other audio alone")
+        expect(decide(Evidence(
+                   soundWhileRecording: .pause, otherAudioCount: 1,
+                   onlyBrowserAudio: true)) == .none,
+               "Pause never blind-toggles browser audio")
+        expect(decide(Evidence(
+                   soundWhileRecording: .pause, dedicatedPlayerCount: 1,
+                   snapshotComplete: false)) == .none,
+               "Pause never runs on an unreadable audio state")
 
-        // The lever rule that keeps the two primitives apart.
-        expect(PlaybackLevers.releaseBefore(.pause, active: .lower) == .lower,
-               "pausing after a duck releases the duck first")
+        // 7. Mode overrides take precedence over the user's default choice.
+        expect(decide(Evidence(
+                   override: .lower, soundWhileRecording: .muffle,
+                   otherAudioCount: 1)) == .lower,
+               "a mode override to Lower overrides Muffle")
+        expect(decide(Evidence(
+                   override: .pause, soundWhileRecording: .muffle,
+                   dedicatedPlayerCount: 1)) == .pause,
+               "a mode override to Pause pauses one dedicated player")
+
+        // The lever rule that keeps all primitives apart.
+        expect(PlaybackLevers.releaseBefore(.pause, active: .muffle) == .muffle,
+               "pausing after a muffle releases the muffle first")
+        expect(PlaybackLevers.releaseBefore(.muffle, active: .lower) == .lower,
+               "muffling after a duck releases the duck first")
         expect(PlaybackLevers.releaseBefore(.lower, active: .pause) == .pause,
                "ducking after a pause releases the pause first")
-        expect(PlaybackLevers.releaseBefore(.lower, active: .lower) == nil,
+        expect(PlaybackLevers.releaseBefore(.muffle, active: .muffle) == nil,
                "the same lever twice releases nothing")
-        expect(PlaybackLevers.releaseBefore(.none, active: .lower) == nil,
+        expect(PlaybackLevers.releaseBefore(.none, active: .muffle) == nil,
                "doing nothing releases nothing")
-        expect(PlaybackLevers.releaseBefore(.pause, active: .none) == nil,
-               "acquiring a lever from idle releases nothing")
 
-        // The probe's mapping, where a mistake would silently pick the wrong row.
+        // Probe mapping checks.
         struct FakeVolume: OutputVolumeControlling {
             var device: AudioObjectID?
             var level: Float?
@@ -16866,56 +16937,195 @@ private final class RecordingOutputVolume: OutputVolumeControlling {
             uid: "airpods", name: "AirPods Pro", id: 42, isBuiltIn: false,
             isBluetooth: true)
         let sameDevice = PlaybackProbe.evidence(
-            micUID: "airpods", quietOtherAudio: false,
+            micUID: "airpods", soundWhileRecording: .muffle, supportsMuffle: true,
             volume: FakeVolume(device: 42, level: 0.6, muted: false),
             snapshot: snapshot(players: [1: "com.apple.Music"]),
             inputDevices: [airpods],
             transport: { _ in AudioTransport.builtIn })
-        expect(sameDevice.micIsOutputDevice,
-               "the probe notices the microphone is the output device")
-        expect(decide(sameDevice) == .lower,
-               "the probe turns that into a duck, not a pause")
+        expect(sameDevice.micIsOutputDevice && decide(sameDevice) == .lower,
+               "shared headset falls back from Muffle to Lower through the probe")
 
         let twoBluetoothDevices = PlaybackProbe.evidence(
-            micUID: "airpods", quietOtherAudio: false,
+            micUID: "airpods", soundWhileRecording: .muffle, supportsMuffle: true,
             volume: FakeVolume(device: 7, level: 0.6, muted: false),
             snapshot: snapshot(players: [1: "com.apple.Music"]),
             inputDevices: [airpods],
             transport: { _ in AudioTransport.bluetooth })
         expect(twoBluetoothDevices.micAndOutputBothBluetooth
-               && !twoBluetoothDevices.micIsOutputDevice,
-               "the probe handles a headset that reports two device objects")
-        expect(decide(twoBluetoothDevices) == .lower,
-               "two Bluetooth device objects for one headset still duck")
+               && decide(twoBluetoothDevices) == .lower,
+               "two Bluetooth device objects for one headset fall back to Lower")
 
-        let mutedOutput = PlaybackProbe.evidence(
-            micUID: "usb", quietOtherAudio: true,
-            volume: FakeVolume(device: 7, level: 0.6, muted: true),
-            snapshot: snapshot(players: [1: "com.apple.Music"]),
-            inputDevices: [AudioInputDevices.Device(uid: "usb", name: "Studio", id: 9)],
-            transport: { _ in AudioTransport.builtIn })
-        expect(mutedOutput.outputMuted && decide(mutedOutput) == .none,
-               "a muted output is reported to the table and nothing is touched")
-
-        let browserOnly = PlaybackProbe.evidence(
-            micUID: "usb", quietOtherAudio: false,
+        let browserWithMuffle = PlaybackProbe.evidence(
+            micUID: "usb", soundWhileRecording: .muffle, supportsMuffle: true,
             volume: FakeVolume(device: 7, level: 0.6, muted: false),
             snapshot: snapshot(players: [:], others: [2: "com.google.Chrome"]),
             inputDevices: [AudioInputDevices.Device(uid: "usb", name: "Studio", id: 9)],
             transport: { _ in AudioTransport.builtIn })
-        expect(browserOnly.onlyBrowserAudio && browserOnly.otherAudioCount == 1,
-               "the probe reports browser-only audio as such")
-        expect(decide(browserOnly) == .none,
-               "browser audio in the probe never reaches a pause")
+        expect(decide(browserWithMuffle) == .muffle,
+               "browser audio with a separate mic muffles cleanly")
 
-        let music = PlaybackProbe.evidence(
-            micUID: "usb", quietOtherAudio: false,
+        let musicPause = PlaybackProbe.evidence(
+            micUID: "usb", soundWhileRecording: .pause, supportsMuffle: true,
             volume: FakeVolume(device: 7, level: 0.6, muted: false),
             snapshot: snapshot(players: [1: "com.apple.Music"]),
             inputDevices: [AudioInputDevices.Device(uid: "usb", name: "Studio", id: 9)],
             transport: { _ in AudioTransport.builtIn })
-        expect(decide(music) == .pause,
-               "a lone Music player is paused through the probe")
+        expect(decide(musicPause) == .pause,
+               "a lone Music player pauses when Sound while recording is Pause")
+    }
+
+    private static func testMuffleLowPassFilter() {
+        let sampleRate = 48_000.0
+        var filter = MuffleLowPassFilter(sampleRate: sampleRate)
+        filter.reset(mix: 1.0, target: 1.0)
+
+        func measureRMS(frequencyHz: Double) -> Double {
+            var f = MuffleLowPassFilter(sampleRate: sampleRate)
+            f.reset(mix: 1.0, target: 1.0)
+            let warmup = 4_800
+            let measure = 4_800
+            var sumSq = 0.0
+            for i in 0..<(warmup + measure) {
+                let sample = Float(sin(2.0 * Double.pi * frequencyHz * Double(i) / sampleRate))
+                let (outL, outR) = f.processStereo(left: sample, right: sample)
+                expect(outL.isFinite && outR.isFinite && abs(outL) <= 1.0 && abs(outR) <= 1.0,
+                       "muffle filter output stays finite and clamped")
+                if i >= warmup {
+                    sumSq += Double(outL) * Double(outL)
+                }
+            }
+            return sqrt(sumSq / Double(measure))
+        }
+
+        // Sine RMS of unity amplitude is ~0.7071.
+        let unityRMS = sqrt(0.5)
+        let bassGain = measureRMS(frequencyHz: 90.0) / unityRMS
+        let speechGain = measureRMS(frequencyHz: 2_500.0) / unityRMS
+        expect(bassGain > 0.50 && bassGain < 0.66,
+               "muffle preserves warm 90 Hz bass near 0.60x gain (got \(bassGain))")
+        expect(speechGain < 0.02,
+               "muffle attenuates 2.5 kHz vocal band by >34 dB (got \(speechGain))")
+
+        // Attack and release ramps progress smoothly from 0 -> 1 -> 0.
+        filter.reset(mix: 0.0, target: 1.0)
+        for _ in 0..<Int(sampleRate * 0.20) {
+            _ = filter.processStereo(left: 0.25, right: -0.25)
+        }
+        expect(filter.mixProgress >= 0.999, "attack ramp reaches full muffle within 200 ms")
+        filter.setTargetMix(0.0)
+        for _ in 0..<Int(sampleRate * 0.25) {
+            _ = filter.processStereo(left: 0.25, right: -0.25)
+        }
+        expect(filter.isFullyDry, "release ramp returns cleanly to dry within 250 ms")
+
+        // Non-finite input samples are sanitized without poisoning filter state.
+        let (nanL, nanR) = filter.processStereo(left: .nan, right: .infinity)
+        expect(nanL == 0 && nanR == 0, "non-finite samples never leak into output")
+
+        // Buffer processing supports interleaved stereo + silent probe mode.
+        var inSamples: [Float] = [0.5, -0.5, 0.25, -0.25, 0.1, -0.1, 0.0, 0.0]
+        var outSamples: [Float] = Array(repeating: 99.0, count: 8)
+        let peak: Float = inSamples.withUnsafeMutableBufferPointer { inPtr in
+            outSamples.withUnsafeMutableBufferPointer { outPtr in
+                var inList = AudioBufferList(
+                    mNumberBuffers: 1,
+                    mBuffers: AudioBuffer(
+                        mNumberChannels: 2,
+                        mDataByteSize: UInt32(inPtr.count * MemoryLayout<Float>.size),
+                        mData: inPtr.baseAddress))
+                var outList = AudioBufferList(
+                    mNumberBuffers: 1,
+                    mBuffers: AudioBuffer(
+                        mNumberChannels: 2,
+                        mDataByteSize: UInt32(outPtr.count * MemoryLayout<Float>.size),
+                        mData: outPtr.baseAddress))
+                return filter.processBuffers(
+                    inputList: &inList, inputBufferOffset: 0, inputBufferCount: 1,
+                    outputList: &outList, writeSilence: true)
+            }
+        }
+        expect(abs(peak - 0.5) < 0.001 && outSamples.allSatisfy { $0 == 0 },
+               "silent probe observes peak audio while zeroing output buffers")
+    }
+
+    private static func testDictationPlaybackFallback() {
+        final class FakeMuffle: AudioMuffleControlling {
+            var shouldStart = true
+            var isMuffling = false
+            var startCount = 0
+            var stopCount = 0
+            var immediateStopCount = 0
+            var lastFallback: (() -> Void)?
+
+            func startMuffling(onFallback: @escaping () -> Void) -> Bool {
+                startCount += 1
+                guard shouldStart else { return false }
+                isMuffling = true
+                lastFallback = onFallback
+                return true
+            }
+            func stopMuffling() {
+                stopCount += 1
+                isMuffling = false
+            }
+            func stopImmediatelyForTermination() {
+                immediateStopCount += 1
+                isMuffling = false
+            }
+        }
+
+        let media = MediaPlaybackCoordinator(
+            snapshot: { .init(processes: [], playing: []) },
+            postToggle: { false },
+            schedule: { _, _ in })
+
+        // 1. Synchronous start failure falls back immediately to Lower.
+        let syncVol = RecordingOutputVolume(scalar: 0.9)
+        let syncDuck = OutputDuckingController(volume: syncVol)
+        let syncMuffle = FakeMuffle()
+        syncMuffle.shouldStart = false
+        let syncPlayback = DictationPlayback(media: media, ducking: syncDuck, muffle: syncMuffle)
+        syncPlayback.apply(PlaybackPlan(decision: .muffle, reason: "test"))
+        expect(syncPlayback.applied == .lower && syncDuck.isDucked,
+               "synchronous muffle failure falls back immediately to Lower")
+        syncPlayback.restore()
+        expect(!syncDuck.isDucked && abs((syncVol.scalar ?? 0) - 0.9) < 0.001,
+               "restore puts back the fallback duck volume")
+
+        // 2. Async permission/runtime fallback switches active take to Lower.
+        let asyncVol = RecordingOutputVolume(scalar: 0.9)
+        let asyncDuck = OutputDuckingController(volume: asyncVol)
+        let asyncMuffle = FakeMuffle()
+        let asyncPlayback = DictationPlayback(media: media, ducking: asyncDuck, muffle: asyncMuffle)
+        asyncPlayback.apply(PlaybackPlan(decision: .muffle, reason: "test"))
+        expect(asyncPlayback.applied == .muffle && !asyncDuck.isDucked,
+               "muffle starts without touching master volume")
+        asyncMuffle.lastFallback?()
+        expect(asyncPlayback.applied == .lower && asyncDuck.isDucked,
+               "async muffle fallback seamlessly switches to Lower")
+        asyncPlayback.restore()
+        expect(!asyncDuck.isDucked, "restore undoes async fallback duck")
+
+        // 3. Stale fallback arriving after restore() is ignored and never ducks.
+        let staleVol = RecordingOutputVolume(scalar: 0.9)
+        let staleDuck = OutputDuckingController(volume: staleVol)
+        let staleMuffle = FakeMuffle()
+        let stalePlayback = DictationPlayback(media: media, ducking: staleDuck, muffle: staleMuffle)
+        stalePlayback.apply(PlaybackPlan(decision: .muffle, reason: "test"))
+        let staleCallback = staleMuffle.lastFallback
+        stalePlayback.restore()
+        staleCallback?()
+        expect(!staleDuck.isDucked && staleVol.writes.isEmpty,
+               "stale muffle fallback after restore never ducks volume")
+
+        // 4. Mute falls back to Lower when the device has no settable mute control.
+        let noMuteVol = RecordingOutputVolume(scalar: 0.9, muteSettable: false)
+        let noMuteDuck = OutputDuckingController(volume: noMuteVol)
+        let noMutePlayback = DictationPlayback(media: media, ducking: noMuteDuck, muffle: FakeMuffle())
+        noMutePlayback.apply(PlaybackPlan(decision: .mute, reason: "test"))
+        expect(noMutePlayback.applied == .lower && noMuteDuck.isDucked,
+               "mute falls back to Lower when the device has no mute control")
+        noMutePlayback.restore()
     }
 
     /// The dead-input rescue only fires on the exact evidence it needs, once.

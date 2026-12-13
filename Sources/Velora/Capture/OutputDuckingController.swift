@@ -10,6 +10,13 @@ protocol OutputVolumeControlling {
     @discardableResult
     func writeVolume(_ scalar: Float, device: AudioObjectID) -> Bool
     func isMuted(device: AudioObjectID) -> Bool?
+    @discardableResult
+    func writeMuted(_ muted: Bool, device: AudioObjectID) -> Bool
+}
+
+extension OutputVolumeControlling {
+    @discardableResult
+    func writeMuted(_ muted: Bool, device: AudioObjectID) -> Bool { false }
 }
 
 struct SystemOutputVolume: OutputVolumeControlling {
@@ -66,24 +73,43 @@ struct SystemOutputVolume: OutputVolumeControlling {
             device, &address, 0, nil, &size, &muted) == noErr else { return nil }
         return muted != 0
     }
+
+    func writeMuted(_ muted: Bool, device: AudioObjectID) -> Bool {
+        var address = AudioObjectPropertyAddress(
+            mSelector: kAudioDevicePropertyMute,
+            mScope: kAudioDevicePropertyScopeOutput,
+            mElement: kAudioObjectPropertyElementMain)
+        var settable = DarwinBoolean(false)
+        guard AudioObjectIsPropertySettable(device, &address, &settable) == noErr,
+              settable.boolValue else { return false }
+        var value: UInt32 = muted ? 1 : 0
+        return AudioObjectSetPropertyData(
+            device, &address, 0, nil, UInt32(MemoryLayout<UInt32>.size), &value) == noErr
+    }
 }
 
-/// Opt-in, best-effort output ducking for foreground dictation only.
-/// Muted/silent outputs and devices without a settable master volume are
-/// left alone. Restore targets the original device and respects any volume
-/// adjustment the user made while recording. Calls belong to the main queue.
+/// Device-bound output ducking and muting for foreground dictation only.
+/// Muted/silent outputs and devices without a settable master volume/mute are
+/// left alone. Restore targets the original device and respects any volume or
+/// mute adjustment the user made while recording. Calls belong to the main queue.
 final class OutputDuckingController {
     static let duckFraction: Float = 1.0 / 3.0
 
-    private struct Lease {
-        let device: AudioObjectID
-        let original: Float
-        let ducked: Float
+    private enum Lease {
+        case volume(device: AudioObjectID, original: Float, ducked: Float)
+        case muted(device: AudioObjectID)
     }
 
     private let volume: OutputVolumeControlling
     private var lease: Lease?
-    var isDucked: Bool { lease != nil }
+    var isDucked: Bool {
+        if case .volume = lease { return true }
+        return false
+    }
+    var isMutedByDictation: Bool {
+        if case .muted = lease { return true }
+        return false
+    }
 
     init(volume: OutputVolumeControlling = SystemOutputVolume()) {
         self.volume = volume
@@ -96,7 +122,14 @@ final class OutputDuckingController {
               current.isFinite, current > 0, current <= 1 else { return }
         let ducked = current * Self.duckFraction
         guard volume.writeVolume(ducked, device: device) else { return }
-        lease = Lease(device: device, original: current, ducked: ducked)
+        lease = .volume(device: device, original: current, ducked: ducked)
+    }
+
+    func muteForDictation() {
+        guard lease == nil, let device = volume.defaultDevice(),
+              volume.isMuted(device: device) != true else { return }
+        guard volume.writeMuted(true, device: device) else { return }
+        lease = .muted(device: device)
     }
 
     func restoreAfterDictation() { restore() }
@@ -105,9 +138,16 @@ final class OutputDuckingController {
     private func restore() {
         guard let previous = lease else { return }
         lease = nil
-        // Do not undo a manual volume change, or act on a vanished device.
-        guard let current = volume.readVolume(device: previous.device),
-              abs(current - previous.ducked) < 0.005 else { return }
-        volume.writeVolume(previous.original, device: previous.device)
+        switch previous {
+        case .volume(let device, let original, let ducked):
+            // Do not undo a manual volume change, or act on a vanished device.
+            guard let current = volume.readVolume(device: device),
+                  abs(current - ducked) < 0.005 else { return }
+            volume.writeVolume(original, device: device)
+        case .muted(let device):
+            // Only unmute if still muted (respect a manual unmute mid-take).
+            guard volume.isMuted(device: device) == true else { return }
+            volume.writeMuted(false, device: device)
+        }
     }
 }

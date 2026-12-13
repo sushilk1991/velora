@@ -1414,11 +1414,11 @@ final class AppConfig {
         set { updateSettings { $0.models.languageScope = newValue }; writeEngineConfig() }
     }
 
-    /// Lower the system output volume to a third while recording (opt-in).
+    /// What Velora does to background media while foreground dictation owns the mic.
     /// Pure app-side behavior — no engine config projection.
-    var duckOtherAudio: Bool {
-        get { readSetting(\.dictation.duckOtherAudio) }
-        set { updateSettings { $0.dictation.duckOtherAudio = newValue } }
+    var soundWhileRecording: SoundWhileRecording {
+        get { readSetting(\.dictation.soundWhileRecording) }
+        set { updateSettings { $0.dictation.soundWhileRecording = newValue } }
     }
 
     /// The engine's selected cleanup model. Nil only before its first RAM-based

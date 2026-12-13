@@ -781,6 +781,7 @@ final class DictationController: NSObject {
         capture: AudioCapture = AudioCapture(),
         mediaPlayback: MediaPlaybackCoordinator = MediaPlaybackCoordinator(),
         outputDucking: OutputDuckingController = OutputDuckingController(),
+        audioMuffle: AudioMuffleControlling = AudioMuffleFactory.makeDefault(),
         micAuthorized: @escaping () -> Bool = {
             AVCaptureDevice.authorizationStatus(for: .audio) == .authorized
         },
@@ -802,7 +803,8 @@ final class DictationController: NSObject {
         self.sounds = sounds
         self.dictionary = dictionary
         self.capture = capture
-        self.playback = DictationPlayback(media: mediaPlayback, ducking: outputDucking)
+        self.playback = DictationPlayback(
+            media: mediaPlayback, ducking: outputDucking, muffle: audioMuffle)
         self.micAuthorized = micAuthorized
         self.secureInputActive = secureInputActive
         self.recordingLimit = recordingLimit
@@ -3476,7 +3478,7 @@ final class DictationController: NSObject {
         // and the output are the same Bluetooth device.
         let micUID = config.inputDeviceUID ?? AudioInputDevices.systemDefaultUID()
         return PlaybackPolicy.decide(PlaybackProbe.evidence(
-            micUID: micUID, quietOtherAudio: config.duckOtherAudio))
+            micUID: micUID, soundWhileRecording: config.soundWhileRecording))
     }
 
     /// A take from a lid-closed built-in microphone records exact digital

@@ -54,7 +54,7 @@
 	<key>NSAppleEventsUsageDescription</key>
 	<string>Velora uses app automation only when you ask it to read browser context or control playback. Everything stays on this Mac.</string>
 	<key>NSAudioCaptureUsageDescription</key>
-	<string>Velora captures computer audio only after you confirm a meeting recording, so it can create a local transcript and notes.</string>
+	<string>Velora uses System Audio Recording to muffle background audio while you dictate and, when you confirm a meeting recording, to capture computer audio locally.</string>
 	<key>NSCalendarsFullAccessUsageDescription</key>
 	<string>Velora optionally reads nearby calendar events to suggest meeting recording at the right time. Calendar data stays on this Mac.</string>
 	<key>NSHighResolutionCapable</key>

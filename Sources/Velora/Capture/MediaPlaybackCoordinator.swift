@@ -427,24 +427,32 @@ enum MediaPlaybackSystem {
         var pids: [AudioObjectID: Int] = [:]
         var isComplete = true
         let ownBundleID = Bundle.main.bundleIdentifier ?? "com.sushil.velora"
+        let ownPID = ProcessInfo.processInfo.processIdentifier
         for process in objects {
             let bundleID = reads.bundleID(process)
-            guard let bundleID, bundleID != ownBundleID else { continue }
+            let rawPID = reads.pid(process)
+            if bundleID == ownBundleID || rawPID == ownPID { continue }
             guard let isRunningOutput = reads.isRunningOutput(process),
                   let isRunningInput = reads.isRunningInput(process)
             else {
-                isComplete = false
+                // Only bundle-identified processes affect pause-snapshot completeness;
+                // transient anonymous processes must not break Pause decisions.
+                if bundleID != nil { isComplete = false }
                 continue
             }
-            processes.insert(process)
-            bundleIDs[process] = bundleID
-            if let rawPID = reads.pid(process), rawPID > 0 {
+            if let bundleID {
+                processes.insert(process)
+                bundleIDs[process] = bundleID
+            }
+            if let rawPID, rawPID > 0 {
                 pids[process] = Int(rawPID)
             }
-            if isRunningInput != 0 { inputProcesses.insert(process) }
+            if isRunningInput != 0, bundleID != nil { inputProcesses.insert(process) }
             guard isRunningOutput != 0 else { continue }
+            // Track any other process outputting audio (including CLI/XPC players
+            // without a bundle ID) so Muffle and Lower know audio is active.
             allPlaying.insert(process)
-            if isAutomaticPlaybackCandidate(bundleID: bundleID) {
+            if let bundleID, isAutomaticPlaybackCandidate(bundleID: bundleID) {
                 playing.insert(process)
             }
         }

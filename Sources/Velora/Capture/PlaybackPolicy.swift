@@ -5,15 +5,19 @@ import Foundation
 enum PlaybackDecision: String, Equatable {
     /// Leave other audio alone.
     case none
+    /// Low-pass filter background audio so beat and bass stay warm under your voice.
+    case muffle
     /// Duck the output volume, and put it back afterwards.
     case lower
+    /// Mute the output device, and unmute it afterwards.
+    case mute
     /// Pause one unambiguous dedicated player, and resume it afterwards.
     case pause
 }
 
 /// A decision and the reason for it. The reason is logged once per take, so a
-/// take that ducked when the user expected a pause (or the reverse) can be
-/// explained from velora-app.log instead of guessed at.
+/// take that fell back to Lower when the user expected Muffle (or skipped when
+/// nothing was playing) can be explained from velora-app.log instead of guessed at.
 struct PlaybackPlan: Equatable {
     let decision: PlaybackDecision
     let reason: String
@@ -23,34 +27,45 @@ struct PlaybackPlan: Equatable {
     }
 }
 
-/// The table that decides between pausing, ducking, and doing nothing.
+/// The table that decides between muffling, lowering, muting, pausing, and doing nothing.
 ///
-/// Two rules are load-bearing and both come from real failures:
+/// Three rules are load-bearing and come from real macOS audio constraints:
 ///
-/// - **Never pause when the headset is also the microphone.** Opening a
-///   Bluetooth headset's microphone moves it onto its low-bandwidth two-way
-///   route; pausing its audio does not help that, and the pause is what the
-///   user hears as their podcast dying. Lowering the volume leaves the music
-///   where it is.
-/// - **Never duck and pause on the same take.** They are independent
-///   primitives and both restore themselves, so running both leaves the volume
-///   down or the player paused depending on which restore wins.
-///
-/// Everything else is the conservative policy the pause coordinator already
-/// enforced: one dedicated player and nothing else producing audio, never a
-/// browser or a call, and never when the state could not be read.
+/// - **Never pause or muffle when a Bluetooth headset is also the microphone.**
+///   Opening a Bluetooth headset's microphone moves it onto its low-bandwidth
+///   two-way HFP route; pausing kills the podcast, and opening an aggregate
+///   process tap on HFP causes audio dropouts. Lowering the volume (or muting
+///   if requested) leaves the route intact.
+/// - **Never run two playback levers on the same take.** Every lever owns its
+///   own restore, so acquiring a new lever releases any opposing one first.
+/// - **Never blind-toggle browsers or ambiguous players when pausing.** Pause
+///   requires one unambiguous dedicated player (Music or Spotify) and a complete
+///   Core Audio snapshot. Muffle works with any app without ever pausing it.
 enum PlaybackPolicy {
-    /// A mode that wants its own say. `keepPlaying` is the only value that can
-    /// outrank the headset rule; `lower` and `pause` are preferences that still
-    /// lose to it.
+    /// A mode that wants its own say. `keepPlaying` outranks everything; other
+    /// overrides still respect mute/silence, empty playback, and the shared-headset rule.
     enum Override: String, Equatable, CaseIterable {
         case keepPlaying
+        case muffle
         case lower
+        case mute
         case pause
+
+        var behavior: SoundWhileRecording {
+            switch self {
+            case .keepPlaying: return .keepPlaying
+            case .muffle: return .muffle
+            case .lower: return .lower
+            case .mute: return .mute
+            case .pause: return .pause
+            }
+        }
     }
 
     struct Evidence: Equatable {
         var override: Override? = nil
+        var soundWhileRecording: SoundWhileRecording = .muffle
+        var supportsMuffle: Bool = SoundWhileRecording.supportsMuffle
         var outputMuted = false
         /// Master volume 0...1, or nil when the output has no settable volume.
         var outputVolume: Float? = 1
@@ -59,24 +74,31 @@ enum PlaybackPolicy {
         /// The microphone and the output are both Bluetooth, even when they are
         /// not the same device object (one headset can appear as two).
         var micAndOutputBothBluetooth = false
-        /// Processes producing audio that the global media key could target.
+        /// Dedicated players (Music/Spotify) actively producing audio.
         var dedicatedPlayerCount = 0
         /// Processes producing audio that are not dedicated players: browsers,
-        /// call clients, anything unknown.
+        /// videos, games, call clients, CLI players, anything else.
         var otherAudioCount = 0
-        /// Every non-dedicated producer is a browser or a call client.
+        /// Every non-dedicated producer is a browser.
         var onlyBrowserAudio = false
-        /// The user's "quiet other audio" preference.
-        var quietOtherAudio = false
         /// False when Core Audio could not be read; a pause is never requested
         /// on an incomplete picture.
         var snapshotComplete = true
+
+        var hasAnyOtherAudio: Bool {
+            dedicatedPlayerCount > 0 || otherAudioCount > 0
+        }
     }
 
     static func decide(_ evidence: Evidence) -> PlaybackPlan {
-        // 1. A mode that explicitly wants its audio untouched.
-        if evidence.override == .keepPlaying {
-            return .none("the mode keeps other audio playing")
+        let wanted = evidence.override?.behavior ?? evidence.soundWhileRecording
+
+        // 1. Keep Playing always wins, regardless of hardware.
+        if wanted == .keepPlaying {
+            let reason = evidence.override != nil
+                ? "the mode keeps other audio playing"
+                : "sound while recording is set to Keep Playing"
+            return .none(reason)
         }
 
         // 2. Nothing to do when the output makes no sound.
@@ -87,41 +109,37 @@ enum PlaybackPolicy {
             return .none("the output volume is zero")
         }
 
-        // 3. The headset that is also the microphone: lower, never pause.
+        // 3. Nothing else is producing audio — avoid creating a tap or lowering volume.
+        if evidence.snapshotComplete && !evidence.hasAnyOtherAudio {
+            return .none("nothing else is playing")
+        }
+
+        // 4. Shared headset / same mic+output device: never pause or muffle.
         if evidence.micIsOutputDevice || evidence.micAndOutputBothBluetooth {
+            if wanted == .mute {
+                return PlaybackPlan(
+                    decision: .mute,
+                    reason: "muting shared playback device while recording")
+            }
             return lowerPlan(evidence, "the dictation microphone is the playback device")
         }
 
-        // 4. A mode preference, still subject to the rules above.
-        if evidence.override == .lower {
-            return lowerPlan(evidence, "the mode lowers other audio")
+        // 5. Apply the requested behavior.
+        switch wanted {
+        case .muffle:
+            if evidence.supportsMuffle {
+                return PlaybackPlan(decision: .muffle, reason: "muffling background audio")
+            }
+            return lowerPlan(evidence, "muffle requires macOS 14.2 or later; lowering instead")
+        case .lower:
+            return lowerPlan(evidence, "lowering background audio volume")
+        case .mute:
+            return PlaybackPlan(decision: .mute, reason: "muting background audio")
+        case .pause:
+            return pausePlan(evidence, "pausing dedicated player")
+        case .keepPlaying:
+            return .none("sound while recording is set to Keep Playing")
         }
-        if evidence.override == .pause {
-            return pausePlan(evidence, "the mode pauses other audio")
-        }
-
-        // 5. One unambiguous dedicated player: pause it, verified.
-        if !evidence.snapshotComplete {
-            return .none("the audio state could not be read")
-        }
-        if evidence.dedicatedPlayerCount == 1 && evidence.otherAudioCount == 0 {
-            return PlaybackPlan(decision: .pause, reason: "one dedicated player is playing")
-        }
-
-        // 6. Browser and call audio is never touched: Core Audio cannot tell a
-        //    playing tab from a paused one, and a call must keep its audio.
-        if evidence.onlyBrowserAudio {
-            return .none("only browser or call audio is playing")
-        }
-        if evidence.dedicatedPlayerCount > 1 {
-            return .none("more than one player is playing")
-        }
-
-        // 7. Fallback: the user's preference.
-        if evidence.quietOtherAudio {
-            return lowerPlan(evidence, "quiet other audio is on")
-        }
-        return .none("nothing else is playing")
     }
 
     /// Lowering needs a device that will accept it; without one the honest
@@ -145,10 +163,6 @@ enum PlaybackPolicy {
 }
 
 /// Whether applying one lever must first release another.
-///
-/// The pause coordinator and the volume ducker each own their own obligation,
-/// so without this rule a take could duck *and* pause; whichever restore ran
-/// second would then win, leaving the other half applied.
 enum PlaybackLevers {
     /// The lever to release before acquiring `wanted`, or nil when nothing is
     /// held, nothing is wanted, or the same lever stays.
@@ -166,7 +180,8 @@ enum PlaybackProbe {
     static func evidence(
         micUID: String?,
         override: PlaybackPolicy.Override? = nil,
-        quietOtherAudio: Bool,
+        soundWhileRecording: SoundWhileRecording,
+        supportsMuffle: Bool = SoundWhileRecording.supportsMuffle,
         volume: OutputVolumeControlling = SystemOutputVolume(),
         snapshot: MediaPlaybackCoordinator.Snapshot = MediaPlaybackSystem.snapshot(),
         inputDevices: [AudioInputDevices.Device] = AudioInputDevices.current(),
@@ -192,6 +207,8 @@ enum PlaybackProbe {
 
         return PlaybackPolicy.Evidence(
             override: override,
+            soundWhileRecording: soundWhileRecording,
+            supportsMuffle: supportsMuffle,
             outputMuted: outputID.flatMap { volume.isMuted(device: $0) } ?? false,
             outputVolume: outputID.flatMap { volume.readVolume(device: $0) },
             micIsOutputDevice: micIsOutput,
@@ -199,44 +216,63 @@ enum PlaybackProbe {
             dedicatedPlayerCount: dedicated,
             otherAudioCount: others,
             onlyBrowserAudio: others > 0 ? onlyBrowsers : false,
-            quietOtherAudio: quietOtherAudio,
             snapshotComplete: snapshot.isComplete)
     }
 }
 
 /// Applies at most one playback decision per take, and undoes exactly what it
-/// applied.
-///
-/// The two primitives are independent and each restore is a no-op when it owes
-/// nothing, which is what makes the unconditional restore below safe. The
-/// acquisition side is the one that must never double up, so it releases an
-/// opposing lever from a previous take first.
+/// applied. Calls belong to the main queue.
 final class DictationPlayback {
     private let media: MediaPlaybackCoordinator
     private let ducking: OutputDuckingController
+    private let muffle: AudioMuffleControlling
+    private var takeGeneration: UInt64 = 0
     private(set) var applied: PlaybackDecision = .none
     private(set) var lastPlan: PlaybackPlan?
 
-    init(media: MediaPlaybackCoordinator, ducking: OutputDuckingController) {
+    init(
+        media: MediaPlaybackCoordinator,
+        ducking: OutputDuckingController,
+        muffle: AudioMuffleControlling = AudioMuffleFactory.makeDefault()
+    ) {
         self.media = media
         self.ducking = ducking
+        self.muffle = muffle
     }
 
     func apply(_ plan: PlaybackPlan) {
+        takeGeneration &+= 1
+        let activeGeneration = takeGeneration
         lastPlan = plan
         if let release = PlaybackLevers.releaseBefore(plan.decision, active: applied) {
-            // A previous take's lever is still held. Release it before taking
-            // the other one so ducking and pausing never run together.
             releaseLever(release)
         }
         switch plan.decision {
         case .none:
             break
+        case .muffle:
+            let started = muffle.startMuffling { [weak self] in
+                self?.handleMuffleFallback(for: activeGeneration)
+            }
+            if started {
+                applied = .muffle
+            } else {
+                // Synchronous start failure (e.g. macOS < 14.2): fall back to Lower.
+                ducking.duckForDictation()
+                applied = ducking.isDucked ? .lower : .none
+            }
         case .lower:
             ducking.duckForDictation()
-            // The duck is best-effort: a device with no settable volume, or a
-            // device that refused the write, leaves nothing to restore.
             applied = ducking.isDucked ? .lower : .none
+        case .mute:
+            ducking.muteForDictation()
+            if ducking.isMutedByDictation {
+                applied = .mute
+            } else {
+                // Device lacks a settable mute control; fall back to lowering volume.
+                ducking.duckForDictation()
+                applied = ducking.isDucked ? .lower : .none
+            }
         case .pause:
             media.pauseForDictation()
             applied = .pause
@@ -244,32 +280,46 @@ final class DictationPlayback {
         veloraLog("Velora: playback \(plan.decision.rawValue) — \(plan.reason)")
     }
 
-    /// Normal end of a take. Both primitives are idempotent and only undo what
-    /// they started, so both are called: a setting changed mid-take cannot
-    /// wedge the volume down or leave a player paused.
+    /// Normal end of a take. Invalidates any in-flight muffle fallback and
+    /// restores whichever lever was active.
     func restore() {
+        takeGeneration &+= 1
+        muffle.stopMuffling()
         media.restoreAfterDictation()
         ducking.restoreAfterDictation()
         applied = .none
     }
 
-    /// Action Mode is about to change playback deliberately.
+    /// Action Mode is about to change playback deliberately — release immediately.
     func restoreBeforeAction() {
+        takeGeneration &+= 1
+        muffle.stopImmediatelyForTermination()
         media.restoreBeforeAction()
         ducking.restoreAfterDictation()
         applied = .none
     }
 
     func restoreForTermination() {
+        takeGeneration &+= 1
+        muffle.stopImmediatelyForTermination()
         media.restoreImmediatelyForTermination()
         ducking.restoreImmediatelyForTermination()
         applied = .none
     }
 
+    private func handleMuffleFallback(for generation: UInt64) {
+        // Ignore stale async callbacks arriving after the take ended or a new take began.
+        guard generation == takeGeneration, applied == .muffle else { return }
+        ducking.duckForDictation()
+        applied = ducking.isDucked ? .lower : .none
+        veloraLog("Velora: playback switched from muffle to \(applied.rawValue)")
+    }
+
     private func releaseLever(_ lever: PlaybackDecision) {
         switch lever {
+        case .muffle: muffle.stopImmediatelyForTermination()
         case .pause: media.restoreAfterDictation()
-        case .lower: ducking.restoreAfterDictation()
+        case .lower, .mute: ducking.restoreAfterDictation()
         case .none: break
         }
         applied = .none
