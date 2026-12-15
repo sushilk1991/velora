@@ -1,0 +1,42 @@
+{
+ "counts": {
+  "replay_relabelled": 462,
+  "replay_excluded_holdout_overlap": 2,
+  "downweight_dropped_train": 560
+ },
+ "split": {
+  "replay:dev": 1427,
+  "replay:train": 6202,
+  "v6:dev": 533,
+  "v6:train": 5325
+ },
+ "curated_blocks": {
+  "A:dev": 82,
+  "A:train": 1243,
+  "AC:dev": 30,
+  "AC:train": 290,
+  "B:dev": 92,
+  "B:train": 696,
+  "BC:dev": 15,
+  "BC:train": 95,
+  "C:dev": 31,
+  "C:train": 391,
+  "D:dev": 67,
+  "D:train": 437,
+  "F:dev": 40,
+  "F:train": 282,
+  "K:dev": 76,
+  "K:train": 874,
+  "N:dev": 39,
+  "N:train": 261,
+  "RG:dev": 8,
+  "RG:train": 102,
+  "anchor:dev": 53,
+  "anchor:train": 654
+ },
+ "addition_excluded": {
+  "frozen holdout overlap": 7
+ },
+ "shared_instruction_templates": 3958,
+ "rows": 13487
+}
