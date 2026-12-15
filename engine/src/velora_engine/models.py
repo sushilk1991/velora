@@ -21,18 +21,6 @@ log = logging.getLogger("velora.models")
 TRANSCRIBE_CPP_Q8_MODEL = "handy-computer/whisper-large-v3-turbo-gguf"
 TRANSCRIBE_CPP_Q8_REVISION = "d222c9f621c1128299248f2ded4d8a1820519780"
 TRANSCRIBE_CPP_Q8_SHA256 = "d5e65f2b0828802ae2c231673d31982cebe3a778c95d9494a9f3efee6bd17448"
-# English-only whisper.cpp ggml weights, pinned to the upstream repo revision.
-# SHA-256s verified against the pinned revision (2026-11-03).
-WHISPER_CPP_REPO = "ggerganov/whisper.cpp"
-WHISPER_CPP_REVISION = "5359861c739e955e79d9a303bcbc70fb988958b1"
-WHISPER_CPP_TINY_EN = "ggerganov/whisper.cpp:ggml-tiny.en"
-WHISPER_CPP_BASE_EN = "ggerganov/whisper.cpp:ggml-base.en"
-WHISPER_CPP_BASE = "ggerganov/whisper.cpp:ggml-base"
-WHISPER_CPP_SMALL_EN = "ggerganov/whisper.cpp:ggml-small.en"
-WHISPER_CPP_TINY_EN_SHA256 = "921e4cf8686fdd993dcd081a5da5b6c365bfde1162e72b08d75ac75289920b1f"
-WHISPER_CPP_BASE_EN_SHA256 = "a03779c86df3323075f5e796cb2ce5029f00ec8869eee3fdfb897afe36c6d002"
-WHISPER_CPP_BASE_SHA256 = "60ed5bc3dd14eea856493d334349b405782ddcaf0028d4b5df4088345fba2efe"
-WHISPER_CPP_SMALL_EN_SHA256 = "c6138d6d58ecc8322097e0f987c32f1be8bb0a18532a3f88f734d1bbf9c41e5d"
 # Cohere Transcribe 2 Nano (Apache-2.0) as a transcribe.cpp GGUF. SHA-256 is
 # the Hub LFS digest at the pinned revision, re-hashed locally (2026-12-08).
 COHERE_NANO_MODEL = "handy-computer/cohere-transcribe-2.0-nano-gguf:Q4_K_M"
@@ -56,69 +44,34 @@ NATIVE_LFM3_URL = (
 _BYTES_PER_GB = 10**9
 _SINGLE_FILE_MODELS = {
     TRANSCRIBE_CPP_Q8_MODEL: "whisper-large-v3-turbo-Q8_0.gguf",
-    WHISPER_CPP_TINY_EN: "ggml-tiny.en.bin",
-    WHISPER_CPP_BASE_EN: "ggml-base.en.bin",
-    WHISPER_CPP_BASE: "ggml-base.bin",
-    WHISPER_CPP_SMALL_EN: "ggml-small.en.bin",
     COHERE_NANO_MODEL: COHERE_NANO_FILE,
 }
 # Model ids that are not themselves Hub repo ids (a colon selects one file
 # out of a many-model repository); ensure_downloaded downloads from here.
 _SINGLE_FILE_REPOS = {
-    WHISPER_CPP_TINY_EN: WHISPER_CPP_REPO,
-    WHISPER_CPP_BASE_EN: WHISPER_CPP_REPO,
-    WHISPER_CPP_BASE: WHISPER_CPP_REPO,
-    WHISPER_CPP_SMALL_EN: WHISPER_CPP_REPO,
     COHERE_NANO_MODEL: COHERE_NANO_REPO,
 }
 _SINGLE_FILE_REVISIONS = {
     TRANSCRIBE_CPP_Q8_MODEL: TRANSCRIBE_CPP_Q8_REVISION,
-    WHISPER_CPP_TINY_EN: WHISPER_CPP_REVISION,
-    WHISPER_CPP_BASE_EN: WHISPER_CPP_REVISION,
-    WHISPER_CPP_BASE: WHISPER_CPP_REVISION,
-    WHISPER_CPP_SMALL_EN: WHISPER_CPP_REVISION,
     COHERE_NANO_MODEL: COHERE_NANO_REVISION,
 }
 _SINGLE_FILE_SHA256 = {
     TRANSCRIBE_CPP_Q8_MODEL: TRANSCRIBE_CPP_Q8_SHA256,
-    WHISPER_CPP_TINY_EN: WHISPER_CPP_TINY_EN_SHA256,
-    WHISPER_CPP_BASE_EN: WHISPER_CPP_BASE_EN_SHA256,
-    WHISPER_CPP_BASE: WHISPER_CPP_BASE_SHA256,
-    WHISPER_CPP_SMALL_EN: WHISPER_CPP_SMALL_EN_SHA256,
     COHERE_NANO_MODEL: COHERE_NANO_SHA256,
 }
 
-# whisper.cpp weights that decode English only. The `.en` models carry one
-# language and must be told so: asking whisper.cpp for auto/hi/... makes it warn
-# per window, and some builds mis-decode. Membership is by catalog id, and the
-# file-name form covers a resolved path as well.
-_ENGLISH_ONLY_WHISPER_CPP = frozenset({
-    WHISPER_CPP_TINY_EN,
-    WHISPER_CPP_BASE_EN,
-    WHISPER_CPP_SMALL_EN,
-})
-
-
 def is_english_only_whisper_cpp(model_id: str) -> bool:
-    """True when these whisper.cpp weights decode English and nothing else.
-
-    `WHISPER_CPP_BASE` is the multilingual file and returns False: it is the
-    small download for someone who dictates more than one language.
-    """
-    if model_id in _ENGLISH_ONLY_WHISPER_CPP:
-        return True
+    """True for a local whisper.cpp `.en.bin` file, which decodes English only
+    and must be told so: asking it for auto/hi/... warns per window and some
+    builds mis-decode."""
     return Path(model_id).name.lower().endswith(".en.bin")
+
 
 # Dictation language scopes pick the default STT model (see _STT_TIERS).
 LANGUAGE_SCOPES = ("multilingual", "english")
 
-BARK_MODEL = "ConwayResearch/Underdog-Bark-3.0"
-BARK_CLEAN_MODEL = "ConwayResearch/Underdog-Bark-3.0-Clean"
-BARK_ANE_MODEL = BARK_MODEL + ":coreml-ane"
 PARAKEET_V3_MODEL = "mlx-community/parakeet-tdt-0.6b-v3"
 PARAKEET_V3_INT8_MODEL = PARAKEET_V3_MODEL + ":int8"
-PARAKEET_V2_MODEL = "mlx-community/parakeet-tdt-0.6b-v2"
-PARAKEET_V2_INT8_MODEL = PARAKEET_V2_MODEL + ":int8"
 QWEN_ASR_MODEL = "mlx-community/Qwen3-ASR-1.7B-4bit"
 QWEN_ASR_FAST_MODEL = "mlx-community/Qwen3-ASR-0.6B-8bit"
 QWEN_ASR_ACCURACY_MODEL = "mlx-community/Qwen3-ASR-1.7B-5bit"
@@ -142,21 +95,23 @@ QWEN_ASR_LANGUAGES = {
 }
 _PARAKEET_QUANT_PARENTS = {
     PARAKEET_V3_INT8_MODEL: (PARAKEET_V3_MODEL, 8),
-    PARAKEET_V2_INT8_MODEL: (PARAKEET_V2_MODEL, 8),
 }
-_BARK_KEYS = {
-    BARK_MODEL: "bark-3.0",
-    BARK_CLEAN_MODEL: "bark-3.0-clean",
-    BARK_ANE_MODEL: "bark-3.0-ane",
-}
-
-
-def bark_spec(model_id: str):
-    key = _BARK_KEYS.get(model_id)
-    if key is None:
-        return None
-    from .bundled_models import lookup as bundled_lookup
-    return bundled_lookup(key)
+# Speech models the catalog no longer offers. Config.reload moves a saved
+# choice to the scope-and-RAM recommendation (`recommended_stt_model`).
+REMOVED_STT_MODELS = frozenset({
+    "ggerganov/whisper.cpp:ggml-tiny.en",
+    "ggerganov/whisper.cpp:ggml-base.en",
+    "ggerganov/whisper.cpp:ggml-base",
+    "ggerganov/whisper.cpp:ggml-small.en",
+    "ConwayResearch/Underdog-Bark-3.0",
+    "ConwayResearch/Underdog-Bark-3.0-Clean",
+    "ConwayResearch/Underdog-Bark-3.0:coreml-ane",
+    "mlx-community/whisper-large-v3-mlx",
+    "mlx-community/whisper-large-v3-turbo-q4",
+    "knownsense/whisper-hindi-apex-mlx",
+    "mlx-community/parakeet-tdt-0.6b-v2",
+    "mlx-community/parakeet-tdt-0.6b-v2:int8",
+})
 
 
 @dataclass(frozen=True)
@@ -164,7 +119,7 @@ class ModelInfo:
     id: str
     name: str  # short title for the Models pane ("Whisper Turbo")
     kind: str  # "stt" | "cleanup"
-    backend: str  # qwen3_asr | parakeet | whisper | transcribe-cpp | transcribe-cpp-cohere | bark | bark-coreml | mlx-lm
+    backend: str  # qwen3_asr | parakeet | whisper | transcribe-cpp | transcribe-cpp-cohere | mlx-lm
     size: str  # human-readable download size
     description: str
 
@@ -213,28 +168,6 @@ REGISTRY: list[ModelInfo] = [
         ),
     ),
     ModelInfo(
-        id="mlx-community/whisper-large-v3-mlx",
-        name="Whisper Large",
-        kind="stt",
-        backend="whisper",
-        size="3.1 GB",
-        description=(
-            "Most accurate with strong accents and background noise. Slower, "
-            "and twice the download."
-        ),
-    ),
-    ModelInfo(
-        id="knownsense/whisper-hindi-apex-mlx",
-        name="Whisper Hinglish",
-        kind="stt",
-        backend="whisper",
-        size="1.6 GB",
-        description=(
-            "Best when you mix Hindi and English. Writes Hindi in English "
-            "letters."
-        ),
-    ),
-    ModelInfo(
         id=PARAKEET_V3_INT8_MODEL,
         name="Parakeet v3 Fast (8-bit)",
         kind="stt",
@@ -255,80 +188,6 @@ REGISTRY: list[ModelInfo] = [
             "Fastest. English and 24 European languages. No Hindi, Mandarin "
             "or Arabic."
         ),
-    ),
-    ModelInfo(
-        id=PARAKEET_V2_MODEL,
-        name="Parakeet v2",
-        kind="stt",
-        backend="parakeet",
-        size="2.5 GB",
-        description="Fastest for English. English only.",
-    ),
-    ModelInfo(
-        id=WHISPER_CPP_TINY_EN,
-        name="Whisper Tiny (English)",
-        kind="stt",
-        backend="transcribe-cpp",
-        size="0.08 GB",
-        description=(
-            "The smallest download of all, for English dictation only. Loads "
-            "instantly; the least accurate on noise and accents."
-        ),
-    ),
-    ModelInfo(
-        id=WHISPER_CPP_BASE_EN,
-        name="Whisper Base (English)",
-        kind="stt",
-        backend="transcribe-cpp",
-        size="0.15 GB",
-        description=(
-            "Smallest download for English dictation. Instant to load, "
-            "less accurate on noise and accents."
-        ),
-    ),
-    ModelInfo(
-        id=WHISPER_CPP_BASE,
-        name="Whisper Base (Multilingual)",
-        kind="stt",
-        backend="transcribe-cpp",
-        size="0.15 GB",
-        description=(
-            "Smallest download that understands 99 languages. Less accurate "
-            "than Whisper Turbo on noise and accents."
-        ),
-    ),
-    ModelInfo(
-        id=WHISPER_CPP_SMALL_EN,
-        name="Whisper Small (English)",
-        kind="stt",
-        backend="transcribe-cpp",
-        size="0.47 GB",
-        description=(
-            "English only. More accurate than Base, still small and fast."
-        ),
-    ),
-    ModelInfo(
-        id="mlx-community/whisper-large-v3-turbo-q4",
-        name="Whisper Turbo Small",
-        kind="stt",
-        backend="whisper",
-        size="0.5 GB",
-        description="Smallest download, 99 languages. Less accurate.",
-    ),
-    ModelInfo(
-        id=BARK_MODEL, name="Bark English", kind="stt", backend="bark",
-        size="0.16 GB",
-        description="Compact English recognition. Included with the app. Precision fits this Mac's memory.",
-    ),
-    ModelInfo(
-        id=BARK_CLEAN_MODEL, name="Bark Clean", kind="stt", backend="bark",
-        size="0.18 GB",
-        description="English recognition trained to remove fillers and false starts. Works with Fast dictation.",
-    ),
-    ModelInfo(
-        id=BARK_ANE_MODEL, name="Bark Neural Engine", kind="stt", backend="bark-coreml",
-        size="0.20 GB",
-        description="English on the Apple Neural Engine, leaving the GPU free. First preparation can take several minutes. Requires Python 3.12 or 3.13.",
     ),
     # --- cleanup / formatting LLMs: the native default, then MLX by size ---
     ModelInfo(
@@ -499,8 +358,6 @@ def hub_repo(model_id: str) -> str:
     Only registered aliases are mapped; arbitrary colon IDs still fail Hub
     validation. Owned cache identity remains the catalog ID, not this repo.
     """
-    if model_id == BARK_ANE_MODEL:
-        return BARK_MODEL
     if model_id in _PARAKEET_QUANT_PARENTS:
         return _PARAKEET_QUANT_PARENTS[model_id][0]
     return _SINGLE_FILE_REPOS.get(model_id, model_id)
@@ -711,29 +568,6 @@ def _legacy_cached(model_id: str) -> str | None:
     from huggingface_hub.errors import LocalEntryNotFoundError
 
     try:
-        spec = bark_spec(model_id)
-        if spec is not None:
-            from .bundled_models import (bundled_import_root, import_dir_name,
-                                         import_bundled_model, verify_tree, BundleIntegrityError)
-            imported = bundled_import_root() / import_dir_name(spec)
-            if imported.is_dir():
-                try:
-                    verify_tree(imported, spec)
-                    return str(imported)
-                except BundleIntegrityError:
-                    pass
-            import os
-            bundle_root = os.environ.get("VELORA_BUNDLED_MODELS_DIR")
-            if bundle_root:
-                bundled = Path(bundle_root) / spec.key
-                if bundled.is_dir():
-                    return str(import_bundled_model(bundled, spec.key))
-            path = snapshot_download(repo_id=spec.repo, revision=spec.revision, local_files_only=True)
-            try:
-                verify_tree(Path(path), spec, follow_symlinks=True)
-            except BundleIntegrityError as error:
-                raise ValueError("legacy Bark artifact integrity failed") from error
-            return path
         filename = _SINGLE_FILE_MODELS.get(model_id)
         if filename:
             path = hf_hub_download(repo_id=hub_repo(model_id), filename=filename,
@@ -796,7 +630,7 @@ def ensure_downloaded(model_id: str) -> str:
         return cached
 
     info = lookup(model_id)
-    if bark_spec(model_id) is not None or (info is not None and info.backend == "qwen3_asr"):
+    if info is not None and info.backend == "qwen3_asr":
         # Reuse the pinned, bounded worker pipeline instead of fetching the
         # repository through a loader. Qwen's BPE/audio artifacts and weights
         # must share the same verified immutable snapshot.

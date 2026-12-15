@@ -13719,9 +13719,14 @@ private static func testCohereNanoCatalog() {
            && STTModel.isCurrentGeneration("mlx-community/Qwen3-ASR-1.7B-8bit"),
            "Qwen3-ASR tiers (superseded IDs included) and Cohere Nano are current")
     expect(!STTModel.isCurrentGeneration("mlx-community/whisper-large-v3-turbo")
-           && !STTModel.isCurrentGeneration("mlx-community/parakeet-tdt-0.6b-v3")
-           && !STTModel.isCurrentGeneration("ConwayResearch/Underdog-Bark-3.0"),
-           "Whisper, Parakeet and Bark predate the current generation")
+           && !STTModel.isCurrentGeneration("mlx-community/parakeet-tdt-0.6b-v3"),
+           "Whisper and Parakeet predate the current generation")
+    expect(STTModel.all.map(\.id) == [
+        "mlx-community/Qwen3-ASR-1.7B-4bit", "mlx-community/Qwen3-ASR-0.6B-8bit",
+        "mlx-community/Qwen3-ASR-1.7B-5bit", STTModel.cohereNanoID,
+        "mlx-community/whisper-large-v3-turbo", "handy-computer/whisper-large-v3-turbo-gguf",
+        "mlx-community/parakeet-tdt-0.6b-v3:int8", "mlx-community/parakeet-tdt-0.6b-v3"],
+           "the speech menu offers only the kept models")
 }
 
 private static func downloadingItem(
@@ -13981,9 +13986,9 @@ private static func testModelUpgradePromptPolicy() {
     let writingOnly = offer(stt: "mlx-community/Qwen3-ASR-1.7B-4bit", writing: qwen4B)
     expect(writingOnly?.offersSpeech == false && writingOnly?.offersWriting == true,
            "Qwen 4B gets only the Smart Writing card")
-    expect(offer(stt: "ConwayResearch/Underdog-Bark-3.0", writing: lfm3)?.offersSpeech == true
+    expect(offer(stt: "mlx-community/whisper-large-v3-turbo", writing: lfm3)?.offersSpeech == true
            && offer(stt: "mlx-community/parakeet-tdt-0.6b-v3", writing: lfm3)?.offersSpeech == true,
-           "Bark and Parakeet get the speech card")
+           "Whisper and Parakeet get the speech card")
 
     // The sheet's answers.
     let both = ModelUpgradePromptModel(offer: offer(writing: qwen4B)!)

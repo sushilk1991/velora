@@ -2150,53 +2150,6 @@ class Qwen3ASRBackend(WhisperBackend):
         self._release_decode_cache()
 
 
-class BarkBackend(ParakeetBackend):
-    """Pinned compact English STT using the existing pause/preview lifecycle.
-
-    The adapter owns bounded decode windows and never drops the tail; this
-    class retains Velora's empty-speech retry, final fallback, and batching
-    contracts rather than exposing a second capture protocol to Swift.
-    """
-    def __init__(self, model_id: str, *, coreml: bool = False) -> None:
-        super().__init__(model_id)
-        self.coreml = coreml
-        # First-time ANE compilation is much slower than a cached load. Keep
-        # it bounded, but do not kill a healthy 3-minute compile after 60 s.
-        self.load_timeout_s = 600.0
-        import threading
-        self._load_cancel = threading.Event()
-
-    def load(self) -> None:
-        from .bark import load_bark, load_bark_coreml
-        from .models import ensure_downloaded, parakeet_quant_bits
-        from .config import velora_home
-
-        source = Path(ensure_downloaded(self.model_id))
-        if self.coreml:
-            self._model = load_bark_coreml(source, velora_home() / "bark-coreml-cache",
-                                          cancel=self._load_cancel)
-        else:
-            self._model = load_bark(source, bits=parakeet_quant_bits() or 16,
-                                    cancel=self._load_cancel)
-        # Readiness includes the first real inference, not just loaded bytes.
-        self._model.decode(np.zeros(SAMPLE_RATE, dtype=np.float32))
-
-    def _transcribe(self, audio: np.ndarray) -> str:
-        if len(audio) < MIN_FINAL_AUDIO_S * SAMPLE_RATE:
-            return ""
-        if self._model is None:
-            raise RuntimeError("Bark speech model is not loaded")
-        return self._model.decode(np.ascontiguousarray(audio, dtype=np.float32)).strip()
-
-    def cancel_load(self) -> None:
-        self._load_cancel.set()
-
-    def close(self) -> None:
-        self.cancel_load()
-        self._model = None
-        _clear_mlx_cache()
-
-
 _transcribe_cpp_logs_routed = False
 
 
@@ -2289,8 +2242,7 @@ class TranscribeCppWhisperBackend(WhisperBackend):
         # some builds mis-decode. "en" is the only language the model has.
         language = whisper_language(self.language)
         from .models import is_english_only_whisper_cpp
-        if (is_english_only_whisper_cpp(self.model_id)
-                or is_english_only_whisper_cpp(str(self._model_path))):
+        if is_english_only_whisper_cpp(str(self._model_path)):
             language = "en"
         result = self._native_session.run(
             np.ascontiguousarray(audio, dtype=np.float32),
@@ -2501,8 +2453,6 @@ def create_backend(model_id: str, language: str = "auto") -> STTBackend:
     info = lookup(model_id)
     if info is not None and info.backend == "qwen3_asr":
         return Qwen3ASRBackend(model_id, language)
-    if info is not None and info.backend in ("bark", "bark-coreml"):
-        return BarkBackend(model_id, coreml=info.backend == "bark-coreml")
     if info is not None and info.backend == "transcribe-cpp":
         return TranscribeCppWhisperBackend(model_id, language)
     if info is not None and info.backend == "transcribe-cpp-cohere":

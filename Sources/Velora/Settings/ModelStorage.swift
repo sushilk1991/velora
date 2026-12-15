@@ -54,30 +54,20 @@ enum ModelStorage {
                                       bytes: directorySize(base, seen: &seen), engineManaged: true))
         }
         if let modelHome {
-            let roots = ["quant-cache", "bark-cache", "bark-coreml-cache", "bundled-models"]
-            for name in roots {
-                let root = modelHome.appendingPathComponent(name)
-                guard isDirectory(root) else { continue }
-                let children = (try? fm.contentsOfDirectory(at: root, includingPropertiesForKeys: nil)) ?? []
-                for child in children where isDirectory(child) {
-                    let markers = ["velora-quant.json", "velora-bark.json",
-                                   "velora-bark-coreml.json", "velora-bundled-import.json"]
-                    for marker in markers {
-                        let file = child.appendingPathComponent(marker)
-                        guard (try? file.resourceValues(forKeys: [.isSymbolicLinkKey]))?.isSymbolicLink == false,
-                              let data = try? Data(contentsOf: file),
-                              let document = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
-                        else { continue }
-                        let identity = document["identity"] as? [String: Any] ?? document
-                        guard let baseID = identity["model_id"] as? String ?? identity["repo"] as? String else { continue }
-                        let variant = identity["variant"] as? String ?? identity["key"] as? String ?? ""
-                        let id = variant.hasSuffix("-ane") ? baseID + ":coreml-ane" : baseID
-                        models.append(CachedModel(
-                            id: id, directory: child, bytes: directorySize(child, seen: &seen),
-                            engineManaged: true))
-                        break
-                    }
-                }
+            let root = modelHome.appendingPathComponent("quant-cache")
+            let children = isDirectory(root)
+                ? ((try? fm.contentsOfDirectory(at: root, includingPropertiesForKeys: nil)) ?? []) : []
+            for child in children where isDirectory(child) {
+                let file = child.appendingPathComponent("velora-quant.json")
+                guard (try? file.resourceValues(forKeys: [.isSymbolicLinkKey]))?.isSymbolicLink == false,
+                      let data = try? Data(contentsOf: file),
+                      let document = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
+                else { continue }
+                let identity = document["identity"] as? [String: Any] ?? document
+                guard let id = identity["model_id"] as? String else { continue }
+                models.append(CachedModel(
+                    id: id, directory: child, bytes: directorySize(child, seen: &seen),
+                    engineManaged: true))
             }
         }
         // One row per identity, including the source and all derived caches.

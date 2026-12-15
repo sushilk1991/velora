@@ -3157,6 +3157,18 @@ async def test_shutdown_rejects_new_sessions_on_an_existing_connection(engine):
     client.close()
 
 
+def test_engine_starts_on_the_recommendation_when_the_saved_speech_model_was_removed(home, fake_stt):
+    """Startup acquires `self.stt.model_id` through the same download job as a
+    first run, so a migrated user simply downloads the new default."""
+    import json as _json
+
+    home.mkdir(parents=True, exist_ok=True)
+    (home / "config.json").write_text(_json.dumps({
+        "stt_model": "ConwayResearch/Underdog-Bark-3.0", "language_scope": "english"}))
+    eng = Engine(Config(), parent_pid=None)
+    assert eng.stt.model_id == server_mod.models.COHERE_NANO_MODEL
+
+
 async def test_status_and_reload(engine):
     eng, sock = engine
     client = await connect(sock)
@@ -3164,7 +3176,7 @@ async def test_status_and_reload(engine):
     await client.send_json({"cmd": "status"})
     status = await client.recv_event("status")
     assert status["state"] == "idle"
-    assert any(m["id"] == "mlx-community/parakeet-tdt-0.6b-v2" for m in status["models"])
+    assert any(m["id"] == "mlx-community/parakeet-tdt-0.6b-v3" for m in status["models"])
     await client.send_json({"cmd": "reload_config"})
     assert (await client.recv())["event"] == "config_reloaded"
     client.close()

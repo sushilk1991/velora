@@ -18,7 +18,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from .models import NATIVE_LFM3_MODEL, SUPERSEDED_STT_MODELS
+from .models import NATIVE_LFM3_MODEL, REMOVED_STT_MODELS, SUPERSEDED_STT_MODELS
 
 log = logging.getLogger("velora.config")
 
@@ -867,6 +867,8 @@ class Config:
 
         `experimental_native_cleanup` opted into the LFM3 trial; LFM3 is now an
         ordinary writing model, so an opted-in user keeps it as `cleanup_model`.
+        A speech model the catalog dropped moves to the scope-and-RAM
+        recommendation; the normal startup path then downloads it.
         """
         if self._config_corrupt:
             return
@@ -876,6 +878,9 @@ class Config:
                 self.data["cleanup_model"] = NATIVE_LFM3_MODEL
                 keys.add("cleanup_model")
             keys.add("experimental_native_cleanup")
+        if self.data.get("stt_model") in REMOVED_STT_MODELS:
+            self.data["stt_model"] = self._auto_stt_model()
+            keys.add("stt_model")
         if keys:
             self.save(keys=keys)
 

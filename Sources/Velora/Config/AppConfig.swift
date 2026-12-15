@@ -68,16 +68,6 @@ struct STTModel: Identifiable, Equatable {
             size: "0.9 GB", speed: "Faster", languages: "99 languages, still in testing"
         ),
         STTModel(
-            id: "mlx-community/whisper-large-v3-mlx",
-            displayName: "Whisper Large",
-            size: "3.1 GB", speed: "Slower", languages: "99 languages, most accurate"
-        ),
-        STTModel(
-            id: "knownsense/whisper-hindi-apex-mlx",
-            displayName: "Whisper Hinglish",
-            size: "1.6 GB", speed: "Fast", languages: "Hindi and Hinglish, in English letters"
-        ),
-        STTModel(
             id: "mlx-community/parakeet-tdt-0.6b-v3:int8",
             displayName: "Parakeet v3 Fast (8-bit)",
             size: "0.7 GB", speed: "Fast", languages: "English and 24 European languages"
@@ -86,51 +76,6 @@ struct STTModel: Identifiable, Equatable {
             id: "mlx-community/parakeet-tdt-0.6b-v3",
             displayName: "Parakeet v3",
             size: "2.5 GB", speed: "Fastest (live streaming)", languages: "English and 24 European languages"
-        ),
-        STTModel(
-            id: "mlx-community/parakeet-tdt-0.6b-v2",
-            displayName: "Parakeet v2",
-            size: "2.5 GB", speed: "Fastest (live streaming)", languages: "English only"
-        ),
-        STTModel(
-            id: "ggerganov/whisper.cpp:ggml-tiny.en",
-            displayName: "Whisper Tiny (English)",
-            size: "0.08 GB", speed: "Fast", languages: "English only, smallest download"
-        ),
-        STTModel(
-            id: "ggerganov/whisper.cpp:ggml-base.en",
-            displayName: "Whisper Base (English)",
-            size: "0.15 GB", speed: "Fast", languages: "English only, small download"
-        ),
-        STTModel(
-            id: "ggerganov/whisper.cpp:ggml-base",
-            displayName: "Whisper Base (Multilingual)",
-            size: "0.15 GB", speed: "Fast", languages: "99 languages, smallest download"
-        ),
-        STTModel(
-            id: "ggerganov/whisper.cpp:ggml-small.en",
-            displayName: "Whisper Small (English)",
-            size: "0.47 GB", speed: "Fast", languages: "English only, more accurate than Base"
-        ),
-        STTModel(
-            id: "mlx-community/whisper-large-v3-turbo-q4",
-            displayName: "Whisper Turbo Small",
-            size: "0.5 GB", speed: "Fast", languages: "99 languages, smallest"
-        ),
-        STTModel(
-            id: "ConwayResearch/Underdog-Bark-3.0",
-            displayName: "Bark English", size: "0.16 GB",
-            speed: "Fast", languages: "English only. Included with the app"
-        ),
-        STTModel(
-            id: "ConwayResearch/Underdog-Bark-3.0-Clean",
-            displayName: "Bark Clean", size: "0.18 GB",
-            speed: "Fast", languages: "English only. Removes fillers and false starts"
-        ),
-        STTModel(
-            id: "ConwayResearch/Underdog-Bark-3.0:coreml-ane",
-            displayName: "Bark Neural Engine", size: "0.20 GB",
-            speed: "Fast", languages: "English only. First preparation takes several minutes"
         ),
     ]
 
@@ -157,7 +102,7 @@ struct STTModel: Identifiable, Equatable {
     static let cohereNanoID = "handy-computer/cohere-transcribe-2.0-nano-gguf:Q4_K_M"
 
     /// Current-generation speech models: any Qwen3-ASR tier or Cohere Nano.
-    /// Anything else (Whisper, Parakeet, Bark) predates them.
+    /// Anything else (Whisper, Parakeet) predates them.
     static func isCurrentGeneration(_ id: String) -> Bool {
         let resolved = superseded[id] ?? id
         return resolved.hasPrefix("mlx-community/Qwen3-ASR-")

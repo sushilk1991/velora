@@ -10,7 +10,7 @@ from velora_engine import model_storage, models
 from velora_engine.download_cache import _Cache, _File, _Manifest
 from velora_engine.downloads import DownloadCoordinator, DownloadError
 
-MODEL = "mlx-community/parakeet-tdt-0.6b-v2"
+MODEL = "mlx-community/parakeet-tdt-0.6b-v3"
 
 
 def fixture_cache(root):
@@ -29,7 +29,7 @@ def fixture_cache(root):
 def test_remove_never_touches_shared_hub_or_user_files(tmp_path):
     root = tmp_path / "hub" / ".velora-downloads"
     cache, owned = fixture_cache(root)
-    shared = tmp_path / "hub" / "models--mlx-community--parakeet-tdt-0.6b-v2"
+    shared = tmp_path / "hub" / "models--mlx-community--parakeet-tdt-0.6b-v3"
     shared.mkdir()
     original = shared / "user-original.bin"
     original.write_bytes(b"keep")

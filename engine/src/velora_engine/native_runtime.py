@@ -192,19 +192,10 @@ def native_model_candidates(home: Path | str | None = None) -> list[Path]:
 
 
 def native_worker_dirs() -> list[Path]:
-    """Explicit override, then the app bundle's Resources/native.
-
-    The app exports its bundled Resources/Models directory; the signed native
-    worker ships beside it in Resources/native.
-    """
-    dirs = []
+    """The worker directory: the app exports its bundle's Resources/native
+    (or a development override) as VELORA_NATIVE_BINARY_DIR."""
     explicit = os.environ.get("VELORA_NATIVE_BINARY_DIR")
-    if explicit:
-        dirs.append(Path(explicit).expanduser().resolve())
-    bundled_models = os.environ.get("VELORA_BUNDLED_MODELS_DIR")
-    if bundled_models:
-        dirs.append(Path(bundled_models).expanduser().resolve().parent / "native")
-    return dirs
+    return [Path(explicit).expanduser().resolve()] if explicit else []
 
 
 def discover_package(home: Path | str | None = None) -> NativePackage | None:

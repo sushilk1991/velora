@@ -557,7 +557,7 @@ history. Retention runs on engine start and after each save: clips older than
 Reprocessing re-transcribes a saved clip, optionally with a different model:
 ```
 app → engine  {"cmd":"reprocess","audio":"uuid.ogg","id":42,
-               "stt_model":"mlx-community/whisper-large-v3-mlx","mode":null,"language":"hi"}
+               "stt_model":"mlx-community/whisper-large-v3-turbo","mode":null,"language":"hi"}
 engine → app  {"event":"reprocessed","id":42,"audio":"uuid.ogg","raw":"...","text":"...",
                "mode":"Default","stt_model":"...","stt_ms":1830,"cleanup_ms":0,
                "cleanup_wall_ms":4,"cleanup_applied":false}
@@ -566,31 +566,18 @@ A model different from the live one is loaded once and cached across reprocess c
 
 **STT models.** The default is chosen by the dictation **language scope** —
 the question onboarding asks (English only, or English and other languages).
-"English" uses the included **Bark English** source weights (0.16 GB,
-Conway Research's English-specialized Parakeet derivative). Packaging verifies
-pinned SHA-256s and ships CC BY 4.0 attribution; the local importer seeds it
-via APFS clonefile with a copy fallback. MLX caches are derived locally:
-int4 below 12 GB RAM, int8 below 24 GB, FP16 otherwise. No separate source
-model download is needed for another precision. First-run acquisition waits
-until this language answer is committed; existing/imported custom model
-choices are preserved. Python dependencies still need first-run setup.
-"Multilingual" keeps `whisper-large-v3-turbo`, dropping to Q4 below 10 GB.
+"English" uses Cohere Transcribe 2 Nano (0.34 GB); "multilingual" uses
+Qwen3-ASR, the 1.7B tier at 16 GB RAM or more and the 0.6B tier below.
+First-run acquisition waits until this language answer is committed.
 The engine reports its recommendation in status; Swift mirrors the table
-for pre-engine onboarding. Existing installs keep their saved speech model.
-
-The picker also offers **Bark Clean** (removes fillers and false starts in
-recognition), **Bark Neural Engine** (CoreML encoder, NumPy TDT decoder),
-Whisper Large, a Hindi/Hinglish specialist, Parakeet, and pinned English-only
-whisper.cpp Base/Small weights (0.15/0.47 GB). Existing ggml/GGUF files can
-be used in place: no copy, mutation, or deletion of the user's file. ANE
-compilation uses a stable verified compiled path and warms both 8/15-second
-windows before readiness; first preparation can take several minutes, with
-a separate bounded load budget. The optional CoreML backend requires Python
-3.12/3.13 and Apple silicon; MLX remains the default. Both Bark runtimes cut
-bounded windows at quiet spans and fail rather than silently dropping an
-empty audible interior piece. Derived cache identities include dependency
-versions and source identities, with reload validation and hash checks on
-reuse. Low-RAM cache failures never silently allocate full-precision weights.
+for pre-engine onboarding. The picker also offers Qwen3-ASR Max Accuracy,
+Whisper Turbo (MLX and transcribe.cpp Q8), and Parakeet v3 (8-bit and full).
+Existing ggml/GGUF files can be used in place: no copy, mutation, or deletion
+of the user's file. Parakeet caches derive locally (int4 below 12 GB RAM, int8
+below 24 GB) and reload-validate before reuse; low-RAM cache failures never
+silently allocate full-precision weights. A saved choice the picker no longer
+offers (`models.REMOVED_STT_MODELS`) moves to the recommendation on config
+load, so the startup download job fetches it like a first run.
 
 "Add smart writing" during setup is optional (off by default below 12 GB).
 Settings › Dictation › Fast dictation uses the existing `cleanup_enabled`
@@ -672,7 +659,6 @@ Concurrency: Swift 5 language mode (`.swiftLanguageMode(.v5)`) to avoid strict-c
 | `formatting.py` | deterministic gate, mode resolution, prompt assembly, replacements |
 | `models.py` | HF download/verify, model registry (user-selectable), language-scope + RAM-tied defaults |
 | `quant_cache.py` | locally derived int8/int4 parakeet caches: build → reload-validate → atomic publish under a lock |
-| `bark.py`, `bundled_models.py` | pinned compact English MLX/ANE adapters, verified local model seeding, warm/compiled caches |
 | `model_storage.py` | writer-locked removal of inactive Velora-owned model copies |
 | `config.py` | modes/vocab loading shared with app via ~/.velora/ |
 | `media.py` | audio decode and exact-coverage meeting chunk planning |

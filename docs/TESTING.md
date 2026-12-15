@@ -44,7 +44,7 @@ re-execs behind the normal ownership-checked scratch-home/defaults gate
 (with a short `/tmp` parent to fit Darwin's Unix-socket path limit).
 
 It boots the bundled engine into an empty venv, commits English/fast setup,
-verifies local model seeding, and feeds a known synthetic WAV through the
+downloads its speech model, and feeds a known synthetic WAV through the
 real audio conversion, socket framing, recognizer, finalization, private
 clipboard, native text field, History and audio archive. It then hard-kills
 only the supervisor-owned engine process group during a take and checks

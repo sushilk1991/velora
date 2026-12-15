@@ -21,10 +21,7 @@ from velora_engine.models import (
     QWEN_ASR_FAST_MODEL,
     QWEN_ASR_ACCURACY_MODEL,
     QWEN_ASR_LANGUAGES,
-    WHISPER_CPP_BASE,
-    WHISPER_CPP_BASE_EN,
-    WHISPER_CPP_SMALL_EN,
-    WHISPER_CPP_TINY_EN,
+    REMOVED_STT_MODELS,
     is_english_only_whisper_cpp,
     lookup,
     parakeet_quant_bits,
@@ -74,72 +71,18 @@ def test_language_scopes_constant():
     assert LANGUAGE_SCOPES == ("multilingual", "english")
 
 
-def test_english_whisper_registry_entries_exist():
-    base = lookup(WHISPER_CPP_BASE_EN)
-    small = lookup(WHISPER_CPP_SMALL_EN)
-    assert base is not None and base.backend == "transcribe-cpp" and base.kind == "stt"
-    assert small is not None and small.backend == "transcribe-cpp" and small.kind == "stt"
-    # The single-file ids are not Hub repo ids; the download layer must know.
-    from velora_engine import models as models_mod
-
-    assert models_mod._SINGLE_FILE_REPOS[WHISPER_CPP_BASE_EN] == "ggerganov/whisper.cpp"
-    assert models_mod._SINGLE_FILE_REVISIONS[WHISPER_CPP_BASE_EN] == (
-        models_mod.WHISPER_CPP_REVISION)
-    assert models_mod._SINGLE_FILE_SHA256[WHISPER_CPP_SMALL_EN] == (
-        models_mod.WHISPER_CPP_SMALL_EN_SHA256)
-
-
-def test_cheap_ggml_tiers_are_registered_with_pinned_identity():
-    """Tiny (English) and Base (multilingual) are the smallest downloads; each
-    is a single-file selector with a pinned revision and digest."""
-    from velora_engine import models as models_mod
-
-    tiny = lookup(WHISPER_CPP_TINY_EN)
-    base = lookup(WHISPER_CPP_BASE)
-    assert tiny is not None and tiny.backend == "transcribe-cpp" and tiny.kind == "stt"
-    assert base is not None and base.backend == "transcribe-cpp" and base.kind == "stt"
-    assert tiny.size == "0.08 GB" and base.size == "0.15 GB"
-    assert "smallest download" in tiny.description.lower()
-    assert "smallest download" in base.description.lower()
-    for model_id, filename in (
-        (WHISPER_CPP_TINY_EN, "ggml-tiny.en.bin"),
-        (WHISPER_CPP_BASE, "ggml-base.bin"),
-    ):
-        assert models_mod._SINGLE_FILE_MODELS[model_id] == filename
-        assert models_mod._SINGLE_FILE_REPOS[model_id] == "ggerganov/whisper.cpp"
-        assert models_mod._SINGLE_FILE_REVISIONS[model_id] == models_mod.WHISPER_CPP_REVISION
-        assert len(models_mod._SINGLE_FILE_SHA256[model_id]) == 64
-    assert models_mod.WHISPER_CPP_TINY_EN_SHA256.startswith("921e4cf8")
-    assert models_mod.WHISPER_CPP_BASE_SHA256.startswith("60ed5bc3")
-
-
-def test_english_only_helper_separates_tiny_en_from_multilingual_base():
-    assert is_english_only_whisper_cpp(WHISPER_CPP_TINY_EN)
-    assert is_english_only_whisper_cpp(WHISPER_CPP_BASE_EN)
-    assert is_english_only_whisper_cpp(WHISPER_CPP_SMALL_EN)
-    # ggml-base is the multilingual file: the small download for someone who
-    # dictates more than one language must NOT be forced to English.
-    assert not is_english_only_whisper_cpp(WHISPER_CPP_BASE)
-    assert not is_english_only_whisper_cpp("mlx-community/whisper-large-v3-turbo")
-    # A resolved path names the file rather than the catalog id.
+def test_english_only_helper_reads_the_local_file_name():
     assert is_english_only_whisper_cpp("/cache/models--ggml-tiny.en.bin")
     assert not is_english_only_whisper_cpp("/cache/models--ggml-base.bin")
-
-
-def test_cheap_tiers_never_become_the_onboarding_default():
-    """V-15 adds options, not a new recommendation: RAM tiers are unchanged."""
-    cheap = {WHISPER_CPP_TINY_EN, WHISPER_CPP_BASE, WHISPER_CPP_BASE_EN, WHISPER_CPP_SMALL_EN}
-    for scope in LANGUAGE_SCOPES:
-        for ram in (4, 8, 16, 36, 128):
-            assert recommended_stt_model(scope, ram) not in cheap, (scope, ram)
+    assert not is_english_only_whisper_cpp("mlx-community/whisper-large-v3-turbo")
 
 
 def test_single_file_valid_rejects_wrong_sha(tmp_path: Path):
     from velora_engine import models as models_mod
 
-    bad = tmp_path / "ggml-base.en.bin"
+    bad = tmp_path / "whisper-large-v3-turbo-Q8_0.gguf"
     bad.write_bytes(b"not whisper")
-    assert not models_mod._single_file_is_valid(WHISPER_CPP_BASE_EN, str(bad))
+    assert not models_mod._single_file_is_valid(models_mod.TRANSCRIBE_CPP_Q8_MODEL, str(bad))
     # Ids without a pinned digest stay permissive (legacy behavior).
     assert models_mod._single_file_is_valid("some/unknown-model", str(bad))
 
@@ -179,11 +122,44 @@ def test_first_config_write_adopts_scope_fitted_stt(home, monkeypatch):
     # An explicit choice survives a reload untouched.
     cfg.data["language_scope"] = "english"
     cfg.save(keys={"language_scope"})
-    cfg.data["stt_model"] = "mlx-community/parakeet-tdt-0.6b-v2"
+    cfg.data["stt_model"] = "mlx-community/parakeet-tdt-0.6b-v3"
     cfg.save(keys={"stt_model"})
     reloaded = Config()
-    assert reloaded.stt_model == "mlx-community/parakeet-tdt-0.6b-v2"
+    assert reloaded.stt_model == "mlx-community/parakeet-tdt-0.6b-v3"
     assert reloaded.language_scope == "english"
+
+
+@pytest.mark.parametrize("removed", sorted(REMOVED_STT_MODELS))
+@pytest.mark.parametrize("scope, expected", [
+    ("english", COHERE_NANO_MODEL), ("multilingual", QWEN_ASR_FAST_MODEL)])
+def test_removed_speech_model_moves_to_the_scope_recommendation(
+        home, monkeypatch, removed, scope, expected):
+    """A saved choice the catalog dropped lands on what a fresh install of the
+    same scope and RAM would get, and the config on disk says so."""
+    from velora_engine import models as models_mod
+
+    monkeypatch.setattr(models_mod, "physical_ram_gb", lambda: 8.0)
+    home.mkdir(parents=True, exist_ok=True)
+    (home / "config.json").write_text(json.dumps({
+        "stt_model": removed, "language_scope": scope, "language": "hi"}))
+
+    assert Config().stt_model == expected
+    on_disk = json.loads((home / "config.json").read_text())
+    assert on_disk["stt_model"] == expected
+    assert on_disk["language"] == "hi"  # unrelated keys survive the targeted save
+
+
+def test_catalog_and_custom_speech_choices_are_never_migrated(home):
+    home.mkdir(parents=True, exist_ok=True)
+    for kept in (QWEN_ASR_ACCURACY_MODEL, "mlx-community/whisper-large-v3-turbo",
+                 "handy-computer/whisper-large-v3-turbo-gguf", "/Users/me/ggml-large.bin"):
+        (home / "config.json").write_text(json.dumps({"stt_model": kept}))
+        assert Config().stt_model == kept
+        assert json.loads((home / "config.json").read_text())["stt_model"] == kept
+
+
+def test_removed_speech_model_is_gone_from_the_catalog():
+    assert all(lookup(model) is None for model in REMOVED_STT_MODELS)
 
 
 def test_reload_config_rejects_unknown_scope(home):
@@ -216,9 +192,9 @@ def _fake_model_dir(tmp_path: Path) -> Path:
 
 
 def test_cache_path_is_sanitized_and_tiered(tmp_path: Path):
-    path = quant_cache.cache_path("mlx-community/parakeet-tdt-0.6b-v2", 8, home=tmp_path)
+    path = quant_cache.cache_path("mlx-community/parakeet-tdt-0.6b-v3", 8, home=tmp_path)
     assert path.parent.name == "quant-cache"
-    assert "mlx-community--parakeet-tdt-0.6b-v2--int8--v2" == path.name
+    assert "mlx-community--parakeet-tdt-0.6b-v3--int8--v2" == path.name
     # Ids that contain filesystem-hostile characters stay inside the root.
     weird = quant_cache.cache_path("a/b c:parakeet", 4, home=tmp_path)
     assert weird.parent.parent == tmp_path

@@ -9,12 +9,7 @@ from velora_engine import download_worker as worker, models
 from velora_engine.download_cache import _Cache, _File, _Manifest, _check_manifest
 from velora_engine.downloads import DownloadCoordinator
 
-IDS = (
-    models.WHISPER_CPP_TINY_EN,
-    models.WHISPER_CPP_BASE_EN,
-    models.WHISPER_CPP_BASE,
-    models.WHISPER_CPP_SMALL_EN,
-)
+IDS = (models.COHERE_NANO_MODEL, models.TRANSCRIBE_CPP_Q8_MODEL)
 
 
 @pytest.mark.parametrize("model", IDS)
@@ -23,7 +18,7 @@ async def test_coordinator_accepts_registered_file_selector(model, tmp_path, mon
     monkeypatch.setattr(DownloadCoordinator, "_command", lambda *args: [
         sys.executable, "-c",
         'import json; print(json.dumps({"event":"result","path":"/cache/model","revision":"' +
-        models.WHISPER_CPP_REVISION + '"}))',
+        models._SINGLE_FILE_REVISIONS[model] + '"}))',
     ])
     coordinator = DownloadCoordinator(cache_root=tmp_path)
     try:
@@ -47,7 +42,8 @@ async def test_unregistered_colon_selector_still_rejected(tmp_path):
 def test_worker_maps_repo_at_every_hub_boundary(model, tmp_path, monkeypatch):
     payload = b"fixture weights for " + model.encode()
     digest = hashlib.sha256(payload).hexdigest()
-    revision = models.WHISPER_CPP_REVISION
+    revision = models._SINGLE_FILE_REVISIONS[model]
+    repo_id = models.hub_repo(model)
     filename = models._SINGLE_FILE_MODELS[model]
     monkeypatch.setitem(models._SINGLE_FILE_SHA256, model, digest)
     monkeypatch.setattr(models, "_legacy_cached", lambda _: None)
@@ -55,7 +51,7 @@ def test_worker_maps_repo_at_every_hub_boundary(model, tmp_path, monkeypatch):
 
     class API:
         def model_info(self, repo, **kwargs):
-            assert repo == models.WHISPER_CPP_REPO
+            assert repo == repo_id
             assert kwargs["revision"] == revision
             calls.append("manifest")
             return SimpleNamespace(sha=revision, siblings=[SimpleNamespace(
@@ -65,7 +61,7 @@ def test_worker_maps_repo_at_every_hub_boundary(model, tmp_path, monkeypatch):
     monkeypatch.setattr(huggingface_hub, "HfApi", API)
 
     def hub_url(repo, name, **kwargs):
-        assert repo == models.WHISPER_CPP_REPO and name == filename
+        assert repo == repo_id and name == filename
         calls.append("url")
         return "https://example.test/model"
 
@@ -76,7 +72,7 @@ def test_worker_maps_repo_at_every_hub_boundary(model, tmp_path, monkeypatch):
     from huggingface_hub.errors import LocalEntryNotFoundError
 
     def legacy_import(repo, name, **kwargs):
-        assert repo == models.WHISPER_CPP_REPO and name == filename
+        assert repo == repo_id and name == filename
         calls.append("legacy-import")
         raise LocalEntryNotFoundError("fixture cache empty")
 
@@ -107,7 +103,7 @@ def test_legacy_probe_maps_repo_and_verifies_pin(model, tmp_path, monkeypatch):
     monkeypatch.setitem(models._SINGLE_FILE_SHA256, model, hashlib.sha256(b"fixture").hexdigest())
 
     def cached(**kwargs):
-        assert kwargs["repo_id"] == models.WHISPER_CPP_REPO
+        assert kwargs["repo_id"] == models.hub_repo(model)
         assert kwargs["local_files_only"] is True
         return str(path)
 

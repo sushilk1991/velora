@@ -33,23 +33,16 @@ def remove_owned(model: str, cache_root: Path, home: Path | None = None) -> int:
     lock causes refusal before mutation. Manifest paths never become targets:
     only direct children of fixed Velora cache roots can be removed.
     """
-    from .models import NATIVE_LFM3_MODEL, lookup, bark_spec
+    from .models import NATIVE_LFM3_MODEL, lookup
     if lookup(model) is None or Path(model).is_absolute():
         raise ValueError("only registered Velora model copies can be removed")
     if model == NATIVE_LFM3_MODEL:
         return _remove_native_lfm3(home or velora_home())
-    spec = bark_spec(model)
     cache = _Cache(cache_root, model)
     home = home or velora_home()
     roots = [
         (home / "quant-cache", ".build.lock", "velora-quant.json"),
     ]
-    if spec is not None:
-        roots += [
-            (home / "bark-cache", ".build.lock", "velora-bark.json"),
-            (home / "bark-coreml-cache", ".compile.lock", "velora-bark-coreml.json"),
-            (home / "bundled-models", ".import.lock", "velora-bundled-import.json"),
-        ]
     with ExitStack() as stack:
         stack.enter_context(cache._lock())
         targets = []
@@ -77,13 +70,8 @@ def remove_owned(model: str, cache_root: Path, home: Path | None = None) -> int:
                 identity = manifest.get("identity", manifest)
                 if not isinstance(identity, dict):
                     continue
-                matches = (marker_name == "velora-quant.json"
-                           and identity.get("format") == "velora-quant"
-                           and identity.get("model_id") == model)
-                if spec is not None and marker_name != "velora-quant.json":
-                    matches = (identity.get("repo") == spec.repo
-                               and identity.get("variant", identity.get("key")) == spec.key)
-                if matches:
+                if (identity.get("format") == "velora-quant"
+                        and identity.get("model_id") == model):
                     targets.append(path)
         # Validate all fixed owned paths before the first mutation.
         for name in ("snapshots", "partials", "manifests", "current.json", "repair.json"):

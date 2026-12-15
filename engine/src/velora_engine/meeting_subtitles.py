@@ -3,7 +3,7 @@
 mlx-whisper uses decoder cross-attention + dynamic time warping; those times
 are estimates, not forced alignment of the meeting's stored transcript.
 The initial qualified model is full Whisper Turbo. Quantized/custom Whisper,
-Parakeet, Bark and whisper.cpp need separate timing qualification.
+Parakeet and whisper.cpp need separate timing qualification.
 """
 from __future__ import annotations
 

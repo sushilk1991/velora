@@ -70,7 +70,7 @@ enum ModelUpgradePromptPolicy {
             currentSpeech: sttModel, offersWriting: writingUpgrade)
     }
 
-    /// Whisper, Parakeet, Bark and the like. A custom local weights file is
+    /// Whisper, Parakeet and the like. A custom local weights file is
     /// a deliberate choice, never an upgrade target.
     static func speechUpgradeApplies(_ sttModel: String) -> Bool {
         guard !sttModel.isEmpty, !sttModel.hasPrefix("/"), !sttModel.hasPrefix("~") else {

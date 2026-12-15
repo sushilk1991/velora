@@ -193,12 +193,7 @@ def _transfer_file(cache, spec, file, url, etag, emit):
 def _resolve_manifest(model: str, revision: str | None) -> _Manifest:
     from huggingface_hub import HfApi
     from .models import (_SINGLE_FILE_MODELS, _SINGLE_FILE_REVISIONS,
-                         _SINGLE_FILE_SHA256, hub_repo, bark_spec)
-
-    pinned = bark_spec(model)
-    if pinned is not None:
-        return _Manifest(model, pinned.revision, tuple(
-            _File(file.path, file.size, file.sha256, "sha256") for file in pinned.files))
+                         _SINGLE_FILE_SHA256, hub_repo)
 
     # Public Hub API provides immutable commit and both Git and LFS digests.
     revision = _SINGLE_FILE_REVISIONS.get(model, revision)

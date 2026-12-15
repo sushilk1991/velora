@@ -3,7 +3,7 @@ import AppKit
 import AVFoundation
 import Foundation
 
-/// Real bundled-engine integration with file-backed audio and controlled
+/// Real bundled-engine integration (the engine downloads its speech model) with file-backed audio and controlled
 /// permission/media probes. No fake STT, no real microphone, no global
 /// hotkey registration, no external-app insertion, no general pasteboard.
 /// Run through scripts/test-sandbox-dictation.py, which adds OS write/read
@@ -110,8 +110,6 @@ enum DictationE2E {
                 try check(engine.path.hasPrefix(home.path) && FileManager.default.fileExists(atPath:
                     engine.appendingPathComponent(".venv/pyvenv.cfg").path),
                     "bundled engine bootstrapped a new private venv")
-                try check(FileManager.default.fileExists(atPath: configPath("bundled-models/bark-3.0@85db2ad18ab4/model.bark")),
-                          "included weights verified and seeded into the fresh model store")
 
                 let history = HistoryStore()
                 self.history = history

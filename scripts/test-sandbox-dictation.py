@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
-"""Isolated signed-app E2E with real bundled models and synthetic audio.
+"""Isolated signed-app E2E with the real engine and synthetic audio.
 
 This is a local macOS Seatbelt sandbox, NOT a clean macOS VM. It does not
 exercise the physical microphone, global hotkeys or external-app AX grants.
 Requires a local (harness-enabled) ./scripts/make-app.sh debug|release none.
-Weights must be seeded locally. Network remains available for bootstrap;
+The engine downloads its English speech model on first start, so the network
+remains available;
 HF Hub SDK offline mode is requested, not an OS-level network fence.
 """
 import argparse
@@ -24,8 +25,8 @@ def main():
     parser.add_argument("--output", type=Path)
     args = parser.parse_args()
     app = args.app.resolve()
-    if not (app / "Contents/Resources/Models/bark-3.0/velora-bundle.json").is_file():
-        parser.error("build a local signed app with its included English model first")
+    if not (app / "Contents/MacOS/Velora").is_file():
+        parser.error("build a local signed app first")
     root = args.output.resolve() if args.output else Path(tempfile.mkdtemp(prefix="velora-sandbox-e2e-"))
     home = Path.home().resolve()
     if root == home or home in root.parents:

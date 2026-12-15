@@ -401,16 +401,13 @@ async def test_long_context_launch_and_ready_contract(package):
 
 @pytest.fixture
 def split(tmp_path, monkeypatch):
-    """App-bundled worker + separately downloaded weights; no trial kit."""
-    monkeypatch.delenv("VELORA_NATIVE_BINARY_DIR", raising=False)
+    """App-bundled worker + separately downloaded weights."""
     home = tmp_path / "home"
     weights = home / "models" / "lfm3" / "model.gguf"
     weights.parent.mkdir(parents=True)
     weights.write_bytes(b"fake model")
-    resources = tmp_path / "Velora.app" / "Contents" / "Resources"
-    (resources / "Models").mkdir(parents=True)
-    worker_dir = resources / "native"
-    worker_dir.mkdir()
+    worker_dir = tmp_path / "Velora.app" / "Contents" / "Resources" / "native"
+    worker_dir.mkdir(parents=True)
     binary = worker_dir / "velora-cleanup-native"
     binary.write_bytes(b"#!/bin/sh\nexit 0\n")
     binary.chmod(0o755)
@@ -420,7 +417,7 @@ def split(tmp_path, monkeypatch):
     monkeypatch.setattr(native, "BINARY_SHA256", digest(binary))
     monkeypatch.setattr(native, "SUPERVISOR_SHA256", digest(worker_dir / "supervise.py"))
     monkeypatch.setenv("VELORA_HOME", str(home))
-    monkeypatch.setenv("VELORA_BUNDLED_MODELS_DIR", str(resources / "Models"))
+    monkeypatch.setenv("VELORA_NATIVE_BINARY_DIR", str(worker_dir))
     trace = tmp_path / "trace.jsonl"
     monkeypatch.setenv("VELORA_FAKE_NATIVE_TRACE", str(trace))
     yield home, worker_dir.resolve(), weights, trace
@@ -504,9 +501,8 @@ def test_explicit_worker_dir_override_and_missing_pieces(split, monkeypatch, tmp
     monkeypatch.setenv("VELORA_NATIVE_BINARY_DIR", str(override))
     assert native.discover_package(home).root == override.resolve()
     monkeypatch.delenv("VELORA_NATIVE_BINARY_DIR")
-    monkeypatch.delenv("VELORA_BUNDLED_MODELS_DIR")
     assert native.discover_package(home) is None  # weights without any worker
-    monkeypatch.setenv("VELORA_BUNDLED_MODELS_DIR", str(worker_dir.parent / "Models"))
+    monkeypatch.setenv("VELORA_NATIVE_BINARY_DIR", str(worker_dir))
     weights.write_bytes(b"partial")
     assert native.discover_package(home) is None  # size must match the pin
     weights.unlink()
