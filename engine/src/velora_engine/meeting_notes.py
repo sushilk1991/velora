@@ -5,7 +5,6 @@ from __future__ import annotations
 import json
 import logging
 import re
-from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any
 
@@ -41,9 +40,6 @@ _TAIL_RATIO = 0.3
 # How far a head/tail cut may travel to land on a line boundary, so a cut
 # never splits a speaker label or leaves half a word at the seam.
 _LINE_SNAP_CHARS = 200
-# One middle digest is bounded whatever the model returns: the digests, not
-# the raw middle, are what the final composition reads.
-MAX_CONDENSED_CHARS = 1_200
 # An omission note names at most this many missing ranges before it just
 # counts the rest.
 _MAX_LISTED_OMISSIONS = 4
@@ -137,28 +133,6 @@ def split_head_middle_tail(
     return HeadMiddleTail(text[:head_end], chunks, text[tail_start:], spans, total, True)
 
 
-def condense_middle_transcript(
-    text: str,
-    condense_fn: Callable[[str], str | None],
-    max_chars: int = SINGLE_PASS_CHARS,
-    *,
-    middle_chunk_chars: int | None = None,
-) -> CondensedTranscript:
-    """Compress the middle of a long transcript, keeping head and tail verbatim.
-
-    ``condense_fn`` receives one bounded middle chunk and returns a short
-    digest, or None when that chunk cannot be compressed. A chunk that fails
-    never fails the whole summary and is never dropped silently: its span
-    lands in ``note``, which the caller must put in front of the reader.
-    """
-    plan = split_head_middle_tail(
-        text, max_chars, middle_chunk_chars=middle_chunk_chars)
-    if not plan.truncated:
-        return CondensedTranscript(text, False, 0, [], None)
-    return compose_condensed_transcript(
-        plan, [_condense(condense_fn, chunk) for chunk in plan.middle_chunks])
-
-
 def compose_condensed_transcript(
     plan: HeadMiddleTail, digests: list[str | None]
 ) -> CondensedTranscript:
@@ -245,17 +219,6 @@ def _chunk_middle(
         cursor = start + len(chunk)
         spans.append((offset + start, offset + min(len(middle), cursor)))
     return chunks, spans
-
-
-def _condense(condense_fn: Callable[[str], str | None], chunk: str) -> str | None:
-    try:
-        digest = condense_fn(chunk)
-    except Exception:  # noqa: BLE001 — one section must not lose the meeting
-        log.warning("meeting middle section could not be condensed", exc_info=True)
-        return None
-    if not isinstance(digest, str):
-        return None
-    return " ".join(digest.split())[:MAX_CONDENSED_CHARS] or None
 
 
 def _snap_forward(text: str, n: int) -> int:

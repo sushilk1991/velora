@@ -856,10 +856,6 @@ class Engine:
         self._stt_pending: set[asyncio.Future] = set()
         self._stt_quarantined = False
         self._download_sequence: int | None = None
-        # First-run setup progress ({"phase": str, "fraction": float|None}),
-        # broadcast to the app so model downloads have visible UI. None when
-        # nothing is loading.
-        self.loading: dict[str, Any] | None = None
         # Onboarding waits for both the speech and writing model setup. This is
         # deliberately stricter than stt_ready, which unlocks raw dictation as
         # soon as the speech model is usable.
@@ -1145,13 +1141,6 @@ class Engine:
         self._hard_exit(CLEANUP_RESTART_EXIT_CODE)
 
     # ---------------- model loading ----------------
-
-    async def _set_loading(self, phase: str | None, fraction: float | None = None) -> None:
-        """Update + broadcast first-run progress. Phase None clears it (the
-        cleared event is sent too — the app must drop a stale phase after the
-        post-`ready` writing-model download finishes)."""
-        self.loading = None if phase is None else {"phase": phase, "fraction": fraction}
-        await self._send({"event": "loading", "phase": phase, "fraction": fraction})
 
     async def _send_setup_complete_if_ready(self, gen: int | None = None) -> None:
         """Send setup completion once per client, and never before `ready`."""
@@ -2082,12 +2071,6 @@ class Engine:
             # The ready frame already carried the completion snapshot; do
             # not leave a redundant event queued behind it.
             self._setup_complete_sent_gen = gen
-        # Current setup phase AFTER ready: the app clears its status on
-        # `ready`, so sending before would erase a post-ready writing-model
-        # phase for a client that connects mid-download (review finding).
-        # Pre-ready download phases tick every second anyway.
-        if self.loading is not None:
-            await self._send({"event": "loading", **self.loading})
         await self._send_setup_complete_if_ready(gen)
         pending = self.audio.pending_interrupted() if self.config.save_audio else ()
         if self._finalizing_session_id is not None:

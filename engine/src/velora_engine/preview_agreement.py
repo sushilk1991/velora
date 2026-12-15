@@ -75,11 +75,6 @@ class StreamingLocalAgreement:
         return " ".join(self._confirmed_words)
 
     @property
-    def latest_text(self) -> str:
-        """The most recent raw hypothesis, whitespace-normalized."""
-        return " ".join(self._latest_words)
-
-    @property
     def tentative_text(self) -> str:
         """Latest words past the confirmed prefix (not yet agreed)."""
         return " ".join(self._latest_words[self._latest_tail_start:])

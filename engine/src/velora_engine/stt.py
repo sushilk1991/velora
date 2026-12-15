@@ -2143,9 +2143,6 @@ class Qwen3ASRBackend(WhisperBackend):
     def _strip_final_prompt_echo(self, text: str) -> str:
         return text.strip()
 
-    def transcribe_audio(self, audio: np.ndarray) -> str:
-        return transcribe_clip(self, np.asarray(audio, dtype=np.float32))
-
     def close(self) -> None:
         self.reset()
         self._model = None

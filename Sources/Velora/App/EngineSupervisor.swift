@@ -778,8 +778,6 @@ final class EngineSupervisor: NSObject, EngineClientDelegate {
             downloads.reject(model: model, kind: kind, requestID: requestID, message: message)
         case .unknown(let payload):
             if payload["event"] as? String == "download_status" { downloads.invalidate() }
-        case .loading(let phase, let fraction):
-            updateLoading(phase: phase, fraction: fraction)
         case .setupComplete:
             if state == .ready { setupComplete = true }
         case .status(let payload):

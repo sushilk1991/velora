@@ -22,7 +22,6 @@ import threading
 
 log = logging.getLogger("velora_engine")
 
-SUPPORTED_BACKENDS = frozenset(("local", "claude", "codex", "pi"))
 _DEFAULT_CLI_PATHS = (
     "/opt/homebrew/bin",
     "/usr/local/bin",

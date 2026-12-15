@@ -322,7 +322,6 @@ def test_partial_tree_hint_steers_to_find_ui_only_when_it_applies():
     assert not any("PARTIAL TREE" in line for line in
                    actions.controller_ui_lines(partial_find, "open general"))
     # The partial reviewer keeps its own wording; the hint is controller-only.
-    assert "PARTIAL TREE" not in actions.build_ui_action_review_prompt(busy)
 
 
 def test_menu_lines_show_top_and_only_command_matched_paths_ranked():
@@ -535,16 +534,9 @@ def test_press_ui_cannot_flip_a_switch_blindly():
 def test_press_on_a_set_only_row_points_to_set_ui_without_a_review():
     session = make_session("open the general channel", found_general())
     press = {"do": "press_ui", "index": 3, "role": "AXRow", "label": "general"}
-    assert not actions.turn_requires_ui_action_review(
-        {"sends": False, "steps": [wait("Slack"), press]}, session)
     with pytest.raises(actions.PlanError, match="cannot be pressed.*set_ui"):
         accept(session, [wait("Slack"), press])
     # Ordinary presses keep the established reviewer-first order.
-    details = {"do": "press_ui", "index": 6, "role": "AXButton",
-               "label": "general channel details"}
-    assert actions.turn_requires_ui_action_review(
-        {"sends": False, "steps": [wait("Slack"), details]},
-        make_session("show general channel details", found_general()))
 
 
 def test_checkpoints_in_front_of_a_state_proof_are_dropped():
@@ -661,8 +653,6 @@ def test_find_ui_searches_a_partial_window_without_a_checkpoint():
     assert out == {"steps": [{"do": "find_ui", "text": "general"}],
                    "done": False}
     assert session.direct_goal_check_pending is False
-    assert actions.turn_requires_ui_action_review(
-        {"steps": out["steps"]}, session) is False
 
 
 def test_find_ui_bounds_and_refusals():
@@ -719,15 +709,6 @@ def test_find_scoped_tree_grants_navigation_only():
 
 def test_find_scoped_tree_is_never_completion_or_recipient_evidence():
     snap = actions.normalize_ui_snapshot(found_general(selected=True))
-    assert actions.goal_snapshot_can_verify(snap) is False
-    evidence = {"index": 3, "role": "AXRow", "label": "general"}
-    with pytest.raises(actions.PlanError, match="runtime-verifiable"):
-        actions.parse_goal_verdict(json.dumps(
-            {"safe": True, "target": "general", "evidence": evidence}), snap)
-    review = actions.parse_ui_action_review(json.dumps(
-        {"safe": False, "goal_met": True, "target": "general",
-         "evidence": evidence}), snap)
-    assert review["goal_met"] is False
     with pytest.raises(actions.PlanError, match="navigation only"):
         actions.parse_target_verdict(json.dumps({
             "safe": True, "target": "general",
@@ -744,8 +725,6 @@ def test_find_scoped_tree_is_never_completion_or_recipient_evidence():
             state=session.state)
     # A full-window tree compared against a prior find result proves only
     # active state, never "changed".
-    full = actions.normalize_ui_snapshot(settings_sidebar())
-    assert actions._goal_snapshots_comparable(full, snap) is False
 
 
 def test_verify_state_finishes_on_a_find_scoped_tree():
@@ -785,42 +764,10 @@ def test_selecting_a_named_collection_row_is_self_evident_navigation():
     parsed = {"sends": False, "steps": [
         wait("System Settings"), set_ui(3, "AXRow", "Bluetooth", "selected")]}
     assert actions.turn_is_self_evident_collection_navigation(parsed, session)
-    assert not actions.turn_requires_ui_action_review(parsed, session)
-
-    unnamed = make_session("open my network settings", settings_sidebar())
-    other = {"sends": False, "steps": [
-        wait("System Settings"), set_ui(3, "AXRow", "Bluetooth", "selected")]}
-    assert actions.turn_requires_ui_action_review(other, unnamed)
 
 
-def test_explicit_on_off_command_for_the_named_switch_skips_review():
-    toggle = {"sends": False, "steps": [
-        wait("System Settings"), set_ui(2, "AXCheckBox", "Do Not Disturb", "on")]}
-    for command in ("turn on Do Not Disturb", "switch Do Not Disturb on",
-                    "please enable do not disturb"):
-        assert not actions.turn_requires_ui_action_review(
-            toggle, make_session(command, focus_pane())), command
-    off = {"sends": False, "steps": [
-        wait("System Settings"),
-        set_ui(6, "AXCheckBox", "Play sound for notifications", "off")]}
-    assert not actions.turn_requires_ui_action_review(
-        off, make_session("turn off play sound for notifications",
-                          focus_pane()))
+
     # Sharing one word with the label is not naming it.
-    assert actions.turn_requires_ui_action_review(
-        off, make_session("disable the notification sound", focus_pane()))
-
-    for command in (
-            "I want fewer interruptions",         # state not asked for
-            "turn off Do Not Disturb",            # the opposite state
-            "turn Do Not Disturb on then off",    # both: not explicit
-            "check Do Not Disturb",               # "check" may mean look
-            "turn on Wi-Fi"):                     # another switch
-        assert actions.turn_requires_ui_action_review(
-            toggle, make_session(command, focus_pane())), command
-    assert actions.turn_requires_ui_action_review(
-        {**toggle, "sends": True},
-        make_session("turn on Do Not Disturb", focus_pane()))
 
 
 def test_selecting_a_named_row_in_a_find_result_is_self_evident():
@@ -828,66 +775,12 @@ def test_selecting_a_named_row_in_a_find_result_is_self_evident():
     parsed = {"sends": False, "steps": [
         wait("Slack"), set_ui(3, "AXRow", "general", "selected")]}
     assert actions.turn_is_self_evident_collection_navigation(parsed, session)
-    assert not actions.turn_requires_ui_action_review(parsed, session)
-    unnamed = make_session("open the random channel", found_general())
-    assert actions.turn_requires_ui_action_review(parsed, unnamed)
     # Off a find result, a lone row still needs to be a collection member.
     lone = found_general()
     del lone["scope"]
-    assert actions.turn_requires_ui_action_review(
-        parsed, make_session("open the general channel in Slack", lone))
 
 
-def test_switches_disclosure_and_unnamed_menu_paths_go_to_the_reviewer():
-    session = make_session("I want fewer interruptions", focus_pane())
-    toggle = {"sends": False, "steps": [
-        wait("System Settings"), set_ui(2, "AXCheckBox", "Do Not Disturb", "on")]}
-    assert actions.turn_requires_ui_action_review(toggle, session)
-    message = actions.ui_action_review_message(
-        session.transcript, session.goal, toggle["steps"])
-    assert '"state":"on"' in message
-    prompt = actions.build_ui_action_review_prompt(session.current_ui_snapshot)
-    assert "set_ui puts the exact element" in prompt
-    disclosure = make_session("show the Focus schedules", focus_pane())
-    assert actions.turn_requires_ui_action_review(
-        {"sends": False, "steps": [
-            wait("System Settings"),
-            set_ui(4, "AXDisclosureTriangle", "Schedules", "expanded")]},
-        disclosure)
-
-    named = make_session("show the sidebar in Finder", finder())
-    assert not actions.turn_requires_ui_action_review(
-        {"steps": [wait("Finder"), menu("View", "Show Sidebar")]}, named)
-    # Naming the leaf is not asking for it: every spoken word must be the
-    # menu command's own (filler and the app name aside).
-    for command, path in (
-            ("show the sidebar in Finder", ["View", "Show Sidebar"]),
-            ("please show the path bar", ["View", "Show Path Bar"]),
-            ("new folder", ["File", "New Folder"]),
-            ("open the downloads folder", ["Go", "Downloads"]),
-            ("make it bold", ["Format", "Font", "Bold"])):
-        assert actions.command_is_menu_path(path, command, "Finder"), command
-    for command, path in (
-            ("copy the bold text", ["Format", "Font", "Bold"]),
-            ("make the selected text upper case",
-             ["Edit", "Transformations", "Make Upper Case"]),
-            ("open the downloads folder", ["File", "New Folder"]),
-            ("show it", ["View", "Show Sidebar"]),
-            ("no new folder", ["File", "New Folder"]),
-            ("don't show the sidebar", ["View", "Show Sidebar"])):
-        assert not actions.command_is_menu_path(path, command, "Finder"), command
-    unnamed = make_session("I want to see my folders on the left", finder())
-    proposal = {"steps": [wait("Finder"), menu("View", "Show Sidebar")]}
-    assert actions.turn_requires_ui_action_review(proposal, unnamed)
-    assert '"path":["View","Show Sidebar"]' in actions.ui_action_review_message(
-        unnamed.transcript, unnamed.goal, proposal["steps"])
     # An unlisted path is refused by validation, so no reviewer call.
-    assert not actions.turn_requires_ui_action_review(
-        {"steps": [wait("Finder"), menu("View", "Show Folders")]}, unnamed)
-    partial_prompt = actions.build_ui_action_review_prompt(
-        actions.normalize_ui_snapshot(finder(complete=False)))
-    assert "menu_item runs the app's menu-bar command" in partial_prompt.replace(
-        "A menu_item", "menu_item")
 
 
 def test_goal_checks_follow_every_semantic_mutation():
@@ -897,25 +790,6 @@ def test_goal_checks_follow_every_semantic_mutation():
             ([menu("View", "Show Sidebar")], True),
             ([{"do": "find_ui", "text": "Bluetooth"}], False)):
         assert actions.turn_needs_goal_check({"steps": steps}, session) is expected
-
-
-def test_only_navigation_set_ui_can_be_replaced_by_completion_proof():
-    snap = actions.normalize_ui_snapshot(settings_sidebar(selected="Bluetooth"))
-    verdict = {"target": "Bluetooth", "evidence": {
-        "snapshot": "set-1", "index": 21, "role": "AXHeading",
-        "label": "Bluetooth"}}
-    replaced = actions.attach_verified_goal(
-        {"steps": [wait("System Settings"),
-                   set_ui(3, "AXRow", "Bluetooth", "selected")]},
-        verdict, snap, "tok", sends=False)
-    assert [step["do"] for step in replaced["steps"]] == [
-        "wait_frontmost", "verify_ui"]
-    for mutation in (set_ui(2, "AXCheckBox", "Do Not Disturb", "on"),
-                     menu("View", "Show Sidebar")):
-        with pytest.raises(actions.PlanError, match="content-changing"):
-            actions.attach_verified_goal(
-                {"steps": [wait("System Settings"), mutation]},
-                verdict, snap, "tok", sends=False)
 
 
 # ------------------------------------------------------------- mirrors
@@ -1185,51 +1059,14 @@ def _wifi_press(snapshot):
          "label": "Wi-Fi"}]}
 
 
-def test_opening_the_named_switch_page_needs_no_press_check():
-    general = settings_general()
-    for command in ("turn on wifi", "turn wi-fi off", "enable Wi-Fi"):
-        session = make_session(command, general)
-        assert actions.turn_opens_named_setting(_wifi_press(general), session)
-        assert not actions.turn_requires_ui_action_review(
-            _wifi_press(general), session), command
-    # Not a toggle command: the calibrated press check still decides.
-    assert not actions.turn_opens_named_setting(
-        _wifi_press(general), make_session("open wifi", general))
-    # The switch is already on screen: act on it, do not navigate again.
-    shown = settings_general(wifi_switch="off")
-    assert not actions.turn_opens_named_setting(
-        _wifi_press(shown), make_session("turn on wifi", shown))
-    # Another row than the one the command names is not this step.
-    bluetooth = next(item for item in general["elements"]
-                     if item["role"] == "AXButton"
-                     and item["label"] == "Bluetooth")
-    other = {"sends": False, "steps": [
-        wait("System Settings"),
-        {"do": "press_ui", "index": bluetooth["index"], "role": "AXButton",
-         "label": "Bluetooth"}]}
-    assert not actions.turn_opens_named_setting(
-        other, make_session("turn on wifi", general))
-    # The row must be the whole target, not part of it.
-    assert not actions.turn_opens_named_setting(
-        _wifi_press(general), make_session("turn on wifi calling", general))
-    # Outside System Settings a row named like the target can be a vote or
-    # a send: the calibrated press check still decides.
-    elsewhere = dict(general, app_name="Slack",
-                     bundle_id="com.tinyspeck.slackmacgap")
-    assert not actions.turn_opens_named_setting(
-        _wifi_press(elsewhere), make_session("turn on wifi", elsewhere))
-
-
 def test_observed_switch_state_backs_a_foreground_done_on_a_partial_tree():
     done = {"done": True}
     on = make_session("turn on wifi", wifi_pane(toggle="on"))
     assert actions.turn_is_observed_toggle_done(done, on)
-    assert not actions.turn_requires_goal_verifier(done, on)
     # A complete tree too: the goal verifier cannot prove an unchanged
     # switch, so this observation is the proof (live 2026-11-02).
     whole = make_session("turn on wifi", wifi_pane(toggle="on", complete=True))
     assert actions.turn_is_observed_toggle_done(done, whole)
-    assert not actions.turn_requires_goal_verifier(done, whole)
     for command in ("turn on the Wi-Fi", "please switch wifi on",
                     "enable wi fi"):
         assert actions.turn_is_observed_toggle_done(

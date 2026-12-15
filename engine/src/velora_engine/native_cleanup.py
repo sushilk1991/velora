@@ -264,15 +264,6 @@ class NativeCleanupRouter:
                 return await self._ensure_native_locked(cancel_event)
             return await self._activate_standard(cancel_event)
 
-    async def ensure_standard_loaded(self, cancel_event=None) -> bool:
-        """Compatibility alias; ordinary work must use the selected backend."""
-        async with self._lock:
-            if self._closed:
-                return False
-            if self.native_enabled:
-                return await self._ensure_native_locked(cancel_event)
-            return await self._activate_standard(cancel_event, initial_load=True)
-
     async def set_enabled(self, enabled: bool, cancel_event=None) -> None:
         if type(enabled) is not bool:
             raise ValueError("native cleanup enabled must be boolean")

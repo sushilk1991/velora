@@ -5280,17 +5280,6 @@ enum Selftest {
         } else {
             expect(false, "vocabulary promotion event must parse")
         }
-
-        let loading = EngineEvent.parse([
-            "event": "loading", "phase": "Downloading the speech model", "fraction": 0.42,
-        ])
-        if case .loading(let phase, let fraction) = loading {
-            expect(
-                phase == "Downloading the speech model" && fraction == 0.42,
-                "model download phase and typed fraction parse")
-        } else {
-            expect(false, "expected .loading, got \(loading)")
-        }
     }
 
     // MARK: - Voice commands

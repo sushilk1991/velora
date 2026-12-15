@@ -89,8 +89,7 @@ even if writing-model acquisition failed. Use authoritative download snapshots
 to determine each model's readiness.
 Onboarding's guided first try and Finish need only speech readiness. A failed
 writing model leaves dictation available and shows its own recovery controls.
-Legacy `loading` events remain telemetry; the app uses `download_status` for
-model acquisition and adoption.
+The app uses `download_status` for model acquisition and adoption.
 
 `ready.reprocess_jobs` is an authoritative list of active and queued History
 reprocess leases (`request_id`, `audio`). App requests include a UUID
@@ -270,17 +269,17 @@ shape (not the message body). It must cite the exact focused editable whose own
 app-authored label names the recipient; a header or selected row is not enough.
 The app re-reads that same AX object before typing and again before Return. The
 pipeline is explicit and framework-neutral:
-controller → optional UI-action reviewer → completion verifier (for `done`) or
-target verifier (for delivery) → validator → executor → fresh observation. The
+controller → target verifier (for delivery) → validator → executor → fresh
+observation. The
 spoken command remains the immutable task identity throughout; a controller
 summary cannot replace it.
 
-The controller and UI-action reviewer receive the complete **semantic** tree
+The controller receives the complete **semantic** tree
 because repeated rows and results are valid navigation controls. The immutable
 snapshot still retains every bounded AX node and frame for collection
 classification, indexed execution, and runtime rechecks; the model projection
 omits coordinates and unlabeled inert leaves while preserving useful nodes and
-their ancestor chains. Completion and target verifiers receive a narrower
+their ancestor chains. The target verifier receives a narrower
 projection that also omits structurally repeated destinations: they are
 categorically inadmissible evidence and otherwise compete with the unique active
 header or content container the verifier must cite. The parser independently
@@ -407,8 +406,7 @@ The semantic verbs (contract and probe evidence:
   exactly that switch in the requested state the engine ends the action
   with no model call (turn 1 too) and sends `observed` {snapshot, index,
   label, state}; Swift reports it completed only after re-reading that exact
-  element live (`ActionHost.observedToggle`). The goal verifier cannot prove
-  it: its evidence is selection, focus or change. A planner turn that only
+  element live (`ActionHost.observedToggle`). A planner turn that only
   repeats that switch becomes that bare done, and on a partial tree a press
   of it while in the other state becomes `find_ui` for its label.
 - `menu_item` names a menu-bar path. Swift resolves it live from the app's

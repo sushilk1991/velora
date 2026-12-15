@@ -500,13 +500,13 @@ def test_cleanup_ipc_worst_case_ax_prompt_is_bounded_without_prefix_duplication(
             for index in range(500)
         ],
     })
-    prompt = actions.build_ui_action_review_prompt(snapshot)
+    prompt = actions.build_target_verifier_prompt(snapshot)
     candidates = [(prompt, "a"), (prompt, "b")]
     wire_candidates, shared_prefixes = pack_prefix_candidates(prompt, candidates)
     encoded = encode_cleanup_ipc_message({
         "id": "probe",
         "op": "cleanup",
-        "raw": "review one proposed UI press",
+        "raw": "verify the target of one proposed UI press",
         "system_prompt": prompt,
         "prefix_candidates": wire_candidates,
         "shared_prompt_prefixes": shared_prefixes,

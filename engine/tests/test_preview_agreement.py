@@ -112,7 +112,6 @@ def test_reset_clears_previous_and_confirmed():
     gate.reset()
 
     assert gate.confirmed_text == ""
-    assert gate.latest_text == ""
     assert gate.tentative_text == ""
     assert gate.has_previous is False
     assert gate.update("hello world again") == ""  # back to a first window

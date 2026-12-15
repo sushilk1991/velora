@@ -10,8 +10,6 @@ from typing import Any
 from .config import Config, Mode
 
 MAX_TEXT_CHARS = 60_000
-MAX_PROMPT_CHARS = 12_000
-MAX_LIST_ITEMS = 500
 
 
 def preview_input(msg: dict[str, Any], config: Config) -> tuple[str, Config, str | None]:

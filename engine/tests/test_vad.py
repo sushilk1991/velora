@@ -106,7 +106,6 @@ def test_fallback_to_rms_when_model_absent(home, monkeypatch):
     assert resolve_model_path() is None
 
     tracker = create_silence_tracker()
-    assert tracker.neural_active is False
 
     chunk = _tone(0.1, amp=0.1)
     assert tracker.feed(chunk) is True
@@ -126,7 +125,6 @@ def test_fallback_to_rms_when_model_absent(home, monkeypatch):
 def test_neural_tracker_streaming_and_queue_drain():
     det = _FakeNeuralVad(threshold=0.05)
     tracker = NeuralSilenceTracker(SilenceTracker(), detector_factory=lambda: det)
-    assert tracker.neural_active is True
 
     # Low-level room noise (0.01 RMS) would trigger RMS tracker (>0.003), but
     # neural VAD rejects it as silence.
@@ -206,7 +204,6 @@ def test_neural_tracker_degrades_gracefully_on_detector_error():
 
     # First chunk succeeds (sub-chunk or 3 windows -> fails on call 2 -> degrades to RMS).
     assert tracker.feed(_tone(0.1, amp=0.2)) is True
-    assert tracker.neural_active is False
     assert tracker.feed(_silence(0.1)) is False
     assert tracker.trailing_silence_s == pytest.approx(0.1)
 

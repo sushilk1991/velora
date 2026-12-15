@@ -188,15 +188,13 @@ async def test_setup_complete_follows_ready(engine):
 
 
 async def test_setup_complete_event_is_after_ready_and_sent_once(home, fake_stt):
-    """Exercise the cold path deterministically: ready(false), progress, completion."""
+    """Exercise the cold path deterministically: ready(false), then completion."""
     eng = Engine(Config(), parent_pid=None)
     finish_setup = asyncio.Event()
 
     async def delayed_model_setup():
-        await eng._set_loading("Downloading the writing model (4.8 GB)", 0.42)
         eng.stt_ready.set()
         await finish_setup.wait()
-        await eng._set_loading(None)
         eng.setup_complete = True
         await eng._send_setup_complete_if_ready()
 
@@ -215,15 +213,7 @@ async def test_setup_complete_event_is_after_ready_and_sent_once(home, fake_stt)
         assert ready["event"] == "ready"
         assert ready["setup_complete"] is False
 
-        loading = await client.recv()
-        assert loading == {
-            "event": "loading",
-            "phase": "Downloading the writing model (4.8 GB)",
-            "fraction": 0.42,
-        }
-
         finish_setup.set()
-        assert (await client.recv())["event"] == "loading"  # explicit phase clear
         assert (await client.recv())["event"] == "setup_complete"
         await client.send_json({"cmd": "ping"})
         assert (await client.recv())["event"] == "pong"  # exactly one completion event

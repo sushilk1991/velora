@@ -17,8 +17,6 @@ from dataclasses import dataclass
 import re
 import shlex
 
-from .cleanup import neutralize_control_tokens
-
 MAX_SHELL_COMMAND_CHARS = 600
 MAX_SHELL_TIMEOUT_S = 30
 DEFAULT_SHELL_TIMEOUT_S = 15
@@ -252,10 +250,3 @@ def assess_command(command: str) -> ShellAssessment:
 
     return ShellAssessment("safe", "")
 
-
-def tag_untrusted_output(text: str, max_chars: int = 3000) -> str:
-    """Wrap shell or web output so prompt-injected instructions stay fenced."""
-    cleaned = neutralize_control_tokens(str(text or "")).strip()
-    if len(cleaned) > max_chars:
-        cleaned = cleaned[:max_chars] + "… (truncated)"
-    return f"<untrusted_output>\n{cleaned}\n</untrusted_output>"

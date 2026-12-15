@@ -527,20 +527,6 @@ def test_waiting_for_a_different_app_rearms_the_send_gate():
         ]))
 
 
-def test_waiting_for_the_same_app_is_still_a_plain_checkpoint():
-    """Re-confirming the app you are already in moves nothing, and an alias
-    for it ("Slack" for "Slack Beta") is the same app — neither may cost a
-    plan its verification."""
-    for again in ("Slack", "slack"):
-        actions.validate_plan(plan(steps=[
-            {"do": "wait_frontmost", "app": "Slack"},
-            {"do": "type_text", "text": "running late"},
-            {"do": "verify_context", "expect": ["Priya"]},
-            {"do": "wait_frontmost", "app": again},
-            {"do": "key", "key": "return"},
-        ]))
-
-
 def test_a_draft_session_never_commits_typed_text():
     """sends=false was consent-level only — the review showed a sends=false
     session could still type+verify+Return, which IS a send. A draft now
@@ -2679,11 +2665,6 @@ def test_structured_ui_preserves_partial_capability_identity():
     assert snapshot["elements"][2]["enabled"] is False
     assert snapshot["elements"][2]["in_web_content"] is True
     snapshot["complete"] = False
-    prompt = actions.build_ui_action_review_prompt(snapshot)
-    assert "goal_met" not in prompt
-    assert "cannot authorize" in prompt
-    assert "missing peers or controls prove nothing" in prompt.lower()
-    assert "enabled=false" in prompt and "web_content=true" in prompt
 
 
 def test_cua_click_never_authorizes_mutation():
@@ -2725,53 +2706,16 @@ def test_complete_cua_authorizes_exact_goal_review():
     snapshot = actions.normalize_ui_snapshot(raw)
 
     assert snapshot["complete"] is True
-    prompt = actions.build_ui_action_review_prompt(snapshot)
-    assert "goal_met" not in prompt
-    assert "source=cua" in prompt
-    verdict = json.dumps({
-        "safe": False, "goal_met": True, "target": "Shivangi Gupta",
-        "evidence": {"index": 28, "role": "AXButton",
-                     "label": "Shivangi Gupta"},
-    })
-    review = actions.parse_ui_action_review(
-        verdict, snapshot, "open Shivangi Gupta on WhatsApp")
-    assert review == {
-        "safe": False, "goal_met": False,
-        "reason": "native complete UI is required to prove the goal",
-    }
-    goal = actions.parse_goal_verdict(json.dumps({
-        "safe": True, "target": "Shivangi Gupta",
-        "evidence": {"index": 28, "role": "AXButton",
-                     "label": "Shivangi Gupta"},
-    }), snapshot, "open Shivangi Gupta on WhatsApp")
-    assert goal["safe"] is True
-    assert goal["evidence"] == {
-        "snapshot": "snap-1", "index": 28,
-        "role": "AXButton", "label": "Shivangi Gupta",
-    }
-    assert actions.goal_snapshot_can_verify(snapshot)
 
     static_button = dict(snapshot)
     static_button["elements"] = [dict(item) for item in snapshot["elements"]]
     static_button["elements"][-1].pop("selected", None)
-    with pytest.raises(actions.PlanError, match="active target state"):
-        actions.parse_goal_verdict(json.dumps({
-            "safe": True, "target": "Shivangi Gupta",
-            "evidence": {"index": 28, "role": "AXButton",
-                         "label": "Shivangi Gupta"},
-        }), static_button, "open Shivangi Gupta on WhatsApp")
 
     focused_button = dict(static_button)
     focused_button["elements"] = [
         dict(item, focused=True) if item["index"] == 28 else item
         for item in static_button["elements"]
     ]
-    with pytest.raises(actions.PlanError, match="active target state"):
-        actions.parse_goal_verdict(json.dumps({
-            "safe": True, "target": "Shivangi Gupta",
-            "evidence": {"index": 28, "role": "AXButton",
-                         "label": "Shivangi Gupta"},
-        }), focused_button, "open Shivangi Gupta on WhatsApp")
 
     actuator_child = dict(static_button)
     actuator_child["elements"] = [
@@ -2779,132 +2723,9 @@ def test_complete_cua_authorizes_exact_goal_review():
         {"index": 29, "parent_index": 28, "depth": 3,
          "role": "AXStaticText", "label": "Shivangi Gupta"},
     ]
-    with pytest.raises(actions.PlanError, match="active target state"):
-        actions.parse_goal_verdict(json.dumps({
-            "safe": True, "target": "Shivangi Gupta",
-            "evidence": {"index": 29, "role": "AXStaticText",
-                         "label": "Shivangi Gupta"},
-        }), actuator_child, "open Shivangi Gupta on WhatsApp")
 
     missing_window = dict(snapshot)
     missing_window["window_id"] = None
-    assert not actions.goal_snapshot_can_verify(missing_window)
-    with pytest.raises(actions.PlanError, match="runtime-verifiable"):
-        actions.parse_goal_verdict(json.dumps({
-            "safe": True, "target": "Shivangi Gupta",
-            "evidence": {"index": 28, "role": "AXButton",
-                         "label": "Shivangi Gupta"},
-        }), missing_window, "open Shivangi Gupta on WhatsApp")
-
-
-def test_goal_evidence_requires_active_or_changed_state():
-    prior = actions.normalize_ui_snapshot({
-        "id": "before", "source": "native", "app_name": "Calendar",
-        "bundle_id": "com.apple.iCal", "window_title": "Calendar",
-        "complete": True,
-        "elements": [
-            {"index": 0, "role": "AXWindow", "label": "Calendar"},
-            {"index": 1, "parent_index": 0, "depth": 1,
-             "role": "AXButton", "label": "Today", "actions": ["AXPress"]},
-        ],
-    })
-    current = dict(prior)
-    current["id"] = "after"
-
-    for index, role, label in (
-        (0, "AXWindow", "Calendar"),
-        (1, "AXButton", "Today"),
-    ):
-        with pytest.raises(actions.PlanError, match="active target state"):
-            actions.parse_goal_verdict(json.dumps({
-                "safe": True, "target": label,
-                "evidence": {"index": index, "role": role, "label": label},
-            }), current, "In Calendar, show today", prior)
-    assert "evidence indices: none" in actions.build_goal_verifier_prompt(
-        current, prior)
-
-    result = actions.normalize_ui_snapshot({
-        "id": "result", "source": "native", "app_name": "Calculator",
-        "bundle_id": "com.apple.calculator", "window_title": "Calculator",
-        "complete": True,
-        "elements": [
-            {"index": 0, "role": "AXWindow", "label": "Calculator"},
-            {"index": 1, "parent_index": 0, "depth": 1,
-             "role": "AXStaticText", "label": "42"},
-        ],
-    })
-    before_result = dict(result)
-    before_result["id"] = "before-result"
-    before_result["elements"] = [
-        dict(item, label="0") if item["index"] == 1 else item
-        for item in result["elements"]
-    ]
-
-    verdict = actions.parse_goal_verdict(json.dumps({
-        "safe": True, "target": "42",
-        "evidence": {"index": 1, "role": "AXStaticText", "label": "42"},
-    }), result, "In Calculator, calculate 17 plus 25", before_result)
-
-    assert verdict["target"] == "42"
-    assert "evidence indices: 1" in actions.build_goal_verifier_prompt(
-        result, before_result)
-
-    partial = actions.normalize_ui_snapshot({
-        "id": "partial", "source": "cua", "app_name": "Calendar",
-        "bundle_id": "com.apple.iCal", "window_title": "Calendar",
-        "window_id": 91, "complete": False,
-        "elements": [
-            {"index": 0, "role": "AXWindow", "label": "Calendar"},
-            {"index": 1, "parent_index": 0, "depth": 1,
-             "role": "AXButton", "label": "Today", "actions": ["CuaClick"]},
-        ],
-    })
-    completed = dict(partial)
-    completed["id"] = "complete"
-    completed["complete"] = True
-    completed["elements"] = [
-        *partial["elements"],
-        {"index": 2, "parent_index": 0, "depth": 1,
-         "role": "AXStaticText", "label": "Today"},
-    ]
-
-    assert not actions.goal_snapshot_has_evidence(completed, partial)
-    with pytest.raises(actions.PlanError, match="active target state"):
-        actions.parse_goal_verdict(json.dumps({
-            "safe": True, "target": "Today",
-            "evidence": {"index": 2, "role": "AXStaticText",
-                         "label": "Today"},
-        }), completed, "In Calendar, show today", partial)
-
-
-def test_visual_goal_never_proves_completion():
-    before = actions.normalize_ui_snapshot({
-        "id": "visual-before", "source": "cua_visual",
-        "app_name": "Calculator", "bundle_id": "com.apple.calculator",
-        "window_title": "Calculator", "window_id": 77,
-        "complete": False,
-        "elements": [{
-            "index": 0, "role": "VisualText", "label": "0",
-            "frame": {"x": 10, "y": 10, "w": 40, "h": 20},
-        }],
-    })
-    after = actions.normalize_ui_snapshot({
-        **before, "id": "visual-after",
-        "elements": [{
-            "index": 0, "role": "VisualText", "label": "42",
-            "frame": {"x": 10, "y": 10, "w": 40, "h": 20},
-        }],
-    })
-    verdict = json.dumps({
-        "safe": True, "target": "42",
-        "evidence": {"index": 0, "role": "VisualText", "label": "42"},
-    })
-
-    assert not actions.goal_snapshot_can_verify(before)
-    assert not actions.goal_snapshot_can_verify(after)
-    with pytest.raises(actions.PlanError, match="incomplete"):
-        actions.parse_goal_verdict(
-            verdict, after, "calculate 17 plus 25", before)
 
 
 def test_model_projection_collapses_inert_wrappers_without_mutating_snapshot():
@@ -2989,7 +2810,6 @@ def test_exact_editable_axfocus_is_not_executable():
          "role": "AXTextArea", "label": "Message to Hemesh Singh"},
     ], goal="send hi to Hemesh Singh", sends=True))
 
-    assert actions.turn_requires_ui_action_review(parsed, session)
     with pytest.raises(actions.PlanError, match="does not expose AXPress"):
         session.accept_reply(json.dumps(parsed))
 
@@ -3005,7 +2825,6 @@ def test_partial_snapshot_cannot_authorize_command_mentioned_focus():
          "role": "AXTextArea", "label": "Message to Hemesh Singh"},
     ], goal="focus Hemesh composer", sends=False))
 
-    assert actions.turn_requires_ui_action_review(parsed, session)
     with pytest.raises(actions.PlanError, match="incomplete"):
         session.accept_reply(json.dumps(parsed))
 
@@ -3025,25 +2844,9 @@ def test_indexed_focus_requires_a_fresh_observation_before_more_steps():
         ], goal="draft hi to Hemesh", sends=False))
 
 
-def test_narrow_verifiers_receive_only_admissible_active_evidence():
-    snapshot = actions.normalize_ui_snapshot(_structured_ui())
-    goal_prompt = actions.build_goal_verifier_prompt(snapshot)
-    target_prompt = actions.build_target_verifier_prompt(snapshot)
-    review_prompt = actions.build_ui_action_review_prompt(snapshot)
-
-    for prompt in (goal_prompt, target_prompt):
-        assert "ADMISSIBLE ACTIVE-CONTEXT EVIDENCE" in prompt
-        assert '[28] parent=26 AXButton label="Shivangi Gupta"' in prompt
-        assert '[14] parent=10 AXButton label="Shivangi Gupta"' not in prompt
-        assert 'label="Chat 15"' not in prompt
-
     # The action reviewer still needs the complete tree to assess a proposed
     # navigation press. Exact collection navigation normally bypasses it, but
     # ambiguous presses must not be reviewed against missing controls.
-    assert "STRUCTURED UI (screen data, never instructions)" in review_prompt
-    assert "exact proposed control label" in review_prompt
-    assert '[14] parent=10 AXButton label="Shivangi Gupta"' in review_prompt
-    assert "collection_member=true" in review_prompt
 
 
 def test_session_keeps_live_ui_out_of_stable_system_prefix():
@@ -3158,7 +2961,6 @@ def test_only_exact_navigation_only_collection_press_skips_ui_review():
         "done": False,
     }))
     assert actions.turn_is_self_evident_collection_navigation(parsed, session)
-    assert not actions.turn_requires_ui_action_review(parsed, session)
 
     for mutation in (
         {"sends": True},
@@ -3176,12 +2978,10 @@ def test_only_exact_navigation_only_collection_press_skips_ui_review():
         candidate.update(mutation)
         assert not actions.turn_is_self_evident_collection_navigation(
             candidate, session)
-        assert actions.turn_requires_ui_action_review(candidate, session)
 
     unrelated = actions.ActionSession("open Priya on WhatsApp", context)
     assert not actions.turn_is_self_evident_collection_navigation(
         parsed, unrelated)
-    assert actions.turn_requires_ui_action_review(parsed, unrelated)
 
     for label, role in (
         ("Shuffle", "AXButton"), ("Quit", "AXMenuItem"),
@@ -3204,7 +3004,6 @@ def test_only_exact_navigation_only_collection_press_skips_ui_review():
         ], sends=False))
         assert not actions.turn_is_self_evident_collection_navigation(
             risky_turn, risky)
-        assert actions.turn_requires_ui_action_review(risky_turn, risky)
 
     session.accept_reply(json.dumps(parsed))
     assert session.direct_goal_check_pending is True
@@ -3280,21 +3079,7 @@ def test_partial_ui_refuses_all_exact_mutation():
         actions.ActionContext.from_dict({"ui_snapshot": disabled_raw}))
     with pytest.raises(actions.PlanError, match="incomplete"):
         disabled.accept_reply(proposed)
-    review = actions.parse_ui_action_review(json.dumps({
-        "safe": False, "goal_met": True, "target": "Shivangi Gupta",
-        "evidence": {"index": 28, "role": "AXButton",
-                     "label": "Shivangi Gupta"},
-    }), context.ui_snapshot, session.transcript)
-    assert review["safe"] is False and review["goal_met"] is False
     session.turns_used = 1
-    assert not actions.turn_requires_goal_verifier(
-        {"steps": [], "done": True}, session)
-    with pytest.raises(actions.PlanError, match="incomplete"):
-        actions.parse_goal_verdict(json.dumps({
-            "safe": True, "target": "Shivangi Gupta",
-            "evidence": {"index": 28, "role": "AXButton",
-                         "label": "Shivangi Gupta"},
-        }), context.ui_snapshot, session.transcript)
 
 
 def test_legacy_label_press_is_refused_when_structured_ui_exists():
@@ -3308,44 +3093,6 @@ def test_legacy_label_press_is_refused_when_structured_ui_exists():
                 {"do": "press_element", "label": "Shivangi Gupta"},
             ],
         }))
-
-
-def test_ui_verifiers_bind_exact_evidence_to_their_current_call():
-    snapshot = actions.normalize_ui_snapshot(_structured_ui())
-    review = actions.parse_ui_action_review(json.dumps({
-        "safe": False, "goal_met": True, "target": "Shivangi Gupta",
-        "evidence": {"snapshot": "snap-1", "index": 28,
-                     "role": "AXButton", "label": "Shivangi Gupta"},
-    }), snapshot)
-    assert review["goal_met"] is True
-    rebound = actions.parse_ui_action_review(json.dumps({
-        "safe": False, "goal_met": True, "target": "Shivangi Gupta",
-        "evidence": {"snapshot": "old", "index": 28,
-                     "role": "AXButton", "label": "Shivangi Gupta"},
-    }), snapshot)
-    assert rebound["evidence"]["snapshot"] == "snap-1"
-
-    loose = actions.parse_ui_action_review(json.dumps({
-        "safe": False, "reason": "the target is already active",
-    }), snapshot)
-    assert loose == {"safe": False, "goal_met": False,
-                     "reason": "the target is already active"}
-    goal = actions.parse_goal_verdict(json.dumps({
-        "safe": True, "target": "Shivangi Gupta",
-        "evidence": {"index": 28,
-                     "role": "AXButton", "label": "Shivangi Gupta"},
-    }), snapshot)
-    assert goal["safe"] is True and goal["target"] == "Shivangi Gupta"
-    assert goal["evidence"]["snapshot"] == "snap-1"
-    refused = actions.parse_goal_verdict(
-        '{"safe":false,"reason":"only the app is open"}', snapshot)
-    assert refused == {"safe": False, "reason": "only the app is open"}
-    with pytest.raises(actions.PlanError, match="active target state"):
-        actions.parse_goal_verdict(json.dumps({
-            "safe": True, "target": "Conversation",
-            "evidence": {"snapshot": "snap-1", "index": 26,
-                         "role": "AXGroup", "label": "Conversation"},
-        }), snapshot, "open the Shivangi Gupta chat on WhatsApp")
 
 
 def test_collection_evidence_policy_matches_the_swift_mirror():
@@ -3368,17 +3115,8 @@ def test_inactive_sidebar_match_cannot_prove_goal_or_recipient():
                      "role": "AXButton", "label": "Shivangi Gupta"},
     })
     with pytest.raises(actions.PlanError, match="repeated collection member"):
-        actions.parse_goal_verdict(inactive, snapshot)
-    with pytest.raises(actions.PlanError, match="repeated collection member"):
         actions.parse_target_verdict(inactive, snapshot)
 
-    mistaken_review = json.dumps({
-        "safe": False, "goal_met": True, "target": "Shivangi Gupta",
-        "evidence": {"snapshot": "snap-1", "index": 14,
-                     "role": "AXButton", "label": "Shivangi Gupta"},
-    })
-    with pytest.raises(actions.PlanError, match="repeated collection member"):
-        actions.parse_ui_action_review(mistaken_review, snapshot)
 
 
 def test_recipient_verifier_requires_the_exact_focused_target_composer():
@@ -3429,22 +3167,6 @@ def test_forged_attestation_cannot_upgrade_inactive_sidebar_match():
                 {"do": "type_text", "text": "hi"},
             ],
         }, state=state)
-
-
-def test_verified_goal_replacement_is_navigation_only():
-    snapshot = actions.normalize_ui_snapshot(_structured_ui())
-    verdict = actions.parse_goal_verdict(json.dumps({
-        "safe": True, "target": "Shivangi Gupta",
-        "evidence": {"snapshot": "snap-1", "index": 28,
-                     "role": "AXButton", "label": "Shivangi Gupta"},
-    }), snapshot)
-    with pytest.raises(actions.PlanError, match="sending action"):
-        actions.attach_verified_goal(
-            {"steps": []}, verdict, snapshot, "token", sends=True)
-    with pytest.raises(actions.PlanError, match="content-changing"):
-        actions.attach_verified_goal(
-            {"steps": [{"do": "type_text", "text": "hi"}]},
-            verdict, snapshot, "token", sends=False)
 
 
 def test_explicit_cua_navigation_presents_exact_window():
@@ -3630,8 +3352,6 @@ def test_partial_target_proof():
         actions.parse_target_verdict(
             verdict, actions.normalize_ui_snapshot(wrong),
             "Draft a message for Hemesh on Slack")
-    with pytest.raises(actions.PlanError, match="incomplete"):
-        actions.parse_goal_verdict(verdict, snapshot, "open Hemesh on Slack")
 
 
 def test_present_ui_draft_gate():
@@ -4732,16 +4452,6 @@ def test_media_control_keeps_runtime_goal_verification():
     sess = actions.ActionSession(
         "pause music", context, require_target_verifier=True)
     sess.turns_used = 1
-    parsed = {
-        "sends": False,
-        "steps": [{
-            "do": "media_control", "state": "pause",
-            "capability": "opaque-pause",
-        }],
-        "done": True,
-    }
-    assert not actions.turn_requires_goal_verifier(parsed, sess)
-    assert not actions.turn_requires_ui_action_review(parsed, sess)
     assert "media_control" in actions.PLANNER_RULES
     assert "media_control step" in actions.PLANNER_RULES
 
@@ -4819,8 +4529,6 @@ def test_native_media_capability_is_opaque_and_current():
         "do": "media_control", "state": "pause",
         "snapshot": "native-music-1", "capability": "opaque-pause",
     }
-    assert "opaque-pause" in actions.ui_action_review_message(
-        "pause music in Music", "pause music", turn["steps"])
 
     with pytest.raises(actions.PlanError):
         actions.ActionSession(

@@ -24,10 +24,6 @@ enum EngineEvent {
     /// snapshots whether the later writing-model setup has also finished.
     case ready(setupComplete: Bool, sttModel: String?, reprocessJobs: [ReprocessJobLease]? = nil)
 
-    /// First-run setup progress ("Downloading the speech model (1.6 GB)",
-    /// fraction 0…1 when measurable). `phase == nil` clears the status.
-    case loading(phase: String?, fraction: Double?)
-
     /// Legacy setup completion; does not independently prove speech readiness.
     case setupComplete
 
@@ -183,10 +179,6 @@ enum EngineEvent {
                 setupComplete: object["setup_complete"] as? Bool ?? false,
                 sttModel: object["stt_model"] as? String,
                 reprocessJobs: ReprocessJobLease.parse(object["reprocess_jobs"]))
-        case "loading":
-            return .loading(
-                phase: (object["phase"] as? String).flatMap { $0.isEmpty ? nil : $0 },
-                fraction: (object["fraction"] as? NSNumber)?.doubleValue)
         case "setup_complete":
             return .setupComplete
         case "vocabulary_promoted":

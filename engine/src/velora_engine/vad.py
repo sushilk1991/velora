@@ -174,10 +174,6 @@ class NeuralSilenceTracker:
         return self._detector
 
     @property
-    def neural_active(self) -> bool:
-        return self._ensure_detector() is not None
-
-    @property
     def is_speaking(self) -> bool:
         return self._speaking
 

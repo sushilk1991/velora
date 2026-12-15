@@ -50,7 +50,7 @@ def test_load_resolves_local_path_and_fake_never_loads(monkeypatch, backend):
 def test_native_pcm_language_and_bounded_hotwords(backend, code, name):
     backend.language = code
     backend.set_vocabulary([" Velora ", "velora", "ACME, Inc."] + [f"term{i}" for i in range(30)])
-    assert backend.transcribe_audio(speech(1)) == "Hello Velora."
+    assert stt.transcribe_clip(backend, speech(1)) == "Hello Velora."
     args, kwargs = backend._model.generate.call_args
     assert args[0].dtype == np.float32 and args[0].shape == (stt.SAMPLE_RATE,)
     assert kwargs["language"] == name
@@ -100,8 +100,8 @@ def test_long_final_stitches_segments_and_empty_speech_is_retried(backend):
 
 
 def test_silence_and_tiny_audio_never_reach_model(backend):
-    assert backend.transcribe_audio(np.zeros(30 * stt.SAMPLE_RATE, dtype=np.float32)) == ""
-    assert backend.transcribe_audio(speech(0.1)) == ""
+    assert stt.transcribe_clip(backend, np.zeros(30 * stt.SAMPLE_RATE, dtype=np.float32)) == ""
+    assert stt.transcribe_clip(backend, speech(0.1)) == ""
     backend.feed_chunk(speech(25))
     backend._model.generate.reset_mock()
     backend.feed_chunk(np.zeros(25 * stt.SAMPLE_RATE, dtype=np.float32))
@@ -153,7 +153,7 @@ def test_decode_trims_room_tone_and_stop_click_but_keeps_trailing_speech(backend
     click = room(0.3, rng)
     click[1000:1320] = 0.4  # 20 ms hotkey-release transient
     audio = np.concatenate([room(1.0, rng), speech(1.5), room(2.8, rng), click])
-    assert backend.transcribe_audio(audio) == "Hello Velora."
+    assert stt.transcribe_clip(backend, audio) == "Hello Velora."
     sent = backend._model.generate.call_args.args[0]
     pad = stt._QWEN_SPEECH_PAD_SAMPLES
     assert len(sent) == int(1.5 * stt.SAMPLE_RATE) + 2 * pad
@@ -162,7 +162,7 @@ def test_decode_trims_room_tone_and_stop_click_but_keeps_trailing_speech(backend
 
     # A stop pressed mid-word keeps the speech in the stop-key tail.
     audio = np.concatenate([room(1.0, rng), speech(2.0)])
-    backend.transcribe_audio(audio)
+    stt.transcribe_clip(backend, audio)
     sent = backend._model.generate.call_args.args[0]
     assert len(sent) == int(2.0 * stt.SAMPLE_RATE) + pad
     assert np.array_equal(sent[-int(0.3 * stt.SAMPLE_RATE):], speech(0.3))

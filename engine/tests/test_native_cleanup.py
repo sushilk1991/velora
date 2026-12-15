@@ -431,7 +431,6 @@ async def test_latched_native_failure_never_loads_standard_through_legacy_helper
     events.clear()
     assert not (await cleanup.prepare_prefix([("system", "alpha")])).applied
     assert events == []  # Unknown native ownership must never wake standard.
-    assert not await cleanup.ensure_standard_loaded()
     assert not await cleanup.ensure_loaded()
     assert not (await cleanup.prepare_prefix([("system", "alpha")])).applied
     await cleanup.release_cache()
@@ -755,7 +754,6 @@ async def test_real_fresh_standard_proxy_stays_empty_on_native_startup(package):
         # not only through the specialized dictation wrapper.
         result = await cleanup.cleanup("Generate a short JSON recap.", "Return JSON.", check_ratio=False)
         assert result.applied and result.backend == "native_lfm3_g" and result.text == "Ready."
-        assert await cleanup.ensure_standard_loaded()  # Legacy alias honors native selection.
         cleanup.resume_recovery()
         await asyncio.sleep(.05)
         assert standard.pid is None and native.pid is not None and native.loaded
