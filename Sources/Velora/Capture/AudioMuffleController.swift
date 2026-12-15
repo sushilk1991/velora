@@ -104,6 +104,9 @@ struct MuffleLowPassFilter {
     private var fadeInProgress: Double = 1
     private var appliedProgress: Double = -1
     private var samplesUntilUpdate = 0
+    private var cachedMix: Double = .nan
+    private var cachedFade: Double = .nan
+    private var cachedLevel: Double = 0
 
     init(
         sampleRate: Double = 48_000,
@@ -201,10 +204,18 @@ struct MuffleLowPassFilter {
         }
 
         // Level follows the same curve as the cutoff, so the music dims as it
-        // darkens, with no step at either end.
-        let level = (1.0 - Self.shaped(mixProgress) * (1.0 - muffleGain)) * outputGain
-        let outL = leftStage2.process(leftStage1.process(inL)) * level
-        let outR = rightStage2.process(rightStage1.process(inR)) * level
+        // darkens, with no step at either end. It depends only on mixProgress,
+        // fadeInProgress and the immutable muffleGain, so it is recomputed only
+        // when one of the two progress values moves (skips per-frame sin and cos
+        // in steady state). Add any new input to this key. NaN keys force the
+        // first frame to compute.
+        if mixProgress != cachedMix || fadeInProgress != cachedFade {
+            cachedLevel = (1.0 - Self.shaped(mixProgress) * (1.0 - muffleGain)) * outputGain
+            cachedMix = mixProgress
+            cachedFade = fadeInProgress
+        }
+        let outL = leftStage2.process(leftStage1.process(inL)) * cachedLevel
+        let outR = rightStage2.process(rightStage1.process(inR)) * cachedLevel
         return (Self.clampSample(outL), Self.clampSample(outR))
     }
 
