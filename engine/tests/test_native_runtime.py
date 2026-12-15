@@ -34,9 +34,10 @@ def alive(pid):
 @pytest.fixture
 def package(tmp_path, monkeypatch):
     home = tmp_path / "home"
-    root = home / "experimental" / "lfm3-native-v1"
+    root = tmp_path / "worker"
     root.mkdir(parents=True)
-    model = root / "model.gguf"
+    model = home / "models" / "lfm3" / "model.gguf"
+    model.parent.mkdir(parents=True)
     model.write_bytes(b"fake model")
     binary = root / "velora-cleanup-native"
     binary.write_bytes(b"#!/bin/sh\nexit 0\n")
@@ -44,15 +45,11 @@ def package(tmp_path, monkeypatch):
     supervisor = root / "supervise.py"
     supervisor.write_bytes(FIXTURE.read_bytes())
     monkeypatch.setattr(native, "MODEL_SHA256", digest(model))
+    monkeypatch.setattr(native, "MODEL_BYTES", model.stat().st_size)
     monkeypatch.setattr(native, "BINARY_SHA256", digest(binary))
     monkeypatch.setattr(native, "SUPERVISOR_SHA256", digest(supervisor))
-    manifest = {
-        "schema": 1, "checkpoint": "G", "model_sha256": native.MODEL_SHA256,
-        "binary_sha256": native.BINARY_SHA256, "supervisor_sha256": native.SUPERVISOR_SHA256,
-        "model_bytes": model.stat().st_size,
-    }
-    (root / "manifest.json").write_text(json.dumps(manifest))
     monkeypatch.setenv("VELORA_HOME", str(home))
+    monkeypatch.setenv("VELORA_NATIVE_BINARY_DIR", str(root))
     trace = tmp_path / "trace.jsonl"
     monkeypatch.setenv("VELORA_FAKE_NATIVE_TRACE", str(trace))
     monkeypatch.setattr(native, "LOAD_TIMEOUT_S", 1.0)
@@ -62,7 +59,7 @@ def package(tmp_path, monkeypatch):
     monkeypatch.setattr(native, "SHUTDOWN_GRACE_S", .15)
     monkeypatch.setattr(native, "TERMINATE_GRACE_S", .5)
     monkeypatch.setattr(native, "KILL_GRACE_S", .5)
-    yield home, native.NativePackage(root), trace
+    yield home, native.NativePackage(root.resolve(), model), trace
     # A failed test must not leave its real fixture descendants running.
     for row in rows(trace):
         for key in ("worker", "supervisor"):
@@ -87,7 +84,7 @@ def test_discovery_and_small_artifact_verification(package, monkeypatch):
     home, expected, _ = package
     found = native.discover_package()
     assert found == expected == native.discover_package(home)
-    assert found.model_path == found.root / "model.gguf"
+    assert found.model_path == home / "models" / "lfm3" / "model.gguf"
     assert found.binary_path == found.root / "velora-cleanup-native"
     assert found.supervisor_path == found.root / "supervise.py"
     original = native._sha256
@@ -104,26 +101,10 @@ def test_discovery_and_small_artifact_verification(package, monkeypatch):
     assert len(hashed) == 2  # status discovery never hashes any artifacts
 
 
-@pytest.mark.parametrize("change", [
-    {"schema": True}, {"checkpoint": "F"}, {"model_sha256": "0" * 64},
-    {"binary_sha256": "0" * 64}, {"supervisor_sha256": "0" * 64},
-    {"model_bytes": 1}, {"model_bytes": True},
-])
-def test_discovery_rejects_identity_and_size_mismatch(package, change):
+@pytest.mark.parametrize("attribute", ["model_path", "binary_path", "supervisor_path"])
+def test_discovery_rejects_missing_symlink_and_nonregular_files(package, attribute):
     home, item, _ = package
-    path = item.root / "manifest.json"
-    value = json.loads(path.read_text())
-    value.update(change)
-    path.write_text(json.dumps(value))
-    assert native.discover_package(home) is None
-    with pytest.raises(ValueError):
-        item.verify()
-
-
-@pytest.mark.parametrize("filename", ["manifest.json", "model.gguf", "velora-cleanup-native", "supervise.py"])
-def test_discovery_rejects_missing_symlink_and_nonregular_files(package, filename):
-    home, item, _ = package
-    path = item.root / filename
+    path = getattr(item, attribute)
     content = path.read_bytes()
     path.unlink()
     assert native.discover_package(home) is None

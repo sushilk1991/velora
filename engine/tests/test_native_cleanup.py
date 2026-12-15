@@ -141,7 +141,7 @@ def backends(tmp_path):
     events = []
     standard = Standard(events)
     runtime = Runtime(standard, events)
-    return standard, runtime, events, NativePackage(tmp_path)
+    return standard, runtime, events, NativePackage(tmp_path, tmp_path / "model.gguf")
 
 
 def router(backends, enabled=True):
@@ -769,7 +769,7 @@ async def test_close_interrupts_real_standard_wedge_without_waiting_generation_d
     standard = CleanupProcess("fake", worker_command=command)
     events = []
     native = Runtime(standard, events)
-    cleanup = NativeCleanupRouter(standard, NativePackage(tmp_path), runtime=native, enabled=False)
+    cleanup = NativeCleanupRouter(standard, NativePackage(tmp_path, tmp_path / "model.gguf"), runtime=native, enabled=False)
     await cleanup.load_async()
     process = standard._process
     cleaning = asyncio.create_task(cleanup.cleanup("__hang__", "system", timeout_ms=120000))

@@ -234,15 +234,14 @@ enum SmartWritingChoice: String, CaseIterable, Identifiable {
     }
 
     /// Classifies saved state. No model yet means the default, LFM3 Fast;
-    /// any standard writing model reads as Max Accuracy. `legacyNativeCleanup`
-    /// is the LFM3 trial switch: an install that turned it on runs LFM3.
-    init(cleanupEnabled: Bool, cleanupModel: String?, legacyNativeCleanup: Bool) {
+    /// any standard writing model reads as Max Accuracy.
+    init(cleanupEnabled: Bool, cleanupModel: String?) {
         guard cleanupEnabled else {
             self = .off
             return
         }
         let model = cleanupModel ?? ""
-        self = legacyNativeCleanup || model.isEmpty || model == CleanupModel.recommendedFastID
+        self = model.isEmpty || model == CleanupModel.recommendedFastID
             ? .fast : .maxAccuracy
     }
 }
@@ -1430,14 +1429,6 @@ final class AppConfig {
                 }
             }
         }
-    }
-
-    /// The LFM3 trial's engine-owned switch (`experimental_native_cleanup`).
-    /// Read-only: LFM3 Fast is now an ordinary writing model, and the engine
-    /// clears this flag when a writing model is selected. True still means
-    /// LFM3 runs on a config written by an older build.
-    var legacyNativeCleanupEnabled: Bool {
-        engineConfigPayload()?["experimental_native_cleanup"] as? Bool == true
     }
 
     private func engineConfigPayload() -> [String: Any]? {

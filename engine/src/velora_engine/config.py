@@ -41,7 +41,6 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "keyboard_routes": {},
     "memory_policy": "automatic",
     "cleanup_idle_minutes": 5,
-    "experimental_native_cleanup": False,
     "default_mode": "Default",
     "vocabulary": [],
     "replacements": {},
@@ -443,10 +442,6 @@ class Config:
         return min(120.0, max(1.0, float(value))) if math.isfinite(value) else 5.0
 
     @property
-    def experimental_native_cleanup(self) -> bool:
-        return self.data.get("experimental_native_cleanup") is True
-
-    @property
     def default_mode_name(self) -> str:
         return str(self.data.get("default_mode") or "Default")
 
@@ -571,6 +566,7 @@ class Config:
         self._migrate_stale_builtins()
         self._refresh_builtin_modes()
         self._migrate_superseded_cleanup_model()
+        self._migrate_retired_settings()
         self._load_modes()
 
     def _load_learned(self) -> None:
@@ -865,6 +861,23 @@ class Config:
             keys.add("cleanup_model")
         self.data["cleanup_model_gen35_migrated"] = True
         self.save(keys=keys)
+
+    def _migrate_retired_settings(self) -> None:
+        """Drop settings whose feature was removed, keeping the user's choice.
+
+        `experimental_native_cleanup` opted into the LFM3 trial; LFM3 is now an
+        ordinary writing model, so an opted-in user keeps it as `cleanup_model`.
+        """
+        if self._config_corrupt:
+            return
+        keys: set[str] = set()
+        if "experimental_native_cleanup" in self.data:
+            if self.data.pop("experimental_native_cleanup") is True:
+                self.data["cleanup_model"] = NATIVE_LFM3_MODEL
+                keys.add("cleanup_model")
+            keys.add("experimental_native_cleanup")
+        if keys:
+            self.save(keys=keys)
 
     def _migrate_stale_builtins(self) -> None:
         """One-time upgrade fixup: earlier versions shipped Code mode as

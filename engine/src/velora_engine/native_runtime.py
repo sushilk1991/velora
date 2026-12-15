@@ -3,10 +3,9 @@
 Only the small worker and supervisor are hashed here. The pinned worker hashes
 the model from its open descriptor on every load. No research code is imported.
 
-Two layouts are accepted. A full package (legacy experimental kit) carries the
-worker, supervisor and model under one manifest. A split package pairs a
-worker directory (the app's signed Resources/native, or VELORA_NATIVE_BINARY_DIR)
-with separately downloaded weights in ~/.velora/models/lfm3/.
+A package pairs a worker directory (the app's signed Resources/native, or
+VELORA_NATIVE_BINARY_DIR) with separately downloaded weights in
+~/.velora/models/lfm3/.
 """
 
 from __future__ import annotations
@@ -115,12 +114,11 @@ def _sha256(path: Path) -> str:
 @dataclass(frozen=True)
 class NativePackage:
     root: Path
-    # Split layout only: weights live outside the worker directory.
-    model: Path | None = None
+    model: Path
 
     @property
     def model_path(self) -> Path:
-        return self.model if self.model is not None else self.root / "model.gguf"
+        return self.model
 
     @property
     def binary_path(self) -> Path:
@@ -129,42 +127,6 @@ class NativePackage:
     @property
     def supervisor_path(self) -> Path:
         return self.root / "supervise.py"
-
-    def _validate(self) -> None:
-        if self.model is not None:
-            self._validate_split()
-            return
-        try:
-            if self.root.is_symlink() or self.root.parent.is_symlink() or not self.root.is_dir():
-                raise ValueError("native package directory must be local and fixed")
-            manifest_path = self.root / "manifest.json"
-            _regular(manifest_path, MAX_MANIFEST_BYTES)
-            descriptor = os.open(manifest_path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
-            with os.fdopen(descriptor, "rb") as stream:
-                info = os.fstat(stream.fileno())
-                if not stat.S_ISREG(info.st_mode):
-                    raise ValueError("native manifest must be a regular file")
-                data = stream.read(MAX_MANIFEST_BYTES + 1)
-            if len(data) > MAX_MANIFEST_BYTES:
-                raise ValueError("native manifest exceeds size bound")
-            manifest = _json_object(data)
-            expected = {
-                "schema": 1, "checkpoint": "G", "model_sha256": MODEL_SHA256,
-                "binary_sha256": BINARY_SHA256, "supervisor_sha256": SUPERVISOR_SHA256,
-            }
-            for key, value in expected.items():
-                if type(manifest.get(key)) is not type(value) or manifest[key] != value:
-                    raise ValueError("native manifest identity mismatch: " + key)
-            model = _regular(self.model_path, 8 * 1024**3)
-            size = manifest.get("model_bytes")
-            if type(size) is not int or size != model.st_size:
-                raise ValueError("native model size mismatch")
-            _regular(self.binary_path, 64 * 1024 * 1024)
-            _regular(self.supervisor_path, 256 * 1024)
-            if not os.access(self.binary_path, os.X_OK):
-                raise ValueError("native worker is not executable")
-        except (OSError, UnicodeError, RecursionError) as exc:
-            raise ValueError("invalid native package") from exc
 
     def _signed_manifest(self) -> dict[str, Any] | None:
         """Packaging record for a worker re-signed inside the app bundle.
@@ -191,7 +153,7 @@ class NativePackage:
             raise ValueError("native worker manifest identity mismatch")
         return manifest
 
-    def _validate_split(self) -> None:
+    def _validate(self) -> None:
         try:
             if self.root.is_symlink() or not self.root.is_dir():
                 raise ValueError("native worker directory must be local and fixed")
@@ -208,10 +170,9 @@ class NativePackage:
     def verify(self) -> None:
         self._validate()
         binary_expected = {BINARY_SHA256}
-        if self.model is not None:
-            manifest = self._signed_manifest()
-            if manifest is not None:
-                binary_expected = {manifest["signed_binary_sha256"]}
+        manifest = self._signed_manifest()
+        if manifest is not None:
+            binary_expected = {manifest["signed_binary_sha256"]}
         if _sha256(self.binary_path) not in binary_expected:
             raise ValueError("native package SHA256 mismatch: " + self.binary_path.name)
         if _sha256(self.supervisor_path) != SUPERVISOR_SHA256:
@@ -249,12 +210,6 @@ def native_worker_dirs() -> list[Path]:
 def discover_package(home: Path | str | None = None) -> NativePackage | None:
     """Stat-only discovery; never hashes (status calls this on the event loop)."""
     base = Path(home) if home is not None else velora_home()
-    package = NativePackage(base / "experimental" / "lfm3-native-v1")
-    try:
-        package._validate()
-        return package
-    except (OSError, ValueError):
-        pass
     for model in native_model_candidates(base):
         for directory in native_worker_dirs():
             package = NativePackage(directory, model)

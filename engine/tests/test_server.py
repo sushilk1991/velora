@@ -3591,7 +3591,7 @@ def native_lfm3(monkeypatch):
     return package
 
 
-async def test_selecting_lfm3_fast_downloads_and_adopts_native_without_trial_flag(
+async def test_selecting_lfm3_fast_downloads_and_adopts_native(
         engine, native_lfm3, monkeypatch):
     from velora_engine.native_cleanup import NativeCleanupRouter
 
@@ -3615,7 +3615,6 @@ async def test_selecting_lfm3_fast_downloads_and_adopts_native_without_trial_fla
         return await ensure(model_id, kind)
 
     monkeypatch.setattr(eng._downloads, "ensure", recorded)
-    assert eng.config.experimental_native_cleanup is False
     client = await connect(sock)
     await client.recv_event("ready")
     await client.send_json({"cmd": "set_model", "kind": "cleanup", "model": lfm3})
@@ -3627,7 +3626,7 @@ async def test_selecting_lfm3_fast_downloads_and_adopts_native_without_trial_fla
     with pytest.raises(ProcessLookupError):
         os.kill(old_pid, 0)
     saved = Config(eng.config.home)
-    assert saved.cleanup_model == lfm3 and saved.experimental_native_cleanup is False
+    assert saved.cleanup_model == lfm3
     raw = "Please send the revised report tomorrow morning."
     text, _mode, _ms, applied, _reason = await eng._apply_formatting(raw, None, "TextEdit", "Default")
     assert applied and text == raw and router.runtime.calls
@@ -3636,22 +3635,6 @@ async def test_selecting_lfm3_fast_downloads_and_adopts_native_without_trial_fla
     assert (await client.recv_event("model_set"))["model"] == "fake-new"
     assert isinstance(eng.cleanup, CleanupProcess) and eng.cleanup.loaded
     assert not router.runtime.loaded
-    client.close()
-
-
-async def test_trial_toggle_cannot_turn_native_off_under_lfm3_fast(engine, native_lfm3):
-    eng, sock = engine
-    eng.config.data["cleanup_model"] = server_mod.models.NATIVE_LFM3_MODEL
-    eng.config.save(keys={"cleanup_model"})
-    client = await connect(sock)
-    await client.recv_event("ready")
-    await client.send_json({"cmd": "set_native_cleanup", "enabled": False, "request_id": "off"})
-    while True:
-        status = await client.recv_event("status")
-        if status.get("native_cleanup_request_id") == "off":
-            break
-    assert "LFM3 Fast always runs natively" in status["native_cleanup_error"]
-    assert Config(eng.config.home).cleanup_model == server_mod.models.NATIVE_LFM3_MODEL
     client.close()
 
 
@@ -3665,7 +3648,6 @@ async def test_new_cleanup_process_treats_lfm3_as_native_by_identity(engine, mon
         eng._new_cleanup_process(lfm3)
     assert isinstance(eng._new_cleanup_process("fake-quality"), CleanupProcess)
     monkeypatch.setattr(server_mod, "discover_package", lambda home: SimpleNamespace())
-    for native in (None, False):
-        owner = eng._new_cleanup_process(lfm3, native=native)
-        assert isinstance(owner, NativeCleanupRouter) and owner.native_enabled
-        await owner.aclose()
+    owner = eng._new_cleanup_process(lfm3)
+    assert isinstance(owner, NativeCleanupRouter) and owner.native_enabled
+    await owner.aclose()

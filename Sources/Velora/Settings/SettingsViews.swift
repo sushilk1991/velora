@@ -1008,7 +1008,7 @@ struct ModelSettingsView: View {
     }
 
     private var writingModelsCard: some View {
-        let writingDisabled = model.legacyNativeCleanup.switching || !model.downloads.isCurrent
+        let writingDisabled = !model.downloads.isCurrent
         let others = otherCleanupChoices
         return GroupCard(
             header: L10n.text("Smart Writing"),
@@ -1021,7 +1021,7 @@ struct ModelSettingsView: View {
                     choice: row.choice,
                     kind: .cleanup,
                     // Fast also covers the default before the engine names a
-                    // model, and LFM3 run through the old trial switch.
+                    // model.
                     phase: row.answer == .off
                         ? (!model.cleanupEnabled && model.downloads.pending[.cleanup] == nil
                            ? .active : .idle)
@@ -1049,12 +1049,6 @@ struct ModelSettingsView: View {
                         model.selectWritingModel(choice.id)
                     }
                 }
-            }
-            if let error = model.legacyNativeCleanup.error {
-                GroupDivider()
-                Text(error)
-                    .font(.caption).foregroundStyle(VeloraStatus.warningText)
-                    .padding(.horizontal, 14).padding(.vertical, VeloraSpacing.s)
             }
             GroupDivider()
             GroupRow(label: L10n.text("Idle memory policy")) {

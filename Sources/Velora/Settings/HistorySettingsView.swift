@@ -1016,9 +1016,6 @@ private struct JournalEntry: View {
     @State private var hovering = false
     @State private var showsRaw = false
     @State private var confirmingDelete = false
-    @State private var trialRun: HistoryTrialRun?
-    @State private var trialLoadError: String?
-    @State private var trialLoadGeneration = 0
 
     private static let iconSide: CGFloat = 28
     private static let textSize: CGFloat = 14
@@ -1038,24 +1035,6 @@ private struct JournalEntry: View {
     private var isCode: Bool { HistoryJournal.isCodeMode(record.mode) }
     private var hasTranscript: Bool { HistoryJournal.hasTranscript(record) }
 
-    private struct TrialLookupKey: Equatable {
-        let expanded: Bool
-        let reprocessing: Bool
-        let raw: String
-        let final: String
-        let sessionID: String?
-        let cleanupMs: Int?
-        let cleanupWallMs: Int?
-        let cleanupApplied: Bool?
-    }
-
-    private var trialLookupKey: TrialLookupKey {
-        TrialLookupKey(expanded: expanded, reprocessing: isReprocessing,
-            raw: record.raw, final: record.final, sessionID: record.sessionID,
-            cleanupMs: record.cleanupMs, cleanupWallMs: record.cleanupWallMs,
-            cleanupApplied: record.cleanupApplied)
-    }
-
     var body: some View {
         Group {
             if expanded {
@@ -1070,9 +1049,6 @@ private struct JournalEntry: View {
                 format: onFormat, cancel: onCancelFormat,
                 save: { snapshot, text, completion in onEdit(snapshot, text, completion) })
         }
-        .onAppear(perform: loadTrial)
-        .onDisappear { trialLoadGeneration += 1 }
-        .onChange(of: trialLookupKey) { _ in loadTrial() }
         .onReceive(NotificationCenter.default.publisher(for: .veloraHistoryRevealRequested)) { _ in
             if expanded, let mode = HistoryViewModel.consumeReformat(record.id) {
                 reformatModeOverride = mode
@@ -1092,25 +1068,6 @@ private struct JournalEntry: View {
                 reformatModeOverride = mode
                 reformatSnapshot = record
                 reformatting = true
-            }
-        }
-    }
-
-    private func loadTrial() {
-        trialLoadGeneration += 1
-        let generation = trialLoadGeneration
-        trialRun = nil
-        trialLoadError = nil
-        guard expanded, hasTranscript, !isReprocessing else { return }
-        let snapshot = record
-        DispatchQueue.global(qos: .userInitiated).async {
-            let result = Result { try HistoryTrialFeedbackStore.shared.loadMatch(for: snapshot) }
-            DispatchQueue.main.async {
-                guard trialLoadGeneration == generation else { return }
-                switch result {
-                case .success(let match): trialRun = match
-                case .failure(let error): trialLoadError = error.localizedDescription
-                }
             }
         }
     }
@@ -1183,17 +1140,6 @@ private struct JournalEntry: View {
 
             if HistoryJournal.hasDistinctRaw(record) {
                 rawDisclosure
-                    .padding(.leading, Self.iconSide + VeloraSpacing.m)
-            }
-
-            if let trialRun, hasTranscript && !isReprocessing {
-                HistoryTrialFeedbackDetail(record: record, run: trialRun)
-                    .padding(.leading, Self.iconSide + VeloraSpacing.m)
-            } else if let trialLoadError {
-                Text(trialLoadError)
-                    .font(.caption)
-                    .foregroundStyle(VeloraStatus.warningText)
-                    .fixedSize(horizontal: false, vertical: true)
                     .padding(.leading, Self.iconSide + VeloraSpacing.m)
             }
 
@@ -1496,168 +1442,6 @@ private struct JournalEntry: View {
         .padding(VeloraSpacing.xl)
         .frame(width: 560, height: 560)
         .interactiveDismissDisabled(editSaving)
-    }
-}
-
-// MARK: - Personal trial feedback
-
-/// Only an expanded entry instantiates this view. Metadata lookup and feedback
-/// writes run off the main thread, while the normal History actions keep their
-/// existing meaning. Feedback never updates the transcript or dictionary.
-private struct HistoryTrialFeedbackDetail: View {
-    let record: DictationRecord
-    let run: HistoryTrialRun
-    private let store = HistoryTrialFeedbackStore.shared
-
-    @State private var feedbackError: String?
-    @State private var feedbackMessage: String?
-    @State private var saving = false
-    @State private var correcting = false
-    @State private var correctionDraft = ""
-    @State private var correctionError: String?
-    @State private var showsRaw = false
-
-    private static let sheetWidth: CGFloat = 520
-    private static let editorHeight: CGFloat = 160
-    private static let rawHeight: CGFloat = 100
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: VeloraSpacing.s) {
-            VStack(alignment: .leading, spacing: VeloraSpacing.xs) {
-                Text("Personal trial: \(run.backendLabel)")
-                    .font(.system(size: 13, weight: .semibold))
-                if let model = run.modelLabel {
-                    Text(model)
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                        .textSelection(.enabled)
-                        .fixedSize(horizontal: false, vertical: true)
-                }
-                Text(run.resultNote)
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
-            }
-            HStack(spacing: VeloraSpacing.s) {
-                Button("Looks Right") {
-                    save(corrected: record.final, accepted: true, run: run)
-                }
-                .buttonStyle(.capsule)
-                .help("Confirm this result for the local personal trial")
-                Button("Correct Result…") {
-                    correctionDraft = record.final
-                    correctionError = nil
-                    showsRaw = false
-                    correcting = true
-                }
-                .buttonStyle(.capsule)
-                if saving { ProgressView().controlSize(.mini) }
-            }
-            .disabled(saving)
-            Text("Feedback is saved on this Mac. It is not sent or used for training automatically.")
-                .font(.caption)
-                .foregroundStyle(.secondary)
-                .fixedSize(horizontal: false, vertical: true)
-            if let feedbackError {
-                Text(feedbackError)
-                    .font(.caption)
-                    .foregroundStyle(VeloraStatus.warningText)
-                    .fixedSize(horizontal: false, vertical: true)
-            } else if let feedbackMessage {
-                Text(feedbackMessage)
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-            }
-        }
-        .sheet(isPresented: $correcting) { correctionSheet }
-    }
-
-    private func save(corrected: String, accepted: Bool, run: HistoryTrialRun) {
-        guard !saving else { return }
-        saving = true
-        feedbackError = nil
-        feedbackMessage = nil
-        correctionError = nil
-        let snapshot = record
-        DispatchQueue.global(qos: .userInitiated).async {
-            let result = Result {
-                try store.save(record: snapshot, run: run, corrected: corrected, accepted: accepted)
-            }
-            DispatchQueue.main.async {
-                saving = false
-                switch result {
-                case .success:
-                    correcting = false
-                    feedbackMessage = accepted ? "Result confirmed on this Mac." : "Correction saved on this Mac."
-                case .failure(let error):
-                    if correcting {
-                        correctionError = error.localizedDescription
-                    } else {
-                        feedbackError = error.localizedDescription
-                    }
-                }
-            }
-        }
-    }
-
-    private var correctionSheet: some View {
-        VStack(alignment: .leading, spacing: VeloraSpacing.m) {
-            Text("Correct Result")
-                .font(.headline)
-            Text("Write the result you intended for this personal trial.")
-                .font(.caption)
-                .foregroundStyle(.secondary)
-            if HistoryJournal.hasDistinctRaw(record) {
-                DisclosureGroup("As heard", isExpanded: $showsRaw) {
-                    ScrollView {
-                        Text(record.raw)
-                            .font(.body)
-                            .foregroundStyle(.secondary)
-                            .textSelection(.enabled)
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                    }
-                    .frame(maxHeight: Self.rawHeight)
-                    .padding(.top, VeloraSpacing.xs)
-                }
-                .font(.caption)
-            }
-            TextEditor(text: $correctionDraft)
-                .font(.body)
-                .scrollContentBackground(.hidden)
-                .padding(VeloraSpacing.s)
-                .background(
-                    RoundedRectangle(cornerRadius: VeloraRadius.tile, style: .continuous)
-                        .fill(VeloraPanel.card))
-                .overlay(
-                    RoundedRectangle(cornerRadius: VeloraRadius.tile, style: .continuous)
-                        .strokeBorder(Color(.separatorColor)))
-                .frame(minHeight: Self.editorHeight)
-                .accessibilityLabel("Correct result")
-                .disabled(saving)
-                .onChange(of: correctionDraft) { _ in correctionError = nil }
-            if let correctionError {
-                Text(correctionError)
-                    .font(.caption)
-                    .foregroundStyle(VeloraStatus.warningText)
-                    .fixedSize(horizontal: false, vertical: true)
-            }
-            HStack(spacing: VeloraSpacing.s) {
-                if saving { ProgressView().controlSize(.small) }
-                Spacer()
-                Button("Cancel") { correcting = false }
-                    .buttonStyle(.capsule)
-                    .keyboardShortcut(.cancelAction)
-                Button("Save Correction") {
-                    save(corrected: correctionDraft, accepted: false, run: run)
-                }
-                .buttonStyle(.primaryCapsule)
-                .keyboardShortcut(.defaultAction)
-            }
-            .disabled(saving)
-        }
-        .padding(VeloraSpacing.xl)
-        .frame(width: Self.sheetWidth)
-        .interactiveDismissDisabled(saving)
     }
 }
 

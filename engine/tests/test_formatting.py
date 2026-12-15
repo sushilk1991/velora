@@ -329,6 +329,39 @@ def test_migration_leaves_a_current_model_alone_but_still_marks(home):
     assert on_disk["cleanup_model_gen35_migrated"] is True
 
 
+def test_retired_native_trial_flag_keeps_an_opted_in_users_lfm3(home):
+    import json as _json
+
+    from velora_engine import models
+    from velora_engine.config import Config
+
+    home.mkdir(parents=True, exist_ok=True)
+    (home / "config.json").write_text(_json.dumps({
+        "cleanup_model": "mlx-community/Qwen3.5-4B-MLX-8bit",
+        "experimental_native_cleanup": True, "language": "auto",
+    }))
+
+    assert Config().cleanup_model == models.NATIVE_LFM3_MODEL
+    on_disk = _json.loads((home / "config.json").read_text())
+    assert on_disk["cleanup_model"] == models.NATIVE_LFM3_MODEL
+    assert "experimental_native_cleanup" not in on_disk
+    assert on_disk["language"] == "auto"
+
+
+def test_retired_native_trial_flag_off_is_dropped_without_changing_the_model(home):
+    import json as _json
+
+    from velora_engine.config import Config
+
+    home.mkdir(parents=True, exist_ok=True)
+    kept = "mlx-community/Qwen3.5-4B-MLX-8bit"
+    (home / "config.json").write_text(_json.dumps({
+        "cleanup_model": kept, "experimental_native_cleanup": False}))
+
+    assert Config().cleanup_model == kept
+    assert "experimental_native_cleanup" not in _json.loads((home / "config.json").read_text())
+
+
 def test_migration_never_writes_over_a_corrupt_config(home):
     from velora_engine.config import Config
 

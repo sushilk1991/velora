@@ -95,8 +95,7 @@ final class OnboardingModel: ObservableObject {
         _languageScope = Published(initialValue: preserved ? config.languageScope : "multilingual")
         let writing: SmartWritingChoice = preserved
             ? SmartWritingChoice(
-                cleanupEnabled: config.cleanupEnabled, cleanupModel: config.cleanupModel,
-                legacyNativeCleanup: config.legacyNativeCleanupEnabled)
+                cleanupEnabled: config.cleanupEnabled, cleanupModel: config.cleanupModel)
             : .fast
         initialSmartWriting = writing
         _smartWriting = Published(initialValue: writing)

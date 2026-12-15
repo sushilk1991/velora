@@ -103,8 +103,6 @@ final class HistoryStore {
     private var db: OpaquePointer?
     private let queue = DispatchQueue(label: "com.velora.history")
     private let removeArchivedClip: (String) -> Void
-    private let invalidateTrialRun: (String) throws -> Void
-    private let forgetTrialRuns: (Set<String>) throws -> (() throws -> Void)
     private let pendingLock = NSLock()
     private var pendingWrites = 0
 
@@ -129,18 +127,9 @@ final class HistoryStore {
 
     init(
         url: URL = AppConfig.historyDatabaseURL,
-        removeArchivedClip: @escaping (String) -> Void = HistoryStore.removeClip,
-        invalidateTrialRun: ((String) throws -> Void)? = nil,
-        forgetTrialRuns: ((Set<String>) throws -> (() throws -> Void))? = nil
+        removeArchivedClip: @escaping (String) -> Void = HistoryStore.removeClip
     ) {
         self.removeArchivedClip = removeArchivedClip
-        // Alternate databases (including selftest fixtures) never touch the
-        // owner's trial files unless their caller explicitly injects a store.
-        self.invalidateTrialRun = invalidateTrialRun ?? Self.trialInvalidator(databaseURL: url)
-        self.forgetTrialRuns = forgetTrialRuns ?? { sessions in
-            guard url.standardizedFileURL == AppConfig.historyDatabaseURL.standardizedFileURL else { return {} }
-            return try HistoryTrialFeedbackStore.shared.beginForget(sessionIDs: sessions)
-        }
         AppConfig.shared.ensureVeloraDirectory()
         var handle: OpaquePointer?
         if sqlite3_open(url.path, &handle) == SQLITE_OK {
@@ -161,16 +150,6 @@ final class HistoryStore {
             if handle != nil { sqlite3_close(handle) }
             db = nil
         }
-    }
-
-    static func trialInvalidator(
-        databaseURL: URL, defaultDatabaseURL: URL = AppConfig.historyDatabaseURL,
-        store: HistoryTrialFeedbackStore = .shared
-    ) -> (String) throws -> Void {
-        // A first engine write can still be pending when History is edited.
-        // Persist its tombstone even before the metadata file exists.
-        guard databaseURL.standardizedFileURL == defaultDatabaseURL.standardizedFileURL else { return { _ in } }
-        return { try store.invalidate(sessionID: $0) }
     }
 
     deinit {
@@ -603,27 +582,18 @@ final class HistoryStore {
         }
     }
 
-    /// Keep a rewritten row and its provenance invalidation ordered before a
-    /// History refresh. Failure to invalidate rolls back the row, rather than
-    /// attributing identical reprocessed text to an earlier native generation.
+    /// Runs a transcript rewrite of one existing row inside a transaction.
     private func updateTranscriptOnQueue(id: Int64, update: () -> Bool) -> Bool {
         guard sqlite3_exec(db, "BEGIN IMMEDIATE;", nil, nil, nil) == SQLITE_OK else { return false }
         var committed = false
         defer { if !committed { sqlite3_exec(db, "ROLLBACK;", nil, nil, nil) } }
         var stmt: OpaquePointer?
-        guard sqlite3_prepare_v2(db, "SELECT session_id FROM dictations WHERE id = ?;", -1, &stmt, nil)
+        guard sqlite3_prepare_v2(db, "SELECT 1 FROM dictations WHERE id = ?;", -1, &stmt, nil)
                 == SQLITE_OK else { return false }
         sqlite3_bind_int64(stmt, 1, id)
         let found = sqlite3_step(stmt) == SQLITE_ROW
-        let session = found ? columnText(stmt, 0) : nil
         sqlite3_finalize(stmt)
         guard found, update() else { return false }
-        do {
-            if let session, !session.isEmpty { try invalidateTrialRun(session) }
-        } catch {
-            NSLog("Velora: history trial invalidation failed: %@", error.localizedDescription)
-            return false
-        }
         guard sqlite3_exec(db, "COMMIT;", nil, nil, nil) == SQLITE_OK else { return false }
         committed = true
         return true
@@ -702,13 +672,7 @@ final class HistoryStore {
             sqlite3_finalize(stmt)
             guard step == SQLITE_DONE, sqlite3_changes(db) == 1 else { return nil }
         }
-        let recoverFeedback: () throws -> Void
-        do { recoverFeedback = try forgetTrialRuns(Set(candidates.compactMap(\.sessionID))) }
-        catch { return nil }
-        guard sqlite3_exec(db, "COMMIT;", nil, nil, nil) == SQLITE_OK else {
-            try? recoverFeedback()
-            return nil
-        }
+        guard sqlite3_exec(db, "COMMIT;", nil, nil, nil) == SQLITE_OK else { return nil }
         committed = true
         for name in Set(candidates.compactMap(\.audioPath)) { removeArchivedClip(name) }
         DispatchQueue.main.async { NotificationCenter.default.post(name: .veloraHistoryChanged, object: nil) }

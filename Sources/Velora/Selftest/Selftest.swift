@@ -173,7 +173,6 @@ enum Selftest {
         let preferencesBaseline = Set(scratchPreferenceFiles().map(\.lastPathComponent))
         testLivePreviewStreaming()
         testEditDistance()
-        testLegacyNativeCleanupStatus()
         testSmartWritingCatalog()
         testMishearingShapes()
         testLearningThresholds()
@@ -238,7 +237,6 @@ enum Selftest {
         testHistoryInsertAck()
         testHistoryDrain()
         testHistoryEdit()
-        testHistoryTrialFeedback()
         testHistoryClearAll()
         testIntelligenceAggregates()
         if ProcessInfo.processInfo.environment["VELORA_PERF_SELFTEST"] == "1" {
@@ -405,7 +403,6 @@ enum Selftest {
         testStorageRetention()
         testMeetingRetentionSnapshotWrites()
         testMeetingRetentionOrphans()
-        testRetentionFeedbackRollback()
         testStorageCleanupRetry()
         MeetingReliabilitySelftest.run()
         MicSurfaceSelftest.run()
@@ -2966,27 +2963,6 @@ enum Selftest {
         testRecoveryStorage()
     }
 
-    // The LFM3 trial switch is read-only status now: it still marks LFM3 as
-    // the active writing model on an install that turned it on.
-    private static func testLegacyNativeCleanupStatus() {
-        var state = LegacyNativeCleanupStatus()
-        expect(!state.enabled && !state.switching && state.error == nil,
-               "legacy native status defaults off")
-        state.apply(["native_cleanup_enabled": true])
-        expect(!state.enabled, "a partial native status is ignored")
-        state.apply(["native_cleanup_enabled": true, "native_cleanup_switching": true,
-                     "native_cleanup_error": ""])
-        expect(state.enabled && state.switching && state.error == nil,
-               "native status mirrors the engine; an empty error is no error")
-        state.apply(["native_cleanup_enabled": false, "native_cleanup_switching": false,
-                     "native_cleanup_error": "busy"])
-        expect(!state.enabled && !state.switching && state.error == "busy",
-               "native status reports the engine's error")
-        state.apply(["native_cleanup_enabled": true, "native_cleanup_switching": true])
-        state.disconnect()
-        expect(state.enabled && !state.switching, "disconnect clears a switch in flight, not the choice")
-    }
-
     /// The three Smart Writing answers and the models they select. LFM3
     /// Fast is the default on every Mac; Max Accuracy fits the 4B to RAM.
     private static func testSmartWritingCatalog() {
@@ -3004,21 +2980,15 @@ enum Selftest {
                "Fast selects LFM3 at every RAM size; Off selects no model")
         expect(SmartWritingChoice.allCases == [.fast, .maxAccuracy, .off],
                "Smart Writing offers Fast, Max Accuracy, then Off")
-        expect(SmartWritingChoice(cleanupEnabled: false, cleanupModel: CleanupModel.recommendedFastID,
-                                  legacyNativeCleanup: true) == .off,
+        expect(SmartWritingChoice(cleanupEnabled: false, cleanupModel: CleanupModel.recommendedFastID) == .off,
                "disabled writing reads as Off whatever model is saved")
-        expect(SmartWritingChoice(cleanupEnabled: true, cleanupModel: nil, legacyNativeCleanup: false) == .fast
-               && SmartWritingChoice(cleanupEnabled: true, cleanupModel: "", legacyNativeCleanup: false) == .fast,
+        expect(SmartWritingChoice(cleanupEnabled: true, cleanupModel: nil) == .fast
+               && SmartWritingChoice(cleanupEnabled: true, cleanupModel: "") == .fast,
                "no saved writing model reads as the LFM3 default")
-        expect(SmartWritingChoice(cleanupEnabled: true, cleanupModel: CleanupModel.recommendedFastID,
-                                  legacyNativeCleanup: false) == .fast,
+        expect(SmartWritingChoice(cleanupEnabled: true, cleanupModel: CleanupModel.recommendedFastID) == .fast,
                "the LFM3 model reads as Fast")
-        expect(SmartWritingChoice(cleanupEnabled: true, cleanupModel: CleanupModel.maxAccuracy8BitID,
-                                  legacyNativeCleanup: false) == .maxAccuracy,
+        expect(SmartWritingChoice(cleanupEnabled: true, cleanupModel: CleanupModel.maxAccuracy8BitID) == .maxAccuracy,
                "a standard Qwen writing model reads as Max Accuracy")
-        expect(SmartWritingChoice(cleanupEnabled: true, cleanupModel: CleanupModel.maxAccuracy8BitID,
-                                  legacyNativeCleanup: true) == .fast,
-               "the legacy trial switch reads as LFM3 Fast")
         let ramGB = Double(ProcessInfo.processInfo.physicalMemory) / 1_073_741_824
         expect(OnboardingView.smartWritingMeta(.fast) == "1.1 GB · ~60 ms"
                && OnboardingView.smartWritingMeta(.maxAccuracy, ramGB: 32) == "5.2 GB · ~3× slower"
@@ -3081,23 +3051,6 @@ enum Selftest {
         expect(settings.cleanupEnabled && config.cleanupEnabled
                && selections() == [CleanupModel.maxAccuracy4BitID],
                "Max Accuracy from Off turns writing on and selects the 4B that fits this Mac")
-
-        supervisor.engineClient(supervisor.client, didReceive: .status([
-            "native_cleanup_enabled": true, "native_cleanup_switching": false,
-        ]))
-        expect(waitUntil(timeout: 1) { settings.legacyNativeCleanup.enabled },
-               "the engine's trial-switch status reaches Settings")
-        expect(settings.smartWritingChoice == .fast
-               && settings.isActiveWritingModel(CleanupModel.recommendedFastID)
-               && !settings.isActiveWritingModel(CleanupModel.maxAccuracy8BitID),
-               "the trial switch shows as LFM3 Fast")
-        commands.removeAll()
-        settings.downloads.accept(model: CleanupModel.maxAccuracy4BitID, kind: .cleanup)
-        settings.selectSmartWriting(.fast)
-        expect(selections().isEmpty, "Fast on a trial-switch install is already active")
-        settings.selectSmartWriting(.maxAccuracy, ramGB: 32)
-        expect(selections() == [CleanupModel.maxAccuracy8BitID],
-               "Max Accuracy leaves the trial switch through set_model even when the saved model matches")
     }
 
     private static func testCachedSelection() {
@@ -5517,206 +5470,6 @@ enum Selftest {
         }
     }
 
-    private static func testHistoryTrialFeedback() {
-        let directory = FileManager.default.temporaryDirectory
-            .appendingPathComponent("velora-trial-feedback-\(UUID().uuidString)")
-        defer { try? FileManager.default.removeItem(at: directory) }
-        let metadata = directory.appendingPathComponent("runs.jsonl")
-        let feedbackURL = directory.appendingPathComponent("feedback.jsonl")
-        let feedback = HistoryTrialFeedbackStore(metadataURL: metadata, feedbackURL: feedbackURL)
-        let record = dictation(
-            daysAgo: 0, words: 4, raw: "um café \"tomorrow\"\nplease",
-            final: "Café tomorrow, please.", session: "trial-session", cleanupMs: 31,
-            cleanupApplied: true, cleanupWallMs: 40)
-        func run(final: String? = nil, stamp: TimeInterval = 1_700_000_000) -> HistoryTrialRun {
-            HistoryTrialRun(
-                schema: 1, sessionID: "trial-session", rawSHA256: HistoryTrialRun.sha256(record.raw),
-                finalSHA256: HistoryTrialRun.sha256(final ?? record.final), backend: .nativeLFM3G,
-                attemptedBackend: "native_lfm3_g", modelIdentity: HistoryTrialRun.nativeModelIdentity,
-                applied: true, reason: nil, cleanupMs: 31, cleanupWallMs: 40, recordedAt: stamp)
-        }
-        var entries = Data()
-        func append(_ value: HistoryTrialRun) throws {
-            entries.append(try JSONEncoder().encode(value))
-            entries.append(0x0a)
-            try entries.write(to: metadata)
-        }
-        do {
-            expect(HistoryTrialRun.sha256("abc") ==
-                   "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
-                   "trial hashes use standard UTF-8 SHA256")
-            expect(run().matches(record) && !run(final: "other result").matches(record),
-                   "trial provenance requires the exact raw and final text")
-            _ = try HistoryTrialFeedbackStore.makeFeedback(
-                record: record, run: run(), corrected: record.final, accepted: true)
-            expect(!FileManager.default.fileExists(atPath: directory.path),
-                   "opening or cancelling feedback and pure validation create no files")
-            for correction in [" \n", record.final] {
-                do {
-                    _ = try feedback.save(record: record, run: run(), corrected: correction, accepted: false)
-                    expect(false, "invalid trial correction is rejected")
-                } catch let error as HistoryTrialFeedbackError {
-                    expect(error == (correction == record.final ? .unchangedCorrection : .emptyCorrection),
-                           "invalid trial correction reports its validation error")
-                }
-            }
-            expect(!FileManager.default.fileExists(atPath: feedbackURL.path),
-                   "rejected corrections do not create a feedback file")
-            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
-            try append(run())
-            expect(try feedback.loadMatch(for: record) == run(),
-                   "a matching selected History row finds its trial backend")
-            try append(run(final: "newer output"))
-            expect(try feedback.loadMatch(for: record) == nil,
-                   "a newer mismatching run blocks an older matching backend")
-            try append(run())
-            try feedback.invalidate(sessionID: "trial-session", recordedAt: Date(timeIntervalSince1970: 1_700_000_001))
-            expect(try feedback.loadMatch(for: record) == nil,
-                   "same-text reprocessing can invalidate previous native provenance")
-            entries = try Data(contentsOf: metadata)
-            try append(run())
-            expect(try feedback.loadMatch(for: record) == nil,
-                   "a delayed original append cannot undo a newer History invalidation")
-            do {
-                _ = try feedback.save(record: record, run: run(), corrected: record.final, accepted: true)
-                expect(false, "invalidated trial feedback is rejected")
-            } catch let error as HistoryTrialFeedbackError {
-                expect(error == .recordChanged, "feedback rechecks provenance before saving")
-            }
-            try append(run(stamp: 1_700_000_002))
-            expect(try feedback.loadMatch(for: record) == run(stamp: 1_700_000_002),
-                   "a later matching run restores provenance after invalidation")
-            let corrected = "Café \"next week\", please.\nThanks! 👋"
-            let saved = try feedback.save(record: record, run: run(stamp: 1_700_000_002), corrected: corrected, accepted: false)
-            let data = try Data(contentsOf: feedbackURL)
-            let lines = data.split(separator: 0x0a)
-            let decoded = try JSONDecoder().decode(HistoryTrialFeedback.self, from: Data(lines[0]))
-            expect(lines.count == 1 && decoded == saved && decoded.raw == record.raw
-                   && decoded.corrected == corrected && !decoded.accepted,
-                   "local feedback preserves Unicode and embedded quotes/newlines in one JSONL entry")
-            let permissions = try FileManager.default.attributesOfItem(atPath: feedbackURL.path)[.posixPermissions]
-                as? NSNumber
-            expect(permissions?.intValue == 0o600, "trial feedback is owner-only")
-            expect(record.final == "Café tomorrow, please.", "feedback does not rewrite History text")
-
-            let tailURL = directory.appendingPathComponent("tail.jsonl")
-            var completeLine = try JSONEncoder().encode(run())
-            completeLine.append(0x0a)
-            var bounded = Data(repeating: 0x78, count: 100)
-            bounded.append(0x0a)
-            bounded.append(completeLine)
-            bounded.append(contentsOf: "{\"partial\":".utf8)
-            try bounded.write(to: tailURL)
-            let tailStore = HistoryTrialFeedbackStore(
-                metadataURL: tailURL, feedbackURL: feedbackURL,
-                maxMetadataBytes: completeLine.count + 40)
-            expect(try tailStore.loadMatch(for: record) == run(),
-                   "bounded metadata lookup ignores the cut first line and incomplete tail")
-            let cutStore = HistoryTrialFeedbackStore(
-                metadataURL: tailURL, feedbackURL: feedbackURL, maxMetadataBytes: 30)
-            expect(try cutStore.loadMatch(for: record) == nil,
-                   "a tail without a complete record cannot manufacture provenance")
-            let incompleteURL = directory.appendingPathComponent("incomplete-feedback.jsonl")
-            let incomplete = Data("{\"unfinished\":".utf8)
-            try incomplete.write(to: incompleteURL)
-            let incompleteStore = HistoryTrialFeedbackStore(metadataURL: metadata, feedbackURL: incompleteURL)
-            do {
-                _ = try incompleteStore.save(record: record, run: run(stamp: 1_700_000_002),
-                    corrected: record.final, accepted: true)
-                expect(false, "feedback with an incomplete earlier entry is rejected")
-            } catch let error as HistoryTrialFeedbackError {
-                expect(error == .incompleteFeedback, "incomplete feedback reports a recoverable error")
-            }
-            expect(try Data(contentsOf: incompleteURL) == incomplete,
-                   "rejected feedback leaves existing bytes unchanged")
-
-            let history = HistoryStore(
-                url: directory.appendingPathComponent("history.sqlite3"),
-                invalidateTrialRun: { try feedback.invalidate(sessionID: $0) })
-            history.insert(record)
-            guard let row = history.recent(limit: 1).first else {
-                expect(false, "trial History fixture inserts")
-                return
-            }
-            expect(history.updateAfterReprocess(
-                id: row.id, raw: row.raw, final: row.final, mode: row.mode,
-                sttMs: 20, cleanupMs: 31, cleanupApplied: true, cleanupWallMs: 40),
-                   "identical-text reprocess persists through the History integration")
-            expect(try feedback.loadMatch(for: history.recent(limit: 1)[0]) == nil,
-                   "History reprocess invalidates the old backend before refresh")
-            entries = try Data(contentsOf: metadata)
-            try append(run())
-            expect(history.updateFinal(id: row.id, final: row.final), "same-text History edit succeeds")
-            expect(try feedback.loadMatch(for: history.recent(limit: 1)[0]) == nil,
-                   "History edit invalidates the old backend even when text is identical")
-            let failed = HistoryStore(
-                url: directory.appendingPathComponent("failed.sqlite3"),
-                invalidateTrialRun: { _ in throw HistoryTrialFeedbackError.feedbackUnavailable })
-            failed.insert(record)
-            let before = failed.recent(limit: 1)[0]
-            expect(!failed.updateFinal(id: before.id, final: "replacement")
-                   && failed.recent(limit: 1)[0].final == before.final,
-                   "a failed provenance invalidation rolls back the transcript rewrite")
-            let failedModel = HistoryViewModel(history: failed, supervisor: nil, modesDirectory: directory)
-            failedModel.records = [before]
-            var failedSave: Bool?
-            failedModel.saveEdit(before, newText: "replacement") { failedSave = $0 }
-            expect(waitUntil(timeout: 2) { failedSave != nil } && failedSave == false
-                   && failedModel.records[0].final == before.final,
-                   "failed asynchronous edit reports failure without changing the displayed result")
-
-            let entered = DispatchSemaphore(value: 0)
-            let release = DispatchSemaphore(value: 0)
-            let slow = HistoryStore(url: directory.appendingPathComponent("slow.sqlite3"),
-                invalidateTrialRun: { _ in
-                    entered.signal()
-                    _ = release.wait(timeout: .now() + 2)
-                })
-            slow.insert(record)
-            let slowRow = slow.recent(limit: 1)[0]
-            let slowModel = HistoryViewModel(history: slow, supervisor: nil, modesDirectory: directory)
-            slowModel.records = [slowRow]
-            var savedAsync: Bool?
-            let saveStarted = Date()
-            slowModel.saveEdit(slowRow, newText: "Saved asynchronously.") { savedAsync = $0 }
-            expect(Date().timeIntervalSince(saveStarted) < 0.2,
-                   "History edit returns without waiting for trial file I/O")
-            expect(entered.wait(timeout: .now() + 1) == .success && savedAsync == nil,
-                   "edit remains pending while background provenance invalidation is blocked")
-            release.signal()
-            expect(waitUntil(timeout: 2) { savedAsync != nil } && savedAsync == true
-                   && slowModel.records[0].final == "Saved asynchronously.",
-                   "successful background edit updates History after the transaction settles")
-
-            let firstMetadata = directory.appendingPathComponent("first-runs.jsonl")
-            let firstFeedback = HistoryTrialFeedbackStore(metadataURL: firstMetadata, feedbackURL: feedbackURL)
-            let firstDB = directory.appendingPathComponent("first.sqlite3")
-            let first = HistoryStore(url: firstDB, invalidateTrialRun: HistoryStore.trialInvalidator(
-                databaseURL: firstDB, defaultDatabaseURL: firstDB, store: firstFeedback))
-            first.insert(record)
-            let firstRow = first.recent(limit: 1)[0]
-            expect(!FileManager.default.fileExists(atPath: firstMetadata.path)
-                   && first.updateAfterReprocess(id: firstRow.id, raw: firstRow.raw, final: firstRow.final,
-                    mode: firstRow.mode, sttMs: 20, cleanupMs: 31, cleanupApplied: true, cleanupWallMs: 40),
-                   "default invalidation persists even before the first engine metadata file exists")
-            var lateFirstWrite = try Data(contentsOf: firstMetadata)
-            lateFirstWrite.append(completeLine)
-            try lateFirstWrite.write(to: firstMetadata)
-            expect(try firstFeedback.loadMatch(for: first.recent(limit: 1)[0]) == nil,
-                   "a delayed first engine write cannot restore provenance after reprocessing")
-            var fullMetadata = Data(repeating: 0x78, count: HistoryTrialFeedbackStore.metadataByteLimit)
-            fullMetadata[fullMetadata.count - 1] = 0x0a
-            try fullMetadata.write(to: firstMetadata)
-            try firstFeedback.invalidate(sessionID: "trial-session")
-            expect(try Data(contentsOf: firstMetadata).count < 1_024
-                   && FileManager.default.fileExists(atPath: directory.appendingPathComponent("first-runs.previous.jsonl").path),
-                   "History invalidation rotates bounded metadata with the shared engine lock")
-        } catch {
-            expect(false, "isolated trial feedback fixture failed: \(error)")
-        }
-    }
-
-    /// Manual transcript editing (History tab pencil → HistoryStore.updateFinal).
     private static func testHistoryEdit() {
         withHistoryStore { store, _ in
             store.insert(dictation(daysAgo: 0, words: 3, raw: "raw words here"))
@@ -14198,11 +13951,11 @@ private static func testModelUpgradePromptPolicy() {
     func offer(
         onboarded: Bool = true, seen: String? = nil, stt: String = turbo,
         cleanup: Bool = true, writing: String? = CleanupModel.recommendedFastID,
-        legacy: Bool = false, scope: String = "english", ram: Double = 16
+        scope: String = "english", ram: Double = 16
     ) -> ModelUpgradeOffer? {
         ModelUpgradePromptPolicy.offer(
             onboardedBeforeLaunch: onboarded, seenMilestone: seen, sttModel: stt,
-            cleanupEnabled: cleanup, cleanupModel: writing, legacyNativeCleanup: legacy,
+            cleanupEnabled: cleanup, cleanupModel: writing,
             languageScope: scope, ramGB: ram)
     }
     expect(offer(onboarded: false) == nil, "a fresh install never sees the announcement")
@@ -14214,8 +13967,6 @@ private static func testModelUpgradePromptPolicy() {
            "Smart Writing off is not a writing upgrade")
     expect(offer(stt: "/Users/me/ggml-large.bin", writing: lfm3) == nil,
            "a custom local weights file is a deliberate choice, not an upgrade target")
-    expect(offer(stt: STTModel.cohereNanoID, writing: qwen4B, legacy: true) == nil,
-           "the old LFM3 trial switch already runs LFM3")
 
     let english = offer()
     expect(english?.offersSpeech == true && english?.offersWriting == false
@@ -20162,14 +19913,7 @@ static func testMeetingIntelligence() {
         defer { try? FileManager.default.removeItem(at: directory) }
         let database = directory.appendingPathComponent("history.sqlite3")
         var removed: [String] = []
-        var forgetFails = false
-        var forgotten: Set<String> = []
-        let history = HistoryStore(url: database, removeArchivedClip: { removed.append($0) },
-            forgetTrialRuns: { sessions in
-                if forgetFails { throw RetentionFailure.writeFailed }
-                forgotten.formUnion(sessions)
-                return {}
-            })
+        let history = HistoryStore(url: database, removeArchivedClip: { removed.append($0) })
         var old = dictation(daysAgo: 90, words: 3, session: "retained-session")
         old.audioPath = "retained.wav"
         expect(history.insertForTermination(old), "retention fixture persists")
@@ -20188,25 +19932,8 @@ static func testMeetingIntelligence() {
                "a silently refused delete preserves audio and transcript")
         sqlite3_exec(handle, "DROP TRIGGER refuse_cleanup;", nil, nil, nil)
         sqlite3_close(handle)
-        forgetFails = true
-        expect(history.deleteForRetention(current) == nil && history.record(id: original.id) != nil && removed.isEmpty,
-               "trial feedback cleanup failure rolls back transcript removal")
-        forgetFails = false
-        expect(history.deleteForRetention(current) == 1 && removed == ["retained.wav"] && forgotten == ["retained-session"],
-               "confirmed cleanup removes the row before its audio and forgets related trial text")
-
-        let trial = HistoryTrialFeedbackStore(metadataURL: directory.appendingPathComponent("runs.jsonl"),
-                                              feedbackURL: directory.appendingPathComponent("feedback.jsonl"))
-        let feedback = "{\"session_id\":\"erase\",\"raw\":\"private words\"}\n{\"session_id\":\"keep\",\"raw\":\"keep words\"}\n"
-        try! Data(feedback.utf8).write(to: trial.feedbackURL)
-        do {
-            try trial.forget(sessionIDs: ["erase"])
-            let kept = try String(contentsOf: trial.feedbackURL, encoding: .utf8)
-            expect(!kept.contains("private words") && kept.contains("keep words"),
-                   "retention physically removes only matching trial feedback text")
-            expect(try String(contentsOf: trial.metadataURL, encoding: .utf8).contains("\"deleted\":true"),
-                   "retention marks forgotten trial sessions against stale feedback saves")
-        } catch { expect(false, "feedback retention fixture: \(error)") }
+        expect(history.deleteForRetention(current) == 1 && removed == ["retained.wav"],
+               "confirmed cleanup removes the row before its audio")
 
         let domain = "velora-retention-test-" + UUID().uuidString
         let defaults = UserDefaults(suiteName: domain)!
@@ -20327,47 +20054,6 @@ static func testMeetingRetentionSnapshotWrites() {
 }
 
 
-    private static func testRetentionFeedbackRollback() {
-        let root = FileManager.default.temporaryDirectory.appendingPathComponent("velora-retention-rollback-" + UUID().uuidString)
-        try! FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
-        defer { try? FileManager.default.removeItem(at: root) }
-        let trial = HistoryTrialFeedbackStore(metadataURL: root.appendingPathComponent("runs.jsonl"), feedbackURL: root.appendingPathComponent("feedback.jsonl"))
-        let line = "{\"session_id\":\"rollback-session\",\"corrected\":\"preserve my correction\"}\n"
-        try! Data(line.utf8).write(to: trial.feedbackURL)
-        let lockPath = URL(fileURLWithPath: trial.metadataURL.path + ".lock")
-        try! FileManager.default.createDirectory(at: lockPath, withIntermediateDirectories: false)
-        do {
-            try trial.forget(sessionIDs: ["rollback-session"])
-            expect(false, "unwritable metadata must fail feedback deletion")
-        } catch {
-            expect((try? String(contentsOf: trial.feedbackURL, encoding: .utf8)) == line,
-                   "metadata failure restores corrections removed earlier in the cleanup")
-        }
-        try! FileManager.default.removeItem(at: lockPath)
-        let url = root.appendingPathComponent("history.sqlite3")
-        let store = HistoryStore(url: url, forgetTrialRuns: { try trial.beginForget(sessionIDs: $0) })
-        expect(store.insertForTermination(dictation(daysAgo: 90, words: 2, session: "rollback-session")),
-               "commit-failure retention fixture persists")
-        let record = store.recent(limit: 1)[0]
-        let run = HistoryTrialRun(schema: 1, sessionID: "rollback-session", rawSHA256: HistoryTrialRun.sha256(record.raw),
-            finalSHA256: HistoryTrialRun.sha256(record.final), backend: .standard, attemptedBackend: "standard",
-            modelIdentity: "quality-test", applied: true, reason: nil, cleanupMs: 0, cleanupWallMs: 0,
-            recordedAt: Date().timeIntervalSince1970)
-        var metadata = try! JSONEncoder().encode(run); metadata.append(0x0a)
-        try! metadata.write(to: trial.metadataURL)
-        var handle: OpaquePointer?
-        expect(sqlite3_open(url.path, &handle) == SQLITE_OK, "deferred commit fixture opens")
-        defer { sqlite3_close(handle) }
-        let sql = "PRAGMA foreign_keys=ON; CREATE TABLE dependent (history_id INTEGER REFERENCES dictations(id) DEFERRABLE INITIALLY DEFERRED); INSERT INTO dependent VALUES (\(record.id));"
-        expect(sqlite3_exec(handle, sql, nil, nil, nil) == SQLITE_OK, "deferred reference fixture is valid")
-        let candidates = store.retentionCandidates(before: Date().addingTimeInterval(-30 * 86_400))
-        expect(store.deleteForRetention(candidates) == nil && store.record(id: record.id) != nil,
-               "a deferred SQLite commit refusal restores the transcript row")
-        expect((try? String(contentsOf: trial.feedbackURL, encoding: .utf8)) == line,
-               "a deferred commit refusal restores removed feedback without replacing concurrent entries")
-        expect((try? trial.loadMatch(for: record)) == run,
-               "commit recovery cancels deletion provenance markers and restores trial access")
-    }
 // Integrate inside Selftest and call testMeetingRetentionOrphans().
 static func testMeetingRetentionOrphans() {
     let root = FileManager.default.temporaryDirectory.appendingPathComponent("velora-retention-orphans-\(UUID().uuidString)", isDirectory: true)

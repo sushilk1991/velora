@@ -54,10 +54,9 @@ from .cleanup import (
     adaptive_timeout_ms,
 )
 from .cleanup_process import CleanupProcess, respawn_backoff_s
-from .native_cleanup import NATIVE_BACKEND, NativeCleanupRouter
+from .native_cleanup import NativeCleanupRouter
 from .native_contract import build_native_context
-from .native_runtime import MODEL_SHA256 as NATIVE_MODEL_SHA256, discover_package
-from .trial_diagnostics import record_trial_run
+from .native_runtime import discover_package
 from .downloads import DownloadCoordinator, DownloadError, DownloadResult
 from .config import Config, MAX_MODE_NAME_CHARS, velora_home
 from .formatting import STATIC_SYSTEM_PROMPT
@@ -705,7 +704,6 @@ class Session:
         # a later session can neither replace nor orphan them.
         self.cleanup_warmup: asyncio.Task[Any] | None = None
         self.cleanup_warmup_cancel = threading.Event()
-        self.cleanup_trial_usage: dict[str, str] | None = None
         # ONE system prompt for every chunk of this session, computed from the
         # first segment's gate. Per-chunk run_gate applied end-of-utterance
         # transforms (short-utterance period, per-chunk replacements/tag/strip)
@@ -850,9 +848,6 @@ class Engine:
         self._model_notifications: dict[tuple[str, int], _ModelReplies] = {}
         self._adoption_lock = asyncio.Lock()
         self._adopting = False
-        self._native_cleanup_switching = False
-        self._native_cleanup_request_id: str | None = None
-        self._native_cleanup_error: str | None = None
         self._stt_pending: set[asyncio.Future] = set()
         self._stt_quarantined = False
         self._download_sequence: int | None = None
@@ -1018,8 +1013,7 @@ class Engine:
             resume()
 
     def _new_cleanup_process(self, model_id: str, *,
-                             local_model_path: str | None = None,
-                             native: bool | None = None) -> CleanupProcess | NativeCleanupRouter:
+                             local_model_path: str | None = None) -> CleanupProcess | NativeCleanupRouter:
         # Keep logical identity public; every real load/respawn uses the
         # coordinator's verified source rather than acquiring inside a child.
         standard = CleanupProcess(
@@ -1027,15 +1021,11 @@ class Engine:
             local_model_path=local_model_path,
             on_unhealthy=self._queue_cleanup_unhealthy_restart,
         )
-        # LFM3 Fast is native by identity; the experimental flag only routes
-        # other models through the trial kit.
-        use_native = (model_id == models.NATIVE_LFM3_MODEL
-                      or (self.config.experimental_native_cleanup if native is None else native))
-        if use_native:
+        # LFM3 is native by identity.
+        if model_id == models.NATIVE_LFM3_MODEL:
             package = discover_package(self.config.home)
             if package is not None:
                 return NativeCleanupRouter(standard, package)
-            self._native_cleanup_error = "The selected native writing model is unavailable. Retry or choose another writing model."
             raise RuntimeError("selected native writing model is unavailable")
         return standard
 
@@ -1343,16 +1333,14 @@ class Engine:
         cleanup_stop_started = False
         startup_cleanup = kind == "cleanup" and origin is _ModelJobOrigin.startup
         lfm3_cleanup = kind == "cleanup" and model == models.NATIVE_LFM3_MODEL
-        native_cleanup = lfm3_cleanup or (kind == "cleanup" and self.config.experimental_native_cleanup
-                                          and origin is not _ModelJobOrigin.selection)
         try:
             if (origin is _ModelJobOrigin.selection
-                    and self._serving_model(model, kind, native_cleanup)
-                    and await self._keep_serving_model(model, kind, generation, native_cleanup)):
+                    and self._serving_model(model, kind, lfm3_cleanup)
+                    and await self._keep_serving_model(model, kind, generation, lfm3_cleanup)):
                 return None
-            # A trial kit carries its own weights; LFM3 Fast acquires its
-            # pinned GGUF through the same progress/retry coordinator.
-            if not fake_stt_enabled() and (lfm3_cleanup or not native_cleanup):
+            # LFM3 acquires its pinned GGUF through the same progress/retry
+            # coordinator as every other model.
+            if not fake_stt_enabled():
                 if origin is _ModelJobOrigin.selection:
                     # Choosing a failed or superseded model again is the retry.
                     item = next((item for item in self._downloads.snapshot()["downloads"]
@@ -1391,8 +1379,6 @@ class Engine:
                             # Fake-STT fixtures have no acquisition result;
                             # production proxies always receive a verified source.
                             options = {"local_model_path": result.path} if result is not None else {}
-                            if native_cleanup != self.config.experimental_native_cleanup:
-                                options["native"] = native_cleanup
                             candidate = self._new_cleanup_process(model, **options)
                         self._cleanup_loading = candidate
                         loading_candidate = candidate
@@ -1414,10 +1400,7 @@ class Engine:
                     self.config.reload()
                     if kind == "stt":
                         candidate.language = self.config.language
-                    if kind == "cleanup" and origin is _ModelJobOrigin.selection:
-                        self._save_model_choice("cleanup_model", model, native_selected=False)
-                    else:
-                        self._save_model_choice("stt_model" if kind == "stt" else "cleanup_model", model)
+                    self._save_model_choice("stt_model" if kind == "stt" else "cleanup_model", model)
                     old = self.stt if kind == "stt" else self.cleanup
                     if kind == "stt":
                         self.stt = candidate
@@ -1468,9 +1451,9 @@ class Engine:
                         "retryable": False})
             await self._publish_downloads()
             log.warning("%s model acquisition failed: %s (%s)", kind, model, type(error).__name__)
-            # A failed LFM3 download, like any failed acquisition, waits for an
-            # explicit retry; only trial kits (no download) retry their load.
-            if ((result is not None or (native_cleanup and not lfm3_cleanup))
+            # A failed download waits for an explicit retry; only a failed load
+            # of a downloaded model retries itself.
+            if (result is not None
                     and kind == "cleanup" and self.cleanup is None
                     and self.config.cleanup_enabled and not self.shutdown.is_set()):
                 retry_cleanup = True
@@ -1504,7 +1487,6 @@ class Engine:
         if kind == "stt":
             return (self.stt is not None and self.stt.model_id == model
                     and self.stt_ready.is_set())
-        # Leaving the native trial for the same model must still reload it.
         return (self.cleanup is not None and self.cleanup.model_id == model
                 and bool(getattr(self.cleanup, "loaded", False))
                 and native_cleanup == isinstance(self.cleanup, NativeCleanupRouter))
@@ -1528,9 +1510,8 @@ class Engine:
             if kind == "stt":
                 if self.config.stt_model != model:
                     self._save_model_choice("stt_model", model)
-            elif (self.config.cleanup_model != model
-                  or self.config.experimental_native_cleanup):
-                self._save_model_choice("cleanup_model", model, native_selected=False)
+            elif self.config.cleanup_model != model:
+                self._save_model_choice("cleanup_model", model)
             await self._downloads.supersede_inflight(model, kind)
             await self._publish_downloads()
             await self._reply_model_selection(model, kind, generation)
@@ -1734,8 +1715,7 @@ class Engine:
             # Loading an uncached model would download it inside the worker,
             # without progress UI; a failed download waits for the next launch.
             model_id = self.config.cleanup_model
-            native_cleanup = (model_id == models.NATIVE_LFM3_MODEL
-                              or self.config.experimental_native_cleanup)
+            native_cleanup = model_id == models.NATIVE_LFM3_MODEL
             if native_cleanup and discover_package(self.config.home) is None:
                 log.warning("selected native writing model is unavailable; stopped retrying")
                 return True
@@ -2337,10 +2317,6 @@ class Engine:
                 task.add_done_callback(self._model_job_done)
             elif cmd == "set_model":
                 await self._cmd_set_model(msg, wait=False)
-            elif cmd == "set_native_cleanup":
-                task = asyncio.create_task(self._cmd_set_native_cleanup(msg))
-                self._adoption_jobs.add(task)
-                task.add_done_callback(self._model_job_done)
             elif cmd == "reprocess":
                 await self._cmd_reprocess(msg)
             elif cmd == "transcribe_file":
@@ -2745,8 +2721,7 @@ class Engine:
 
     async def _idle_memory_step(self) -> None:
         if (self.config.memory_policy != "save_memory" or not self._cleanup_model_is_idle()
-                or self._adopting or self._stt_pending or self._cleanup_load_lock.locked()
-                or self._native_cleanup_switching):
+                or self._adopting or self._stt_pending or self._cleanup_load_lock.locked()):
             self._idle_since = None
             return
         cleanup = self.cleanup
@@ -3790,10 +3765,7 @@ class Engine:
             final_evt["audio"] = audio_name
         if auto_stopped:
             final_evt["auto_stopped"] = True
-        trial_recorded_at = time.time()
         await self._send(final_evt)
-        self._record_trial_bg(session, raw, text, cleanup_applied, reason,
-                              cleanup_ms, cleanup_wall_ms, trial_recorded_at)
         log.info(
             "session %s done: stt_ms=%d mode=%s reason=%s cleanup_ms=%d "
             "cleanup_wall_ms=%d cleanup_applied=%s recovery_pending=%s "
@@ -4776,11 +4748,6 @@ class Engine:
                         formatting.encode_breaks(gate.text), gate.system_prompt or STATIC_SYSTEM_PROMPT,
                         **kwargs)
             if session is not None:
-                session.cleanup_trial_usage = {
-                    "backend": getattr(result, "backend", "standard" if result.applied else "raw"),
-                    "attempted_backend": getattr(result, "attempted_backend", "standard"),
-                    "model_identity": getattr(result, "model_identity", config.cleanup_model),
-                }
                 # A one-piece dictation uses the unchanged model call above;
                 # its completion still advances the same app stall detector.
                 await self._send({
@@ -4954,35 +4921,6 @@ class Engine:
         self._restart_if_cleanup_unhealthy()
         return result.text if result.applied else ""
 
-    def _record_trial_bg(self, session: Session, raw: str, final: str,
-                         applied: bool, reason: str, cleanup_ms: int,
-                         cleanup_wall_ms: int, recorded_at: float) -> None:
-        """Persist text-free provenance after delivery, outside stop-to-paste."""
-        if not self.config.experimental_native_cleanup:
-            return
-        native_selected = isinstance(self.cleanup, NativeCleanupRouter) and self.cleanup.native_enabled
-        selected_backend = NATIVE_BACKEND if native_selected else "standard"
-        selected_identity = NATIVE_MODEL_SHA256 if native_selected else self.config.cleanup_model
-        usage = session.cleanup_trial_usage or {
-            "backend": selected_backend if applied else "raw",
-            "attempted_backend": selected_backend if cleanup_ms or applied else "bypass",
-            "model_identity": selected_identity if cleanup_ms or applied else "",
-        }
-
-        async def write() -> None:
-            try:
-                await asyncio.to_thread(
-                    record_trial_run, self.config.home, session.id, raw, final,
-                    **usage, applied=applied, reason=reason,
-                    cleanup_ms=cleanup_ms, cleanup_wall_ms=cleanup_wall_ms,
-                    recorded_at=recorded_at)
-            except Exception:
-                log.warning("could not save local trial details", exc_info=True)
-
-        task = asyncio.create_task(write())
-        self._archive_tasks.add(task)
-        task.add_done_callback(self._archive_tasks.discard)
-
     def _archive_audio_bg(self, session: Session) -> str | None:
         """Kick off archiving the session's PCM without blocking the caller.
         Returns the deterministic clip name the write will produce (None when
@@ -5019,93 +4957,7 @@ class Engine:
 
     # ---------------- misc commands ----------------
 
-    async def _cmd_set_native_cleanup(self, msg: dict[str, Any]) -> None:
-        enabled, request_id = msg.get("enabled"), msg.get("request_id")
-        valid_id = isinstance(request_id, str) and 1 <= len(request_id) <= 128
-
-        async def reject(message: str) -> None:
-            self._native_cleanup_error = message
-            await self._cmd_status(native_request_id=request_id if valid_id else None)
-
-        if type(enabled) is not bool or not valid_id:
-            await reject("Invalid experimental cleanup selection.")
-            return
-        if (not self._model_idle("cleanup") or self._native_cleanup_switching
-                or self._adopting or self._cleanup_load_lock.locked()
-                or self._adoption_lock.locked() or self._cleanup_loading is not None
-                or any(not job.done() for job in self._model_jobs.values())):
-            await reject("Velora is busy. Change cleanup after the current work finishes.")
-            return
-        package = discover_package(self.config.home) if enabled else None
-        if enabled and package is None:
-            await reject("The native trial package is not installed or valid.")
-            return
-        if enabled and not self.config.cleanup_enabled:
-            await reject("Enable AI writing before choosing its model.")
-            return
-        if not enabled and self.config.cleanup_model == models.NATIVE_LFM3_MODEL:
-            await reject("LFM3 Fast always runs natively. Choose another writing model instead.")
-            return
-        previous = self.config.experimental_native_cleanup
-        original = self.cleanup
-        candidate = original
-        self._native_cleanup_switching = True
-        self._native_cleanup_request_id = request_id
-        self._native_cleanup_error = None
-        self._adopting = True
-        await self._cmd_status(native_request_id=request_id)
-        try:
-            async with self._adoption_lock:
-                async with self._cleanup_load_lock:
-                    await self._cancel_idle_mining()
-                    self._cancel_action_cleanup()
-                    if enabled and not isinstance(candidate, NativeCleanupRouter):
-                        if original is None:
-                            candidate = self._new_cleanup_process(self.config.cleanup_model, native=True)
-                            await candidate.load_async(STATIC_SYSTEM_PROMPT)
-                        else:
-                            candidate = NativeCleanupRouter(original, package, enabled=False)
-                    if isinstance(candidate, NativeCleanupRouter) and original is not None:
-                        await candidate.set_enabled(enabled)
-                    if self.shutdown.is_set():
-                        raise RuntimeError("engine is shutting down")
-                    self.config.data["experimental_native_cleanup"] = enabled
-                    self.config.save(keys={"experimental_native_cleanup"})
-                    self.cleanup = candidate
-                    if not enabled and candidate is None:
-                        self._queue_model_job(self.config.cleanup_model, "cleanup",
-                                              client_generation=self._client_gen)
-        except (Exception, asyncio.CancelledError) as exc:
-            self.config.data["experimental_native_cleanup"] = previous
-            if original is None and candidate is not None:
-                try:
-                    await candidate.aclose()
-                except BaseException:
-                    # Keep an unreaped owner reachable so a later selection
-                    # cannot load a second writing model beside it.
-                    self.cleanup = candidate
-                    log.warning("fresh native cleanup retirement did not settle", exc_info=True)
-                else:
-                    self.cleanup = None
-            elif isinstance(candidate, NativeCleanupRouter):
-                try:
-                    await candidate.set_enabled(previous)
-                except BaseException:
-                    # Retain the exclusive owner even if a failed reap prevents
-                    # rollback. A bare standard proxy must not load beside it.
-                    log.warning("native cleanup rollback did not settle", exc_info=True)
-                self.cleanup = candidate if candidate.native_active else original
-            self._native_cleanup_error = (
-                "The cleanup change was cancelled." if isinstance(exc, asyncio.CancelledError)
-                else "The cleanup change failed. The previous choice is retained; retry or restart Velora.")
-            log.warning("experimental cleanup selection failed: %s", type(exc).__name__)
-        finally:
-            self._adopting = False
-            self._native_cleanup_switching = False
-            self._native_cleanup_request_id = request_id
-            await self._cmd_status(native_request_id=request_id)
-
-    async def _cmd_status(self, *, native_request_id: str | None = None) -> None:
+    async def _cmd_status(self) -> None:
         await self._send(
             {
                 "event": "status",
@@ -5121,11 +4973,6 @@ class Engine:
                 "cleanup_loaded": bool(self.cleanup and self.cleanup.loaded),
                 "active_cleanup_model": (getattr(self.cleanup, "effective_model_id", self.cleanup.model_id)
                                          if self.cleanup is not None else None),
-                "native_cleanup_available": discover_package(self.config.home) is not None,
-                "native_cleanup_enabled": self.config.experimental_native_cleanup,
-                "native_cleanup_switching": self._native_cleanup_switching,
-                "native_cleanup_request_id": native_request_id or self._native_cleanup_request_id,
-                "native_cleanup_error": self._native_cleanup_error or getattr(self.cleanup, "native_error", None),
                 "save_audio": self.config.save_audio,
                 "audio_retention_days": self.config.audio_retention_days,
                 "language": self.config.language,
@@ -5219,25 +5066,18 @@ class Engine:
             if isinstance(error, Exception):
                 raise error
 
-    def _save_model_choice(self, key: str, model_id: str, *, native_selected: bool | None = None) -> None:
+    def _save_model_choice(self, key: str, model_id: str) -> None:
         """Save `model_id` as the config's `key`.
 
         A save that fails, on a full disk say, leaves the in-memory config
         as it was, so it never names a model the switch did not put in place.
         """
         previous = self.config.data.get(key)
-        previous_native = self.config.data.get("experimental_native_cleanup")
         self.config.data[key] = model_id
-        keys = {key}
-        if native_selected is not None:
-            self.config.data["experimental_native_cleanup"] = native_selected
-            keys.add("experimental_native_cleanup")
         try:
-            self.config.save(keys=keys)
+            self.config.save(keys={key})
         except Exception:
             self.config.data[key] = previous
-            if native_selected is not None:
-                self.config.data["experimental_native_cleanup"] = previous_native
             raise
 
     async def _close_replaced(self, old: CleanupProcess) -> None:

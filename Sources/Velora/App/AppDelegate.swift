@@ -1065,7 +1065,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 sttModel: config.sttModel,
                 cleanupEnabled: config.cleanupEnabled,
                 cleanupModel: config.cleanupModel,
-                legacyNativeCleanup: config.legacyNativeCleanupEnabled,
                 languageScope: config.languageScope,
                 ramGB: Double(ProcessInfo.processInfo.physicalMemory) / 1_073_741_824)
         else { return }

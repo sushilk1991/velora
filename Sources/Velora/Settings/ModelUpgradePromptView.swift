@@ -43,15 +43,13 @@ enum ModelUpgradePromptPolicy {
         sttModel: String,
         cleanupEnabled: Bool,
         cleanupModel: String?,
-        legacyNativeCleanup: Bool,
         languageScope: String,
         ramGB: Double
     ) -> ModelUpgradeOffer? {
         guard onboardedBeforeLaunch, seenMilestone != milestone else { return nil }
         let speechUpgrade = speechUpgradeApplies(sttModel)
         let writingUpgrade = writingUpgradeApplies(
-            cleanupEnabled: cleanupEnabled, cleanupModel: cleanupModel,
-            legacyNativeCleanup: legacyNativeCleanup)
+            cleanupEnabled: cleanupEnabled, cleanupModel: cleanupModel)
         guard speechUpgrade || writingUpgrade else { return nil }
 
         var options: [ModelUpgradeOffer.SpeechOption] = []
@@ -82,11 +80,11 @@ enum ModelUpgradePromptPolicy {
     }
 
     /// Smart Writing on, running something other than LFM3 Fast. An unset
-    /// model is the LFM3 default; the old trial switch also runs LFM3.
+    /// model is the LFM3 default.
     static func writingUpgradeApplies(
-        cleanupEnabled: Bool, cleanupModel: String?, legacyNativeCleanup: Bool
+        cleanupEnabled: Bool, cleanupModel: String?
     ) -> Bool {
-        guard cleanupEnabled, !legacyNativeCleanup,
+        guard cleanupEnabled,
               let model = cleanupModel, !model.isEmpty else { return false }
         return model != CleanupModel.recommendedFastID
     }

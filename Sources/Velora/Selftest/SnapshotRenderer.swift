@@ -283,7 +283,7 @@ enum SnapshotRenderer {
         let offer = ModelUpgradePromptPolicy.offer(
             onboardedBeforeLaunch: true, seenMilestone: nil, sttModel: turbo,
             cleanupEnabled: true, cleanupModel: CleanupModel.maxAccuracy8BitID,
-            legacyNativeCleanup: false, languageScope: "english", ramGB: 16)!
+            languageScope: "english", ramGB: 16)!
         let prompt = ModelUpgradePromptModel(offer: offer)
         let promptView = NSHostingView(rootView: ModelUpgradePromptView(model: prompt))
         let fitting = promptView.fittingSize

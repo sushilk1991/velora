@@ -111,30 +111,6 @@ enum PillVisibility: CaseIterable, Identifiable {
     }
 }
 
-/// The engine's report on the LFM3 trial switch (`experimental_native_cleanup`).
-/// Read-only since LFM3 Fast became an ordinary writing model selected with
-/// `set_model`: an install that turned the trial on still runs LFM3, and
-/// Settings shows it as LFM3 Fast. Engines without the fields leave it off.
-struct LegacyNativeCleanupStatus: Equatable {
-    private(set) var enabled = false
-    private(set) var switching = false
-    private(set) var error: String?
-
-    mutating func apply(_ payload: [String: Any]) {
-        guard let enabled = payload["native_cleanup_enabled"] as? Bool,
-              let switching = payload["native_cleanup_switching"] as? Bool else { return }
-        self.enabled = enabled
-        self.switching = switching
-        error = (payload["native_cleanup_error"] as? String).flatMap { $0.isEmpty ? nil : $0 }
-    }
-
-    /// A switch in flight cannot finish without its engine; the next status
-    /// reply reports the choice that stuck.
-    mutating func disconnect() {
-        switching = false
-    }
-}
-
 /// Observable bridge between the SwiftUI settings/onboarding UI and
 /// `AppConfig` + the engine. Writing a property persists it and, where
 /// relevant, pushes `reload_config` / `set_model` to the engine.
@@ -353,7 +329,6 @@ final class SettingsModel: ObservableObject {
     /// first status lands. The recommendation is `CleanupModel.recommendedFastID`
     /// on every Mac, so the engine's RAM-tier suggestion is not mirrored.
     @Published var cleanupModel: String = ""
-    @Published private(set) var legacyNativeCleanup = LegacyNativeCleanupStatus()
     /// Set only while `selectWritingModel` turns Smart Writing on, so the
     /// `cleanupEnabled` observer acquires that model, not the saved one.
     private var cleanupModelOnEnable: String?
@@ -388,16 +363,12 @@ final class SettingsModel: ObservableObject {
 
     /// The Smart Writing answer live state reads as (Settings › Models).
     var smartWritingChoice: SmartWritingChoice {
-        SmartWritingChoice(
-            cleanupEnabled: cleanupEnabled, cleanupModel: cleanupModel,
-            legacyNativeCleanup: legacyNativeCleanup.enabled)
+        SmartWritingChoice(cleanupEnabled: cleanupEnabled, cleanupModel: cleanupModel)
     }
 
-    /// Whether `id` is the writing model serving dictation now. LFM3 run
-    /// through the trial switch counts as LFM3 Fast.
+    /// Whether `id` is the writing model serving dictation now.
     func isActiveWritingModel(_ id: String) -> Bool {
         guard cleanupEnabled else { return false }
-        if legacyNativeCleanup.enabled { return id == CleanupModel.recommendedFastID }
         return id == cleanupModel
     }
 
@@ -435,7 +406,7 @@ final class SettingsModel: ObservableObject {
     /// off or the engine has not named one yet.
     var activeWritingModelID: String {
         guard cleanupEnabled else { return "" }
-        return legacyNativeCleanup.enabled ? CleanupModel.recommendedFastID : cleanupModel
+        return cleanupModel
     }
 
     /// The model serving `kind`, which a cancelled switch reverts to.
@@ -554,14 +525,7 @@ final class SettingsModel: ObservableObject {
                 forName: .veloraEngineStateChanged, object: supervisor, queue: .main
             ) { [weak self] _ in
                 guard let self, let supervisor = self.supervisor else { return }
-                switch supervisor.state {
-                case .stopped, .launching, .degraded:
-                    self.legacyNativeCleanup.disconnect()
-                case .ready:
-                    self.requestStatus()
-                case .connecting:
-                    break
-                }
+                if supervisor.state == .ready { self.requestStatus() }
             }
         }
         // A position change made from the HUD's context menu (or a drag that
@@ -763,7 +727,6 @@ final class SettingsModel: ObservableObject {
 
     private func applyStatus(_ payload: [String: Any]?) {
         guard let payload else { return }
-        legacyNativeCleanup.apply(payload)
         if payload.keys.contains("storage_error") {
             storageError = payload["storage_error"] as? String
             storageRevision += 1
@@ -995,12 +958,9 @@ final class SettingsModel: ObservableObject {
             supervisor?.send(["cmd": "reload_config"])
             if cleanupEnabled {
                 // Opting back into writing also acquires/loads its weights:
-                // the model just chosen, else the saved one (LFM3 for a
-                // trial-switch install), else the default.
-                let saved = legacyNativeCleanup.enabled || config.legacyNativeCleanupEnabled
-                    ? CleanupModel.recommendedFastID : config.cleanupModel
+                // the model just chosen, else the saved one, else the default.
                 downloads.select(
-                    model: cleanupModelOnEnable ?? saved ?? CleanupModel.recommendedFastID,
+                    model: cleanupModelOnEnable ?? config.cleanupModel ?? CleanupModel.recommendedFastID,
                     kind: .cleanup)
             }
         }
