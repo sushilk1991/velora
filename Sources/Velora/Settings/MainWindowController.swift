@@ -437,7 +437,7 @@ struct MainRootView: View {
     let actions: MainWindowActions
 
     var body: some View {
-        WindowShell(detailEdges: .padded) {
+        WindowShell {
             MainSidebar(selection: selection, supervisor: supervisor)
         } detail: {
             detail(for: selection.current)

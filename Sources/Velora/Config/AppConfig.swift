@@ -1360,15 +1360,6 @@ final class AppConfig {
         }
     }
 
-    func excludeInputDevice(_ uid: String) {
-        guard let uid = MicrophoneSelection.Ladder.identity(uid) else { return }
-        excludedInputDeviceUIDs = excludedInputDeviceUIDs + [uid]
-    }
-
-    func includeInputDevice(_ uid: String) {
-        excludedInputDeviceUIDs = excludedInputDeviceUIDs.filter { $0 != uid }
-    }
-
     /// "system" | "light" | "dark"
     var appearance: String {
         get { readSetting(\.general.appearance) }

@@ -448,7 +448,6 @@ extension ActionPlan {
         /// GitHub, Linear; treating only bare Return as committing was a
         /// reviewed bypass. ⌘K stays a shortcut: its key is k, not return.
         static let committingKeys: Set<String> = ["return", "enter"]
-        static let destructiveKeys: Set<String> = ["delete", "forward_delete"]
         /// The complete unmodified-key surface. Text entry uses bounded
         /// type_text/paste_text; bare Space, Delete, function keys, navigation
         /// keys, and Return/Enter (behind its action-owned-text gate) are allowed.

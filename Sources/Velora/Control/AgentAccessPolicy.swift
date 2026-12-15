@@ -76,8 +76,6 @@ final class AgentAccessPolicy {
                     object: allowed, userInfo: ["capability": capability.rawValue])
     }
 
-    var enabledNames: [String] { AgentCapability.allCases.filter(allows).map(\.rawValue) }
-
     static func required(for command: String) -> [AgentCapability] {
         switch command {
         case "recent", "search", "stats": return [.history]

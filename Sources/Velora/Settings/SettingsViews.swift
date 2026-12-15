@@ -28,18 +28,6 @@ enum SettingsTab: String, CaseIterable, Identifiable {
         case .advanced: return "gearshape.2.fill"
         }
     }
-
-    /// Sidebar icon tile color — deliberate, System Settings-style palette
-    /// (one hue per section, not per row).
-    var tileColor: Color {
-        switch self {
-        case .general: return .gray
-        case .dictation: return .red
-        case .shortcuts: return .blue
-        case .models: return .purple
-        case .advanced: return Color(nsColor: .darkGray)
-        }
-    }
 }
 
 /// Bundle identity shared by the sidebar header and the About pane — one

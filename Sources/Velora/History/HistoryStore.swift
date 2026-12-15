@@ -715,33 +715,6 @@ final class HistoryStore {
         return candidates.count
     }
 
-    /// Looks up the clip basename for a row. MUST be called on `queue`.
-    private func audioPathOnQueue(forID id: Int64) -> String? {
-        var stmt: OpaquePointer?
-        guard sqlite3_prepare_v2(
-            db, "SELECT audio_path FROM dictations WHERE id = ?;", -1, &stmt, nil) == SQLITE_OK
-        else { return nil }
-        defer { sqlite3_finalize(stmt) }
-        sqlite3_bind_int64(stmt, 1, id)
-        guard sqlite3_step(stmt) == SQLITE_ROW else { return nil }
-        return columnText(stmt, 0)
-    }
-
-    /// Every non-null clip basename in the store. MUST be called on `queue`.
-    private func allAudioPathsOnQueue() -> [String] {
-        var stmt: OpaquePointer?
-        guard sqlite3_prepare_v2(
-            db, "SELECT audio_path FROM dictations WHERE audio_path IS NOT NULL;",
-            -1, &stmt, nil) == SQLITE_OK
-        else { return [] }
-        defer { sqlite3_finalize(stmt) }
-        var names: [String] = []
-        while sqlite3_step(stmt) == SQLITE_ROW {
-            if let name = columnText(stmt, 0) { names.append(name) }
-        }
-        return names
-    }
-
     /// Deletes an archived clip by basename (ignores a missing file).
     private static func removeClip(_ name: String) {
         guard let url = AppConfig.archivedAudioURL(name: name) else { return }

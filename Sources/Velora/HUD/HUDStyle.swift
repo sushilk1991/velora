@@ -209,7 +209,6 @@ enum HUDGeometry {
     static let recordingClusterWidth =
         dotDiameter + VeloraSpacing.s + waveformSize.width
     static let recordingTimerWidth = textWidth("59:59", font: timerFont)
-    static let maximumTimerWidth = textWidth("24:00:00", font: timerFont)
     static let meetingTimerWidth: CGFloat = 52
     static let meetingTitleWidth: CGFloat = 112
     static let meetingStopButtonSide: CGFloat = 22

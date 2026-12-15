@@ -195,11 +195,6 @@ enum WindowShellMetrics {
     static let railInset: CGFloat = VeloraSpacing.s
     /// `PaneHeader` height — both shells place this under `detailTop`.
     static let titleHeight: CGFloat = 36
-    /// The inset a grouped `Form` puts around its sections. A Form pane's
-    /// `PaneHeader` moves right by this much so the title lines up with
-    /// the cards (measured: title x 228, cards x 248 before).
-    static let formInset: CGFloat = 20
-
     /// Room above the first rail row: clearance minus the outer and inner
     /// insets `FloatingSidebar` already applies.
     ///
@@ -223,36 +218,15 @@ enum WindowShellMetrics {
 /// `PaneHeader` at the top of `detail` so the title baseline is identical
 /// by construction, not by copying padding numbers.
 struct WindowShell<Sidebar: View, Detail: View>: View {
-    /// How the detail column meets the window's trailing and bottom edges.
-    enum DetailEdges {
-        /// Card panes: the shell pads the trailing and bottom edges.
-        case padded
-        /// Grouped-Form panes: the Form scrolls to the window edge and
-        /// brings its own inset. Padding it too clipped the last footer
-        /// 22 pt above the window bottom (owner screenshot).
-        case formScrolls
-    }
-
-    private let detailEdges: DetailEdges
     private let sidebar: Sidebar
     private let detail: Detail
 
     init(
-        detailEdges: DetailEdges = .padded,
         @ViewBuilder sidebar: () -> Sidebar,
         @ViewBuilder detail: () -> Detail
     ) {
-        self.detailEdges = detailEdges
         self.sidebar = sidebar()
         self.detail = detail()
-    }
-
-    private var trailingPadding: CGFloat {
-        detailEdges == .padded ? WindowShellMetrics.detailTrailing : 0
-    }
-
-    private var bottomPadding: CGFloat {
-        detailEdges == .padded ? WindowShellMetrics.detailBottom : 0
     }
 
     var body: some View {
@@ -262,8 +236,8 @@ struct WindowShell<Sidebar: View, Detail: View>: View {
             detail
                 .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
                 .padding(.top, WindowShellMetrics.detailTop)
-                .padding(.trailing, trailingPadding)
-                .padding(.bottom, bottomPadding)
+                .padding(.trailing, WindowShellMetrics.detailTrailing)
+                .padding(.bottom, WindowShellMetrics.detailBottom)
                 .padding(.leading, WindowShellMetrics.detailColumnLeading)
         }
         .background(WindowGlow())
