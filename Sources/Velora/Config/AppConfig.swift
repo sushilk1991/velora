@@ -110,8 +110,7 @@ struct STTModel: Identifiable, Equatable {
     }
 
     static var defaultID: String {
-        recommended(languageScope: "multilingual",
-                    ramGB: Double(ProcessInfo.processInfo.physicalMemory) / 1_073_741_824)
+        recommended(languageScope: "multilingual", ramGB: physicalRAMGB)
     }
 
     /// Catalog IDs a later build replaced; a saved choice reads as its
@@ -119,6 +118,31 @@ struct STTModel: Identifiable, Equatable {
     static let superseded = [
         "mlx-community/Qwen3-ASR-1.7B-8bit": "mlx-community/Qwen3-ASR-1.7B-5bit",
     ]
+
+    /// Speech models the picker no longer offers. Mirrors
+    /// `models.REMOVED_STT_MODELS` in the engine.
+    static let retired: Set<String> = [
+        "ggerganov/whisper.cpp:ggml-tiny.en", "ggerganov/whisper.cpp:ggml-base.en",
+        "ggerganov/whisper.cpp:ggml-base", "ggerganov/whisper.cpp:ggml-small.en",
+        "ConwayResearch/Underdog-Bark-3.0", "ConwayResearch/Underdog-Bark-3.0-Clean",
+        "ConwayResearch/Underdog-Bark-3.0:coreml-ane",
+        "mlx-community/whisper-large-v3-mlx", "mlx-community/whisper-large-v3-turbo-q4",
+        "knownsense/whisper-hindi-apex-mlx",
+        "mlx-community/parakeet-tdt-0.6b-v2", "mlx-community/parakeet-tdt-0.6b-v2:int8",
+    ]
+
+    /// A saved choice as the app and engine should read it: a retired model
+    /// becomes the scope-and-RAM recommendation (the engine applies the same
+    /// rule to config.json); a superseded one reads as its successor.
+    static func resolved(_ saved: String, languageScope: String, ramGB: Double) -> String {
+        retired.contains(saved)
+            ? recommended(languageScope: languageScope, ramGB: ramGB)
+            : (superseded[saved] ?? saved)
+    }
+
+    static var physicalRAMGB: Double {
+        Double(ProcessInfo.processInfo.physicalMemory) / 1_073_741_824
+    }
 }
 
 /// A Smart Writing (cleanup) model the app names before the engine's first
@@ -445,6 +469,22 @@ final class AppConfig {
         }
         localSettings = Self.migratedLocalSettings(defaults: defaults)
         loadOrMigrateSettings()
+        dropRetiredSpeechModels()
+    }
+
+    /// Persist once what the getters already resolve, so the stored settings
+    /// stop carrying a speech model the app no longer offers. A keyboard
+    /// route on one follows the selected model.
+    private func dropRetiredSpeechModels() {
+        let selected = sttModel
+        updateSettings { settings in
+            if STTModel.retired.contains(settings.models.speech) {
+                settings.models.speech = selected
+            }
+            for (source, route) in settings.models.keyboardRoutes where STTModel.retired.contains(route.model) {
+                settings.models.keyboardRoutes[source]?.model = selected
+            }
+        }
     }
 
     private func loadOrMigrateSettings() {
@@ -1331,8 +1371,9 @@ final class AppConfig {
 
     var sttModel: String {
         get {
-            let saved = readSetting(\.models.speech)
-            return STTModel.superseded[saved] ?? saved
+            STTModel.resolved(readSetting(\.models.speech),
+                              languageScope: readSetting(\.models.languageScope),
+                              ramGB: STTModel.physicalRAMGB)
         }
         set {
             updateSettings { $0.models.speech = newValue }

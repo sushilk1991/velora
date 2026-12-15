@@ -3169,6 +3169,19 @@ def test_engine_starts_on_the_recommendation_when_the_saved_speech_model_was_rem
     assert eng.stt.model_id == server_mod.models.COHERE_NANO_MODEL
 
 
+async def test_reprocess_refuses_a_removed_speech_model(engine):
+    eng, sock = engine
+    client = await connect(sock)
+    await client.recv_event("ready")
+    audio = eng.audio.save("removed-model", AUDIO)
+    await client.send_json({"cmd": "reprocess", "audio": audio, "id": 7,
+                            "stt_model": "ConwayResearch/Underdog-Bark-3.0"})
+    failed = await client.recv_event("reprocess_failed")
+    assert failed["id"] == 7 and failed["code"] == "invalid_arguments"
+    assert eng._reprocess_backend is None
+    client.close()
+
+
 async def test_status_and_reload(engine):
     eng, sock = engine
     client = await connect(sock)

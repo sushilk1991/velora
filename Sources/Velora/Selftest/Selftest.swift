@@ -19862,6 +19862,37 @@ static func testMeetingIntelligence() {
             let config = AppConfig(defaults: defaults, settingsFileURL: settingsURL,
                                    engineConfigURL: engineURL, registerDefaults: false)
             let engineBefore = try Data(contentsOf: engineURL)
+            // A speech model the picker dropped resolves to the scope's
+            // recommendation, reaches the engine payload, and is stored once.
+            for (scope, expected) in [("english", STTModel.cohereNanoID),
+                                      ("multilingual", STTModel.recommended(
+                                        languageScope: "multilingual", ramGB: STTModel.physicalRAMGB))] {
+                let retiredURL = directory.appendingPathComponent("retired-\(scope).json")
+                let retiredEngine = directory.appendingPathComponent("retired-\(scope)-engine.json")
+                var stale = SettingsDocument.defaults
+                stale.settings.models.speech = "ConwayResearch/Underdog-Bark-3.0"
+                stale.settings.models.languageScope = scope
+                stale.settings.models.keyboardRoutes = [
+                    "route.retired": KeyboardSpeechRoute(language: "hi", model: "knownsense/whisper-hindi-apex-mlx"),
+                    "route.kept": KeyboardSpeechRoute(language: "es", model: "mlx-community/whisper-large-v3-turbo")]
+                try SettingsDocumentCodec.encode(stale).write(to: retiredURL)
+                let retired = AppConfig(defaults: defaults, settingsFileURL: retiredURL,
+                                        engineConfigURL: retiredEngine, registerDefaults: false)
+                _ = retired.writeEngineConfig()
+                let payload = (try? JSONSerialization.jsonObject(
+                    with: Data(contentsOf: retiredEngine))) as? [String: Any]
+                let stored = try SettingsDocumentCodec.decode(Data(contentsOf: retiredURL)).settings.models
+                expect(retired.sttModel == expected && payload?["stt_model"] as? String == expected
+                       && stored.speech == expected
+                       && stored.keyboardRoutes["route.retired"]?.model == expected
+                       && stored.keyboardRoutes["route.kept"]?.model == "mlx-community/whisper-large-v3-turbo",
+                       "a retired speech model reads, persists and reaches the engine as the \(scope) recommendation")
+            }
+            expect(STTModel.resolved("/Users/me/ggml-large.bin", languageScope: "english", ramGB: 36)
+                   == "/Users/me/ggml-large.bin"
+                   && STTModel.resolved("mlx-community/parakeet-tdt-0.6b-v3", languageScope: "english", ramGB: 36)
+                   == "mlx-community/parakeet-tdt-0.6b-v3",
+                   "custom local files and kept models are never rewritten")
             config.interfaceLanguage = .spanish
             config.soundSet = .soft
             let engineAfter = try Data(contentsOf: engineURL)

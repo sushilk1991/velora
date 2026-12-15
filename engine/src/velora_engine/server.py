@@ -5974,6 +5974,10 @@ class Engine:
             await self._reprocess_failed(
                 msg, "reprocess: missing 'audio'", "invalid_arguments")
             return
+        if msg.get("stt_model") in models.REMOVED_STT_MODELS:
+            await self._reprocess_failed(
+                msg, "reprocess: that speech model is no longer offered", "invalid_arguments")
+            return
         recovery = msg.get("recovery") is True
         if recovery and (
             self.session is not None
