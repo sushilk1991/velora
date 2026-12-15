@@ -10,6 +10,7 @@ from test_actions import HibernatedPlanner, _structured_send_ui, send_start, tur
 from test_native_cleanup import backends, router  # noqa: F401
 from test_server import connect, engine  # noqa: F401
 from velora_engine import action_brain, actions, formatting, native_runtime
+from velora_engine import server as server_mod
 from velora_engine.preview_agreement import PreviewState
 from velora_engine.server import Engine, Session, _project_partial
 
@@ -277,3 +278,43 @@ async def test_native_whole_text_fallback_uses_student_even_with_chunks(live):
     assert len(runtime.calls) == 1
     assert json.loads(runtime.calls[0][1])["transcript"] == raw
     await task
+
+
+def _echo_student(runtime, monkeypatch):
+    """Reply with each piece's transcript; a non-JSON (generic) request fails."""
+    async def generate(system, user, **kwargs):
+        runtime.calls.append((system, user, kwargs))
+        return {**runtime.response, "text": json.loads(user)["transcript"]}
+    monkeypatch.setattr(runtime, "generate", generate)
+
+
+def _assert_student_pieces(runtime, raw):
+    assert len(runtime.calls) > 1
+    pieces = [json.loads(user)["transcript"] for _, user, _ in runtime.calls]
+    assert " ".join(pieces).split() == raw.split()
+    assert all(kwargs["draft_text"] == piece for (_, _, kwargs), piece in zip(runtime.calls, pieces))
+
+
+async def test_long_whole_text_pieces_use_student_contract(live, monkeypatch):
+    # Long non-streamed takes are split into pieces; each piece must reach the
+    # student in its trained JSON contract, never the generic stream prompt.
+    eng, session, runtime, _ = live
+    monkeypatch.setattr(server_mod, "CLEANUP_SINGLE_CALL_UNITS", 4)
+    monkeypatch.setattr(server_mod, "CLEANUP_PIECE_WORDS", 5)
+    raw = "please keep this first sentence and also keep this second sentence intact"
+    _echo_student(runtime, monkeypatch)
+    _, _, _, applied, reason = await eng._apply_formatting(raw, None, None, None, session=session)
+    assert applied and reason == "chunked"
+    _assert_student_pieces(runtime, raw)
+
+
+async def test_long_streaming_tail_pieces_use_student_contract(live, monkeypatch):
+    eng, session, runtime, _ = live
+    monkeypatch.setattr(server_mod, "CLEANUP_SINGLE_CALL_UNITS", 4)
+    monkeypatch.setattr(server_mod, "CLEANUP_PIECE_WORDS", 5)
+    session.stream_prompt = "Qwen stream prompt"
+    raw = "the final tail runs long enough to need several bounded pieces here"
+    _echo_student(runtime, monkeypatch)
+    result = await eng._clean_bounded_tail(session, raw, None)
+    assert result.applied
+    _assert_student_pieces(runtime, raw)

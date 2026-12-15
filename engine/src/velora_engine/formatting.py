@@ -392,7 +392,9 @@ def _tidy_whitespace(text: str) -> str:
     return text.strip() + trailing
 
 
-_SENTENCE_END_RE = re.compile(r"[.!?…](?:['\")\]]*)$")
+# Native-script terminators (Devanagari danda, CJK, Arabic) end a sentence too;
+# a Latin period after them is the "।." bug.
+_SENTENCE_END_RE = re.compile(r"[.!?…।॥。！？؟](?:['\")\]]*)$")
 _INTERNAL_TERMINATOR_RE = re.compile(r"[.!?…]\s+\S")
 
 

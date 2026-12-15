@@ -436,6 +436,8 @@ class _CleanupContext:
     stream_prompt: str
     stream_allowed_terms: list[str]
     stream_prefix_candidates: list[tuple[str, str]]
+    # The take's student controls; each piece sends its own transcript.
+    native_context: dict[str, Any] | None = None
 
 
 def _cleanup_units(raw: str) -> int:
@@ -3973,17 +3975,22 @@ class Engine:
             cleanup = self.cleanup
             if system_prompt is None or cleanup is None:
                 return _ChunkResult(fallback(), 0)
-            if (isinstance(session, Session) and isinstance(cleanup, NativeCleanupRouter)
+            if (isinstance(cleanup, NativeCleanupRouter)
                     and cleanup.native_enabled and not romanize):
-                gate, native_context = self._native_stream_request(session, seg_raw)
+                # The student only knows its trained JSON contract; the generic
+                # prompt below makes it drop content and obey dictated text.
+                live = isinstance(session, Session)
+                native_context = (self._native_stream_request(session, seg_raw)[1]
+                                  if live else session.native_context)
                 if native_context is not None:
                     result = await cleanup.cleanup_dictation(
                         seg_raw, system_prompt, native_context,
                         timeout_ms=timeout_ms, cancel_event=cancel_event,
                         allowed_terms=session.stream_allowed_terms, copy_draft=True,
                     )
-                    return _ChunkResult(result.text if result.applied else seg_raw,
-                                        result.ms, applied=result.applied)
+                    if result.applied:
+                        return _ChunkResult(result.text, result.ms, applied=True)
+                    return _ChunkResult(seg_raw if live else fallback(), result.ms)
             piece = timeout_ms is not None
             if prev_text:
                 # Context follows the stable prefix. Bounded pieces need more
@@ -4180,10 +4187,16 @@ class Engine:
         """Keep either final-tail seam within the same per-call budget."""
         if _cleanup_units(raw) <= CLEANUP_SINGLE_CALL_UNITS:
             return await self._clean_chunk_text(session, raw, previous, cancel_event)
+        native_context = None
+        if isinstance(self.cleanup, NativeCleanupRouter) and self.cleanup.native_enabled:
+            native_context = self._native_stream_request(session, raw)[1]
+            if native_context is not None and native_context["romanize"]:
+                native_context = None  # romanize skips the divergence guard; one call only
         context = _CleanupContext(
             session.stream_prompt or STATIC_SYSTEM_PROMPT,
             session.stream_allowed_terms,
             session.stream_prefix_candidates,
+            native_context,
         )
         return await self._clean_piece_sequence(
             raw, context, cancel_event=cancel_event,
@@ -4697,10 +4710,16 @@ class Engine:
                 wait_s=0.0 if gate.romanize else CLEANUP_WARMUP_WAIT_S,
             )
             if long_text:
+                piece_context = None
+                if (router is not None and router.native_enabled and not router.native_error
+                        and not gate.romanize):
+                    piece_context = build_native_context(
+                        gate, config, raw, app_name=app_name, entities=entities)
                 context = _CleanupContext(
                     gate.system_prompt or STATIC_SYSTEM_PROMPT,
                     allowed_terms,
                     prefix_candidates,
+                    piece_context,
                 )
                 result = await self._clean_piece_sequence(
                     source, context,
@@ -4718,7 +4737,8 @@ class Engine:
                 return text, gate.mode.name, result.ms, result.applied, reason
             # The model gets gate.text, NOT raw: the gate already converted
             # spoken break commands ("now a new line") into real line breaks
-            # and scrubbed fillers. Passing raw here (the original bug) showed
+            # (fillers only when a mode recipe opts in; the model owns them
+            # otherwise). Passing raw here (the original bug) showed
             # the model the literal words, which it dutifully kept as content.
             if gate.romanize:
                 # Transliteration: skip the length-ratio guard and allow longer.

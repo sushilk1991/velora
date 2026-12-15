@@ -1344,3 +1344,11 @@ def test_llm_source_retains_titles_numbers_and_misheard_vocabulary(config):
     assert gate.use_llm and gate.text == raw
     assert formatting.postprocess("Title Case with twenty three air learn users.", gate) == (
         "Title Case with twenty three air learn users.")
+
+
+def test_native_sentence_terminator_gets_no_latin_period(config):
+    # A mostly-Latin Hinglish take may end on a Devanagari danda; it already
+    # ends the sentence, so no Latin "." may follow it.
+    gate = run_gate("main kal aaunga theek hai", config)
+    assert formatting.postprocess("Main kal aaunga, theek hai।", gate) == "Main kal aaunga, theek hai।"
+    assert formatting.postprocess("Main kal aaunga, theek hai", gate) == "Main kal aaunga, theek hai."
