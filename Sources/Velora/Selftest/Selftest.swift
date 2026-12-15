@@ -327,6 +327,7 @@ enum Selftest {
         testDefaultInputHotSwap()
         testPlaybackPolicy()
         testMuffleLowPassFilter()
+        testMuffleLevelBitPatterns()
         testDictationPlaybackFallback()
         testAppIdentity()
         testDeadInputRescue()
@@ -17121,6 +17122,67 @@ private final class RecordingOutputVolume: OutputVolumeControlling {
                "silent probe observes peak audio while zeroing output buffers")
     }
 
+    private static func testMuffleLevelBitPatterns() {
+        for rate in [44_100, 48_000, 96_000] {
+            var legacy = LegacyMuffleLowPassFilter(sampleRate: Double(rate))
+            var filter = MuffleLowPassFilter(sampleRate: Double(rate))
+            var seed: UInt32 = 0x514e_7642
+            func noise() -> Float {
+                seed = seed &* 1_664_525 &+ 1_013_904_223
+                return 0.2 * (Float(seed) / Float(UInt32.max) - 0.5)
+            }
+            func target(_ mix: Double) {
+                legacy.setTargetMix(mix)
+                filter.setTargetMix(mix)
+            }
+
+            var heardLeft = false
+            var heardRight = false
+            let framesPerTick = rate / 100 // Schedule events in 10 ms steps at the original rate.
+            for frame in 0..<(230 * framesPerTick) {
+                switch frame {
+                case framesPerTick: target(1)       // Full attack, then hold.
+                case 36 * framesPerTick: target(0)  // Full release, then hold.
+                case 81 * framesPerTick:
+                    legacy.reset(fadeIn: true)
+                    filter.reset(fadeIn: true)
+                case 88 * framesPerTick: target(1)
+                case 100 * framesPerTick: target(0) // Reverse during attack.
+                case 120 * framesPerTick: target(0.37)
+                case 135 * framesPerTick:           // Fade with a stationary partial mix.
+                    legacy.startFadeIn()
+                    filter.startFadeIn()
+                case 142 * framesPerTick: target(0)
+                case 150 * framesPerTick:
+                    legacy.reset()
+                    filter.reset()
+                case 155 * framesPerTick: target(1)
+                case 165 * framesPerTick:
+                    let newRate: Double = rate == 96_000 ? 44_100 : 96_000
+                    legacy.reconfigure(sampleRate: newRate)
+                    filter.reconfigure(sampleRate: newRate)
+                default: break
+                }
+
+                let phase = 2 * Double.pi * Double(frame) / Double(rate)
+                let left: Float = frame % 997 == 7 ? .nan : 0.4 * Float(sin(137 * phase)) + noise()
+                let right: Float = frame % 991 == 13 ? .infinity : 0.3 * Float(cos(613 * phase)) + noise()
+                let expected = legacy.processStereo(left: left, right: right)
+                let actual = filter.processStereo(left: left, right: right)
+                guard actual.0.bitPattern == expected.0.bitPattern,
+                      actual.1.bitPattern == expected.1.bitPattern else {
+                    expect(false, "Muffle mismatch vs frozen 272bcda reference (retire it if the audio changed on purpose) at frame \(frame), starting rate \(rate) Hz: "
+                           + "expected bits (\(expected.0.bitPattern), \(expected.1.bitPattern)), "
+                           + "got (\(actual.0.bitPattern), \(actual.1.bitPattern))")
+                    return
+                }
+                heardLeft = heardLeft || actual.0 != 0
+                heardRight = heardRight || actual.1 != 0
+            }
+            expect(heardLeft && heardRight, "Muffle bit comparison has signal on both channels at \(rate) Hz")
+        }
+    }
+
     private static func testDictationPlaybackFallback() {
         final class FakeMuffle: AudioMuffleControlling {
             var shouldStart = true
@@ -20909,6 +20971,370 @@ private static func testLiveSystemWriterIsolation() {
         }
     }
 
+}
+
+// MARK: - Test-only Muffle reference from 272bcda (before level caching)
+// Frozen reference for the level-cache change. If the filter's audio changes on
+// purpose, delete testMuffleLevelBitPatterns and LegacyMuffleLowPassFilter.
+
+private struct LegacyMuffleLowPassFilter {
+    static let defaultCutoffHz: Double = 350.0
+    static let defaultMuffleGain: Double = 0.50
+    static let openCutoffHz: Double = 18_000.0
+    static let attackSeconds: Double = 0.30
+    static let releaseSeconds: Double = 0.40
+    static let fadeInSeconds: Double = 0.04
+    /// Coefficients are recomputed this often during a sweep, not every sample.
+    private static let coefficientInterval = 16
+
+    private struct Biquad {
+        var b0: Double = 1
+        var b1: Double = 0
+        var b2: Double = 0
+        var a1: Double = 0
+        var a2: Double = 0
+        var z1: Double = 0
+        var z2: Double = 0
+
+        mutating func configureLowPass(cutoffHz: Double, sampleRate: Double) {
+            let safeRate = max(8_000.0, sampleRate)
+            let clampedCutoff = min(max(40.0, cutoffHz), safeRate * 0.45)
+            // Butterworth Q = 1 / sqrt(2); cascading two gives Linkwitz-Riley 4th-order
+            // (24 dB/oct slope, -6 dB at cutoff, zero resonant peak).
+            let q = 0.7071067811865476
+            let omega = 2.0 * Double.pi * clampedCutoff / safeRate
+            let cosW = cos(omega)
+            let sinW = sin(omega)
+            let alpha = sinW / (2.0 * q)
+            let a0 = 1.0 + alpha
+            b0 = ((1.0 - cosW) * 0.5) / a0
+            b1 = (1.0 - cosW) / a0
+            b2 = ((1.0 - cosW) * 0.5) / a0
+            a1 = (-2.0 * cosW) / a0
+            a2 = (1.0 - alpha) / a0
+        }
+
+        mutating func reset() {
+            z1 = 0
+            z2 = 0
+        }
+
+        @inline(__always)
+        mutating func process(_ x: Double) -> Double {
+            let y = b0 * x + z1
+            z1 = b1 * x - a1 * y + z2
+            z2 = b2 * x - a2 * y
+            return y
+        }
+    }
+
+    private(set) var sampleRate: Double
+    let cutoffHz: Double
+    let muffleGain: Double
+
+    /// Linear progress `0...1` along the wet/dry envelope (`0` = dry, `1` = fully muffled).
+    private(set) var mixProgress: Double = 0
+    private(set) var targetMix: Double = 0
+
+    private var leftStage1 = Biquad()
+    private var leftStage2 = Biquad()
+    private var rightStage1 = Biquad()
+    private var rightStage2 = Biquad()
+    private var attackStep: Double = 0
+    private var releaseStep: Double = 0
+    private var fadeInStep: Double = 1
+    private var fadeInProgress: Double = 1
+    private var appliedProgress: Double = -1
+    private var samplesUntilUpdate = 0
+
+    init(
+        sampleRate: Double = 48_000,
+        cutoffHz: Double = defaultCutoffHz,
+        muffleGain: Double = defaultMuffleGain
+    ) {
+        self.sampleRate = max(8_000, sampleRate)
+        self.cutoffHz = cutoffHz
+        self.muffleGain = muffleGain
+        reconfigure(sampleRate: self.sampleRate)
+    }
+
+    mutating func reconfigure(sampleRate: Double) {
+        self.sampleRate = max(8_000, sampleRate)
+        attackStep = 1.0 / max(1.0, self.sampleRate * Self.attackSeconds)
+        releaseStep = 1.0 / max(1.0, self.sampleRate * Self.releaseSeconds)
+        fadeInStep = 1.0 / max(1.0, self.sampleRate * Self.fadeInSeconds)
+        appliedProgress = -1
+        applyCoefficients()
+    }
+
+    mutating func reset(mix: Double = 0, target: Double = 0, fadeIn: Bool = false) {
+        leftStage1.reset()
+        leftStage2.reset()
+        rightStage1.reset()
+        rightStage2.reset()
+        mixProgress = max(0, min(1, mix))
+        targetMix = max(0, min(1, target))
+        fadeInProgress = fadeIn ? 0 : 1
+        appliedProgress = -1
+        applyCoefficients()
+    }
+
+    /// Fades the output in from silence, for the moment the tap takes over.
+    mutating func startFadeIn() {
+        fadeInProgress = 0
+    }
+
+    var outputGain: Double { 0.5 - 0.5 * cos(fadeInProgress * Double.pi) }
+
+    @inline(__always)
+    private static func shaped(_ progress: Double) -> Double {
+        // Quarter-sine ease-out: begins rolling off immediately from sample 0
+        // without a flat full-volume plateau (important on high-latency
+        // Bluetooth outputs like AirPods), eases softly into and out of full
+        // muffle, and is continuous if direction reverses mid-sweep.
+        let clamped = max(0, min(1, progress))
+        return sin(clamped * Double.pi * 0.5)
+    }
+
+    /// Cutoff for the current envelope position, swept on a log scale.
+    private var currentCutoffHz: Double {
+        let open = min(Self.openCutoffHz, sampleRate * 0.45)
+        let closed = min(cutoffHz, open)
+        let shapedProgress = Self.shaped(mixProgress)
+        return exp(log(open) + (log(closed) - log(open)) * shapedProgress)
+    }
+
+    private mutating func applyCoefficients() {
+        guard appliedProgress != mixProgress else { return }
+        appliedProgress = mixProgress
+        let cutoff = currentCutoffHz
+        leftStage1.configureLowPass(cutoffHz: cutoff, sampleRate: sampleRate)
+        leftStage2.configureLowPass(cutoffHz: cutoff, sampleRate: sampleRate)
+        rightStage1.configureLowPass(cutoffHz: cutoff, sampleRate: sampleRate)
+        rightStage2.configureLowPass(cutoffHz: cutoff, sampleRate: sampleRate)
+    }
+
+    mutating func setTargetMix(_ target: Double) {
+        targetMix = max(0, min(1, target))
+    }
+
+    var isFullyDry: Bool {
+        targetMix <= 0 && mixProgress <= 0
+    }
+
+    /// Processes one stereo frame and returns the clamped output pair.
+    @inline(__always)
+    mutating func processStereo(left: Float, right: Float) -> (Float, Float) {
+        let inL = left.isFinite ? Double(left) : 0
+        let inR = right.isFinite ? Double(right) : 0
+
+        if mixProgress < targetMix {
+            mixProgress = min(targetMix, mixProgress + attackStep)
+        } else if mixProgress > targetMix {
+            mixProgress = max(targetMix, mixProgress - releaseStep)
+        }
+        if fadeInProgress < 1 {
+            fadeInProgress = min(1, fadeInProgress + fadeInStep)
+        }
+        samplesUntilUpdate -= 1
+        if samplesUntilUpdate <= 0 {
+            samplesUntilUpdate = Self.coefficientInterval
+            applyCoefficients()
+        }
+
+        // Level follows the same curve as the cutoff, so the music dims as it
+        // darkens, with no step at either end.
+        let level = (1.0 - Self.shaped(mixProgress) * (1.0 - muffleGain)) * outputGain
+        let outL = leftStage2.process(leftStage1.process(inL)) * level
+        let outR = rightStage2.process(rightStage1.process(inR)) * level
+        return (Self.clampSample(outL), Self.clampSample(outR))
+    }
+
+    /// Processes one Core Audio callback's tap input buffers into the hardware
+    /// output buffers without allocating on the realtime thread.
+    ///
+    /// Returns the peak absolute input sample observed in this block so the
+    /// controller can distinguish real system audio from TCC-denied digital zero.
+    @discardableResult
+    mutating func processBuffers(
+        inputList: UnsafePointer<AudioBufferList>,
+        inputBufferOffset: Int,
+        inputBufferCount: Int,
+        outputList: UnsafeMutablePointer<AudioBufferList>,
+        writeSilence: Bool
+    ) -> Float {
+        let inBuffers = UnsafeMutableAudioBufferListPointer(
+            UnsafeMutablePointer(mutating: inputList))
+        let outBuffers = UnsafeMutableAudioBufferListPointer(outputList)
+
+        guard inputBufferCount > 0,
+              inputBufferOffset >= 0,
+              inputBufferOffset + inputBufferCount <= inBuffers.count,
+              !outBuffers.isEmpty
+        else {
+            Self.zeroOutput(outBuffers)
+            return 0
+        }
+
+        // Inspect peak input level and decode stereo samples from either
+        // interleaved (1 buffer, 2 ch) or non-interleaved (2 buffers, 1 ch each)
+        // Float32 tap layouts.
+        let inFirst = inBuffers[inputBufferOffset]
+        let inInterleaved = inputBufferCount == 1
+        let inChannels = max(1, Int(inFirst.mNumberChannels))
+        let inFrameCount: Int
+        if inInterleaved {
+            inFrameCount = Int(inFirst.mDataByteSize) / (MemoryLayout<Float>.size * inChannels)
+        } else {
+            inFrameCount = Int(inFirst.mDataByteSize) / MemoryLayout<Float>.size
+        }
+
+        guard inFrameCount > 0, let inPtr0 = inFirst.mData?.assumingMemoryBound(to: Float.self)
+        else {
+            Self.zeroOutput(outBuffers)
+            return 0
+        }
+        let inPtr1: UnsafePointer<Float>? = inputBufferCount > 1
+            ? inBuffers[inputBufferOffset + 1].mData.map {
+                UnsafePointer($0.assumingMemoryBound(to: Float.self))
+            }
+            : nil
+
+        // Determine output frame count and layout.
+        let outFirst = outBuffers[0]
+        let outInterleaved = outBuffers.count == 1
+        let outChannels = max(1, Int(outFirst.mNumberChannels))
+        let outFrameCount: Int
+        if outInterleaved {
+            outFrameCount = Int(outFirst.mDataByteSize) / (MemoryLayout<Float>.size * outChannels)
+        } else {
+            outFrameCount = Int(outFirst.mDataByteSize) / MemoryLayout<Float>.size
+        }
+        let frames = min(inFrameCount, outFrameCount)
+
+        if writeSilence {
+            var peak: Float = 0
+            for frame in 0..<frames {
+                let (l, r) = Self.readStereo(
+                    frame: frame, interleaved: inInterleaved, channels: inChannels,
+                    ptr0: inPtr0, ptr1: inPtr1)
+                let al = l.isFinite ? abs(l) : 0
+                let ar = r.isFinite ? abs(r) : 0
+                if al > peak { peak = al }
+                if ar > peak { peak = ar }
+                // Prime the filter history silently so the transition to mutedWhenTapped
+                // starts without a cold-state thump.
+                _ = leftStage2.process(leftStage1.process(l.isFinite ? Double(l) : 0))
+                _ = rightStage2.process(rightStage1.process(r.isFinite ? Double(r) : 0))
+            }
+            Self.zeroOutput(outBuffers)
+            return peak
+        }
+
+        if outInterleaved {
+            guard let outPtr = outFirst.mData?.assumingMemoryBound(to: Float.self) else {
+                return 0
+            }
+            var peak: Float = 0
+            for frame in 0..<frames {
+                let (l, r) = Self.readStereo(
+                    frame: frame, interleaved: inInterleaved, channels: inChannels,
+                    ptr0: inPtr0, ptr1: inPtr1)
+                let al = l.isFinite ? abs(l) : 0
+                let ar = r.isFinite ? abs(r) : 0
+                if al > peak { peak = al }
+                if ar > peak { peak = ar }
+                let (outL, outR) = processStereo(left: l, right: r)
+                let base = frame * outChannels
+                if outChannels == 1 {
+                    outPtr[base] = (outL + outR) * 0.5
+                } else {
+                    outPtr[base] = outL
+                    outPtr[base + 1] = outR
+                    if outChannels > 2 {
+                        for ch in 2..<outChannels {
+                            outPtr[base + ch] = 0
+                        }
+                    }
+                }
+            }
+            if frames < outFrameCount {
+                let start = frames * outChannels
+                let count = (outFrameCount - frames) * outChannels
+                memset(outPtr.advanced(by: start), 0, count * MemoryLayout<Float>.size)
+            }
+            return peak
+        } else {
+            let outPtr0 = outBuffers[0].mData?.assumingMemoryBound(to: Float.self)
+            let outPtr1 = outBuffers.count > 1
+                ? outBuffers[1].mData?.assumingMemoryBound(to: Float.self)
+                : nil
+            var peak: Float = 0
+            for frame in 0..<frames {
+                let (l, r) = Self.readStereo(
+                    frame: frame, interleaved: inInterleaved, channels: inChannels,
+                    ptr0: inPtr0, ptr1: inPtr1)
+                let al = l.isFinite ? abs(l) : 0
+                let ar = r.isFinite ? abs(r) : 0
+                if al > peak { peak = al }
+                if ar > peak { peak = ar }
+                let (outL, outR) = processStereo(left: l, right: r)
+                if outPtr1 == nil {
+                    outPtr0?[frame] = (outL + outR) * 0.5
+                } else {
+                    outPtr0?[frame] = outL
+                    outPtr1?[frame] = outR
+                }
+            }
+            if frames < outFrameCount {
+                let tailBytes = (outFrameCount - frames) * MemoryLayout<Float>.size
+                if let outPtr0 { memset(outPtr0.advanced(by: frames), 0, tailBytes) }
+                if let outPtr1 { memset(outPtr1.advanced(by: frames), 0, tailBytes) }
+            }
+            if outBuffers.count > 2 {
+                for idx in 2..<outBuffers.count {
+                    if let data = outBuffers[idx].mData {
+                        memset(data, 0, Int(outBuffers[idx].mDataByteSize))
+                    }
+                }
+            }
+            return peak
+        }
+    }
+
+    @inline(__always)
+    private static func readStereo(
+        frame: Int,
+        interleaved: Bool,
+        channels: Int,
+        ptr0: UnsafePointer<Float>,
+        ptr1: UnsafePointer<Float>?
+    ) -> (Float, Float) {
+        if interleaved {
+            let base = frame * channels
+            let l = ptr0[base]
+            let r = channels > 1 ? ptr0[base + 1] : l
+            return (l, r)
+        } else {
+            let l = ptr0[frame]
+            let r = ptr1?[frame] ?? l
+            return (l, r)
+        }
+    }
+
+    private static func zeroOutput(_ outBuffers: UnsafeMutableAudioBufferListPointer) {
+        for idx in outBuffers.indices {
+            if let data = outBuffers[idx].mData {
+                memset(data, 0, Int(outBuffers[idx].mDataByteSize))
+            }
+        }
+    }
+
+    @inline(__always)
+    private static func clampSample(_ value: Double) -> Float {
+        guard value.isFinite else { return 0 }
+        return Float(max(-1.0, min(1.0, value)))
+    }
 }
 
 #endif
