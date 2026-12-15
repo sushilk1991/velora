@@ -180,6 +180,7 @@ async def test_live_student_cleanup_preserves_source_and_reemits(live, monkeypat
     assert len(runtime.calls) == 1
     assert json.loads(runtime.calls[0][1])["transcript"] == raw
     assert runtime.calls[0][2]["deadline_ms"] == 2500
+    assert runtime.calls[0][2]["draft_text"] == raw
     assert session.live_cleaned_raw_words == len(raw.split())
     assert not session.chunk_raws and not session.chunk_tasks
     event = send.call_args.args[0]
@@ -217,6 +218,8 @@ async def test_chunk_student_uses_raw_without_qwen_prepass(live, monkeypatch):
     assert result.applied and result.text == "Hello world."
     assert json.loads(runtime.calls[0][1])["transcript"] == "um hello world."
     assert runtime.calls[0][0] != session.stream_prompt
+    # Copy drafts keep output identical and cut decode passes; chunks need them too.
+    assert runtime.calls[0][2]["draft_text"] == "um hello world."
 
 
 @pytest.mark.parametrize("boundary", ["stop", "cancel", "segment"])

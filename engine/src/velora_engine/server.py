@@ -2933,7 +2933,7 @@ class Engine:
         applied = False
         request = asyncio.create_task(self.cleanup.cleanup_dictation(
             raw, prompt, context, timeout_ms=2500, cancel_event=cancel,
-            allowed_terms=context["vocabulary"],
+            allowed_terms=context["vocabulary"], copy_draft=not context.get("romanize"),
         ))
         try:
             # Task cancellation must not tear down the native worker and make
@@ -4025,7 +4025,7 @@ class Engine:
                     result = await cleanup.cleanup_dictation(
                         seg_raw, system_prompt, native_context,
                         timeout_ms=timeout_ms, cancel_event=cancel_event,
-                        allowed_terms=session.stream_allowed_terms,
+                        allowed_terms=session.stream_allowed_terms, copy_draft=True,
                     )
                     return _ChunkResult(result.text if result.applied else seg_raw,
                                         result.ms, applied=result.applied)
