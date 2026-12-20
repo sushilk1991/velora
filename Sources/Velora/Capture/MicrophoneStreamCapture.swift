@@ -79,7 +79,10 @@ final class MicrophoneStreamCapture: NSObject, AVCaptureAudioDataOutputSampleBuf
             lastUsedUID: config.inputDeviceLastUID,
             recentUIDs: config.recentInputDeviceUIDs,
             excludedUIDs: config.excludedInputDeviceUIDs,
-            connectedUIDs: devices.map(\.uniqueID))
+            connectedUIDs: devices.map(\.uniqueID),
+            bluetoothUIDs: devices
+                .filter { AudioTransport.isBluetooth($0.transportType) }
+                .map(\.uniqueID))
         guard let resolution = MicrophoneSelection.resolve(ladder),
               let device = devices.first(where: { $0.uniqueID == resolution.uid })
         else { return nil }

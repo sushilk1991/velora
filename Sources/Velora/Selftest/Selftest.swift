@@ -16364,6 +16364,32 @@ private final class RecordingOutputVolume: OutputVolumeControlling {
         expect(
             MicrophoneSelection.resolve(.init(connectedUIDs: [])) == nil,
             "no connected microphone resolves to nil rather than an empty uid")
+
+        // The last step guesses, so it guesses wired. Every step above it is a
+        // stated preference and ignores the transport.
+        let headsetFirst = ["airpods", "builtin", "usb"]
+        expect(
+            resolve(.init(connectedUIDs: headsetFirst, bluetoothUIDs: ["airpods"]))
+                == MicrophoneResolution(uid: "builtin", step: .firstConnected),
+            "with nothing remembered, a wired microphone is used before a Bluetooth one")
+        expect(
+            resolve(.init(
+                excludedUIDs: ["builtin", "usb"],
+                connectedUIDs: headsetFirst, bluetoothUIDs: ["airpods"]))
+                == MicrophoneResolution(uid: "airpods", step: .firstConnected),
+            "a Bluetooth microphone is still used when it is the only one left")
+        expect(
+            resolve(.init(
+                systemDefaultUID: "airpods",
+                connectedUIDs: headsetFirst, bluetoothUIDs: ["airpods"]))
+                == MicrophoneResolution(uid: "airpods", step: .systemDefault),
+            "a Bluetooth system default is the user's choice and is not second-guessed")
+        expect(
+            resolve(.init(
+                chosenUID: "airpods", systemDefaultUID: "builtin",
+                connectedUIDs: headsetFirst, bluetoothUIDs: ["airpods"]))
+                == MicrophoneResolution(uid: "airpods", step: .chosen),
+            "a chosen Bluetooth microphone still wins")
     }
 
     /// The rescue device and the exclusion list's edges.

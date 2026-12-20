@@ -841,7 +841,8 @@ final class HUDPanel: NSObject {
             lastUsedUID: config.inputDeviceLastUID,
             recentUIDs: config.recentInputDeviceUIDs,
             excludedUIDs: excludedUIDs,
-            connectedUIDs: devices.map(\.uid)))?.uid
+            connectedUIDs: devices.map(\.uid),
+            bluetoothUIDs: devices.filter(\.isBluetooth).map(\.uid)))?.uid
         let plan = HUDMicrophoneMenuBuilder.plan(
             devices: devices, chosenUID: chosenUID,
             excludedUIDs: excludedUIDs, resolvedUID: resolvedUID)

@@ -75,7 +75,8 @@ enum OnboardingMicDiagnostic {
             lastUsedUID: input.lastUsedUID,
             recentUIDs: input.recentUIDs,
             excludedUIDs: input.excludedUIDs,
-            connectedUIDs: input.devices.map(\.uid)))
+            connectedUIDs: input.devices.map(\.uid),
+            bluetoothUIDs: input.devices.filter(\.isBluetooth).map(\.uid)))
         guard let resolution,
               let name = input.devices.first(where: { $0.uid == resolution.uid })?.name else {
             return Line(

@@ -12,7 +12,8 @@ enum MicSelectionStep: String, Equatable, CaseIterable {
     case lastUsed
     /// A microphone the user picked before, most recent first.
     case recentChoice
-    /// The first connected input, when nothing above qualified.
+    /// The first connected input, wired before Bluetooth, when nothing above
+    /// qualified.
     case firstConnected
     /// Every connected device was excluded, so the ordinary order won anyway.
     case exclusionOverridden
@@ -53,7 +54,12 @@ struct MicrophoneDevice: Equatable {
 ///       → system default
 ///       → last used
 ///       → a microphone the user chose before, most recent first
-///       → first connected
+///       → first connected, wired before Bluetooth
+///
+/// Nothing above the last step looks at the transport: a Bluetooth headset the
+/// user chose, or made the system default, is their decision. Only the guess
+/// at the bottom prefers a wired or built-in microphone, because opening a
+/// headset there would move it onto its two-way route for no stated reason.
 ///
 /// A chosen microphone that is unplugged must not clear the choice: it wins
 /// again when it reappears, which is why "chosen" is skipped rather than
@@ -69,6 +75,9 @@ enum MicrophoneSelection {
         var recentUIDs: [String] = []
         var excludedUIDs: [String] = []
         var connectedUIDs: [String] = []
+        /// Connected devices on a Bluetooth transport. Only the last step
+        /// reads it.
+        var bluetoothUIDs: [String] = []
 
         init(
             chosenUID: String? = nil,
@@ -76,7 +85,8 @@ enum MicrophoneSelection {
             lastUsedUID: String? = nil,
             recentUIDs: [String] = [],
             excludedUIDs: [String] = [],
-            connectedUIDs: [String] = []
+            connectedUIDs: [String] = [],
+            bluetoothUIDs: [String] = []
         ) {
             // An empty UID is not a device identity: the picker's nil and a
             // persisted "" both mean "no choice", and Core Audio can report an
@@ -87,6 +97,7 @@ enum MicrophoneSelection {
             self.recentUIDs = recentUIDs.compactMap(Self.identity)
             self.excludedUIDs = excludedUIDs.compactMap(Self.identity)
             self.connectedUIDs = connectedUIDs.compactMap(Self.identity)
+            self.bluetoothUIDs = bluetoothUIDs.compactMap(Self.identity)
         }
 
         static func identity(_ uid: String) -> String? {
@@ -128,7 +139,9 @@ enum MicrophoneSelection {
         if let uid = ladder.recentUIDs.lazy.compactMap({ ladder.usable($0) }).first {
             return MicrophoneResolution(uid: uid, step: .recentChoice)
         }
-        if let uid = connected.first(where: { !ladder.excluded.contains($0) }) {
+        let automatic = connected.filter { !ladder.excluded.contains($0) }
+        let bluetooth = Set(ladder.bluetoothUIDs)
+        if let uid = automatic.first(where: { !bluetooth.contains($0) }) ?? automatic.first {
             return MicrophoneResolution(uid: uid, step: .firstConnected)
         }
         // Every connected microphone is excluded. Use the ordinary order and
