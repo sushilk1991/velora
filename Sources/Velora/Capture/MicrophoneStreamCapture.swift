@@ -30,6 +30,8 @@ final class MicrophoneStreamCapture: NSObject, AVCaptureAudioDataOutputSampleBuf
     private let lifecycleQueue = DispatchQueue(
         label: "com.velora.capture.microphone.lifecycle", qos: .userInitiated)
     private let stateLock = NSLock()
+    /// lifecycleQueue only: that queue builds, swaps and releases them. Other
+    /// queues ask `input` under `stateLock` whether a session exists.
     private var session: AVCaptureSession?
     private var output: AVCaptureAudioDataOutput?
     private var selectedUID: String?
@@ -50,9 +52,12 @@ final class MicrophoneStreamCapture: NSObject, AVCaptureAudioDataOutputSampleBuf
     /// The Settings choice this take was started with. A take whose device
     /// disappears re-resolves through the same ladder a new take would use.
     private var chosenUID: String?
-    /// One default-change swap at a time; a second notification while the first
-    /// is running would queue a redundant teardown.
-    private var swapInFlight = false
+    /// Whether a session exists and whether a swap is moving it. Under
+    /// `stateLock`.
+    private var input = LiveInputState()
+    /// Asked on the main queue when the take's device disappears: may the
+    /// rest of the take be recorded from another one? Set per start.
+    private var recoversLostInput: () -> Bool = { false }
     /// The running session's device, safe to read from any queue.
     var currentDevice: MicrophoneDevice? {
         stateLock.lock()
@@ -104,8 +109,13 @@ final class MicrophoneStreamCapture: NSObject, AVCaptureAudioDataOutputSampleBuf
                 .map(\.uniqueID))
     }
 
+    /// `recoversLostInput` opts this take into moving to another device when
+    /// its own disconnects. Off unless the owner asks: buffers from the second
+    /// device arrive in that device's format, a few hundred milliseconds after
+    /// the first one stopped.
     func start(
         persistedUID: String?,
+        recoversLostInput: @escaping () -> Bool = { false },
         onBuffer: @escaping (AVAudioPCMBuffer) -> Void,
         onFailure: @escaping (String) -> Void,
         completion: @escaping (Result<Void, Error>) -> Void
@@ -180,12 +190,14 @@ final class MicrophoneStreamCapture: NSObject, AVCaptureAudioDataOutputSampleBuf
                 let explicitChoice = MicrophoneSelection.Ladder.identity(persistedUID ?? "")
                 self.followsSystemDefault = explicitChoice == nil
                 self.chosenUID = explicitChoice
-                self.swapInFlight = false
+                self.recoversLostInput = recoversLostInput
+                self.input.forgetSwap()
+                self.input.sessionInstalled()
                 self.failureReported = false
                 self.stopping = false
+                self.stateLock.unlock()
                 self.session = session
                 self.output = output
-                self.stateLock.unlock()
                 self.installObservers(for: session)
                 AudioInputDevices.beginObserving()
 
@@ -250,7 +262,8 @@ final class MicrophoneStreamCapture: NSObject, AVCaptureAudioDataOutputSampleBuf
                 self.resolvedDevice = nil
                 self.followsSystemDefault = false
                 self.chosenUID = nil
-                self.swapInFlight = false
+                self.recoversLostInput = { false }
+                self.input.forgetSwap()
                 self.onBuffer = nil
                 self.onFailure = nil
             }
@@ -265,6 +278,9 @@ final class MicrophoneStreamCapture: NSObject, AVCaptureAudioDataOutputSampleBuf
         session?.stopRunning()
         sampleQueue.sync {}
         removeObservers()
+        stateLock.lock()
+        input.sessionTornDown()
+        stateLock.unlock()
         session = nil
         output = nil
     }
@@ -314,7 +330,7 @@ final class MicrophoneStreamCapture: NSObject, AVCaptureAudioDataOutputSampleBuf
     ) {
         stateLock.lock()
         let swapGeneration = generation
-        let isLive = session != nil && !stopping
+        let isLive = input.isLive(stopping: stopping)
         stateLock.unlock()
         guard isLive else {
             DispatchQueue.main.async { completion(.failure(CaptureError.noDevice)) }
@@ -389,13 +405,14 @@ final class MicrophoneStreamCapture: NSObject, AVCaptureAudioDataOutputSampleBuf
                     }
                     return
                 }
-                self.session = session
-                self.output = output
+                self.input.sessionInstalled()
                 self.selectedUID = uid
                 self.failureReported = false
                 let resolved = Self.describe(device)
                 self.resolvedDevice = resolved
                 self.stateLock.unlock()
+                self.session = session
+                self.output = output
                 self.installObservers(for: session)
                 session.startRunning()
                 guard session.isRunning else { throw CaptureError.sessionDidNotStart }
@@ -438,6 +455,7 @@ final class MicrophoneStreamCapture: NSObject, AVCaptureAudioDataOutputSampleBuf
         if shouldReport {
             stopping = true
             selectedUID = nil
+            recoversLostInput = { false }
             onBuffer = nil
             onFailure = nil
         }
@@ -506,17 +524,19 @@ final class MicrophoneStreamCapture: NSObject, AVCaptureAudioDataOutputSampleBuf
         })
     }
 
-    /// The device list changed while a take is recording. When the device the
-    /// take is on has gone, the take moves to the next device on the ladder
+    /// Main queue only. The device list changed while a take is recording, or
+    /// a swap just ended. When the device the take is on has gone and its
+    /// owner allows it, the take moves to the next device on the ladder
     /// instead of ending: the words already spoken are the user's, and the
-    /// rest of the sentence can still be recorded. Only a take with nowhere to
-    /// go reports the loss, and its owner keeps what was captured.
+    /// rest of the sentence can still be recorded. Every other take reports
+    /// the loss, and its owner decides what the captured audio is worth.
     private func deviceListChanged() {
         stateLock.lock()
         let selected = selectedUID
         let chosen = chosenUID
-        let busy = swapInFlight
-        let live = session != nil && !stopping
+        let busy = input.swapInFlight
+        let live = input.isLive(stopping: stopping)
+        let recovers = recoversLostInput
         stateLock.unlock()
         guard live, let selected else { return }
         let devices = Self.connectedMicrophones()
@@ -525,7 +545,8 @@ final class MicrophoneStreamCapture: NSObject, AVCaptureAudioDataOutputSampleBuf
         switch LostInputRecovery.decide(
             lostUID: selected,
             ladder: Self.ladder(chosenUID: chosen, devices: devices),
-            switchInFlight: busy) {
+            switchInFlight: busy,
+            recoveryAllowed: recovers()) {
         case .waitForSwitch:
             veloraLog("Velora: microphone disconnected while a switch is running")
         case .endTake:
@@ -539,24 +560,34 @@ final class MicrophoneStreamCapture: NSObject, AVCaptureAudioDataOutputSampleBuf
 
     /// Moves the running take to another device, one swap at a time. A swap
     /// that a stop or a newer take superseded is not this take's failure and
-    /// must not end the take that replaced it.
+    /// must not end the take that replaced it. A swap that lands reads the
+    /// device list once more, because the device it landed on may already be
+    /// gone and no further notification is coming for it.
     private func follow(to uid: String, failure: String) {
         stateLock.lock()
-        guard !swapInFlight else {
+        guard input.beginSwap() else {
             stateLock.unlock()
             return
         }
-        swapInFlight = true
         let requestedGeneration = generation
         stateLock.unlock()
         switchInput(to: uid) { [weak self] result in
             guard let self else { return }
+            var failureDetail: String?
+            if case .failure(let error) = result {
+                failureDetail = error.localizedDescription
+            }
             self.stateLock.lock()
-            let current = self.generation == requestedGeneration
-            if current { self.swapInFlight = false }
+            let end = self.generation == requestedGeneration
+                ? self.input.endSwap(succeeded: failureDetail == nil) : nil
             self.stateLock.unlock()
-            if current, case .failure(let error) = result {
-                self.reportFailure("\(failure): \(error.localizedDescription)")
+            switch end {
+            case .recheckDevices:
+                self.deviceListChanged()
+            case .endTake:
+                self.reportFailure("\(failure): \(failureDetail ?? "unknown error")")
+            case nil:
+                break
             }
         }
     }
@@ -574,8 +605,8 @@ final class MicrophoneStreamCapture: NSObject, AVCaptureAudioDataOutputSampleBuf
         stateLock.lock()
         let follows = followsSystemDefault
         let current = resolvedDevice?.uid
-        let busy = swapInFlight
-        let live = session != nil && !stopping
+        let busy = input.swapInFlight
+        let live = input.isLive(stopping: stopping)
         stateLock.unlock()
         guard live else { return }
 

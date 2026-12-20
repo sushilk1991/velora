@@ -295,7 +295,8 @@ enum DictationE2E {
         private var generation = 0
         private var file: AVAudioFile?
         init(url: URL) throws { self.url = url; _ = try AVAudioFile(forReading: url) }
-        func start(persistedUID: String?, onBuffer: @escaping (AVAudioPCMBuffer) -> Void,
+        func start(persistedUID: String?, recoversLostInput: @escaping () -> Bool,
+                   onBuffer: @escaping (AVAudioPCMBuffer) -> Void,
                    onFailure: @escaping (String) -> Void,
                    completion: @escaping (Result<Void, Error>) -> Void) {
             generation += 1

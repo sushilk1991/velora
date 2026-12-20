@@ -195,11 +195,18 @@ enum LostInputRecovery {
         case endTake
     }
 
+    /// `recoveryAllowed` is the owner's answer for this take, and it is asked
+    /// first. An owner that cannot take audio from a second device (a meeting
+    /// writes one file in the first device's format), or that must not act on
+    /// an instruction with a hole in it (Voice Edit, Action, auto-send, an
+    /// external request), ends the take even while another swap is running.
     static func decide(
         lostUID: String,
         ladder: MicrophoneSelection.Ladder,
-        switchInFlight: Bool
+        switchInFlight: Bool,
+        recoveryAllowed: Bool
     ) -> Decision {
+        guard recoveryAllowed else { return .endTake }
         guard !switchInFlight else { return .waitForSwitch }
         var remaining = ladder
         remaining.connectedUIDs.removeAll { $0 == lostUID }
@@ -209,6 +216,58 @@ enum LostInputRecovery {
         guard let next = MicrophoneSelection.resolve(remaining),
               next.step != .exclusionOverridden else { return .endTake }
         return .switchTo(uid: next.uid)
+    }
+}
+
+/// What more than one queue needs to know about a capture's running session.
+///
+/// The session object belongs to the capture's lifecycle queue, which builds,
+/// swaps and releases it. Device notifications arrive on the main queue and
+/// only need to know whether there is one, so they read this value under the
+/// capture's lock and never the reference that queue may be releasing.
+struct LiveInputState: Equatable {
+    /// What the take is owed when a swap ends.
+    enum SwapEnd: Equatable {
+        /// The take is on the new device. Read the device list again: that
+        /// device may have left while the swap ran, and a disconnect that
+        /// arrives during a swap is answered "wait" and never repeated.
+        case recheckDevices
+        /// The old input is detached and the new one did not open.
+        case endTake
+    }
+
+    private(set) var hasSession = false
+    private(set) var swapInFlight = false
+
+    func isLive(stopping: Bool) -> Bool {
+        hasSession && !stopping
+    }
+
+    mutating func sessionInstalled() {
+        hasSession = true
+    }
+
+    mutating func sessionTornDown() {
+        hasSession = false
+    }
+
+    /// Claims the one swap a take runs at a time. False when one is running:
+    /// a second would tear down the session the first is building.
+    mutating func beginSwap() -> Bool {
+        guard !swapInFlight else { return false }
+        swapInFlight = true
+        return true
+    }
+
+    mutating func endSwap(succeeded: Bool) -> SwapEnd {
+        swapInFlight = false
+        return succeeded ? .recheckDevices : .endTake
+    }
+
+    /// A new start or a stop owns the capture now; a swap still queued for
+    /// the old take is no longer this state's to wait for.
+    mutating func forgetSwap() {
+        swapInFlight = false
     }
 }
 

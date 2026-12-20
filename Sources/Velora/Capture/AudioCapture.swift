@@ -4,8 +4,11 @@ import Foundation
 /// Narrow seam around the hardware source so AudioCapture's asynchronous
 /// start/stop ownership can be regression-tested without opening a microphone.
 protocol MicrophoneStreamCapturing: AnyObject {
+    /// `recoversLostInput` is asked when the take's device disappears: true
+    /// moves the take to another device, false reports the loss.
     func start(
         persistedUID: String?,
+        recoversLostInput: @escaping () -> Bool,
         onBuffer: @escaping (AVAudioPCMBuffer) -> Void,
         onFailure: @escaping (String) -> Void,
         completion: @escaping (Result<Void, Error>) -> Void
@@ -123,12 +126,15 @@ final class AudioCapture {
 
     /// Starts capture. `onChunk` receives raw Float32 LE PCM (~50 ms each);
     /// `onLevel` receives a frequency spectrum (0…1 per band, main queue) for
-    /// the HUD waveform, roughly every 32 ms.
+    /// the HUD waveform, roughly every 32 ms. `recoversLostInput` is asked on
+    /// the main queue when the microphone disconnects mid-take: true keeps
+    /// the take recording on another device, false reports `onDeviceLost`.
     func start(
         onChunk: @escaping (Data) -> Void,
         onLevel: @escaping ([Float]) -> Void,
         maxRecordingSeconds: Double? = nil,
         onLimit: (() -> Void)? = nil,
+        recoversLostInput: @escaping () -> Bool = { false },
         completion: @escaping (Result<Void, Error>) -> Void
     ) {
         guard !isRunning, !isStarting else {
@@ -169,6 +175,7 @@ final class AudioCapture {
         }
         source.start(
             persistedUID: AppConfig.shared.inputDeviceUID,
+            recoversLostInput: recoversLostInput,
             onBuffer: { [weak self] buffer in
                 self?.convertAndAccumulate(
                     buffer, generation: requestedGeneration,

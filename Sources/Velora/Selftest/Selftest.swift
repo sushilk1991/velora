@@ -330,8 +330,10 @@ enum Selftest {
         testAppIdentity()
         testDeadInputRescue()
         testLostInputRecovery()
+        testLiveInputState()
         testMicrophoneLossPolicy()
         testMicrophoneLossKeepsCapturedTake()
+        testMicrophoneLossGatesRecoveryAndCommands()
         testMicrophonePreferencePersistence()
         testAudioCaptureRequiresPCM()
         testAudioCaptureQuickReleasePreservesFirstPCM()
@@ -17090,9 +17092,12 @@ private final class RecordingOutputVolume: OutputVolumeControlling {
     /// ending, and only ends when nothing else can record.
     private static func testLostInputRecovery() {
         typealias Ladder = MicrophoneSelection.Ladder
-        func decide(_ lost: String, _ ladder: Ladder, busy: Bool = false)
-            -> LostInputRecovery.Decision {
-            LostInputRecovery.decide(lostUID: lost, ladder: ladder, switchInFlight: busy)
+        func decide(
+            _ lost: String, _ ladder: Ladder, busy: Bool = false, allowed: Bool = true
+        ) -> LostInputRecovery.Decision {
+            LostInputRecovery.decide(
+                lostUID: lost, ladder: ladder,
+                switchInFlight: busy, recoveryAllowed: allowed)
         }
 
         expect(
@@ -17133,6 +17138,85 @@ private final class RecordingOutputVolume: OutputVolumeControlling {
                 systemDefaultUID: "builtin", connectedUIDs: ["builtin"]),
                 busy: true) == .waitForSwitch,
             "a running switch is not interrupted by a second one")
+
+        // Recovery is the owner's to allow. A meeting writes one file in the
+        // first device's format, and an instruction with a hole in it must not
+        // run, so a take that did not opt in ends with a fallback in reach.
+        let fallbackInReach = Ladder(
+            systemDefaultUID: "builtin", lastUsedUID: "airpods",
+            connectedUIDs: ["builtin", "usb"])
+        expect(
+            decide("airpods", fallbackInReach, allowed: false) == .endTake,
+            "a take that did not opt in is never moved to another microphone")
+        expect(
+            decide("airpods", fallbackInReach, busy: true, allowed: false) == .endTake,
+            "a swap already running does not keep a take alive that may not be moved")
+        expect(
+            decide("airpods", fallbackInReach, allowed: true) == .switchTo(uid: "builtin"),
+            "the same loss continues on the fallback once the owner allows it")
+    }
+
+    /// The capture's cross-queue state: whether a session exists, the one
+    /// swap a take runs at a time, and what a finished swap owes the take.
+    private static func testLiveInputState() {
+        typealias Ladder = MicrophoneSelection.Ladder
+        var state = LiveInputState()
+        expect(!state.isLive(stopping: false), "a capture with no session is not live")
+        state.sessionInstalled()
+        expect(state.isLive(stopping: false), "an installed session is live")
+        expect(!state.isLive(stopping: true), "a stopping capture is not live")
+        state.sessionTornDown()
+        expect(!state.hasSession && !state.isLive(stopping: false),
+               "teardown clears the flag other queues read, so none of them reads the session")
+
+        // The replacement leaves while the swap to it is still running, and
+        // no notification follows: the swap's end is the only moment left to
+        // notice.
+        state.sessionInstalled()
+        expect(state.beginSwap() && state.swapInFlight, "a take claims its one swap")
+        expect(!state.beginSwap(), "a second swap cannot start while the first runs")
+        expect(
+            LostInputRecovery.decide(
+                lostUID: "builtin",
+                ladder: Ladder(connectedUIDs: ["usb"]),
+                switchInFlight: state.swapInFlight,
+                recoveryAllowed: true) == .waitForSwitch,
+            "a disconnect during the swap is answered with wait")
+        expect(state.endSwap(succeeded: true) == .recheckDevices && !state.swapInFlight,
+               "a swap that lands reads the device list again")
+        expect(
+            LostInputRecovery.decide(
+                lostUID: "builtin",
+                ladder: Ladder(connectedUIDs: ["usb"]),
+                switchInFlight: state.swapInFlight,
+                recoveryAllowed: true) == .switchTo(uid: "usb"),
+            "the recheck moves the take off a replacement that already left")
+        expect(
+            LostInputRecovery.decide(
+                lostUID: "builtin",
+                ladder: Ladder(connectedUIDs: []),
+                switchInFlight: state.swapInFlight,
+                recoveryAllowed: true) == .endTake,
+            "with nothing left the recheck ends the take instead of recording silence")
+
+        expect(state.beginSwap(), "the next swap can start once the first ended")
+        expect(state.endSwap(succeeded: false) == .endTake && !state.swapInFlight,
+               "a swap that did not open the new input ends the take")
+        _ = state.beginSwap()
+        state.forgetSwap()
+        expect(!state.swapInFlight && state.hasSession,
+               "a new start forgets the old take's swap without touching the session flag")
+
+        // The real capture answers from that state: with no session it
+        // refuses a swap before it looks for a device.
+        var refusal: Result<MicrophoneDevice, Error>?
+        MicrophoneStreamCapture().switchInput(to: "velora.selftest.absent") { refusal = $0 }
+        expect(waitUntil(timeout: 2) { refusal != nil },
+               "a capture with no session answers a swap request")
+        if case .failure(MicrophoneStreamCapture.CaptureError.noDevice)? = refusal {
+        } else {
+            expect(false, "a capture with no session refuses to swap inputs")
+        }
     }
 
     /// What a take with no microphone left does, and what the user is told.
@@ -17246,6 +17330,144 @@ private final class RecordingOutputVolume: OutputVolumeControlling {
         source.starts[1].onFailure("Microphone capture was interrupted")
         expect(controller.phase == .idle && commandNames(for: starting).last == "cancel",
                "a microphone lost before recording starts still cancels the start")
+    }
+
+    /// Which takes capture may move to another microphone, and what a kept
+    /// take's final may still do.
+    private static func testMicrophoneLossGatesRecoveryAndCommands() {
+        expect(MicrophoneLossPolicy.commandMayExecute(takeEndedByLoss: false),
+               "a take the user stopped may run a spoken command")
+        expect(!MicrophoneLossPolicy.commandMayExecute(takeEndedByLoss: true),
+               "a take its microphone cut short never runs one")
+
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("velora-mic-loss-gates-\(UUID().uuidString)")
+        try! FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let fixture = DictionaryRepositoryFixture()
+        defer { fixture.remove() }
+        let source = FakeMicrophoneSource()
+        let capture = AudioCapture(source: source, scheduleStartupCheck: { _, _ in })
+        let playback = MediaPlaybackCoordinator(
+            snapshot: { .init(processes: [], playing: []) },
+            postToggle: { false }, schedule: { _, _ in })
+        var commands: [[String: Any]] = []
+        let supervisor = EngineSupervisor.forSelftest(
+            commandSink: { commands.append($0) },
+            readyOverride: { true }, restartSink: {})
+        let history = HistoryStore(url: directory.appendingPathComponent("history.sqlite3"))
+        let pasteboard = NSPasteboard(name: NSPasteboard.Name(
+            "com.velora.selftest.miclossgates.\(UUID().uuidString)"))
+        let hud = HUDPanel(pillEnabled: { false })
+        let controller = DictationController(
+            supervisor: supervisor, contextTracker: AppContextTracker(), hud: hud,
+            history: history, sounds: SoundPlayer(cues: []),
+            dictionary: makeSyncRepository(fixture), pasteboard: pasteboard,
+            capture: capture, mediaPlayback: playback,
+            audioMuffle: UnavailableAudioMuffleController(),
+            micAuthorized: { true }, secureInputActive: { false },
+            recordingLimit: { 3_600 })
+        let format = AVAudioFormat(
+            commonFormat: .pcmFormatFloat32, sampleRate: 16_000,
+            channels: 1, interleaved: false)!
+        let buffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: 1600)!
+        buffer.frameLength = 1600
+        for index in 0..<1600 { buffer.floatChannelData![0][index] = 0.1 }
+
+        // A spoken command needs a take that may type and the setting on.
+        let config = AppConfig.shared
+        let savedCommands = config.voiceCommands
+        let savedDelivery = config.dictationDelivery
+        config.voiceCommands = true
+        config.dictationDelivery = .pasteAndKeep
+        defer {
+            config.voiceCommands = savedCommands
+            config.dictationDelivery = savedDelivery
+        }
+
+        func commandNames(for session: String) -> [String] {
+            commands.filter { $0["session"] as? String == session }
+                .compactMap { $0["cmd"] as? String }
+        }
+        func lastStartedSession() -> String {
+            commands.last { $0["cmd"] as? String == "start" }?["session"] as? String ?? ""
+        }
+        func isRecording() -> Bool {
+            if case .recording = controller.phase { return true }
+            return false
+        }
+        /// Starts a take through `begin` and brings it to recording.
+        func record(_ label: String, _ begin: () -> Void) -> Int? {
+            let index = source.starts.count
+            begin()
+            guard source.starts.count == index + 1 else {
+                expect(false, "\(label) starts fake capture")
+                return nil
+            }
+            source.starts[index].completion(.success(()))
+            source.starts[index].onBuffer(buffer)
+            guard waitUntil(timeout: 2, isRecording) else {
+                expect(false, "\(label) is recording")
+                return nil
+            }
+            return index
+        }
+        func scratchThat(_ session: String) {
+            controller.handleEngineEvent(.final(
+                session: session, text: "Scratch that.", raw: "scratch that",
+                mode: nil, cleanupMs: nil, cleanupWallMs: nil,
+                cleanupApplied: false, totalMs: nil, audio: nil,
+                autoStopped: false, failedWindowCount: 0, failedWindowS: 0))
+        }
+        func notice() -> String? {
+            if case .notice(_, let message) = hud.model.state { return message }
+            return nil
+        }
+        let skipped = "Microphone disconnected. Command skipped"
+
+        // Ordinary dictation: capture may continue on another microphone, and
+        // when it cannot, the kept take's final runs no command. "Scratch
+        // that" with nothing inserted presses no key even where it does run.
+        guard let lost = record("an ordinary take", { controller.toggleFromMenu() }) else { return }
+        let lostSession = lastStartedSession()
+        expect(source.starts[lost].recoversLostInput(),
+               "an ordinary dictation lets capture continue on another microphone")
+        let stopsBeforeLoss = source.stops.count
+        source.starts[lost].onFailure("The selected microphone disconnected")
+        expect(controller.phase == .transcribing && source.stops.count == stopsBeforeLoss + 1,
+               "the ordinary take is kept when no microphone can continue it")
+        if source.stops.count > stopsBeforeLoss { source.stops[stopsBeforeLoss]() }
+        scratchThat(lostSession)
+        expect(controller.phase == .idle && notice() == skipped,
+               "a take cut short by its microphone reports a spoken command and does not run it")
+        expect(!history.recent(limit: 10).contains { $0.sessionID == lostSession },
+               "the skipped command's words are not kept as dictation")
+        expect(!waitUntil(timeout: 1.3) { notice().map { $0 != skipped } ?? false },
+               "the skipped command is not followed by a notice that words were kept")
+
+        // The same words on a take the user stopped are still a command: the
+        // skip belongs to the microphone loss, not to the phrase.
+        guard record("a stopped take", { controller.toggleFromMenu() }) != nil else { return }
+        let stoppedSession = lastStartedSession()
+        let stopsBeforeStop = source.stops.count
+        controller.toggleFromMenu()
+        if source.stops.count > stopsBeforeStop { source.stops[stopsBeforeStop]() }
+        scratchThat(stoppedSession)
+        expect(controller.phase == .idle && notice() != skipped,
+               "a take the user stopped still treats the same words as a command")
+
+        // Dictate & Send delivers on its own, so half a message must not be
+        // spliced from two microphones: capture is told to report the loss,
+        // and the loss cancels the take.
+        guard let sending = record("a Dictate & Send take", {
+            controller.secondaryHotkeyDown(.dictateAndSend)
+        }) else { return }
+        let sendingSession = lastStartedSession()
+        expect(!source.starts[sending].recoversLostInput(),
+               "an auto-send take is never moved to another microphone mid-message")
+        source.starts[sending].onFailure("The selected microphone disconnected")
+        expect(commandNames(for: sendingSession).last == "cancel" && !isRecording(),
+               "an auto-send take whose microphone disappears is cancelled")
     }
 
     /// The three machine-local microphone preferences survive a reload and drop
@@ -17592,6 +17814,7 @@ private final class RecordingOutputVolume: OutputVolumeControlling {
 
     private final class FakeMicrophoneSource: MicrophoneStreamCapturing {
         struct StartCall {
+            let recoversLostInput: () -> Bool
             let onBuffer: (AVAudioPCMBuffer) -> Void
             let onFailure: (String) -> Void
             let completion: (Result<Void, Error>) -> Void
@@ -17602,11 +17825,13 @@ private final class RecordingOutputVolume: OutputVolumeControlling {
 
         func start(
             persistedUID: String?,
+            recoversLostInput: @escaping () -> Bool,
             onBuffer: @escaping (AVAudioPCMBuffer) -> Void,
             onFailure: @escaping (String) -> Void,
             completion: @escaping (Result<Void, Error>) -> Void
         ) {
             starts.append(.init(
+                recoversLostInput: recoversLostInput,
                 onBuffer: onBuffer, onFailure: onFailure, completion: completion))
         }
 

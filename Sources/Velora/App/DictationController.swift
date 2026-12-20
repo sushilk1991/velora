@@ -79,6 +79,13 @@ enum MicrophoneLossPolicy {
             ? .cancel
             : .transcribeCaptured
     }
+
+    /// Whether a kept take's final may run a spoken command. A take that was
+    /// cut off can end on a command's words without being one: "scratch that
+    /// idea" stops at "scratch that". Nothing is pressed on its behalf.
+    static func commandMayExecute(takeEndedByLoss: Bool) -> Bool {
+        !takeEndedByLoss
+    }
 }
 
 /// Why a take ended without the user stopping it. Shown once the take's own
@@ -727,6 +734,8 @@ final class DictationController: NSObject {
     private var recordingLimitStoppedSessionID: String?
     private var pendingTakeEndNotice: TakeEndNotice?
     /// The take whose microphone disappeared with nothing to continue on.
+    /// Kept until the next take starts, not cleared by the take's final:
+    /// every path that delivers that final asks it before running a command.
     private var microphoneLostSessionID: String?
     private var recordingLimitNoticeScheduled = false
     private var hotkeyDownAt: Date?
@@ -2785,6 +2794,13 @@ final class DictationController: NSObject {
             onLimit: { [weak self] in
                 self?.stopAtRecordingLimit(
                     session: requestedSession, seconds: recordingLimit)
+            },
+            // Asked when the device is lost, not now: the take's kind is
+            // recorded after this call returns. Only a take whose captured
+            // words would be kept anyway may go on recording from another
+            // microphone; an instruction with a hole in it is cancelled.
+            recoversLostInput: { [weak self] in
+                self?.microphoneLossOutcome() == .transcribeCaptured
             }
         ) { [weak self] result in
             guard let self, self.sessionID == requestedSession,
@@ -3378,7 +3394,6 @@ final class DictationController: NSObject {
                 recordingLimitNoticeScheduled = false
             }
             recordingLimitStoppedSessionID = nil
-            microphoneLostSessionID = nil
             // Safe Voice Edit: this session's transcript is an INSTRUCTION for
             // the captured selection, never text to paste.
             if StreamTypingFinalPolicy.shouldDeferFinal(
@@ -3628,17 +3643,24 @@ final class DictationController: NSObject {
             micUID: micUID, soundWhileRecording: config.soundWhileRecording))
     }
 
-    /// The take's microphone is gone and capture found no other device to
-    /// continue on (when there is one, capture moves the take and this is
-    /// never called). The words already captured are still the user's.
+    /// What losing the microphone means for the take in progress. Capture
+    /// asks it before moving the take to another device, and the loss handler
+    /// asks it again, so the two can never disagree about one take.
+    private func microphoneLossOutcome() -> MicrophoneLossPolicy.Outcome {
+        let session = sessionID
+        return MicrophoneLossPolicy.outcome(for: MicrophoneLossPolicy.Take(
+            isVoiceEdit: editSession?.session == session,
+            isAction: actionSession == session,
+            isAutoSend: autoSendSession == session,
+            isExternalRequest: externalRequest?.session == session))
+    }
+
+    /// The take's microphone is gone and capture did not continue it: no
+    /// other device can record, or this take must not be spliced from two.
+    /// The words already captured are still the user's.
     private func microphoneLostWhileRecording(_ reason: String) {
         let lostSession = sessionID
-        let outcome = MicrophoneLossPolicy.outcome(for: MicrophoneLossPolicy.Take(
-            isVoiceEdit: editSession?.session == lostSession,
-            isAction: actionSession == lostSession,
-            isAutoSend: autoSendSession == lostSession,
-            isExternalRequest: externalRequest?.session == lostSession))
-        switch outcome {
+        switch microphoneLossOutcome() {
         case .cancel:
             veloraLog("Velora: microphone lost session=\(lostSession) (\(reason)); cancelled")
             supervisor.send(["cmd": "cancel", "session": lostSession])
@@ -3805,7 +3827,11 @@ final class DictationController: NSObject {
         // take presses nothing: its words are copied as said.
         if let command = sessionIntent.voiceCommand(
             text: trimmed, raw: raw, enabled: config.voiceCommands && mode != "Snippet") {
-            if LateFinalPolicy.commandMayExecute(
+            if !MicrophoneLossPolicy.commandMayExecute(
+                takeEndedByLoss: microphoneLostSessionID == sessionID
+            ) {
+                skipCommandAfterMicrophoneLoss()
+            } else if LateFinalPolicy.commandMayExecute(
                 allowAutomaticInsertion: allowAutomaticInsertion
             ) {
                 executeVoiceCommand(command)
@@ -4115,6 +4141,12 @@ final class DictationController: NSObject {
                       session != self.cancelledSessionID
                 else { return }
                 self.ackFinalAudio(audio, session: session)
+                guard MicrophoneLossPolicy.commandMayExecute(
+                    takeEndedByLoss: self.microphoneLostSessionID == session
+                ) else {
+                    self.skipCommandAfterMicrophoneLoss()
+                    return
+                }
                 guard StreamTypingFinalPolicy.commandMayExecute(after: result) else {
                     self.phase = .idle
                     self.showNotice(
@@ -4318,6 +4350,19 @@ final class DictationController: NSObject {
     }
 
     // MARK: - Voice commands
+
+    /// A spoken command on a take its microphone cut short is reported, not
+    /// run, and its words are not kept: the same outcome as a command that
+    /// arrived too late to act on.
+    private func skipCommandAfterMicrophoneLoss() {
+        veloraLog("Velora: voice command skipped session=\(sessionID) (microphone lost mid-take)")
+        phase = .idle
+        // One explanation. The take-end notice would say the words were kept.
+        pendingTakeEndNotice = nil
+        showNotice(
+            symbol: "mic.slash",
+            message: finalNotice("Microphone disconnected. Command skipped"))
+    }
 
     /// Executes a whole-utterance voice command instead of pasting it.
     private func executeVoiceCommand(_ command: VoiceCommand) {
