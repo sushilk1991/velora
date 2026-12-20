@@ -16,6 +16,27 @@
 
 # Progress
 
+## Speed and audio reliability audit (2026-12-20)
+
+- Scope: backlog items V-01, V-02, V-17, V-18, V-19 and V-20. All six had
+  already landed (`463e671`, `dc91936`, `97bd933`, `9303cab`); this round
+  audited them against the backlog and fixed what the audit found.
+- Fixed: a microphone that disappeared mid-take cancelled the session and
+  discarded the take. Capture now moves the take down the ladder; with no
+  other device, an ordinary dictation is transcribed from what was captured.
+  Voice Edit, Action, auto-send and external takes still cancel.
+- Fixed: a notice shown during a take hid the recorder HUD when it expired.
+- Changed: the ladder's last step takes a wired microphone before Bluetooth.
+- Verified: the old loss behaviour fails 4 new controller checks. Final tree:
+  23,858 Swift checks, 2,147 engine tests, all script gates, `make test` 0.
+- Unverified: real hardware. No headset, USB unplug or lid-closed take was
+  exercised; the manual rows are in `docs/TESTING.md` section B.
+- Open: Silero VAD runs only when `silero_vad.onnx` is placed in
+  `~/.velora/models/vad/`; nothing downloads it and no take A-B has been run.
+  With it present, a clip Silero hears no speech in is dropped before decode.
+  `warm` wakes the cleanup worker only; speech models stay resident from
+  startup. A mid-take stall with no device notification is not detected.
+
 ## Release 0.32.2 (2026-11-13)
 
 - Published: patch release [0.32.2](https://github.com/sushilk1991/velora/releases/tag/v0.32.2)
