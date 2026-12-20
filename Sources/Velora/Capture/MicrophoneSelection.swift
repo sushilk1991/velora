@@ -179,6 +179,39 @@ enum MicrophoneSelection {
     }
 }
 
+/// What happens to a take when the device recording it disappears.
+///
+/// The take is the user's words, so it outlives the hardware: the rest of it
+/// moves to the next device on the ladder, the same answer a new take would
+/// get a moment later. A chosen microphone that left is skipped by the ladder
+/// exactly as it is at start, and wins again when it reappears.
+enum LostInputRecovery {
+    enum Decision: Equatable {
+        case switchTo(uid: String)
+        /// A swap is already moving this take. Its result decides; starting a
+        /// second one would tear down the session the first is building.
+        case waitForSwitch
+        /// Nothing else can record. The owner ends the take and keeps its audio.
+        case endTake
+    }
+
+    static func decide(
+        lostUID: String,
+        ladder: MicrophoneSelection.Ladder,
+        switchInFlight: Bool
+    ) -> Decision {
+        guard !switchInFlight else { return .waitForSwitch }
+        var remaining = ladder
+        remaining.connectedUIDs.removeAll { $0 == lostUID }
+        // An excluded device is acceptable at start, where the alternative is
+        // no take at all. Mid-take the alternative is the audio already
+        // captured, so the take ends there instead of continuing on a loopback.
+        guard let next = MicrophoneSelection.resolve(remaining),
+              next.step != .exclusionOverridden else { return .endTake }
+        return .switchTo(uid: next.uid)
+    }
+}
+
 /// Transport codes, as the four-character values macOS actually reports.
 ///
 /// `AVCaptureDevice.transportType` is an `Int32` four-character code from

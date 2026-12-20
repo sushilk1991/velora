@@ -52,6 +52,71 @@ enum DictationOutputFailure {
     }
 }
 
+/// What a recording take does when its microphone is gone and no other device
+/// can continue it.
+///
+/// Ordinary dictation is the user's own words: what was captured is
+/// transcribed and inserted, the same outcome as the recording limit. The
+/// other takes are instructions or deliveries, where half a sentence is not a
+/// shorter version of the same thing: a truncated edit rewrites the selection,
+/// a truncated command drives another app, and a truncated message is sent.
+/// Those are dropped, as before.
+enum MicrophoneLossPolicy {
+    enum Outcome: Equatable {
+        case transcribeCaptured
+        case cancel
+    }
+
+    struct Take: Equatable {
+        var isVoiceEdit = false
+        var isAction = false
+        var isAutoSend = false
+        var isExternalRequest = false
+    }
+
+    static func outcome(for take: Take) -> Outcome {
+        take.isVoiceEdit || take.isAction || take.isAutoSend || take.isExternalRequest
+            ? .cancel
+            : .transcribeCaptured
+    }
+}
+
+/// Why a take ended without the user stopping it. Shown once the take's own
+/// result has left the HUD, so the explanation is not lost under it.
+enum TakeEndNotice: Equatable {
+    case recordingLimit(seconds: Double)
+    /// `keptWords` is false when the microphone left before anything was
+    /// said: the notice must not claim a transcript that does not exist.
+    case microphoneLost(keptWords: Bool)
+
+    var symbol: String {
+        switch self {
+        case .recordingLimit: return "clock.badge.exclamationmark"
+        case .microphoneLost: return "mic.slash"
+        }
+    }
+
+    var message: String {
+        switch self {
+        case .recordingLimit(let seconds):
+            return DictationController.recordingLimitMessage(seconds: seconds)
+        case .microphoneLost(let keptWords):
+            return keptWords
+                ? "Microphone disconnected. Kept what you said"
+                : "Microphone disconnected"
+        }
+    }
+}
+
+/// What the HUD returns to when a transient notice expires. A notice shown
+/// during a take (a microphone switch) must hand the HUD back to the
+/// recorder: hiding it would leave a live microphone with nothing on screen.
+enum NoticeDismissal {
+    static func state(takeStillRecording: Bool) -> HUDState {
+        takeStillRecording ? .listening : .hidden(.success)
+    }
+}
+
 /// Rate-limits non-blocking key-down prewarm requests (V-02) to at most once
 /// per interval so accidental taps cannot spam the engine socket.
 struct PrewarmThrottle {
@@ -660,7 +725,9 @@ final class DictationController: NSObject {
     private var autoStopLimitSeconds: Double?
     private var recordingLimitTimer: Timer?
     private var recordingLimitStoppedSessionID: String?
-    private var pendingRecordingLimitNoticeSeconds: Double?
+    private var pendingTakeEndNotice: TakeEndNotice?
+    /// The take whose microphone disappeared with nothing to continue on.
+    private var microphoneLostSessionID: String?
     private var recordingLimitNoticeScheduled = false
     private var hotkeyDownAt: Date?
     /// A hold-to-talk release can arrive while macOS is still negotiating a
@@ -855,13 +922,11 @@ final class DictationController: NSObject {
         }
         // The direct device adapter reports runtime interruption or removal;
         // a failed microphone cannot leave a silent "recording" HUD alive.
-        capture.onDeviceLost = { [weak self] _ in
+        capture.onDeviceLost = { [weak self] reason in
             guard let self else { return }
             guard case .starting = self.phase else {
                 guard self.isRecording else { return }
-                self.supervisor.send(["cmd": "cancel", "session": self.sessionID])
-                self.cancelledSessionID = self.sessionID
-                self.showError("Microphone disconnected")
+                self.microphoneLostWhileRecording(reason)
                 return
             }
             self.supervisor.send(["cmd": "cancel", "session": self.sessionID])
@@ -2577,7 +2642,8 @@ final class DictationController: NSObject {
         recordingLimitStoppedSessionID = nil
         recordingLimitTimer?.invalidate()
         recordingLimitTimer = nil
-        pendingRecordingLimitNoticeSeconds = nil
+        pendingTakeEndNotice = nil
+        microphoneLostSessionID = nil
         recordingLimitNoticeScheduled = false
         stopAfterCaptureStarts = false
         captureStartTimer?.invalidate()
@@ -3304,10 +3370,15 @@ final class DictationController: NSObject {
                 ?? config.portableEngineSettings.maximumRecordingSeconds
             autoStopLimitSeconds = nil
             if autoStopped || recordingLimitStoppedSessionID == session {
-                pendingRecordingLimitNoticeSeconds = recordingLimitSeconds
+                pendingTakeEndNotice = .recordingLimit(seconds: recordingLimitSeconds)
+                recordingLimitNoticeScheduled = false
+            } else if microphoneLostSessionID == session {
+                pendingTakeEndNotice = .microphoneLost(
+                    keptWords: !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                 recordingLimitNoticeScheduled = false
             }
             recordingLimitStoppedSessionID = nil
+            microphoneLostSessionID = nil
             // Safe Voice Edit: this session's transcript is an INSTRUCTION for
             // the captured selection, never text to paste.
             if StreamTypingFinalPolicy.shouldDeferFinal(
@@ -3555,6 +3626,31 @@ final class DictationController: NSObject {
         let micUID = config.inputDeviceUID ?? AudioInputDevices.systemDefaultUID()
         return PlaybackPolicy.decide(PlaybackProbe.evidence(
             micUID: micUID, soundWhileRecording: config.soundWhileRecording))
+    }
+
+    /// The take's microphone is gone and capture found no other device to
+    /// continue on (when there is one, capture moves the take and this is
+    /// never called). The words already captured are still the user's.
+    private func microphoneLostWhileRecording(_ reason: String) {
+        let lostSession = sessionID
+        let outcome = MicrophoneLossPolicy.outcome(for: MicrophoneLossPolicy.Take(
+            isVoiceEdit: editSession?.session == lostSession,
+            isAction: actionSession == lostSession,
+            isAutoSend: autoSendSession == lostSession,
+            isExternalRequest: externalRequest?.session == lostSession))
+        switch outcome {
+        case .cancel:
+            veloraLog("Velora: microphone lost session=\(lostSession) (\(reason)); cancelled")
+            supervisor.send(["cmd": "cancel", "session": lostSession])
+            cancelledSessionID = lostSession
+            showError("Microphone disconnected")
+        case .transcribeCaptured:
+            veloraLog(
+                "Velora: microphone lost session=\(lostSession) (\(reason)); "
+                    + "transcribing what was captured")
+            microphoneLostSessionID = lostSession
+            stopAndTranscribe()
+        }
     }
 
     /// A take from a lid-closed built-in microphone records exact digital
@@ -4278,6 +4374,7 @@ final class DictationController: NSObject {
     /// Transient toast in the dictation flow (replaces whatever the HUD shows).
     private func showNotice(symbol: String, message: String) {
         actionResultTarget = nil
+        let noticeSession = sessionID
         hud.transition(to: .notice(symbol: symbol, message: message))
         DispatchQueue.main.asyncAfter(deadline: .now() + 2.2) { [weak self] in
             // Only hide OUR toast — a different notice shown meanwhile keeps
@@ -4286,8 +4383,10 @@ final class DictationController: NSObject {
                   case .notice(let s, let m) = self.hud.model.state,
                   s == symbol, m == message
             else { return }
-            self.hud.transition(to: .hidden(.success))
-            self.flushDeferredLearnedToastIfPossible()
+            let next = NoticeDismissal.state(
+                takeStillRecording: self.isRecording && self.sessionID == noticeSession)
+            self.hud.transition(to: next)
+            if next.isHidden { self.flushDeferredLearnedToastIfPossible() }
         }
     }
 
@@ -4483,7 +4582,7 @@ final class DictationController: NSObject {
 
     private func schedulePendingRecordingLimitNotice(attempt: Int = 0) {
         guard phase == .idle,
-              pendingRecordingLimitNoticeSeconds != nil,
+              pendingTakeEndNotice != nil,
               !recordingLimitNoticeScheduled
         else { return }
         recordingLimitNoticeScheduled = true
@@ -4492,7 +4591,7 @@ final class DictationController: NSObject {
             guard let self else { return }
             self.recordingLimitNoticeScheduled = false
             guard self.phase == .idle,
-                  let limitSeconds = self.pendingRecordingLimitNoticeSeconds
+                  let notice = self.pendingTakeEndNotice
             else { return }
             guard self.hud.model.state.isAvailable else {
                 // Normal insertion briefly owns the HUD's `.inserted` state,
@@ -4504,10 +4603,8 @@ final class DictationController: NSObject {
                 }
                 return
             }
-            self.pendingRecordingLimitNoticeSeconds = nil
-            self.showNotice(
-                symbol: "clock.badge.exclamationmark",
-                message: Self.recordingLimitMessage(seconds: limitSeconds))
+            self.pendingTakeEndNotice = nil
+            self.showNotice(symbol: notice.symbol, message: notice.message)
         }
     }
 

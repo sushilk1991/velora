@@ -121,7 +121,7 @@ so explicitly rather than passing by omission.
 | Built-in mic: three dictations in three apps | Text lands in each; HUD shows the built-in device |
 | Connect AirPods, wait for the route chime, dictate immediately | First take uses the AirPods mic; no silent take, no wrong-device take |
 | Dictate, then switch the system input to the built-in mic mid-take | The take finishes without a stuck HUD; audio after the switch is either captured or visibly reported, never silently missing |
-| USB interface: select it, dictate, unplug mid-take | Capture reports the disconnect; no crash, no wedge, clipboard fallback still delivers |
+| USB interface: select it, dictate, unplug mid-take | The take continues on the next microphone on the ladder and the HUD stays on the recorder (`microphone disconnected mid-take; continuing on` in the app log). With no other microphone, the words spoken before the unplug are transcribed and inserted, then the HUD says "Microphone disconnected. Kept what you said". Voice Edit, Action, auto-send and external takes are cancelled instead |
 | Close the lid with an external monitor and dictate | If a second microphone is connected, Velora switches to it after ~1 s of digital silence and says so in the HUD (`dead-input rescue` in the app log); with no alternative it keeps the take and reports "Mic is silent" instead of inserting nothing |
 | Mute the microphone in System Settings, dictate | "Mic is silent" rather than an empty insert |
 

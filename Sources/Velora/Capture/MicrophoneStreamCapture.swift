@@ -47,6 +47,9 @@ final class MicrophoneStreamCapture: NSObject, AVCaptureAudioDataOutputSampleBuf
     /// The take was started on System Default, so it may follow the system
     /// default when it moves. An explicit choice never moves mid-take.
     private var followsSystemDefault = false
+    /// The Settings choice this take was started with. A take whose device
+    /// disappears re-resolves through the same ladder a new take would use.
+    private var chosenUID: String?
     /// One default-change swap at a time; a second notification while the first
     /// is running would queue a redundant teardown.
     private var swapInFlight = false
@@ -71,9 +74,25 @@ final class MicrophoneStreamCapture: NSObject, AVCaptureAudioDataOutputSampleBuf
     static func resolveCandidate(
         chosenUID: String?, config: AppConfig = .shared
     ) -> (device: AVCaptureDevice, resolution: MicrophoneResolution)? {
-        let devices = AVCaptureDevice.DiscoverySession(
+        let devices = connectedMicrophones()
+        guard let resolution = MicrophoneSelection.resolve(
+            ladder(chosenUID: chosenUID, devices: devices, config: config)),
+              let device = devices.first(where: { $0.uniqueID == resolution.uid })
+        else { return nil }
+        return (device, resolution)
+    }
+
+    private static func connectedMicrophones() -> [AVCaptureDevice] {
+        AVCaptureDevice.DiscoverySession(
             deviceTypes: [.microphone], mediaType: .audio, position: .unspecified).devices
-        let ladder = MicrophoneSelection.Ladder(
+    }
+
+    /// The ladder over a device list. A start and a mid-take recovery resolve
+    /// the same saved preferences the same way.
+    private static func ladder(
+        chosenUID: String?, devices: [AVCaptureDevice], config: AppConfig = .shared
+    ) -> MicrophoneSelection.Ladder {
+        MicrophoneSelection.Ladder(
             chosenUID: chosenUID,
             systemDefaultUID: AVCaptureDevice.default(for: .audio)?.uniqueID,
             lastUsedUID: config.inputDeviceLastUID,
@@ -83,10 +102,6 @@ final class MicrophoneStreamCapture: NSObject, AVCaptureAudioDataOutputSampleBuf
             bluetoothUIDs: devices
                 .filter { AudioTransport.isBluetooth($0.transportType) }
                 .map(\.uniqueID))
-        guard let resolution = MicrophoneSelection.resolve(ladder),
-              let device = devices.first(where: { $0.uniqueID == resolution.uid })
-        else { return nil }
-        return (device, resolution)
     }
 
     func start(
@@ -164,6 +179,7 @@ final class MicrophoneStreamCapture: NSObject, AVCaptureAudioDataOutputSampleBuf
                 self.selectedUID = uid
                 let explicitChoice = MicrophoneSelection.Ladder.identity(persistedUID ?? "")
                 self.followsSystemDefault = explicitChoice == nil
+                self.chosenUID = explicitChoice
                 self.swapInFlight = false
                 self.failureReported = false
                 self.stopping = false
@@ -233,6 +249,7 @@ final class MicrophoneStreamCapture: NSObject, AVCaptureAudioDataOutputSampleBuf
                 self.selectedUID = nil
                 self.resolvedDevice = nil
                 self.followsSystemDefault = false
+                self.chosenUID = nil
                 self.swapInFlight = false
                 self.onBuffer = nil
                 self.onFailure = nil
@@ -485,18 +502,63 @@ final class MicrophoneStreamCapture: NSObject, AVCaptureAudioDataOutputSampleBuf
         observers.append(center.addObserver(
             forName: .veloraAudioInputDevicesChanged, object: nil, queue: .main
         ) { [weak self] _ in
+            self?.deviceListChanged()
+        })
+    }
+
+    /// The device list changed while a take is recording. When the device the
+    /// take is on has gone, the take moves to the next device on the ladder
+    /// instead of ending: the words already spoken are the user's, and the
+    /// rest of the sentence can still be recorded. Only a take with nowhere to
+    /// go reports the loss, and its owner keeps what was captured.
+    private func deviceListChanged() {
+        stateLock.lock()
+        let selected = selectedUID
+        let chosen = chosenUID
+        let busy = swapInFlight
+        let live = session != nil && !stopping
+        stateLock.unlock()
+        guard live, let selected else { return }
+        let devices = Self.connectedMicrophones()
+        guard !devices.contains(where: { $0.uniqueID == selected }) else { return }
+
+        switch LostInputRecovery.decide(
+            lostUID: selected,
+            ladder: Self.ladder(chosenUID: chosen, devices: devices),
+            switchInFlight: busy) {
+        case .waitForSwitch:
+            veloraLog("Velora: microphone disconnected while a switch is running")
+        case .endTake:
+            reportFailure("The selected microphone disconnected")
+        case .switchTo(let uid):
+            let name = devices.first(where: { $0.uniqueID == uid })?.localizedName ?? uid
+            veloraLog("Velora: microphone disconnected mid-take; continuing on \(name)")
+            follow(to: uid, failure: "Could not switch to another microphone")
+        }
+    }
+
+    /// Moves the running take to another device, one swap at a time. A swap
+    /// that a stop or a newer take superseded is not this take's failure and
+    /// must not end the take that replaced it.
+    private func follow(to uid: String, failure: String) {
+        stateLock.lock()
+        guard !swapInFlight else {
+            stateLock.unlock()
+            return
+        }
+        swapInFlight = true
+        let requestedGeneration = generation
+        stateLock.unlock()
+        switchInput(to: uid) { [weak self] result in
             guard let self else { return }
             self.stateLock.lock()
-            let selected = self.selectedUID
-            let stopping = self.stopping
+            let current = self.generation == requestedGeneration
+            if current { self.swapInFlight = false }
             self.stateLock.unlock()
-            guard !stopping, let selected,
-                  !AVCaptureDevice.DiscoverySession(
-                      deviceTypes: [.microphone], mediaType: .audio,
-                      position: .unspecified).devices.contains(where: { $0.uniqueID == selected })
-            else { return }
-            self.reportFailure("The selected microphone disconnected")
-        })
+            if current, case .failure(let error) = result {
+                self.reportFailure("\(failure): \(error.localizedDescription)")
+            }
+        }
     }
 
     private func removeObservers() {
@@ -535,26 +597,9 @@ final class MicrophoneStreamCapture: NSObject, AVCaptureAudioDataOutputSampleBuf
         case .keep(let reason):
             veloraLog("Velora: default input change ignored — \(reason)")
         case .switchTo(let uid):
-            stateLock.lock()
-            guard !swapInFlight else {
-                stateLock.unlock()
-                return
-            }
-            swapInFlight = true
-            stateLock.unlock()
             let name = connected.first(where: { $0.uid == uid })?.name ?? uid
             veloraLog("Velora: system default input moved to \(name); following it")
-            switchInput(to: uid) { [weak self] result in
-                guard let self else { return }
-                self.stateLock.lock()
-                self.swapInFlight = false
-                self.stateLock.unlock()
-                if case .failure(let error) = result {
-                    self.reportFailure(
-                        "Could not follow the new default microphone: "
-                            + error.localizedDescription)
-                }
-            }
+            follow(to: uid, failure: "Could not follow the new default microphone")
         }
     }
 
