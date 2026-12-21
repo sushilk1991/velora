@@ -421,6 +421,41 @@ extension Selftest {
                "30-day strip holds 30 days with the 5 active ones, got \(month)")
         expect(StatsActivity.strip(range: .allTime, insights: insights, now: now, calendar: calendar) == month,
                "all time draws the last 30 days")
+
+        // A live dictation posts .veloraHistoryChanged so an open Stats pane
+        // leaves its empty state, and switching ranges reloads headline totals
+        // and share cards from the same snapshot as the charts.
+        withContentStore { store in
+            let wasInline = StatsViewModel.loadsInline
+            StatsViewModel.loadsInline = true
+            defer { StatsViewModel.loadsInline = wasInline }
+
+            let vm = StatsViewModel(history: store)
+            vm.range = .sevenDays
+            vm.reloadFull()
+            expect(vm.loaded && vm.insights.allTime.count == 0, "empty store starts at zero")
+
+            var notified = false
+            let token = NotificationCenter.default.addObserver(
+                forName: .veloraHistoryChanged, object: nil, queue: .main
+            ) { _ in
+                notified = true
+            }
+            defer { NotificationCenter.default.removeObserver(token) }
+
+            let done = DispatchSemaphore(value: 0)
+            store.insert(contentRecord(at: daysAgo(0), words: 6)) { _ in done.signal() }
+            expect(done.wait(timeout: .now() + 2) == .success, "live insert completes")
+            let deadline = Date().addingTimeInterval(1)
+            while !notified && Date() < deadline {
+                RunLoop.main.run(until: Date().addingTimeInterval(0.01))
+            }
+            expect(notified, "HistoryStore.insert posts .veloraHistoryChanged")
+
+            vm.range = .today
+            expect(vm.insights.allTime.count == 1 && vm.shareCard.words == 6,
+                   "range switch refreshes headline totals and share card together")
+        }
     }
 
     /// Today's hour bars follow SQLite's wall-clock %H buckets. On the

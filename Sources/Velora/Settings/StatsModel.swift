@@ -840,7 +840,7 @@ final class StatsViewModel: ObservableObject {
         didSet {
             guard range != oldValue else { return }
             Self.lastRange = range
-            reloadDetail()
+            reloadFull()
         }
     }
     @Published private(set) var detail = StatsRangeDetail()
@@ -851,7 +851,6 @@ final class StatsViewModel: ObservableObject {
     /// A reload mid-scan must not let the older scan land.
     private var weekGeneration = 0
     private var generation = 0
-    private var detailGeneration = 0
 
     /// The range the pane last showed, so leaving Stats and coming back
     /// keeps it for as long as Velora runs.
@@ -913,9 +912,7 @@ final class StatsViewModel: ObservableObject {
         }
 
         generation += 1
-        detailGeneration += 1
         let generation = generation
-        let detailGeneration = detailGeneration
         let store = history
         let range = range
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
@@ -924,32 +921,9 @@ final class StatsViewModel: ObservableObject {
             DispatchQueue.main.async {
                 guard let self, self.generation == generation else { return }
                 self.insights = fresh
+                self.detail = detail
                 self.typingWPM = AppConfig.shared.typingWPM
                 self.loaded = true
-                // A range picked while this ran has its own detail load on
-                // the way; only the stale detail is dropped, never the pane.
-                if self.detailGeneration == detailGeneration {
-                    self.detail = detail
-                }
-            }
-        }
-    }
-
-    private func reloadDetail() {
-        if Self.loadsInline {
-            detail = Self.loadDetail(store: history, range: range)
-            return
-        }
-
-        detailGeneration += 1
-        let detailGeneration = detailGeneration
-        let store = history
-        let range = range
-        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-            let detail = Self.loadDetail(store: store, range: range)
-            DispatchQueue.main.async {
-                guard let self, self.detailGeneration == detailGeneration else { return }
-                self.detail = detail
             }
         }
     }

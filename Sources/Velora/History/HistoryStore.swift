@@ -271,6 +271,7 @@ final class HistoryStore {
                 NSLog("Velora: interrupted history insert failed: %@", lastError)
                 return nil
             }
+            notifyChanged()
             return existing()
         }
     }
@@ -284,6 +285,7 @@ final class HistoryStore {
         queue.async { [self] in
             let persisted = writeRecord(record)
             endWrite()
+            if persisted { notifyChanged() }
             completion?(persisted)
         }
     }
@@ -455,6 +457,8 @@ final class HistoryStore {
             bindText(stmt, 2, session)
             if sqlite3_step(stmt) != SQLITE_DONE {
                 NSLog("Velora: quality observation update failed: %@", lastError)
+            } else if sqlite3_changes(db) == 1 {
+                notifyChanged()
             }
         }
     }
@@ -681,8 +685,14 @@ final class HistoryStore {
         guard sqlite3_exec(db, "COMMIT;", nil, nil, nil) == SQLITE_OK else { return nil }
         committed = true
         for name in Set(candidates.compactMap(\.audioPath)) { removeArchivedClip(name) }
-        DispatchQueue.main.async { NotificationCenter.default.post(name: .veloraHistoryChanged, object: nil) }
+        notifyChanged()
         return candidates.count
+    }
+
+    private func notifyChanged() {
+        DispatchQueue.main.async {
+            NotificationCenter.default.post(name: .veloraHistoryChanged, object: nil)
+        }
     }
 
     /// Deletes an archived clip by basename (ignores a missing file).
