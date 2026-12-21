@@ -247,7 +247,6 @@ enum Selftest {
         testModesQuitGuards()
         testVoiceCommands()
         testStreak()
-        testLongestStreak()
         testHistoryStoreMigration()
         testInterruptedHistory()
         testTerminationHistory()
@@ -5363,29 +5362,55 @@ enum Selftest {
         let formatter = DateFormatter()
         formatter.dateFormat = "yyyy-MM-dd"
         formatter.timeZone = .current
-        return formatter.string(from: Calendar.current.date(
-            byAdding: .day, value: -offset, to: Date())!)
+        return formatter.string(from: Calendar.current.date(byAdding: .day, value: -offset, to: Date())!)
     }
 
     private static func testStreak() {
-        let day = streakDay
-        expect(HistoryStore.streak(days: []) == 0, "no history → no streak")
-        expect(HistoryStore.streak(days: [day(0)]) == 1, "today only → 1")
-        expect(HistoryStore.streak(days: [day(1)]) == 1, "yesterday only → streak alive")
-        expect(HistoryStore.streak(days: [day(0), day(1), day(2)]) == 3, "3 consecutive days")
-        expect(HistoryStore.streak(days: [day(0), day(2), day(3)]) == 1, "gap breaks the streak")
-        expect(HistoryStore.streak(days: [day(3), day(4)]) == 0, "stale history → no streak")
+        let current: [((String, [Int]), Int)] = [
+            (("no history", []), 0), (("today only", [0]), 1), (("yesterday only keeps it alive", [1]), 1),
+            (("3 consecutive days", [0, 1, 2]), 3), (("a gap breaks it", [0, 2, 3]), 1),
+            (("stale history", [3, 4]), 0),
+        ]
+        expectTable("current streak", current) { HistoryStore.streak(days: $0.1.map(streakDay)) }
+        let longest: [((String, [Int]), Int)] = [
+            (("no history", []), 0), (("single day", [0]), 1),
+            (("the longest run beats the current one", [0, 1, 3, 4, 5]), 3),
+            (("it need not reach today", [5, 6, 7]), 3), (("gaps everywhere", [0, 2, 4]), 1),
+        ]
+        expectTable("longest streak", longest) { HistoryStore.longestStreak(days: $0.1.map(streakDay)) }
     }
 
     // MARK: - History store: migration, aggregates, quality, share card
 
+    /// Runs `body` on a fresh store, then removes its directory at once.
+    /// Writes and loads still queued then fail, as on a vanished volume:
+    /// that is what covers the store's failure logs (`testHistoryDrain`,
+    /// `testStatsRangeSwitchMidLoad`).
     private static func withHistoryStore(_ body: (HistoryStore, URL) -> Void) {
-        let dir = FileManager.default.temporaryDirectory
-            .appendingPathComponent("velora-history-\(UUID().uuidString)")
-        try! FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-        let url = dir.appendingPathComponent("history.sqlite3")
+        let directory = scratchDirectory("history")
+        let url = directory.appendingPathComponent("history.sqlite3")
         body(HistoryStore(url: url), url)
-        try? FileManager.default.removeItem(at: dir)
+        try? FileManager.default.removeItem(at: directory)
+    }
+
+    /// Opens the SQLite database at `url` on its own connection, runs `sql`
+    /// and closes it: true when both the open and every statement succeed.
+    private static func storeFixtureSQL(_ url: URL, _ sql: String) -> Bool {
+        var handle: OpaquePointer?
+        defer { sqlite3_close(handle) }
+        return sqlite3_open(url.path, &handle) == SQLITE_OK
+            && sqlite3_exec(handle, sql, nil, nil, nil) == SQLITE_OK
+    }
+
+    /// Inserts `record` and waits for its acknowledgement: nil when none came within 2 s.
+    private static func historyInsertAcked(_ store: HistoryStore, _ record: DictationRecord) -> Bool? {
+        let finished = DispatchSemaphore(value: 0)
+        var persisted = false
+        store.insert(record) { success in
+            persisted = success
+            finished.signal()
+        }
+        return finished.wait(timeout: .now() + 2) == .success ? persisted : nil
     }
 
     /// A synthetic dictation `daysAgo` calendar days back. `final` defaults to
@@ -5402,72 +5427,38 @@ enum Selftest {
         return DictationRecord(
             timestamp: Calendar.current.date(byAdding: .day, value: -daysAgo, to: Date())!,
             bundleID: bundle, appName: app, raw: raw ?? text, final: text,
-            mode: mode, durationMs: durationMs, cleanupMs: cleanupMs,
-            cleanupWallMs: cleanupWallMs,
-            finalizationMs: finalizationMs,
-            audioPath: nil, sessionID: session, sttMs: sttMs,
+            mode: mode, durationMs: durationMs, cleanupMs: cleanupMs, cleanupWallMs: cleanupWallMs,
+            finalizationMs: finalizationMs, audioPath: nil, sessionID: session, sttMs: sttMs,
             cleanupApplied: cleanupApplied)
     }
 
-    private static func testLongestStreak() {
-        let day = streakDay
-        expect(HistoryStore.longestStreak(days: []) == 0, "no history → no longest streak")
-        expect(HistoryStore.longestStreak(days: [day(0)]) == 1, "single day → 1")
-        expect(HistoryStore.longestStreak(days: [day(0), day(1), day(3), day(4), day(5)]) == 3,
-               "longest run wins over the current run")
-        expect(HistoryStore.longestStreak(days: [day(5), day(6), day(7)]) == 3,
-               "longest streak doesn't have to reach today")
-        expect(HistoryStore.longestStreak(days: [day(0), day(2), day(4)]) == 1,
-               "gaps everywhere → longest is 1")
-    }
-
     private static func testInterruptedHistory() {
-        withHistoryStore { store, url in
+        withHistoryStore { store, _ in
+            let rows = { store.recent(limit: 10).filter { $0.sessionID == "recovered-session" } }
             let first = store.ensureInterrupted(
-                session: "recovered-session", audio: "recovered-session.flac",
-                durationMs: 12_500)
+                session: "recovered-session", audio: "recovered-session.flac", durationMs: 12_500)
             let duplicate = store.ensureInterrupted(
-                session: "recovered-session", audio: "recovered-session.flac",
-                durationMs: 12_500)
+                session: "recovered-session", audio: "recovered-session.flac", durationMs: 12_500)
             expect(first?.id != 0 && duplicate?.id == first?.id,
                    "interrupted recovery creates one durable row per session")
-            let rows = store.recent(limit: 10).filter {
-                $0.sessionID == "recovered-session"
-            }
-            expect(rows.count == 1 && rows[0].final.isEmpty
-                   && rows[0].audioPath == "recovered-session.flac",
+            expect(rows().count == 1 && rows()[0].final.isEmpty && rows()[0].audioPath == "recovered-session.flac",
                    "interrupted recovery stores audio without inventing transcript text")
-            let persisted = DispatchSemaphore(value: 0)
-            let completed = dictation(
-                daysAgo: 0, words: 2, final: "Recovered words",
-                session: "recovered-session")
-            store.insert(completed) { _ in persisted.signal() }
-            expect(persisted.wait(timeout: .now() + 2) == .success,
-                   "completed session insert reaches durable History")
-            let finishedRows = store.recent(limit: 10).filter {
-                $0.sessionID == "recovered-session"
-            }
-            expect(finishedRows.count == 1 && finishedRows[0].final == "Recovered words",
+            let completed = dictation(daysAgo: 0, words: 2, final: "Recovered words", session: "recovered-session")
+            expect(historyInsertAcked(store, completed) != nil, "completed session insert reaches durable History")
+            expect(rows().count == 1 && rows()[0].final == "Recovered words",
                    "a completed final updates its interrupted row")
         }
     }
 
     private static func testTerminationHistory() {
         withHistoryStore { store, _ in
-            let record = dictation(
-                daysAgo: 0, words: 3, session: "terminating-session")
-            expect(store.insertForTermination(record),
-                   "termination history persists before exit")
-            expect(store.insertForTermination(record),
-                   "termination history replay is idempotent")
+            let record = dictation(daysAgo: 0, words: 3, session: "terminating-session")
+            expect(store.insertForTermination(record), "termination history persists before exit")
+            expect(store.insertForTermination(record), "termination history replay is idempotent")
             let rawReplay = dictation(
-                daysAgo: 0, words: 2, raw: "raw words", final: "raw words",
-                session: "terminating-session")
-            expect(store.insertForTermination(rawReplay),
-                   "termination accepts a late replay")
-            let rows = store.recent(limit: 10).filter {
-                $0.sessionID == "terminating-session"
-            }
+                daysAgo: 0, words: 2, raw: "raw words", final: "raw words", session: "terminating-session")
+            expect(store.insertForTermination(rawReplay), "termination accepts a late replay")
+            let rows = store.recent(limit: 10).filter { $0.sessionID == "terminating-session" }
             expect(rows.count == 1 && rows[0].final == record.final,
                    "termination cannot replace cleaned text with raw replay")
         }
@@ -5475,76 +5466,43 @@ enum Selftest {
 
     private static func testHistoryInsertAck() {
         withHistoryStore { store, _ in
-            let finished = DispatchSemaphore(value: 0)
-            var persisted = false
-            store.insert(dictation(
-                daysAgo: 0, words: 2, session: "acknowledged-session"
-            )) { success in
-                persisted = success
-                finished.signal()
-            }
-            expect(finished.wait(timeout: .now() + 2) == .success,
-                   "history insert reports bounded persistence completion")
-            expect(persisted && !store.hasPendingWrites,
+            let acked = historyInsertAcked(store, dictation(daysAgo: 0, words: 2, session: "acknowledged-session"))
+            expect(acked != nil, "history insert reports bounded persistence completion")
+            expect(acked == true && !store.hasPendingWrites,
                    "history insert acknowledgement follows the durable write")
         }
-
-        let directory = FileManager.default.temporaryDirectory
-            .appendingPathComponent("velora-history-failure-\(UUID().uuidString)")
-        try! FileManager.default.createDirectory(
-            at: directory, withIntermediateDirectories: true)
-        let blocker = directory.appendingPathComponent("not-a-directory")
+        // A file sits where the store's directory should be, so the write fails.
+        let blocker = scratchFile("history-failure", "not-a-directory")
         FileManager.default.createFile(atPath: blocker.path, contents: Data())
         let failed = HistoryStore(url: blocker.appendingPathComponent("history.sqlite3"))
-        let finished = DispatchSemaphore(value: 0)
-        var persisted = true
-        failed.insert(dictation(daysAgo: 0, words: 2)) { success in
-            persisted = success
-            finished.signal()
-        }
-        expect(finished.wait(timeout: .now() + 2) == .success && !persisted,
+        expect(historyInsertAcked(failed, dictation(daysAgo: 0, words: 2)) == false,
                "history insert failure is reported to the recovery owner")
-        expect(!failed.hasPendingWrites,
-               "failed history insertion releases the restart-safety latch")
-        try? FileManager.default.removeItem(at: directory)
+        expect(!failed.hasPendingWrites, "failed history insertion releases the restart-safety latch")
     }
 
     private static func testHistoryDrain() {
-        let busySeconds = TimeInterval(
-            HistoryDurabilityPolicy.sqliteBusyTimeoutMs) / 1_000
-        expect(HistoryDurabilityPolicy.quitDrainTimeout(
-            pendingWrites: 1) > busySeconds,
-               "quit drain outlives SQLite's full busy wait")
-        expect(HistoryDurabilityPolicy.quitDrainTimeout(
-            pendingWrites: 3) > busySeconds * 3,
-               "quit drain scales with every queued SQLite busy wait")
-        expect(HistoryDurabilityPolicy.quitWatchdogTimeout(
-            pendingWrites: 3) > HistoryDurabilityPolicy.quitDrainTimeout(
-                pendingWrites: 3),
+        let busySeconds = TimeInterval(HistoryDurabilityPolicy.sqliteBusyTimeoutMs) / 1_000
+        let drainTimeout = HistoryDurabilityPolicy.quitDrainTimeout
+        expect(drainTimeout(1) > busySeconds, "quit drain outlives SQLite's full busy wait")
+        expect(drainTimeout(3) > busySeconds * 3, "quit drain scales with every queued SQLite busy wait")
+        expect(HistoryDurabilityPolicy.quitWatchdogTimeout(pendingWrites: 3) > drainTimeout(3),
                "the app watchdog outlives the scaled History drain")
 
         withHistoryStore { store, url in
             let drained = DispatchSemaphore(value: 0)
-            store.insert(dictation(
-                daysAgo: 0, words: 2, session: "drained-session"))
+            store.insert(dictation(daysAgo: 0, words: 2, session: "drained-session"))
             store.drain { drained.signal() }
-
-            expect(drained.wait(timeout: .now() + 2) == .success,
-                   "history drain finishes after queued writes")
-            expect(store.recent(limit: 10).contains {
-                $0.sessionID == "drained-session"
-            }, "history drain makes the final queued write durable")
-
+            expect(drained.wait(timeout: .now() + 2) == .success, "history drain finishes after queued writes")
+            expect(store.recent(limit: 10).contains { $0.sessionID == "drained-session" },
+                   "history drain makes the final queued write durable")
+            // A second connection holds the write lock, so both mutations stay queued.
             var lockDB: OpaquePointer?
             expect(sqlite3_open(url.path, &lockDB) == SQLITE_OK,
                    "history durability fixture opens a second connection")
             sqlite3_exec(lockDB, "BEGIN IMMEDIATE;", nil, nil, nil)
-            store.markQualityObservation(
-                session: "drained-session", state: .unchanged)
-            store.insert(dictation(
-                daysAgo: 0, words: 2, session: "queued-after-quality"))
-            expect(store.pendingWriteCount == 2,
-                   "quit accounting includes every queued History mutation")
+            store.markQualityObservation(session: "drained-session", state: .unchanged)
+            store.insert(dictation(daysAgo: 0, words: 2, session: "queued-after-quality"))
+            expect(store.pendingWriteCount == 2, "quit accounting includes every queued History mutation")
             sqlite3_exec(lockDB, "COMMIT;", nil, nil, nil)
             sqlite3_close(lockDB)
         }
@@ -5553,171 +5511,108 @@ enum Selftest {
     private static func testHistoryEdit() {
         withHistoryStore { store, _ in
             store.insert(dictation(daysAgo: 0, words: 3, raw: "raw words here"))
-            guard let row = store.recent(limit: 1).first else {
-                expect(false, "edit test inserts a row")
-                return
-            }
+            guard let row = store.recent(limit: 1).first else { return expect(false, "edit test inserts a row") }
             store.updateFinal(id: row.id, final: "edited transcript text")
             let reloaded = store.recent(limit: 1).first
-            expect(reloaded?.final == "edited transcript text",
-                   "manual edit replaces the final text")
-            expect(reloaded?.raw == "raw words here",
-                   "manual edit leaves the raw transcript untouched")
+            expect(reloaded?.final == "edited transcript text", "manual edit replaces the final text")
+            expect(reloaded?.raw == "raw words here", "manual edit leaves the raw transcript untouched")
             expect(reloaded?.id == row.id, "manual edit keeps the same row")
         }
     }
 
     private static func testHistoryClearAll() {
-        let directory = FileManager.default.temporaryDirectory
-            .appendingPathComponent("velora-history-clear-\(UUID().uuidString)")
-        try! FileManager.default.createDirectory(
-            at: directory, withIntermediateDirectories: true)
-        defer { try? FileManager.default.removeItem(at: directory) }
-
         var removedClips: [String] = []
-        let store = HistoryStore(
-            url: directory.appendingPathComponent("history.sqlite3"),
-            removeArchivedClip: { removedClips.append($0) })
+        let store = HistoryStore(url: scratchFile("history-clear", "history.sqlite3"),
+                                 removeArchivedClip: { removedClips.append($0) })
         var first = dictation(daysAgo: 0, words: 3)
         first.audioPath = "first.flac"
         var second = dictation(daysAgo: 1, words: 4)
         second.audioPath = "second.wav"
         store.insert(first)
         store.insert(second)
-
         store.deleteAll()
-
-        expect(store.recent(limit: 10).isEmpty,
-               "clear all permanently removes every history row")
-        expect(Set(removedClips) == Set(["first.flac", "second.wav"]),
+        expect(store.recent(limit: 10).isEmpty, "clear all permanently removes every history row")
+        expect(Set(removedClips) == ["first.flac", "second.wav"],
                "clear all removes every archived clip referenced by history")
-        expect(
-            HistoryClearPolicy.confirmationMessage.contains("archived audio")
-                && HistoryClearPolicy.confirmationMessage.contains("can't be undone"),
-            "clear-all confirmation accurately discloses destructive audio deletion")
+        let message = HistoryClearPolicy.confirmationMessage
+        expect(message.contains("archived audio") && message.contains("can't be undone"),
+               "clear-all confirmation accurately discloses destructive audio deletion")
     }
 
     private static func testHistoryStoreMigration() {
-        let dir = FileManager.default.temporaryDirectory
-            .appendingPathComponent("velora-history-migration-\(UUID().uuidString)")
-        try! FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-        defer { try? FileManager.default.removeItem(at: dir) }
+        let dir = scratchDirectory("history-migration")
         let url = dir.appendingPathComponent("history.sqlite3")
-
-        // A database exactly as the oldest shipping build created it — before
-        // audio_path and every Intelligence column existed.
-        var handle: OpaquePointer?
-        expect(sqlite3_open(url.path, &handle) == SQLITE_OK, "legacy fixture database opens")
-        sqlite3_exec(handle, """
-            CREATE TABLE dictations (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                ts REAL NOT NULL,
-                bundle_id TEXT,
-                app_name TEXT,
-                raw TEXT NOT NULL,
-                final TEXT NOT NULL,
-                mode TEXT,
-                duration_ms INTEGER NOT NULL,
-                cleanup_ms INTEGER
-            );
+        // The oldest shipping schema: before audio_path and every Intelligence column.
+        let oldest = """
+            id INTEGER PRIMARY KEY AUTOINCREMENT, ts REAL NOT NULL, bundle_id TEXT, app_name TEXT,
+            raw TEXT NOT NULL, final TEXT NOT NULL, mode TEXT, duration_ms INTEGER NOT NULL, cleanup_ms INTEGER
+            """
+        expect(storeFixtureSQL(url, """
+            CREATE TABLE dictations (\(oldest));
             INSERT INTO dictations (ts, bundle_id, app_name, raw, final, mode, duration_ms, cleanup_ms)
             VALUES (strftime('%s', 'now') - 60, 'com.legacy.app', 'Legacy',
                     'legacy raw', 'legacy final words', 'Default', 4000, NULL);
-            """, nil, nil, nil)
-        sqlite3_close(handle)
+            """), "legacy fixture database seeds")
 
         let store = HistoryStore(url: url)
         let migrated = store.recent(limit: 10)
         expect(migrated.count == 1, "legacy row survives the additive migration")
-        expect(migrated.first?.final == "legacy final words",
-               "legacy transcript is intact after migration")
-        expect(migrated.first?.sessionID == nil && migrated.first?.sttMs == nil
-               && migrated.first?.cleanupApplied == nil
-               && migrated.first?.cleanupWallMs == nil
-               && migrated.first?.finalizationMs == nil,
+        let legacy = migrated.first
+        expect(legacy?.final == "legacy final words", "legacy transcript is intact after migration")
+        expect(legacy?.sessionID == nil && legacy?.sttMs == nil && legacy?.cleanupApplied == nil
+               && legacy?.cleanupWallMs == nil && legacy?.finalizationMs == nil,
                "legacy row's new columns decode as unknown, not fabricated values")
-
-        store.insert(dictation(
-            daysAgo: 0, words: 5, session: "migrated-session",
-            sttMs: 250, cleanupMs: 120, cleanupApplied: true,
-            cleanupWallMs: 155, finalizationMs: 410))
+        store.insert(dictation(daysAgo: 0, words: 5, session: "migrated-session", sttMs: 250, cleanupMs: 120,
+                               cleanupApplied: true, cleanupWallMs: 155, finalizationMs: 410))
         let rows = store.recent(limit: 10)
         expect(rows.count == 2, "a migrated store accepts new inserts")
-        let fresh = rows.first(where: { $0.sessionID == "migrated-session" })
-        expect(
-            fresh?.sttMs == 250 && fresh?.cleanupApplied == true
-                && fresh?.cleanupWallMs == 155
-                && fresh?.finalizationMs == 410,
-            "session id and all finalization latency fields round-trip")
+        let fresh = rows.first { $0.sessionID == "migrated-session" }
+        expect(fresh?.sttMs == 250 && fresh?.cleanupApplied == true && fresh?.cleanupWallMs == 155
+               && fresh?.finalizationMs == 410, "session id and all finalization latency fields round-trip")
 
-        // Reopen: re-running the migration on an already-migrated store must
-        // be harmless.
+        // Reopening re-runs the migration on a migrated store, harmlessly.
         let reopened = HistoryStore(url: url)
         expect(reopened.recent(limit: 10).count == 2, "migration is idempotent on reopen")
         let window = reopened.insights().allTime
         expect(window.count == 2, "aggregates run over a migrated store")
         expect(window.sttSamples == 1, "legacy rows never fake latency samples")
-        expect(
-            window.cleanupWallSamples == 1 && window.averageCleanupWallMs == 155,
-            "legacy rows stay out of cleanup wall-time averages")
-        expect(
-            window.finalizationSamples == 1 && window.averageFinalizationMs == 410,
-            "legacy rows stay out of stop-to-final latency averages")
+        expect(window.cleanupWallSamples == 1 && window.averageCleanupWallMs == 155,
+               "legacy rows stay out of cleanup wall-time averages")
+        expect(window.finalizationSamples == 1 && window.averageFinalizationMs == 410,
+               "legacy rows stay out of stop-to-final latency averages")
         expect(window.cleanupKnown == 1, "legacy rows never fake a cleanup state")
 
-        // The schema real installs are on today: audio_path exists, none of
-        // the Intelligence columns do (its audio_path ALTER must fail-and-skip
-        // while the new ALTERs apply).
+        // Today's installs: audio_path exists and no Intelligence column does,
+        // so its ALTER fails and is skipped while the new ALTERs apply.
         let currentURL = dir.appendingPathComponent("history-current.sqlite3")
-        var current: OpaquePointer?
-        expect(sqlite3_open(currentURL.path, &current) == SQLITE_OK,
-               "current-schema fixture database opens")
-        sqlite3_exec(current, """
-            CREATE TABLE dictations (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                ts REAL NOT NULL,
-                bundle_id TEXT,
-                app_name TEXT,
-                raw TEXT NOT NULL,
-                final TEXT NOT NULL,
-                mode TEXT,
-                duration_ms INTEGER NOT NULL,
-                cleanup_ms INTEGER,
-                audio_path TEXT
-            );
+        expect(storeFixtureSQL(currentURL, """
+            CREATE TABLE dictations (\(oldest), audio_path TEXT);
             INSERT INTO dictations (ts, bundle_id, app_name, raw, final, mode, duration_ms, cleanup_ms, audio_path)
             VALUES (strftime('%s', 'now') - 60, 'com.current.app', 'Current',
                     'raw', 'shipped final', 'Default', 3000, 250, 'clip.wav');
-            """, nil, nil, nil)
-        sqlite3_close(current)
+            """), "current-schema fixture database seeds")
         let currentStore = HistoryStore(url: currentURL)
         let currentRows = currentStore.recent(limit: 10)
         expect(currentRows.count == 1 && currentRows.first?.audioPath == "clip.wav",
                "audio_path-era rows survive with their clip reference")
         currentStore.markQualityObservation(session: "no-such-session", state: .edited)
-        expect(currentStore.insights().allTime.count == 1,
-               "audio_path-era store gains the Intelligence columns")
+        expect(currentStore.insights().allTime.count == 1, "audio_path-era store gains the Intelligence columns")
     }
 
     private static func testIntelligenceAggregates() {
         withHistoryStore { store, _ in
             store.insert(dictation(
-                daysAgo: 0, words: 10, durationMs: 60_000, app: "Slack",
-                bundle: "com.slack", mode: "Message", raw: "different raw",
-                session: "a", sttMs: 200, cleanupMs: 100, cleanupApplied: true,
+                daysAgo: 0, words: 10, durationMs: 60_000, app: "Slack", bundle: "com.slack", mode: "Message",
+                raw: "different raw", session: "a", sttMs: 200, cleanupMs: 100, cleanupApplied: true,
                 cleanupWallMs: 150, finalizationMs: 350))
             store.insert(dictation(
-                daysAgo: 0, words: 20, durationMs: 30_000, app: "Notes",
-                bundle: "com.notes", mode: "Note",
+                daysAgo: 0, words: 20, durationMs: 30_000, app: "Notes", bundle: "com.notes", mode: "Note",
                 session: "b", sttMs: 400, cleanupMs: 300, cleanupApplied: true,
                 cleanupWallMs: 450, finalizationMs: 650))
-            store.insert(dictation(
-                daysAgo: 3, words: 30, app: "Slack", bundle: "com.slack",
-                mode: "Message", session: "c", cleanupApplied: false))
-            store.insert(dictation(
-                daysAgo: 10, words: 40, app: "Notes", bundle: "com.notes", mode: "Note"))
-            store.insert(dictation(
-                daysAgo: 40, words: 50, app: "Terminal", bundle: "com.term", mode: "Terminal"))
+            store.insert(dictation(daysAgo: 3, words: 30, app: "Slack", bundle: "com.slack", mode: "Message",
+                                   session: "c", cleanupApplied: false))
+            store.insert(dictation(daysAgo: 10, words: 40, app: "Notes", bundle: "com.notes", mode: "Note"))
+            store.insert(dictation(daysAgo: 40, words: 50, app: "Terminal", bundle: "com.term", mode: "Terminal"))
             // Empty-final rows (kept only for reprocessing) never enter stats.
             store.insert(dictation(daysAgo: 0, words: 0, raw: "audio only", final: ""))
 
@@ -5730,131 +5625,98 @@ enum Selftest {
                    "30-day window spans the last 30 calendar days")
             expect(insights.allTime.count == 5 && insights.allTime.words == 150,
                    "all-time window covers every non-empty row")
-
-            expect(insights.today.averageSttMs == 300,
-                   "stt latency averages only rows that carry it")
+            expect(insights.today.averageSttMs == 300, "stt latency averages only rows that carry it")
             expect(insights.week.sttSamples == 2 && insights.week.averageSttMs == 300,
                    "rows without stt_ms don't drag the latency average")
-            expect(
-                insights.allTime.cleanupWallSamples == 2
-                    && insights.allTime.averageCleanupWallMs == 300,
-                "cleanup wall latency averages only instrumented rows")
-            expect(
-                insights.allTime.finalizationSamples == 2
-                    && insights.allTime.averageFinalizationMs == 500,
-                "stop-to-final latency averages only instrumented rows")
-
+            expect(insights.allTime.cleanupWallSamples == 2 && insights.allTime.averageCleanupWallMs == 300,
+                   "cleanup wall latency averages only instrumented rows")
+            expect(insights.allTime.finalizationSamples == 2 && insights.allTime.averageFinalizationMs == 500,
+                   "stop-to-final latency averages only instrumented rows")
             expect(insights.week.cleanupKnown == 3 && insights.week.cleanupApplied == 2,
                    "cleanup-applied rate uses only state-known rows")
             expect(insights.today.cleanupChanged == 1,
                    "raw≠final delta counts only cleanup-applied rows that changed the text")
-            expect(insights.allTime.zeroEditRate == nil,
-                   "no quality observations → no zero-edit claim")
-
-            expect(insights.daily.last?.words == 30,
-                   "daily series ends with today's word total")
+            expect(insights.allTime.zeroEditRate == nil, "no quality observations → no zero-edit claim")
+            expect(insights.daily.last?.words == 30, "daily series ends with today's word total")
             expect(insights.daily.count <= 30 && insights.daily.allSatisfy { $0.count > 0 },
                    "daily series is bounded to active days in the last 30")
         }
-
         withHistoryStore { store, _ in
             for daysAgo in [0, 1, 5, 6, 7] {
                 store.insert(dictation(daysAgo: daysAgo, words: 3))
             }
-            let insights = store.insights()
-            expect(insights.currentStreak == 2, "current streak from stored rows")
-            expect(insights.longestStreak == 3, "longest streak from stored rows")
+            expect(store.insights().currentStreak == 2, "current streak from stored rows")
+            expect(store.insights().longestStreak == 3, "longest streak from stored rows")
         }
-
         withHistoryStore { store, _ in
             store.insert(dictation(daysAgo: 0, words: 0, raw: "audio only", final: ""))
             store.insert(dictation(daysAgo: 2, words: 3))
-            expect(store.insights().currentStreak == 0,
-                   "an empty failed dictation cannot keep the streak alive")
+            expect(store.insights().currentStreak == 0, "an empty failed dictation cannot keep the streak alive")
         }
     }
 
     private static func testQualityObservationMetrics() {
         withHistoryStore { store, _ in
-            store.insert(dictation(daysAgo: 0, words: 4, session: "kept"))
-            store.insert(dictation(daysAgo: 0, words: 4, session: "fixed"))
-            store.insert(dictation(daysAgo: 0, words: 4, session: "unwatched"))
+            for session in ["kept", "fixed", "unwatched"] {
+                store.insert(dictation(daysAgo: 0, words: 4, session: session))
+            }
             store.insert(dictation(daysAgo: 0, words: 0, final: "", session: "empty"))
-
             store.markQualityObservation(session: "kept", state: .unchanged)
             store.markQualityObservation(session: "fixed", state: .edited)
-            // A later conflicting trigger for an already-observed session and
-            // an unknown session must both be no-ops.
+            // A later conflicting trigger for an observed session and an
+            // unknown session are both no-ops.
             store.markQualityObservation(session: "fixed", state: .unchanged)
             store.markQualityObservation(session: "never-existed", state: .unchanged)
 
             let window = store.insights().allTime
             expect(window.qualityUnchanged == 1 && window.qualityEdited == 1,
                    "observations persist keyed by session id")
-            expect(window.zeroEditRate == 0.5,
-                   "zero-edit rate = unchanged / observed — first observation wins")
+            expect(window.zeroEditRate == 0.5, "zero-edit rate = unchanged / observed — first observation wins")
             expect(window.observationCoverage.map { abs($0 - 2.0 / 3.0) < 0.0001 } == true,
                    "unobserved rows lower coverage instead of inflating the rate")
-            expect(window.count == 3,
-                   "empty-final rows stay out of the coverage denominator")
+            expect(window.count == 3, "empty-final rows stay out of the coverage denominator")
 
             let fixedID = store.recent(limit: 10).first { $0.sessionID == "fixed" }!.id
             store.updateAfterReprocess(
-                id: fixedID, raw: "new raw", final: "new final",
-                mode: "Note", sttMs: 77, cleanupMs: 33, cleanupApplied: true,
-                cleanupWallMs: 55)
+                id: fixedID, raw: "new raw", final: "new final", mode: "Note", sttMs: 77, cleanupMs: 33,
+                cleanupApplied: true, cleanupWallMs: 55)
             let reprocessed = store.recent(limit: 10).first { $0.id == fixedID }
-            expect(
-                reprocessed?.sttMs == 77 && reprocessed?.cleanupMs == 33
-                    && reprocessed?.cleanupApplied == true
-                    && reprocessed?.cleanupWallMs == 55
-                    && reprocessed?.finalizationMs == nil,
-                "reprocess replaces the run's performance measurements")
-            let afterReprocess = store.insights().allTime
-            expect(afterReprocess.qualityObserved == 1,
+            expect(reprocessed?.sttMs == 77 && reprocessed?.cleanupMs == 33 && reprocessed?.cleanupApplied == true
+                   && reprocessed?.cleanupWallMs == 55 && reprocessed?.finalizationMs == nil,
+                   "reprocess replaces the run's performance measurements")
+            expect(store.insights().allTime.qualityObserved == 1,
                    "reprocess clears the old text's quality observation")
         }
-
         withHistoryStore { store, _ in
             store.insert(dictation(daysAgo: 0, words: 4, session: "only-unobserved"))
             let window = store.insights().allTime
-            expect(window.zeroEditRate == nil,
-                   "zero observations → nil rate, never a fabricated 100%")
+            expect(window.zeroEditRate == nil, "zero observations → nil rate, never a fabricated 100%")
             expect(window.observationCoverage == 0, "coverage reports 0% honestly")
         }
     }
 
+    /// Time saved is typing minutes at the configured wpm minus speaking
+    /// minutes, floored at zero.
     private static func testMinutesSavedDefinition() {
-        expect(HistoryStore.minutesSaved(words: 400, spokenMs: 120_000, typingWPM: 40) == 8,
-               "time saved = typing minutes at the configured wpm minus speaking minutes")
-        expect(HistoryStore.minutesSaved(words: 400, spokenMs: 120_000, typingWPM: 80) == 3,
-               "a faster typist saves less")
-        expect(HistoryStore.minutesSaved(words: 40, spokenMs: 600_000, typingWPM: 40) == 0,
-               "time saved floors at zero — speaking slower than typing never goes negative")
-        expect(HistoryStore.minutesSaved(words: 400, spokenMs: 0, typingWPM: 0) == 0,
-               "a zero wpm preference cannot divide by zero")
+        let rows: [((String, words: Int, spokenMs: Int, wpm: Int), Int)] = [
+            (("typing at 40 wpm", 400, 120_000, 40), 8),
+            (("a faster typist saves less", 400, 120_000, 80), 3),
+            (("speaking slower than typing never goes negative", 40, 600_000, 40), 0),
+            (("a zero wpm preference cannot divide by zero", 400, 0, 0), 0),
+        ]
+        expectTable("minutes saved", rows) {
+            HistoryStore.minutesSaved(words: $0.words, spokenMs: $0.spokenMs, typingWPM: $0.wpm)
+        }
     }
 
     /// Opt-in release benchmark: exercise the exact Swift aggregate path over
     /// a realistically large history without making every developer selftest
     /// seed 100k rows. Run with VELORA_PERF_SELFTEST=1.
     private static func testIntelligencePerformance100K() {
-        let dir = FileManager.default.temporaryDirectory
-            .appendingPathComponent("velora-intelligence-perf-\(UUID().uuidString)")
-        try! FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-        defer { try? FileManager.default.removeItem(at: dir) }
-        let url = dir.appendingPathComponent("history.sqlite3")
+        let url = scratchFile("intelligence-perf", "history.sqlite3")
         autoreleasepool { _ = HistoryStore(url: url) }
-
-        var handle: OpaquePointer?
-        guard sqlite3_open(url.path, &handle) == SQLITE_OK else {
-            expect(false, "100k intelligence fixture opens")
-            return
-        }
-        let seed = """
-            WITH RECURSIVE rows(x) AS (
-                SELECT 1 UNION ALL SELECT x + 1 FROM rows WHERE x < 100000
-            )
+        let seeded = storeFixtureSQL(url, """
+            WITH RECURSIVE rows(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM rows WHERE x < 100000)
             INSERT INTO dictations
                 (ts, bundle_id, app_name, raw, final, mode, duration_ms,
                  cleanup_ms, session_id, stt_ms, cleanup_applied, quality_state)
@@ -5867,12 +5729,9 @@ enum Selftest {
                 5000, 120, 'perf-' || x, 250, 1,
                 CASE WHEN x % 3 = 0 THEN 2 ELSE 1 END
             FROM rows;
-            """
-        let seeded = sqlite3_exec(handle, seed, nil, nil, nil) == SQLITE_OK
-        sqlite3_close(handle)
+            """)
         expect(seeded, "100k intelligence fixture seeds")
         guard seeded else { return }
-
         let store = HistoryStore(url: url)
         let started = Date()
         let insights = store.insights()
@@ -5880,38 +5739,29 @@ enum Selftest {
         let elapsed = -started.timeIntervalSinceNow
         expect(insights.allTime.count == 100_000 && firstPage.count == 50,
                "100k intelligence aggregates and first page are complete")
-        expect(elapsed < 5,
-               "100k intelligence query stays under the five-second release ceiling")
+        expect(elapsed < 5, "100k intelligence query stays under the five-second release ceiling")
         print(String(format: "intelligence benchmark — 100k rows %.3fs", elapsed))
     }
 
-    /// The share card is built from numbers and fixed labels only, so no
-    /// dictated text, app name, bundle id or contact can reach the image.
     /// A range picked while the pane's first load is still running must not
     /// strand it unloaded: the range detail has its own load generation.
     private static func testStatsRangeSwitchMidLoad() {
         withHistoryStore { store, _ in
-            store.insert(dictation(
-                daysAgo: 0, words: 12, app: "Notes", bundle: "com.apple.Notes", session: "race-1"))
-            store.insert(dictation(
-                daysAgo: 3, words: 40, app: "Mail", bundle: "com.apple.mail", session: "race-2"))
+            store.insert(dictation(daysAgo: 0, words: 12, app: "Notes", bundle: "com.apple.Notes", session: "race-1"))
+            store.insert(dictation(daysAgo: 3, words: 40, app: "Mail", bundle: "com.apple.mail", session: "race-2"))
             let model = StatsViewModel(history: store)
             let rangeBefore = model.range
             defer { model.range = rangeBefore }
             model.range = .sevenDays
             model.reloadFull()
             model.range = .today
-            let today = StatsRangeDetail.make(
-                summary: store.rangeSummary(daysBack: StatsRange.today.daysBack),
-                weekdayHour: store.weekdayHourWords(daysBack: StatsRange.today.daysBack))
-            let week = StatsRangeDetail.make(
-                summary: store.rangeSummary(daysBack: StatsRange.sevenDays.daysBack),
-                weekdayHour: store.weekdayHourWords(daysBack: StatsRange.sevenDays.daysBack))
-            let deadline = Date().addingTimeInterval(5)
-            while !(model.loaded && model.detail == today) && Date() < deadline {
-                RunLoop.current.run(until: Date().addingTimeInterval(0.02))
+            func detail(_ range: StatsRange) -> StatsRangeDetail {
+                StatsRangeDetail.make(summary: store.rangeSummary(daysBack: range.daysBack),
+                                      weekdayHour: store.weekdayHourWords(daysBack: range.daysBack))
             }
-            expect(today != week, "the two ranges differ, so a stale detail would show")
+            let today = detail(.today)
+            waitUntil(timeout: 5) { model.loaded && model.detail == today }
+            expect(today != detail(.sevenDays), "the two ranges differ, so a stale detail would show")
             expect(model.loaded && model.insights.allTime.count == 2,
                    "a range switch during the first Stats load still loads the pane")
             expect(model.detail == today,
@@ -5919,18 +5769,16 @@ enum Selftest {
         }
     }
 
+    /// The share card is built from numbers and fixed labels only, so no
+    /// dictated text, app name, bundle id or contact can reach the image.
     private static func testShareCardPrivacy() {
         withHistoryStore { store, _ in
             store.insert(dictation(
-                daysAgo: 0, words: 0, durationMs: 90_000,
-                app: "SENTINEL_APP_NAME", bundle: "com.sentinel.contact",
-                mode: "Message",
-                raw: "SECRET_TRANSCRIPT_SENTINEL raw",
-                final: "SECRET_TRANSCRIPT_SENTINEL wrote to ContactAlice today",
-                session: "share-1"))
+                daysAgo: 0, words: 0, durationMs: 90_000, app: "SENTINEL_APP_NAME",
+                bundle: "com.sentinel.contact", mode: "Message", raw: "SECRET_TRANSCRIPT_SENTINEL raw",
+                final: "SECRET_TRANSCRIPT_SENTINEL wrote to ContactAlice today", session: "share-1"))
             store.insert(dictation(
-                daysAgo: 1, words: 12, app: "SENTINEL_APP_NAME",
-                bundle: "com.sentinel.contact", session: "share-2"))
+                daysAgo: 1, words: 12, app: "SENTINEL_APP_NAME", bundle: "com.sentinel.contact", session: "share-2"))
 
             // The card exactly as the Stats pane builds it, for every range.
             let model = StatsViewModel(history: store)
@@ -5945,11 +5793,9 @@ enum Selftest {
                 let card = model.shareCard
                 let rendered = card.renderedStrings.joined(separator: "\n")
                 for sentinel in [
-                    "SECRET_TRANSCRIPT_SENTINEL", "SENTINEL_APP_NAME",
-                    "com.sentinel.contact", "ContactAlice", "Message",
+                    "SECRET_TRANSCRIPT_SENTINEL", "SENTINEL_APP_NAME", "com.sentinel.contact", "ContactAlice", "Message",
                 ] {
-                    expect(!rendered.contains(sentinel),
-                           "the \(range.title) share card never renders \(sentinel)")
+                    expect(!rendered.contains(sentinel), "the \(range.title) share card never renders \(sentinel)")
                 }
                 expect(card.period == range.sharePeriod && card.metrics.count >= 2,
                        "the \(range.title) card carries its period and aggregate metrics")
@@ -5959,45 +5805,36 @@ enum Selftest {
         expect(IntelligenceShareCard.compact(12_345) == "12.3k" && IntelligenceShareCard.compact(9_840) == "9,840",
                "share card numbers group below ten thousand and compact above")
         let noStreak = IntelligenceShareCard(
-            period: .today, words: 10, dictations: 1,
-            minutesSaved: 95, currentStreakDays: 1)
-        expect(!noStreak.metrics.contains(where: { $0.label == "streak" }),
-               "a 1-day streak isn't bragged about")
+            period: .today, words: 10, dictations: 1, minutesSaved: 95, currentStreakDays: 1)
+        expect(!noStreak.metrics.contains(where: { $0.label == "streak" }), "a 1-day streak isn't bragged about")
         expect(noStreak.hero == .init(value: "10", label: "words dictated")
                 && noStreak.metrics.first == .init(value: "1 h 35 m", label: "saved"),
                "with no speed to quote the words are the hero, never repeated below (got \(noStreak.metrics))")
         let paced = IntelligenceShareCard(
-            period: .month, words: 32_739, dictations: 412,
-            minutesSaved: 556, currentStreakDays: 9, speakingWPM: 125)
+            period: .month, words: 32_739, dictations: 412, minutesSaved: 556, currentStreakDays: 9,
+            speakingWPM: 125)
         expect(paced.hero == .init(value: "125", label: "words per minute, spoken")
                 && paced.metrics.map(\.value) == ["32.7k", "9 h 16 m", "412", "9 days"],
                "a quoted speed is the hero over words, time saved, dictations and streak (got \(paced.metrics))")
 
         for theme in [StatsShareTheme.ink, .paper] {
-            let image = MainActor.assumeIsolated {
-                IntelligenceShareCardRenderer.image(for: paced, theme: theme)
-            }
+            let image = MainActor.assumeIsolated { IntelligenceShareCardRenderer.image(for: paced, theme: theme) }
             expect(image?.size == StatsShareCardView.size,
                    "the \(theme) card renders at its fixed size (got \(String(describing: image?.size)))")
-            let png = MainActor.assumeIsolated {
-                try? IntelligenceShareCardRenderer.pngData(for: paced, theme: theme)
-            }
+            let png = MainActor.assumeIsolated { try? IntelligenceShareCardRenderer.pngData(for: paced, theme: theme) }
             let pixels = png.flatMap { NSBitmapImageRep(data: $0) }
             expect(pixels?.pixelsWide == 1_200 && pixels?.pixelsHigh == 630,
                    "the \(theme) card exports a 1200 × 630 PNG (got \(pixels?.pixelsWide ?? 0) × \(pixels?.pixelsHigh ?? 0))")
         }
 
-        // Copy Image puts the card on a pasteboard as PNG (and TIFF for
-        // apps that only paste that). A private board, never the user's.
+        // Copy Image puts the card on a pasteboard as PNG (and TIFF for apps
+        // that only paste that). A private board, never the user's.
         let board = NSPasteboard.withUniqueName()
         defer { board.releaseGlobally() }
-        let copied = MainActor.assumeIsolated {
-            StatsShareExport.copy(paced, theme: .ink, to: board)
-        }
+        let copied = MainActor.assumeIsolated { StatsShareExport.copy(paced, theme: .ink, to: board) }
         expect(copied && (board.data(forType: .png)?.count ?? 0) > 1_000 && board.data(forType: .tiff) != nil,
                "Copy Image writes the card as PNG and TIFF")
     }
-
     // MARK: - History journal + Stats presentation
 
     /// Pure maths behind the journal headings and the Stats pane: range
@@ -6007,8 +5844,7 @@ enum Selftest {
         var calendar = Calendar(identifier: .gregorian)
         calendar.timeZone = TimeZone(identifier: "Europe/London")!
         // Tuesday 8 September 2026, 14:30 local.
-        let now = calendar.date(from: DateComponents(
-            year: 2026, month: 9, day: 8, hour: 14, minute: 30))!
+        let now = calendar.date(from: DateComponents(year: 2026, month: 9, day: 8, hour: 14, minute: 30))!
         func day(_ offset: Int, hour: Int = 9) -> Date {
             let base = calendar.date(byAdding: .day, value: -offset, to: now)!
             return calendar.date(bySettingHour: hour, minute: 0, second: 0, of: base)!
@@ -6016,75 +5852,60 @@ enum Selftest {
 
         // Range windows: local midnight `dayCount - 1` days back, matching
         // the store's SQL `daysBack` 0 / 6 / 29 / nil.
-        expect(StatsRange.today.start(now: now, calendar: calendar) == calendar.startOfDay(for: now),
-               "today's window starts at local midnight")
-        expect(StatsRange.sevenDays.start(now: now, calendar: calendar) == day(6, hour: 0),
-               "7-day window starts 6 days back at midnight")
-        expect(StatsRange.thirtyDays.start(now: now, calendar: calendar) == day(29, hour: 0),
-               "30-day window starts 29 days back at midnight")
-        expect(StatsRange.allTime.start(now: now, calendar: calendar) == nil,
-               "all time has no window start")
+        let windows: [(StatsRange, Date?)] = [
+            (.today, calendar.startOfDay(for: now)), (.sevenDays, day(6, hour: 0)),
+            (.thirtyDays, day(29, hour: 0)), (.allTime, nil),
+        ]
+        expectTable("range window start", windows) { $0.start(now: now, calendar: calendar) }
         let sevenStart = StatsRange.sevenDays.start(now: now, calendar: calendar)!
         expect(day(6, hour: 0) >= sevenStart && day(7, hour: 23) < sevenStart,
                "the 7-day window is inclusive of its first day and excludes the day before")
 
-        // Journal day labels.
-        expect(HistoryJournal.dayLabel(for: day(0, hour: 1), now: now, calendar: calendar) == "Today",
-               "same local day → Today")
-        expect(HistoryJournal.dayLabel(for: day(1, hour: 23), now: now, calendar: calendar) == "Yesterday",
-               "previous local day → Yesterday")
+        // Journal day labels and meta.
+        expectTable("journal day label", [(day(0, hour: 1), "Today"), (day(1, hour: 23), "Yesterday")]) {
+            HistoryJournal.dayLabel(for: $0, now: now, calendar: calendar)
+        }
         let older = HistoryJournal.dayLabel(for: day(2), now: now, calendar: calendar)
         expect(older != "Today" && older != "Yesterday" && older.contains("6"),
                "older days read as weekday + date, got \(older)")
         expect(HistoryJournal.dayKey(for: day(0, hour: 1), calendar: calendar)
                 == HistoryJournal.dayKey(for: day(0, hour: 23), calendar: calendar),
                "records on one local day share a bucket")
-        expect(HistoryJournal.dayMeta(count: 26, words: 2_217, durationMs: 14 * 60_000)
-                == "26 dictations · 2,217 words · 14 min",
-               "day meta joins count, words and duration")
-        expect(HistoryJournal.dayMeta(count: 1, words: 1, durationMs: 0) == "1 dictation · 1 word",
-               "day meta singularises and drops a zero duration")
+        expectTable("day meta joins count, words and a nonzero duration", [
+            ((26, 2_217, 14 * 60_000), "26 dictations · 2,217 words · 14 min"),
+            ((1, 1, 0), "1 dictation · 1 word"),
+        ]) { HistoryJournal.dayMeta(count: $0.0, words: $0.1, durationMs: $0.2) }
 
         // Entry meta and typography hints.
         var record = dictation(daysAgo: 0, words: 33, durationMs: 15_800, mode: "Default")
-        expect(HistoryJournal.entryMeta(record) == "Default · 33 words · 15.8 s",
-               "entry meta without latency, got \(HistoryJournal.entryMeta(record))")
+        expectEqual(HistoryJournal.entryMeta(record), "Default · 33 words · 15.8 s", "entry meta without latency")
         record.finalizationMs = 900
         expect(!HistoryJournal.entryMeta(record).contains("ready in"),
                "entry meta leaves latency to Stats, got \(HistoryJournal.entryMeta(record))")
-        expect(HistoryJournal.isCodeMode("Code/Terminal") && HistoryJournal.isCodeMode("terminal")
-                && !HistoryJournal.isCodeMode("Email"),
-               "terminal/code modes get the mono face")
-        expect(HistoryJournal.footer(monthCount: 1_204, retentionDays: 180)
-                == "1,204 this month · audio kept for 6 months",
-               "footer phrases retention in whole months")
-        expect(HistoryJournal.footer(monthCount: 3, retentionDays: 0) == "3 this month",
-               "footer drops the retention clause when clips aren't kept")
+        expectTable("mono face for terminal/code modes", [("Code/Terminal", true), ("terminal", true), ("Email", false)]) {
+            HistoryJournal.isCodeMode($0)
+        }
+        expectTable("footer phrases retention in whole months, or drops it", [
+            ((1_204, 180), "1,204 this month · audio kept for 6 months"), ((3, 0), "3 this month"),
+        ]) { HistoryJournal.footer(monthCount: $0.0, retentionDays: $0.1) }
 
         // Headline wording per range.
-        expect(StatsHeadline.words(14_860, range: .thirtyDays) == "14,860 words in the last 30 days",
-               "30-day headline")
-        expect(StatsHeadline.words(1, range: .today) == "1 word today", "today headline singular")
-        expect(StatsHeadline.words(320, range: .sevenDays) == "320 words in the last 7 days", "7-day headline")
-        expect(StatsHeadline.words(0, range: .allTime) == "0 words all time", "all-time headline")
+        let headlines: [((Int, StatsRange), String)] = [
+            ((14_860, .thirtyDays), "14,860 words in the last 30 days"), ((1, .today), "1 word today"),
+            ((320, .sevenDays), "320 words in the last 7 days"), ((0, .allTime), "0 words all time"),
+        ]
+        expectTable("words headline", headlines) { StatsHeadline.words($0.0, range: $0.1) }
 
         // Top-app shares: percentages are of the whole range, so the shown
         // four never sum past 100 and equal 100 when they are the whole.
         let even = (1...4).map { HistoryStore.BreakdownSlice(name: "App \($0)", count: 1, words: 250) }
-        expect(StatsTopApps.shares(even).map(\.percent) == [25, 25, 25, 25],
-               "four equal apps split 100 evenly")
-        let five = [
-            HistoryStore.BreakdownSlice(name: "Slack", count: 1, words: 500),
-            HistoryStore.BreakdownSlice(name: "Notes", count: 1, words: 300),
-            HistoryStore.BreakdownSlice(name: "Mail", count: 1, words: 100),
-            HistoryStore.BreakdownSlice(name: "Safari", count: 1, words: 60),
-            HistoryStore.BreakdownSlice(name: "Terminal", count: 1, words: 40),
-        ]
+        expect(StatsTopApps.shares(even).map(\.percent) == [25, 25, 25, 25], "four equal apps split 100 evenly")
+        let five = [("Slack", 500), ("Notes", 300), ("Mail", 100), ("Safari", 60), ("Terminal", 40)]
+            .map { HistoryStore.BreakdownSlice(name: $0.0, count: 1, words: $0.1) }
         let shares = StatsTopApps.shares(five)
         expect(shares.count == 4 && shares.first?.name == "Slack" && shares.first?.percent == 50,
                "top apps are the four biggest, ranked")
-        expect(shares.map(\.percent).reduce(0, +) == 96,
-               "shown percentages leave room for the apps below the cut")
+        expect(shares.map(\.percent).reduce(0, +) == 96, "shown percentages leave room for the apps below the cut")
         expect(StatsTopApps.shares([]).isEmpty, "no words → no shares")
 
         // Range detail: hour buckets and nearest-rank latency percentiles.
@@ -6102,22 +5923,18 @@ enum Selftest {
                "hour buckets hold every word and apps are split")
         expect(StatsRangeDetail.percentile([], 0.5) == nil, "no samples → no percentile")
 
-
-        // Chart series shape per range.
+        // Chart series shape per range: 24 hours, 7 days, and all time with
+        // no history charts the current month.
         let insights = HistoryStore.Insights()
-        expect(StatsSeries.bars(range: .today, insights: insights, detail: detail,
-                                now: now, calendar: calendar).count == 24,
-               "today charts 24 hours")
-        expect(StatsSeries.bars(range: .sevenDays, insights: insights, detail: StatsRangeDetail(),
-                                now: now, calendar: calendar).count == 7,
-               "7 days charts 7 days")
-        expect(StatsSeries.bars(range: .allTime, insights: insights, detail: StatsRangeDetail(),
-                                now: now, calendar: calendar).count == 1,
-               "all time with no history charts the current month")
+        let barCounts: [((StatsRange, StatsRangeDetail), Int)] = [
+            ((.today, detail), 24), ((.sevenDays, StatsRangeDetail()), 7), ((.allTime, StatsRangeDetail()), 1),
+        ]
+        expectTable("chart bars", barCounts) {
+            StatsSeries.bars(range: $0.0, insights: insights, detail: $0.1, now: now, calendar: calendar).count
+        }
         let empty = StatsSeries.bars(range: .thirtyDays, insights: insights, detail: StatsRangeDetail(),
                                      now: now, calendar: calendar)
-        expect(StatsSeries.bestCaption(bars: empty, range: .thirtyDays) == nil,
-               "no words → no best-day caption")
+        expect(StatsSeries.bestCaption(bars: empty, range: .thirtyDays) == nil, "no words → no best-day caption")
 
         // The tile row's ideal width gives every tile the widest one's share.
         // An HStack reports the sum of its tiles' ideal widths, then splits
@@ -6136,29 +5953,21 @@ enum Selftest {
     /// History playback picks a decoder per archive container: the engine now
     /// archives Ogg Opus, which `AVAudioPlayer` opens but refuses to play.
     private static func testArchivedClipPlayback() {
-        expect(ArchivedClipPlayer.route(forExtension: "ogg") == .engine
-               && ArchivedClipPlayer.route(forExtension: "OGG") == .engine
-               && ArchivedClipPlayer.route(forExtension: "flac") == .avPlayer
-               && ArchivedClipPlayer.route(forExtension: "wav") == .avPlayer,
-               "Ogg clips route to AVAudioEngine, FLAC and WAV to AVAudioPlayer")
+        let routes: [(String, ArchivedClipPlayer.Route)] = [
+            ("ogg", .engine), ("OGG", .engine), ("flac", .avPlayer), ("wav", .avPlayer),
+        ]
+        expectTable("clip route by extension", routes) { ArchivedClipPlayer.route(forExtension: $0) }
 
-        let root = FileManager.default.temporaryDirectory
-            .appendingPathComponent("velora-clip-playback-\(UUID().uuidString)", isDirectory: true)
-        defer { try? FileManager.default.removeItem(at: root) }
-        try? FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        let root = scratchDirectory("clip-playback")
         let wav = root.appendingPathComponent("clip.wav")
         let quarterSecond: AVAudioFrameCount = 4_000
         if let format = AVAudioFormat(standardFormatWithSampleRate: 16_000, channels: 1),
            let buffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: quarterSecond) {
             buffer.frameLength = quarterSecond
-            if let samples = buffer.floatChannelData?[0] {
-                for index in 0..<Int(buffer.frameLength) {
-                    samples[index] = sin(Float(index) * 0.05) * 0.2
-                }
+            for index in 0..<Int(quarterSecond) {
+                buffer.floatChannelData?[0][index] = sin(Float(index) * 0.05) * 0.2
             }
-            if let file = try? AVAudioFile(forWriting: wav, settings: format.settings) {
-                try? file.write(from: buffer)
-            }
+            try? AVAudioFile(forWriting: wav, settings: format.settings).write(from: buffer)
         }
 
         let direct = ArchivedClipPlayer(url: wav)
@@ -6178,99 +5987,162 @@ enum Selftest {
 
         let garbage = root.appendingPathComponent("not-audio.ogg")
         FileManager.default.createFile(atPath: garbage.path, contents: Data("nope".utf8))
-        expect(ArchivedClipPlayer(url: garbage) == nil,
-               "a corrupt clip yields no player instead of a stuck play button")
+        expect(ArchivedClipPlayer(url: garbage) == nil, "a corrupt clip yields no player instead of a stuck play button")
+    }
+    /// A meeting store whose files root is `root`, as a launch opens it.
+    private static func meetingStoreAt(_ root: URL) -> MeetingStore {
+        MeetingStore(url: root.appendingPathComponent("meetings.sqlite3"), filesRoot: root)
+    }
+
+    /// A meeting store in a fresh scratch directory, which is its files root.
+    private static func meetingScratchStore(_ label: String) -> (store: MeetingStore, root: URL) {
+        let root = scratchDirectory(label)
+        return (meetingStoreAt(root), root)
+    }
+
+    /// Saves a meeting row (a fresh UUID unless `id` is given) that starts
+    /// `at` seconds after 1970 and lasts `length`: processing, or recording
+    /// through `insertRecording`. Named tracks are `<id>/me.caf` and
+    /// `<id>/them.caf`; with `tonesIn`, a readable tone is written for each.
+    @discardableResult
+    private static func meetingSeed(
+        _ store: MeetingStore, _ title: String, id: String = UUID().uuidString,
+        at start: TimeInterval = 1_700_000_000, length: TimeInterval = 60, source: String? = nil,
+        mic: Bool = false, system: Bool = false, status: MeetingStatus = .processing, tonesIn root: URL? = nil
+    ) -> String {
+        let record = MeetingRecord(
+            id: id, title: title, startedAt: Date(timeIntervalSince1970: start),
+            endedAt: Date(timeIntervalSince1970: start + length), sourceApp: source, status: status,
+            micPath: mic ? "\(id)/me.caf" : nil, systemPath: system ? "\(id)/them.caf" : nil)
+        if let root {
+            for track in [record.micPath, record.systemPath].compactMap({ $0 }) {
+                meetingTone(root.appendingPathComponent(track))
+            }
+        }
+        if status == .recording { store.insertRecording(record) } else { store.insertProcessing(record) }
+        return id
+    }
+
+    /// One transcript line of `meetingID`.
+    private static func meetingLine(
+        _ meetingID: String, _ speaker: MeetingSpeaker, _ text: String,
+        chunk: Int = 0, from startMs: Int = 0, to endMs: Int = 4_000
+    ) -> MeetingSegment {
+        MeetingSegment(meetingID: meetingID, speaker: speaker, chunkIndex: chunk, startMs: startMs, endMs: endMs, text: text)
+    }
+
+    /// A meeting whose one-line transcript committed and whose notes then
+    /// failed: ready, with notes pending.
+    @discardableResult
+    private static func meetingNotesFailed(
+        _ store: MeetingStore, _ title: String, _ text: String, speaker: MeetingSpeaker = .them,
+        at start: TimeInterval = 1_700_000_000, error: String = "local notes generation failed (timeout_hard)"
+    ) -> String {
+        let id = meetingSeed(store, title, at: start)
+        store.appendSegment(meetingLine(id, speaker, text))
+        store.markNotesFailed(meetingID: id, error: error)
+        return id
+    }
+
+    /// Writes 0.2 s of a 48 kHz mono tone (or digital silence) to `url` the
+    /// way capture does: the device's native PCM in CAF (a USB mic delivers
+    /// Int16, the built-in mic Float32). `frames: 0` leaves only the header.
+    private static func meetingTone(
+        _ url: URL, int16: Bool = false, silent: Bool = false, frames: AVAudioFrameCount = 9_600
+    ) {
+        MeetingStore.ensurePrivateDirectory(url.deletingLastPathComponent())
+        let format = int16
+            ? AVAudioFormat(commonFormat: .pcmFormatInt16, sampleRate: 48_000, channels: 1, interleaved: true)!
+            : AVAudioFormat(standardFormatWithSampleRate: 48_000, channels: 1)!
+        autoreleasepool {
+            guard let file = try? AVAudioFile(forWriting: url, settings: format.settings,
+                                              commonFormat: format.commonFormat, interleaved: format.isInterleaved),
+                  frames > 0, let buffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: frames) else { return }
+            buffer.frameLength = frames
+            for index in 0..<Int(frames) {
+                let tone = silent ? 0 : sin(Float(index) * 0.04) * 0.1
+                buffer.floatChannelData?[0][index] = tone
+                buffer.int16ChannelData?[0][index] = Int16(tone * 30_000)
+            }
+            try? file.write(from: buffer)
+        }
+    }
+
+    /// The row's ready-state error line, as the notes window words it.
+    private static func meetingReadyError(_ store: MeetingStore, _ id: String) -> String {
+        store.recordMetadata(id: id)?.readyErrorMessage(recreating: store.isReprocessing(meetingID: id)) ?? ""
+    }
+
+    /// Runs the main queue past every block already on it, and once more for
+    /// work those queued (a change post delivered to a `.main` observer).
+    private static func meetingDrainMain() {
+        var drained = false
+        DispatchQueue.main.async { DispatchQueue.main.async { drained = true } }
+        waitUntil { drained }
+    }
+
+    /// The POSIX permission bits of the file at `url`, or -1.
+    private static func posixMode(_ url: URL) -> Int {
+        let mode = (try? FileManager.default.attributesOfItem(atPath: url.path)[.posixPermissions] as? NSNumber)?
+            .intValue ?? -1
+        return mode < 0 ? mode : mode & 0o777
     }
 
     private static func testMeetingStore() {
-        expect(AppConfig.archivedAudioURL(name: "session-1.ogg") != nil
-               && AppConfig.archivedAudioURL(name: "session-1.flac") != nil
-               && AppConfig.archivedAudioURL(name: "session-1.wav") != nil
-               && AppConfig.archivedAudioURL(name: "../outside.wav") == nil
-               && AppConfig.archivedAudioURL(name: "../outside.ogg") == nil
-               && AppConfig.archivedAudioURL(name: "session-1.m4a") == nil
-               && AppConfig.archivedAudioURL(name: "session-1") == nil,
-               "dictation archive paths accept only engine-owned OGG/FLAC/WAV basenames")
-        let root = FileManager.default.temporaryDirectory
-            .appendingPathComponent("velora-meetings-\(UUID().uuidString)", isDirectory: true)
-        let db = root.appendingPathComponent("meetings.sqlite3")
-        let store = MeetingStore(url: db, filesRoot: root)
-        defer { try? FileManager.default.removeItem(at: root) }
-
+        let archivePaths: [(String, Bool)] = [
+            ("session-1.ogg", true), ("session-1.flac", true), ("session-1.wav", true), ("../outside.wav", false),
+            ("../outside.ogg", false), ("session-1.m4a", false), ("session-1", false),
+        ]
+        expectTable("dictation archive paths accept only engine-owned OGG/FLAC/WAV basenames", archivePaths) {
+            AppConfig.archivedAudioURL(name: $0) != nil
+        }
+        let (store, root) = meetingScratchStore("meetings")
+        let started: TimeInterval = 1_700_000_000
         let id = UUID().uuidString
         let audioDir = root.appendingPathComponent(id, isDirectory: true)
         MeetingStore.ensurePrivateDirectory(audioDir)
         let mic = audioDir.appendingPathComponent("me.caf")
         FileManager.default.createFile(atPath: mic.path, contents: Data("audio".utf8))
-        let started = Date(timeIntervalSince1970: 1_700_000_000)
-        store.insertProcessing(MeetingRecord(
-            id: id, title: "Launch review", startedAt: started,
-            endedAt: started.addingTimeInterval(125), sourceApp: "Google Meet",
-            status: .processing, micPath: "\(id)/me.caf"))
-        store.appendSegment(MeetingSegment(
-            meetingID: id, speaker: .them, chunkIndex: 0,
-            startMs: 0, endMs: 60_000, text: "We approved the launch plan."))
-        store.appendSegment(MeetingSegment(
-            meetingID: id, speaker: .me, chunkIndex: 0,
-            startMs: 0, endMs: 60_000, text: "I will ship the release."))
+        meetingSeed(store, "Launch review", id: id, at: started, length: 125, source: "Google Meet", mic: true)
+        store.appendSegment(meetingLine(id, .them, "We approved the launch plan.", to: 60_000))
+        store.appendSegment(meetingLine(id, .me, "I will ship the release.", to: 60_000))
         // INSERT OR REPLACE makes a replayed chunk idempotent.
-        store.appendSegment(MeetingSegment(
-            meetingID: id, speaker: .me, chunkIndex: 0,
-            startMs: 0, endMs: 60_000, text: "I will ship the release tomorrow."))
+        store.appendSegment(meetingLine(id, .me, "I will ship the release tomorrow.", to: 60_000))
         expect(store.nextChunk(meetingID: id, speaker: .me) == 1,
                "meeting segment cursor resumes after the last committed chunk")
 
-        // Backward compatibility: releases before stable Me/Them could persist
-        // s1/s2 labels. Keep parsing, display, and the track-level cursor so
-        // those existing transcripts remain readable.
-        expect(MeetingSpeaker(rawValue: "s1") == .remote(1)
-               && MeetingSpeaker(rawValue: "s2")?.displayName == "Speaker 2"
-               && MeetingSpeaker(rawValue: "s2")?.rawValue == "s2"
-               && MeetingSpeaker(rawValue: "s0") == nil
-               && MeetingSpeaker(rawValue: "sx") == nil
-               && MeetingSpeaker(rawValue: "s123") == nil
-               && MeetingSpeaker(rawValue: "guest") == nil,
-               "diarized speaker labels parse s1/s2 and reject junk")
-        let diarizedID = UUID().uuidString
-        store.insertProcessing(MeetingRecord(
-            id: diarizedID, title: "Panel call", startedAt: started,
-            endedAt: started.addingTimeInterval(90), sourceApp: "zoom.us",
-            status: .processing))
-        store.appendSegment(MeetingSegment(
-            meetingID: diarizedID, speaker: .them, chunkIndex: 0,
-            startMs: 0, endMs: 60_000, text: "Joint intro."))
-        store.appendSegment(MeetingSegment(
-            meetingID: diarizedID, speaker: .remote(1), chunkIndex: 1,
-            startMs: 60_000, endMs: 70_000, text: "Speaker one talks."))
-        store.appendSegment(MeetingSegment(
-            meetingID: diarizedID, speaker: .remote(2), chunkIndex: 2,
-            startMs: 70_000, endMs: 80_000, text: "Speaker two answers."))
+        // Releases before stable Me/Them could persist s1/s2 labels: they
+        // still parse, display, and share the remote track's cursor.
+        let labels: [(String, MeetingSpeaker?)] = [
+            ("s1", .remote(1)), ("s2", .remote(2)), ("s0", nil), ("sx", nil), ("s123", nil), ("guest", nil),
+        ]
+        expectTable("diarized speaker labels parse s1/s2 and reject junk", labels) { MeetingSpeaker(rawValue: $0) }
+        let speaker2 = MeetingSpeaker(rawValue: "s2")
+        expect(speaker2?.displayName == "Speaker 2" && speaker2?.rawValue == "s2",
+               "a diarized speaker displays its number and keeps its label")
+        let diarizedID = meetingSeed(store, "Panel call", at: started, length: 90, source: "zoom.us")
+        store.appendSegment(meetingLine(diarizedID, .them, "Joint intro.", to: 60_000))
+        store.appendSegment(meetingLine(diarizedID, .remote(1), "Speaker one talks.", chunk: 1, from: 60_000, to: 70_000))
+        store.appendSegment(meetingLine(diarizedID, .remote(2), "Speaker two answers.", chunk: 2, from: 70_000, to: 80_000))
         expect(store.nextChunk(meetingID: diarizedID, speaker: .them) == 3,
                "remote resume cursor spans them AND diarized s1/s2 rows")
-        expect(store.nextChunk(meetingID: diarizedID, speaker: .me) == 0,
-               "mic cursor is unaffected by diarized remote rows")
-        if let reloaded = store.record(id: diarizedID) {
-            expect(reloaded.formattedTranscript.contains("Speaker 1: Speaker one talks.")
-                   && reloaded.formattedTranscript.contains("Speaker 2: Speaker two answers."),
-                   "transcript renders diarized speaker names")
-        } else {
-            expect(false, "meeting with diarized segments reloads")
-        }
+        expect(store.nextChunk(meetingID: diarizedID, speaker: .me) == 0, "mic cursor is unaffected by diarized remote rows")
+        let diarized = store.record(id: diarizedID)?.formattedTranscript ?? ""
+        expect(diarized.contains("Speaker 1: Speaker one talks.") && diarized.contains("Speaker 2: Speaker two answers."),
+               "transcript renders diarized speaker names")
         // Settle it: the resume/recovery checks below must only see `id`.
         store.complete(meetingID: diarizedID, notes: MeetingNotes(summary: "Panel."))
         store.complete(meetingID: id, notes: MeetingNotes(
-            summary: "The team approved launch.",
-            decisions: ["Launch on Friday"],
-            actionItems: ["Me: ship the release"]))
+            summary: "The team approved launch.", decisions: ["Launch on Friday"], actionItems: ["Me: ship the release"]))
 
         let loaded = store.record(id: id)
         expect(loaded?.status == .ready && loaded?.segments.count == 2,
                "meeting store persists status, notes, and idempotent segments")
-        expect(loaded?.formattedTranscript.contains("Me: I will ship") == true
-               && loaded?.formattedTranscript.contains("Them: We approved") == true,
+        let transcript = loaded?.formattedTranscript ?? ""
+        expect(transcript.contains("Me: I will ship") && transcript.contains("Them: We approved"),
                "separate audio tracks render with honest Me/Them labels")
-        expect(loaded?.exportText.contains("## Decisions") == true
-               && loaded?.exportText.contains("[00:00]") == true,
+        let export = loaded?.exportText ?? ""
+        expect(export.contains("## Decisions") && export.contains("[00:00]"),
                "meeting export includes structured notes and cited timestamps")
         let hits = store.search("approved launch", limit: 10)
         expect(hits.first?.meetingID == id && hits.first?.title == "Launch review",
@@ -6282,116 +6154,54 @@ enum Selftest {
                "meeting picker rows never load full transcripts")
         expect(store.recordMetadata(id: id)?.segments.isEmpty == true,
                "focused meeting windows load notes before transcript rows")
-        let notesFailedID = UUID().uuidString
-        store.insertProcessing(MeetingRecord(
-            id: notesFailedID, title: "Transcript without notes",
-            startedAt: started.addingTimeInterval(-60),
-            endedAt: started, status: .processing))
-        store.appendSegment(MeetingSegment(
-            meetingID: notesFailedID, speaker: .me, chunkIndex: 0,
-            startMs: 0, endMs: 4_000, text: "Durable transcript content."))
-        store.markNotesFailed(
-            meetingID: notesFailedID,
-            error: "local notes generation failed (timeout_hard)")
+        let notesFailedID = meetingNotesFailed(store, "Transcript without notes", "Durable transcript content.",
+                                               speaker: .me, at: started - 60)
         expect(store.recordMetadata(id: notesFailedID)?.status == .ready
-               && store.hasCommittedSegments(meetingID: notesFailedID)
-               && store.hasPendingNotes(meetingID: notesFailedID)
-               && store.search("Durable transcript", limit: 10)
-                    .contains(where: { $0.meetingID == notesFailedID }),
+               && store.hasCommittedSegments(meetingID: notesFailedID) && store.hasPendingNotes(meetingID: notesFailedID)
+               && store.search("Durable transcript", limit: 10).contains { $0.meetingID == notesFailedID },
                "notes-only failure keeps the durable transcript searchable")
+
         // The LIKE fallback (a query FTS can't tokenize, such as "?!") lists
-        // a meeting once however many of its lines match, so ↓ moves on.
-        let repeatedID = UUID().uuidString
-        store.insertProcessing(MeetingRecord(
-            id: repeatedID, title: "Repeated matches",
-            startedAt: started.addingTimeInterval(-7_200),
-            endedAt: started.addingTimeInterval(-7_140), status: .processing))
-        store.appendSegment(MeetingSegment(
-            meetingID: repeatedID, speaker: .me, chunkIndex: 0,
-            startMs: 0, endMs: 2_000, text: "First line?!"))
-        store.appendSegment(MeetingSegment(
-            meetingID: repeatedID, speaker: .them, chunkIndex: 1,
-            startMs: 2_000, endMs: 4_000, text: "Second line?!"))
-        store.complete(meetingID: repeatedID, notes: MeetingNotes(summary: ""))
-        let repeatedHits = store.search("?!", limit: 10).filter { $0.meetingID == repeatedID }
-        expect(repeatedHits.count == 1,
-               "fallback search lists a meeting once (got \(repeatedHits.count) rows)")
-        store.delete(meetingID: repeatedID)
-        // Its excerpt is the first matching line in transcript order, even
-        // when the summary matches too. The later match is written first,
-        // so insertion order can't pass for transcript order.
-        let excerptID = UUID().uuidString
-        store.insertProcessing(MeetingRecord(
-            id: excerptID, title: "Excerpt check",
-            startedAt: started.addingTimeInterval(-10_800),
-            endedAt: started.addingTimeInterval(-10_740), status: .processing))
-        store.appendSegment(MeetingSegment(
-            meetingID: excerptID, speaker: .me, chunkIndex: 2,
-            startMs: 6_000, endMs: 8_000, text: "Timeline?!"))
-        store.appendSegment(MeetingSegment(
-            meetingID: excerptID, speaker: .me, chunkIndex: 0,
-            startMs: 0, endMs: 2_000, text: "Nothing to see."))
-        store.appendSegment(MeetingSegment(
-            meetingID: excerptID, speaker: .them, chunkIndex: 1,
-            startMs: 2_000, endMs: 4_000, text: "Budget?!"))
-        store.appendSegment(MeetingSegment(
-            meetingID: excerptID, speaker: .them, chunkIndex: 3,
-            startMs: 4_000, endMs: 6_000, text: "Hiring."))
-        store.complete(meetingID: excerptID, notes: MeetingNotes(summary: "Plan?! for the week."))
-        let excerpt = store.search("?!", limit: 10).first { $0.meetingID == excerptID }?.snippet ?? ""
-        expect(excerpt == "Budget?!",
-               "a fallback search excerpt is the first matching line (got \(excerpt))")
-        store.delete(meetingID: excerptID)
-        // Matching lines that start together sort by speaker, then chunk.
-        // Written in the opposite order, the first one is still the excerpt.
-        let tieID = UUID().uuidString
-        store.insertProcessing(MeetingRecord(
-            id: tieID, title: "Tie check",
-            startedAt: started.addingTimeInterval(-14_400),
-            endedAt: started.addingTimeInterval(-14_340), status: .processing))
-        let tiedLines: [(speaker: MeetingSpeaker, chunk: Int, text: String)] = [
-            (.them, 2, "Them?!"), (.me, 5, "Me later?!"), (.me, 4, "Me first?!"),
-        ]
-        for line in tiedLines {
-            store.appendSegment(MeetingSegment(
-                meetingID: tieID, speaker: line.speaker, chunkIndex: line.chunk,
-                startMs: 2_000, endMs: 4_000, text: line.text))
+        // a meeting once however many of its lines match, so ↓ moves on. Its
+        // excerpt is the first matching line in transcript order, even when
+        // the summary matches too; lines that start together sort by speaker,
+        // then chunk; a title-only match shows the first line. Lines are
+        // written out of order, so insertion order can't pass for transcript order.
+        func fallbackHits(_ title: String, ago: TimeInterval, summary: String = "",
+                          _ lines: [(MeetingSpeaker, Int, Int, String)]) -> [MeetingSearchHit] {
+            let meeting = meetingSeed(store, title, at: started - ago)
+            for (speaker, chunk, startMs, text) in lines {
+                store.appendSegment(meetingLine(meeting, speaker, text, chunk: chunk, from: startMs, to: startMs + 2_000))
+            }
+            store.complete(meetingID: meeting, notes: MeetingNotes(summary: summary))
+            defer { store.delete(meetingID: meeting) }
+            return store.search("?!", limit: 10).filter { $0.meetingID == meeting }
         }
-        store.complete(meetingID: tieID, notes: MeetingNotes(summary: ""))
-        let tie = store.search("?!", limit: 10).first { $0.meetingID == tieID }?.snippet ?? ""
-        expect(tie == "Me first?!",
-               "matching lines that start together give the excerpt by speaker, then chunk (got \(tie))")
-        store.delete(meetingID: tieID)
-        // A meeting matched only by its title, with no summary, shows its
-        // first line in transcript order.
-        let titleOnlyID = UUID().uuidString
-        store.insertProcessing(MeetingRecord(
-            id: titleOnlyID, title: "Title?! only",
-            startedAt: started.addingTimeInterval(-18_000),
-            endedAt: started.addingTimeInterval(-17_940), status: .processing))
-        store.appendSegment(MeetingSegment(
-            meetingID: titleOnlyID, speaker: .me, chunkIndex: 1,
-            startMs: 2_000, endMs: 4_000, text: "Second line."))
-        store.appendSegment(MeetingSegment(
-            meetingID: titleOnlyID, speaker: .me, chunkIndex: 0,
-            startMs: 0, endMs: 2_000, text: "First line."))
-        store.complete(meetingID: titleOnlyID, notes: MeetingNotes(summary: ""))
-        let titleOnly = store.search("?!", limit: 10).first { $0.meetingID == titleOnlyID }?.snippet ?? ""
-        expect(titleOnly == "First line.",
-               "a title-only match shows the meeting's first line (got \(titleOnly))")
-        store.delete(meetingID: titleOnlyID)
+        let repeated = fallbackHits("Repeated matches", ago: 7_200,
+                                    [(.me, 0, 0, "First line?!"), (.them, 1, 2_000, "Second line?!")])
+        expect(repeated.count == 1, "fallback search lists a meeting once (got \(repeated.count) rows)")
+        let excerpt = fallbackHits("Excerpt check", ago: 10_800, summary: "Plan?! for the week.", [
+            (.me, 2, 6_000, "Timeline?!"), (.me, 0, 0, "Nothing to see."), (.them, 1, 2_000, "Budget?!"),
+            (.them, 3, 4_000, "Hiring."),
+        ])
+        expectEqual(excerpt.first?.snippet, "Budget?!", "a fallback search excerpt is the first matching line")
+        let tie = fallbackHits("Tie check", ago: 14_400,
+                               [(.them, 2, 2_000, "Them?!"), (.me, 5, 2_000, "Me later?!"), (.me, 4, 2_000, "Me first?!")])
+        expectEqual(tie.first?.snippet, "Me first?!",
+                    "matching lines that start together give the excerpt by speaker, then chunk")
+        let titleOnly = fallbackHits("Title?! only", ago: 18_000,
+                                     [(.me, 1, 2_000, "Second line."), (.me, 0, 0, "First line.")])
+        expectEqual(titleOnly.first?.snippet, "First line.", "a title-only match shows the meeting's first line")
+
         expect(!store.hasUsableAudio(relativePath: "\(id)/me.caf"),
                "header-only or tiny meeting captures are not offered for Retry")
-        expect(store.audioURL(relativePath: "../outside.wav") == nil
-               && store.audioURL(relativePath: "/tmp/outside.wav") == nil
-               && store.audioURL(relativePath: "\(id)/../outside.wav") == nil
-               && store.audioURL(relativePath: "\(id)/unexpected.aiff") == nil,
-               "meeting audio lookup cannot escape its private root")
+        let escapes = ["../outside.wav", "/tmp/outside.wav", "\(id)/../outside.wav", "\(id)/unexpected.aiff"]
+        expectTable("meeting audio lookup cannot escape its private root", escapes.map { ($0, true) }) {
+            store.audioURL(relativePath: $0) == nil
+        }
         expect(store.audioURL(relativePath: "\(id)/them.caf")?.lastPathComponent == "them.caf",
                "meeting storage accepts the audio-only Core Audio system track")
-        let outside = FileManager.default.temporaryDirectory
-            .appendingPathComponent("velora-outside-\(UUID().uuidString).caf")
-        defer { try? FileManager.default.removeItem(at: outside) }
+        let outside = scratchFile("meetings-outside", "outside.caf")
         FileManager.default.createFile(atPath: outside.path, contents: Data("outside".utf8))
         let linkedID = UUID().uuidString
         let linkedDirectory = root.appendingPathComponent(linkedID, isDirectory: true)
@@ -6400,177 +6210,121 @@ enum Selftest {
             at: linkedDirectory.appendingPathComponent("me.caf"), withDestinationURL: outside)
         expect(store.audioURL(relativePath: "\(linkedID)/me.caf") == nil,
                "meeting audio lookup rejects symlinks that leave its private root")
-
-        let rootMode = (try? FileManager.default.attributesOfItem(atPath: root.path)[.posixPermissions]
-                        as? NSNumber)?.intValue ?? -1
-        let dbMode = (try? FileManager.default.attributesOfItem(atPath: db.path)[.posixPermissions]
-                      as? NSNumber)?.intValue ?? -1
-        expect(rootMode & 0o777 == 0o700, "meeting directory is owner-only")
-        expect(dbMode & 0o777 == 0o600, "meeting transcript database is owner-only")
+        expect(posixMode(root) == 0o700, "meeting directory is owner-only")
+        expect(posixMode(root.appendingPathComponent("meetings.sqlite3")) == 0o600,
+               "meeting transcript database is owner-only")
 
         store.markFailed(meetingID: id, error: "engine restarted")
-        expect(store.recoverable().first?.id == id
-               && store.recoverable().first?.segments.isEmpty == true,
+        expect(store.recoverable().first?.id == id && store.recoverable().first?.segments.isEmpty == true,
                "recovery queue uses bounded metadata rows")
-        expect(store.resumable().isEmpty,
-               "permanently failed meetings never auto-retry on engine ready")
+        expect(store.resumable().isEmpty, "permanently failed meetings never auto-retry on engine ready")
         expect(store.record(id: id)?.segments.count == 2,
                "failed meeting processing preserves committed chunks for resume")
         store.markProcessing(meetingID: id)
-        expect(store.resumable().first?.id == id,
-               "interrupted processing remains eligible for automatic resume")
-        expect(store.record(id: id)?.segments.count == 2,
-               "resuming processing never replaces or deletes prior chunks")
+        expect(store.resumable().first?.id == id, "interrupted processing remains eligible for automatic resume")
+        expect(store.record(id: id)?.segments.count == 2, "resuming processing never replaces or deletes prior chunks")
         store.pruneAudio(olderThanDays: 7)
-        expect(FileManager.default.fileExists(atPath: mic.path)
-               && store.record(id: id)?.micPath != nil,
+        expect(FileManager.default.fileExists(atPath: mic.path) && store.record(id: id)?.micPath != nil,
                "retention never removes audio from queued or processing work")
         store.delete(meetingID: id)
         store.delete(meetingID: notesFailedID)
         expect(store.record(id: id) == nil && !FileManager.default.fileExists(atPath: audioDir.path),
                "complete meeting deletion removes database rows and retained audio")
 
-        let recoveryRoot = FileManager.default.temporaryDirectory
-            .appendingPathComponent("velora-meeting-recovery-\(UUID().uuidString)", isDirectory: true)
-        defer { try? FileManager.default.removeItem(at: recoveryRoot) }
-        let recoveryDB = recoveryRoot.appendingPathComponent("meetings.sqlite3")
+        let recoveryRoot = scratchDirectory("meeting-recovery")
         let recoveredID = UUID().uuidString
-        let emptyID = UUID().uuidString
-        var interrupted: MeetingStore? = MeetingStore(url: recoveryDB, filesRoot: recoveryRoot)
-        let recoveredDirectory = recoveryRoot.appendingPathComponent(recoveredID, isDirectory: true)
-        MeetingStore.ensurePrivateDirectory(recoveredDirectory)
-        let recoveredMic = recoveredDirectory.appendingPathComponent("me.caf")
-        let recoveredSystem = recoveredDirectory.appendingPathComponent("them.caf")
-        if let format = AVAudioFormat(standardFormatWithSampleRate: 48_000, channels: 1),
-           let buffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: 9_600) {
-            buffer.frameLength = 9_600
-            if let samples = buffer.floatChannelData?[0] {
-                for index in 0..<Int(buffer.frameLength) {
-                    samples[index] = sin(Float(index) * 0.04) * 0.1
-                }
-            }
-            for url in [recoveredMic, recoveredSystem] {
-                autoreleasepool {
-                    if let file = try? AVAudioFile(forWriting: url, settings: format.settings) {
-                        try? file.write(from: buffer)
-                    }
-                }
-            }
+        let recoveredMic = recoveryRoot.appendingPathComponent("\(recoveredID)/me.caf")
+        let recoveredSystem = recoveryRoot.appendingPathComponent("\(recoveredID)/them.caf")
+        let interruptedAt: TimeInterval = 1_700_001_000
+        var emptyID = ""
+        do {
+            let interrupted = meetingStoreAt(recoveryRoot)
+            meetingTone(recoveredMic)
+            meetingTone(recoveredSystem)
+            let recoveredSize = (try? recoveredMic.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0
+            expect(((try? AVAudioFile(forReading: recoveredMic))?.length ?? 0) > 0 && recoveredSize > 4_096,
+                   "flushed CAF audio stays readable without a final container rewrite")
+            meetingSeed(interrupted, "Interrupted meeting", id: recoveredID, at: interruptedAt, length: 0,
+                        mic: true, system: true, status: .recording)
+            emptyID = meetingSeed(interrupted, "Empty preparation", at: interruptedAt, length: 0, mic: true,
+                                  status: .recording)
         }
-        let recoveredSize = (try? recoveredMic.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0
-        let recoveredProbe = try? AVAudioFile(forReading: recoveredMic)
-        expect((recoveredProbe?.length ?? 0) > 0 && recoveredSize > 4_096,
-               "flushed CAF audio stays readable without a final container rewrite")
-        let interruptedAt = Date(timeIntervalSince1970: 1_700_001_000)
-        interrupted?.insertRecording(MeetingRecord(
-            id: recoveredID, title: "Interrupted meeting",
-            startedAt: interruptedAt, endedAt: interruptedAt,
-            status: .recording, micPath: "\(recoveredID)/me.caf",
-            systemPath: "\(recoveredID)/them.caf"))
-        interrupted?.insertRecording(MeetingRecord(
-            id: emptyID, title: "Empty preparation",
-            startedAt: interruptedAt, endedAt: interruptedAt,
-            status: .recording, micPath: "\(emptyID)/me.caf"))
-        interrupted = nil
-        let reopened = MeetingStore(url: recoveryDB, filesRoot: recoveryRoot)
-        let recoveredRecord = reopened.record(id: recoveredID)
-        expect(recoveredRecord?.status == .failed
-               && recoveredRecord?.micPath == "\(recoveredID)/me.caf"
+        let reopened = meetingStoreAt(recoveryRoot)
+        let recovered = reopened.record(id: recoveredID)
+        expect(recovered?.status == .failed && recovered?.micPath == "\(recoveredID)/me.caf"
                && FileManager.default.fileExists(atPath: recoveredMic.path),
                "relaunch retains interrupted microphone audio as recoverable work")
-        expect(recoveredRecord?.systemPath == "\(recoveredID)/them.caf"
+        expect(recovered?.systemPath == "\(recoveredID)/them.caf"
                && FileManager.default.fileExists(atPath: recoveredSystem.path),
                "relaunch retains readable interrupted system CAF audio for Retry")
-        expect(reopened.record(id: emptyID) == nil,
-               "relaunch removes an interrupted preparation that captured no audio")
-        let pruneID = UUID().uuidString
-        let pruneDirectory = recoveryRoot.appendingPathComponent(pruneID, isDirectory: true)
-        MeetingStore.ensurePrivateDirectory(pruneDirectory)
-        try? FileManager.default.copyItem(
-            at: recoveredMic, to: pruneDirectory.appendingPathComponent("me.caf"))
-        try? FileManager.default.copyItem(
-            at: recoveredSystem, to: pruneDirectory.appendingPathComponent("them.caf"))
-        reopened.insertProcessing(MeetingRecord(
-            id: pruneID, title: "Old retained meeting",
-            startedAt: interruptedAt, endedAt: interruptedAt,
-            status: .processing, micPath: "\(pruneID)/me.caf",
-            systemPath: "\(pruneID)/them.caf"))
-        reopened.complete(
-            meetingID: pruneID, notes: MeetingNotes(summary: "Old notes"))
-        var pruneNotificationReceived = false
+        expect(reopened.record(id: emptyID) == nil, "relaunch removes an interrupted preparation that captured no audio")
+        let pruneID = meetingSeed(reopened, "Old retained meeting", at: interruptedAt, length: 0, mic: true, system: true,
+                                  tonesIn: recoveryRoot)
+        reopened.complete(meetingID: pruneID, notes: MeetingNotes(summary: "Old notes"))
         // The deletes above queued change posts on main. Deliver them now,
         // so only the prune's own post can satisfy the check below.
-        _ = waitUntil(timeout: 0.1) { false }
+        meetingDrainMain()
+        var pruneNotified = false
         let pruneObserver = NotificationCenter.default.addObserver(
-            forName: .veloraMeetingsChanged, object: nil, queue: .main
-        ) { _ in
-            pruneNotificationReceived = true
-        }
+            forName: .veloraMeetingsChanged, object: nil, queue: .main) { _ in pruneNotified = true }
         reopened.pruneAudio(olderThanDays: 7)
-        expect(waitUntil {
-            reopened.recordMetadata(id: pruneID)?.micPath == nil
-                && pruneNotificationReceived
-        }, "audio pruning refreshes cached Retry/Recreate eligibility")
+        expect(waitUntil { reopened.recordMetadata(id: pruneID)?.micPath == nil && pruneNotified },
+               "audio pruning refreshes cached Retry/Recreate eligibility")
         NotificationCenter.default.removeObserver(pruneObserver)
 
-        let legacyNotesRoot = FileManager.default.temporaryDirectory
-            .appendingPathComponent(
-                "velora-meeting-notes-migration-\(UUID().uuidString)",
-                isDirectory: true)
-        let legacyNotesDB = legacyNotesRoot.appendingPathComponent("meetings.sqlite3")
-        defer { try? FileManager.default.removeItem(at: legacyNotesRoot) }
-        try? FileManager.default.createDirectory(
-            at: legacyNotesRoot, withIntermediateDirectories: true)
-        var legacyHandle: OpaquePointer?
+        // Databases from earlier releases: before `notes_pending`, and before
+        // the automatic notes retry (`notes_pending` without its marker).
+        func legacyMeetings(_ label: String, notesPending: Bool, _ rows: String) -> URL? {
+            let root = scratchDirectory(label)
+            let seeded = storeFixtureSQL(root.appendingPathComponent("meetings.sqlite3"), """
+                CREATE TABLE meetings (
+                    id TEXT PRIMARY KEY, title TEXT NOT NULL, started_at REAL NOT NULL,
+                    ended_at REAL NOT NULL, source_app TEXT, calendar_event_id TEXT,
+                    status TEXT NOT NULL, summary TEXT NOT NULL DEFAULT '',
+                    decisions TEXT NOT NULL DEFAULT '', action_items TEXT NOT NULL DEFAULT '',
+                    mic_path TEXT, system_path TEXT, error TEXT
+                    \(notesPending ? ", notes_pending INTEGER NOT NULL DEFAULT 0" : "")
+                );
+                CREATE TABLE meeting_segments (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT, meeting_id TEXT NOT NULL,
+                    speaker TEXT NOT NULL, chunk_index INTEGER NOT NULL,
+                    start_ms INTEGER NOT NULL, end_ms INTEGER NOT NULL, text TEXT NOT NULL,
+                    UNIQUE(meeting_id, speaker, chunk_index)
+                );
+                \(rows)
+                """)
+            expect(seeded, "the \(label) fixture seeds")
+            return seeded ? root : nil
+        }
+        /// Every engine command a processor sends on one engine-ready.
+        func commandsOnReady(_ store: MeetingStore) -> [[String: Any]] {
+            var commands: [[String: Any]] = []
+            MeetingProcessor(store: store, engineIsReady: { true }, sendToEngine: { commands.append($0) })
+                .handleEngineStateChange(.ready)
+            return commands
+        }
+
         let legacyID = UUID().uuidString
-        let legacyOpened = sqlite3_open(legacyNotesDB.path, &legacyHandle) == SQLITE_OK
-        let legacySQL = """
-            CREATE TABLE meetings (
-                id TEXT PRIMARY KEY, title TEXT NOT NULL, started_at REAL NOT NULL,
-                ended_at REAL NOT NULL, source_app TEXT, calendar_event_id TEXT,
-                status TEXT NOT NULL, summary TEXT NOT NULL DEFAULT '',
-                decisions TEXT NOT NULL DEFAULT '', action_items TEXT NOT NULL DEFAULT '',
-                mic_path TEXT, system_path TEXT, error TEXT
-            );
-            CREATE TABLE meeting_segments (
-                id INTEGER PRIMARY KEY AUTOINCREMENT, meeting_id TEXT NOT NULL,
-                speaker TEXT NOT NULL, chunk_index INTEGER NOT NULL,
-                start_ms INTEGER NOT NULL, end_ms INTEGER NOT NULL, text TEXT NOT NULL,
-                UNIQUE(meeting_id, speaker, chunk_index)
-            );
-            INSERT INTO meetings
-                (id, title, started_at, ended_at, status, error)
-            VALUES ('\(legacyID)', 'Legacy notes timeout', 1, 2, 'failed',
-                    'local notes generation failed (timeout_hard)');
-            INSERT INTO meeting_segments
-                (meeting_id, speaker, chunk_index, start_ms, end_ms, text)
+        if let legacyRoot = legacyMeetings("legacy-notes-timeout", notesPending: false, """
+            INSERT INTO meetings (id, title, started_at, ended_at, status, error)
+            VALUES ('\(legacyID)', 'Legacy notes timeout', 1, 2, 'failed', 'local notes generation failed (timeout_hard)');
+            INSERT INTO meeting_segments (meeting_id, speaker, chunk_index, start_ms, end_ms, text)
             VALUES ('\(legacyID)', 'me', 0, 0, 1000, 'Saved before upgrade.');
-            """
-        let legacySeeded = legacyOpened
-            && sqlite3_exec(legacyHandle, legacySQL, nil, nil, nil) == SQLITE_OK
-        if legacyHandle != nil { sqlite3_close(legacyHandle) }
-        expect(legacySeeded, "legacy notes-timeout fixture seeds")
-        if legacySeeded {
-            let migratedStore = MeetingStore(
-                url: legacyNotesDB, filesRoot: legacyNotesRoot)
-            expect(migratedStore.recordMetadata(id: legacyID)?.status == .ready
-                   && migratedStore.hasPendingNotes(meetingID: legacyID)
-                   && migratedStore.stalledNotes().contains(where: { $0.id == legacyID })
-                   && !migratedStore.resumable().contains(where: { $0.id == legacyID }),
+            """) {
+            let migrated = meetingStoreAt(legacyRoot)
+            expect(migrated.recordMetadata(id: legacyID)?.status == .ready && migrated.hasPendingNotes(meetingID: legacyID)
+                   && migrated.stalledNotes().contains { $0.id == legacyID }
+                   && !migrated.resumable().contains { $0.id == legacyID },
                    "legacy notes timeout migrates into the one automatic notes retry")
             // It takes the same claimed, quiet path as any stalled notes: no
             // HUD, and the retry is spent in SQLite before it runs.
-            var legacyCommands: [[String: Any]] = []
-            var legacyPresented: [MeetingProcessor.State] = []
-            let legacyProcessor = MeetingProcessor(
-                store: migratedStore, engineIsReady: { true },
-                sendToEngine: { legacyCommands.append($0) })
-            legacyProcessor.onStateChange = { legacyPresented.append($0) }
-            legacyProcessor.handleEngineStateChange(.ready)
-            expect(legacyCommands.last?["cmd"] as? String == "meeting_notes"
-                   && legacyCommands.last?["meeting_id"] as? String == legacyID
-                   && legacyPresented.isEmpty
-                   && !migratedStore.stalledNotes().contains(where: { $0.id == legacyID }),
+            var commands: [[String: Any]] = []
+            var presented: [MeetingProcessor.State] = []
+            let processor = MeetingProcessor(store: migrated, engineIsReady: { true }, sendToEngine: { commands.append($0) })
+            processor.onStateChange = { presented.append($0) }
+            processor.handleEngineStateChange(.ready)
+            expect(commands.last?["cmd"] as? String == "meeting_notes" && commands.last?["meeting_id"] as? String == legacyID
+                   && presented.isEmpty && !migrated.stalledNotes().contains { $0.id == legacyID },
                    "a migrated legacy notes failure retries once, claimed and quiet")
 
             // The app dies mid-retry. The resumed job is still the automatic
@@ -6579,8 +6333,7 @@ enum Selftest {
             var resumedPresented: [MeetingProcessor.State] = []
             var resumedOpened: [String] = []
             let afterCrash = MeetingProcessor(
-                store: migratedStore, engineIsReady: { true },
-                sendToEngine: { resumedCommands.append($0) })
+                store: migrated, engineIsReady: { true }, sendToEngine: { resumedCommands.append($0) })
             afterCrash.onStateChange = { resumedPresented.append($0) }
             afterCrash.onNotesReady = { resumedOpened.append($0) }
             afterCrash.handleEngineStateChange(.ready)
@@ -6588,7 +6341,7 @@ enum Selftest {
                 id: resumedCommands.last?["id"] as? String ?? "", meetingID: legacyID,
                 notes: MeetingNotes(summary: "Resumed.")))
             expect(resumedCommands.last?["meeting_id"] as? String == legacyID
-                   && migratedStore.recordMetadata(id: legacyID)?.notes.summary == "Resumed."
+                   && migrated.recordMetadata(id: legacyID)?.notes.summary == "Resumed."
                    && resumedPresented.isEmpty && resumedOpened.isEmpty,
                    "an automatic notes retry resumed after a crash stays quiet")
         }
@@ -6596,358 +6349,146 @@ enum Selftest {
         // A database from before the automatic retry holds cancelled notes
         // jobs as ready + notes pending, exactly like failed ones. The
         // upgrade cannot tell them apart, so it restarts neither.
-        let prePatchRoot = FileManager.default.temporaryDirectory
-            .appendingPathComponent(
-                "velora-meeting-autoretry-migration-\(UUID().uuidString)",
-                isDirectory: true)
-        let prePatchDB = prePatchRoot.appendingPathComponent("meetings.sqlite3")
-        defer { try? FileManager.default.removeItem(at: prePatchRoot) }
-        try? FileManager.default.createDirectory(
-            at: prePatchRoot, withIntermediateDirectories: true)
-        var prePatchHandle: OpaquePointer?
+        func cancelledBeforeUpgrade(_ id: String) -> String {
+            """
+            INSERT INTO meetings (id, title, started_at, ended_at, status, error, notes_pending)
+            VALUES ('\(id)', 'Cancelled before upgrade', 1, 2, 'ready', 'Processing cancelled', 1);
+            INSERT INTO meeting_segments (meeting_id, speaker, chunk_index, start_ms, end_ms, text)
+            VALUES ('\(id)', 'them', 0, 0, 1000, 'Cancelled notes.');
+            """
+        }
         let cancelledBeforeID = UUID().uuidString
-        let prePatchSeeded = sqlite3_open(prePatchDB.path, &prePatchHandle) == SQLITE_OK
-            && sqlite3_exec(prePatchHandle, """
-                CREATE TABLE meetings (
-                    id TEXT PRIMARY KEY, title TEXT NOT NULL, started_at REAL NOT NULL,
-                    ended_at REAL NOT NULL, source_app TEXT, calendar_event_id TEXT,
-                    status TEXT NOT NULL, summary TEXT NOT NULL DEFAULT '',
-                    decisions TEXT NOT NULL DEFAULT '', action_items TEXT NOT NULL DEFAULT '',
-                    mic_path TEXT, system_path TEXT, error TEXT,
-                    notes_pending INTEGER NOT NULL DEFAULT 0
-                );
-                CREATE TABLE meeting_segments (
-                    id INTEGER PRIMARY KEY AUTOINCREMENT, meeting_id TEXT NOT NULL,
-                    speaker TEXT NOT NULL, chunk_index INTEGER NOT NULL,
-                    start_ms INTEGER NOT NULL, end_ms INTEGER NOT NULL, text TEXT NOT NULL,
-                    UNIQUE(meeting_id, speaker, chunk_index)
-                );
-                INSERT INTO meetings
-                    (id, title, started_at, ended_at, status, error, notes_pending)
-                VALUES ('\(cancelledBeforeID)', 'Cancelled before upgrade', 1, 2, 'ready',
-                        'Processing cancelled', 1);
-                INSERT INTO meeting_segments
-                    (meeting_id, speaker, chunk_index, start_ms, end_ms, text)
-                VALUES ('\(cancelledBeforeID)', 'them', 0, 0, 1000, 'Cancelled notes.');
-                """, nil, nil, nil) == SQLITE_OK
-        if prePatchHandle != nil { sqlite3_close(prePatchHandle) }
-        expect(prePatchSeeded, "pre-automatic-retry fixture seeds")
-        if prePatchSeeded {
-            let upgraded = MeetingStore(url: prePatchDB, filesRoot: prePatchRoot)
-            var upgradedCommands: [[String: Any]] = []
-            MeetingProcessor(
-                store: upgraded, engineIsReady: { true },
-                sendToEngine: { upgradedCommands.append($0) }
-            ).handleEngineStateChange(.ready)
-            expect(upgradedCommands.isEmpty
-                   && upgraded.recordMetadata(id: cancelledBeforeID)?.status == .ready,
+        if let prePatchRoot = legacyMeetings(
+            "meeting-autoretry-migration", notesPending: true, cancelledBeforeUpgrade(cancelledBeforeID)) {
+            let upgraded = meetingStoreAt(prePatchRoot)
+            expect(commandsOnReady(upgraded).isEmpty && upgraded.recordMetadata(id: cancelledBeforeID)?.status == .ready,
                    "a notes job cancelled before the upgrade is never retried automatically")
         }
 
         // The upgrade is one transaction. A failure after the column is
         // added must leave the next launch to redo all of it, or the
         // backfill never runs and a cancelled job restarts on its own.
-        let interruptedRoot = FileManager.default.temporaryDirectory
-            .appendingPathComponent(
-                "velora-meeting-autoretry-interrupted-\(UUID().uuidString)",
-                isDirectory: true)
-        let interruptedDB = interruptedRoot.appendingPathComponent("meetings.sqlite3")
-        defer { try? FileManager.default.removeItem(at: interruptedRoot) }
-        try? FileManager.default.createDirectory(
-            at: interruptedRoot, withIntermediateDirectories: true)
-        var interruptedHandle: OpaquePointer?
         let interruptedCancelID = UUID().uuidString
-        let interruptedSeeded = sqlite3_open(interruptedDB.path, &interruptedHandle) == SQLITE_OK
-            && sqlite3_exec(interruptedHandle, """
-                CREATE TABLE meetings (
-                    id TEXT PRIMARY KEY, title TEXT NOT NULL, started_at REAL NOT NULL,
-                    ended_at REAL NOT NULL, source_app TEXT, calendar_event_id TEXT,
-                    status TEXT NOT NULL, summary TEXT NOT NULL DEFAULT '',
-                    decisions TEXT NOT NULL DEFAULT '', action_items TEXT NOT NULL DEFAULT '',
-                    mic_path TEXT, system_path TEXT, error TEXT,
-                    notes_pending INTEGER NOT NULL DEFAULT 0
-                );
-                CREATE TABLE meeting_segments (
-                    id INTEGER PRIMARY KEY AUTOINCREMENT, meeting_id TEXT NOT NULL,
-                    speaker TEXT NOT NULL, chunk_index INTEGER NOT NULL,
-                    start_ms INTEGER NOT NULL, end_ms INTEGER NOT NULL, text TEXT NOT NULL,
-                    UNIQUE(meeting_id, speaker, chunk_index)
-                );
-                INSERT INTO meetings
-                    (id, title, started_at, ended_at, status, error, notes_pending)
-                VALUES ('\(interruptedCancelID)', 'Cancelled before upgrade', 1, 2, 'ready',
-                        'Processing cancelled', 1);
-                INSERT INTO meeting_segments
-                    (meeting_id, speaker, chunk_index, start_ms, end_ms, text)
-                VALUES ('\(interruptedCancelID)', 'them', 0, 0, 1000, 'Cancelled notes.');
-                CREATE TRIGGER refuse_upgrade_backfill BEFORE UPDATE ON meetings
-                BEGIN SELECT RAISE(ABORT, 'refused'); END;
-                """, nil, nil, nil) == SQLITE_OK
-        if interruptedHandle != nil { sqlite3_close(interruptedHandle) }
-        expect(interruptedSeeded, "interrupted-upgrade fixture seeds")
-        if interruptedSeeded {
-            var firstLaunch: MeetingStore? = MeetingStore(
-                url: interruptedDB, filesRoot: interruptedRoot)
-            firstLaunch = nil
-            var dropHandle: OpaquePointer?
-            let dropped = sqlite3_open(interruptedDB.path, &dropHandle) == SQLITE_OK
-                && sqlite3_exec(
-                    dropHandle, "DROP TRIGGER refuse_upgrade_backfill;",
-                    nil, nil, nil) == SQLITE_OK
-            if dropHandle != nil { sqlite3_close(dropHandle) }
-            let secondLaunch = MeetingStore(url: interruptedDB, filesRoot: interruptedRoot)
-            var relaunchCommands: [[String: Any]] = []
-            MeetingProcessor(
-                store: secondLaunch, engineIsReady: { true },
-                sendToEngine: { relaunchCommands.append($0) }
-            ).handleEngineStateChange(.ready)
-            expect(firstLaunch == nil && dropped
-                   && secondLaunch.notesAutoRetried(meetingID: interruptedCancelID)
-                   && relaunchCommands.isEmpty,
+        if let interruptedRoot = legacyMeetings(
+            "meeting-autoretry-interrupted", notesPending: true, cancelledBeforeUpgrade(interruptedCancelID)
+                + "CREATE TRIGGER refuse_upgrade_backfill BEFORE UPDATE ON meetings BEGIN SELECT RAISE(ABORT, 'refused'); END;") {
+            _ = meetingStoreAt(interruptedRoot)
+            let dropped = storeFixtureSQL(
+                interruptedRoot.appendingPathComponent("meetings.sqlite3"), "DROP TRIGGER refuse_upgrade_backfill;")
+            let secondLaunch = meetingStoreAt(interruptedRoot)
+            let relaunchCommands = commandsOnReady(secondLaunch)
+            expect(dropped && secondLaunch.notesAutoRetried(meetingID: interruptedCancelID) && relaunchCommands.isEmpty,
                    "an upgrade interrupted after adding its column is redone on the next launch")
         }
 
         // The legacy notes-failure rewrite belongs to that one upgrade. Run
         // on every launch, it caught a Recreate whose notes failed (same
         // error text) and restarted it on its own.
-        let recreateRoot = FileManager.default.temporaryDirectory
-            .appendingPathComponent(
-                "velora-meeting-recreate-relaunch-\(UUID().uuidString)", isDirectory: true)
-        let recreateDB = recreateRoot.appendingPathComponent("meetings.sqlite3")
-        defer { try? FileManager.default.removeItem(at: recreateRoot) }
+        let recreateRoot = scratchDirectory("meeting-recreate-relaunch")
         let recreateID = UUID().uuidString
-        var beforeRelaunch: MeetingStore? = MeetingStore(
-            url: recreateDB, filesRoot: recreateRoot)
-        beforeRelaunch?.insertProcessing(MeetingRecord(
-            id: recreateID, title: "Recreate without notes",
-            startedAt: Date(timeIntervalSince1970: 1_700_006_000),
-            endedAt: Date(timeIntervalSince1970: 1_700_006_060), status: .processing))
-        beforeRelaunch?.appendSegment(MeetingSegment(
-            meetingID: recreateID, speaker: .them, chunkIndex: 0,
-            startMs: 0, endMs: 1_000, text: "Committed transcript."))
-        let recreateStarted = beforeRelaunch?.beginReprocess(meetingID: recreateID) == true
-        beforeRelaunch?.markReprocessFailed(
-            meetingID: recreateID, error: "local notes generation failed (timeout_hard)")
-        beforeRelaunch = nil
-        let afterRelaunch = MeetingStore(url: recreateDB, filesRoot: recreateRoot)
-        var afterRelaunchCommands: [[String: Any]] = []
-        MeetingProcessor(
-            store: afterRelaunch, engineIsReady: { true },
-            sendToEngine: { afterRelaunchCommands.append($0) }
-        ).handleEngineStateChange(.ready)
-        expect(recreateStarted && beforeRelaunch == nil
-               && afterRelaunch.recordMetadata(id: recreateID)?.status == .ready
+        var recreateStarted = false
+        do {
+            let beforeRelaunch = meetingStoreAt(recreateRoot)
+            meetingSeed(beforeRelaunch, "Recreate without notes", id: recreateID, at: 1_700_006_000)
+            beforeRelaunch.appendSegment(meetingLine(recreateID, .them, "Committed transcript.", to: 1_000))
+            recreateStarted = beforeRelaunch.beginReprocess(meetingID: recreateID)
+            beforeRelaunch.markReprocessFailed(
+                meetingID: recreateID, error: "local notes generation failed (timeout_hard)")
+        }
+        let afterRelaunch = meetingStoreAt(recreateRoot)
+        let relaunchCommands = commandsOnReady(afterRelaunch)
+        expect(recreateStarted && afterRelaunch.recordMetadata(id: recreateID)?.status == .ready
                && !afterRelaunch.hasPendingNotes(meetingID: recreateID)
-               && !afterRelaunchCommands.contains {
-                   $0["meeting_id"] as? String == recreateID
-               },
+               && !relaunchCommands.contains { $0["meeting_id"] as? String == recreateID },
                "a Recreate whose notes failed is not restarted by a relaunch")
 
         // An upgrade can find many stalled notes at once; one engine-ready
         // queues only a few automatic jobs, so they do not hog the engine.
-        let burstRoot = FileManager.default.temporaryDirectory
-            .appendingPathComponent("velora-meeting-autoretry-cap-\(UUID().uuidString)",
-                                    isDirectory: true)
-        defer { try? FileManager.default.removeItem(at: burstRoot) }
-        let burstStore = MeetingStore(
-            url: burstRoot.appendingPathComponent("meetings.sqlite3"), filesRoot: burstRoot)
-        let burstIDs = (0..<4).map { index -> String in
-            let id = UUID().uuidString
-            burstStore.insertProcessing(MeetingRecord(
-                id: id, title: "Stalled \(index)",
-                startedAt: Date(timeIntervalSince1970: 1_700_005_000 + Double(index)),
-                endedAt: Date(timeIntervalSince1970: 1_700_005_060 + Double(index)),
-                status: .processing))
-            burstStore.appendSegment(MeetingSegment(
-                meetingID: id, speaker: .them, chunkIndex: 0,
-                startMs: 0, endMs: 1_000, text: "Stalled notes."))
-            burstStore.markNotesFailed(meetingID: id, error: "local notes generation failed")
-            return id
+        let burstStore = meetingScratchStore("meeting-autoretry-cap").store
+        let burstIDs = (0..<4).map {
+            meetingNotesFailed(burstStore, "Stalled \($0)", "Stalled notes.", at: 1_700_005_000 + Double($0),
+                               error: "local notes generation failed")
         }
-        let burst = MeetingProcessor(
-            store: burstStore, engineIsReady: { true }, sendToEngine: { _ in })
+        let burst = MeetingProcessor(store: burstStore, engineIsReady: { true }, sendToEngine: { _ in })
         burst.handleEngineStateChange(.ready)
         expect(burstIDs.filter { burst.isPending(meetingID: $0) }.count == 3,
                "one engine-ready queues at most three automatic notes retries")
     }
 
     private static func testMeetingProcessingPipeline() {
-        let root = FileManager.default.temporaryDirectory
-            .appendingPathComponent("velora-meeting-pipeline-\(UUID().uuidString)", isDirectory: true)
-        let store = MeetingStore(
-            url: root.appendingPathComponent("meetings.sqlite3"), filesRoot: root)
-        defer { try? FileManager.default.removeItem(at: root) }
-
-        let id = UUID().uuidString
-        let audioDir = root.appendingPathComponent(id, isDirectory: true)
-        MeetingStore.ensurePrivateDirectory(audioDir)
-        let audioFormat = AVAudioFormat(standardFormatWithSampleRate: 48_000, channels: 1)
-        for name in ["me.caf", "them.caf"] {
-            if let audioFormat,
-               let buffer = AVAudioPCMBuffer(
-                    pcmFormat: audioFormat, frameCapacity: 9_600) {
-                buffer.frameLength = 9_600
-                if let samples = buffer.floatChannelData?[0] {
-                    for index in 0..<Int(buffer.frameLength) {
-                        samples[index] = sin(Float(index) * 0.04) * 0.1
-                    }
-                }
-                autoreleasepool {
-                    if let file = try? AVAudioFile(
-                        forWriting: audioDir.appendingPathComponent(name),
-                        settings: audioFormat.settings) {
-                        try? file.write(from: buffer)
-                    }
-                }
-            }
-        }
-        store.insertProcessing(MeetingRecord(
-            id: id, title: "Two-person review",
-            startedAt: Date(timeIntervalSince1970: 1_700_002_000),
-            endedAt: Date(timeIntervalSince1970: 1_700_002_120),
-            status: .processing, micPath: "\(id)/me.caf",
-            systemPath: "\(id)/them.caf"))
-        expect(store.hasUsableAudio(relativePath: "\(id)/me.caf")
-               && store.hasUsableAudio(relativePath: "\(id)/them.caf"),
+        let (store, root) = meetingScratchStore("meeting-pipeline")
+        let id = meetingSeed(store, "Two-person review", at: 1_700_002_000, length: 120, mic: true, system: true,
+                             tonesIn: root)
+        expect(store.hasUsableAudio(relativePath: "\(id)/me.caf") && store.hasUsableAudio(relativePath: "\(id)/them.caf"),
                "meeting Retry accepts retained tracks with captured payload bytes")
-        expect(store.recordMetadata(id: id).map {
-            store.hasAllCapturedAudio(for: $0)
-        } == true, "Recreate is available only when every captured side remains readable")
+        expect(store.recordMetadata(id: id).map(store.hasAllCapturedAudio(for:)) == true,
+               "Recreate is available only when every captured side remains readable")
         let corruptID = UUID().uuidString
-        let corruptDir = root.appendingPathComponent(corruptID, isDirectory: true)
-        MeetingStore.ensurePrivateDirectory(corruptDir)
-        FileManager.default.createFile(
-            atPath: corruptDir.appendingPathComponent("me.caf").path,
-            contents: Data(repeating: 0xA5, count: 8_192))
+        MeetingStore.ensurePrivateDirectory(root.appendingPathComponent(corruptID, isDirectory: true))
+        FileManager.default.createFile(atPath: root.appendingPathComponent("\(corruptID)/me.caf").path,
+                                       contents: Data(repeating: 0xA5, count: 8_192))
         expect(!store.hasUsableAudio(relativePath: "\(corruptID)/me.caf"),
                "meeting Retry rejects corrupt bytes even when the file exceeds the size threshold")
-        store.insertProcessing(MeetingRecord(
-            id: corruptID, title: "Unreadable interrupted meeting",
-            startedAt: Date(timeIntervalSince1970: 1_700_001_500),
-            endedAt: Date(timeIntervalSince1970: 1_700_001_510),
-            status: .processing, micPath: "\(corruptID)/me.caf"))
-        let recoveryProcessor = MeetingProcessor(
-            store: store, engineIsReady: { false },
-            sendToEngine: { _ in })
-        recoveryProcessor.resumeRecoverable()
+        meetingSeed(store, "Unreadable interrupted meeting", id: corruptID, at: 1_700_001_500, length: 10, mic: true)
+        MeetingProcessor(store: store, engineIsReady: { false }, sendToEngine: { _ in }).resumeRecoverable()
         expect(store.recordMetadata(id: corruptID)?.status == .failed,
                "launch recovery fails unreadable processing rows instead of leaving them stuck")
 
         var commands: [[String: Any]] = []
-        var processorEngineReady = true
+        var engineReady = true
         let processor = MeetingProcessor(
-            store: store, engineIsReady: { processorEngineReady },
-            sendToEngine: { commands.append($0) })
+            store: store, engineIsReady: { engineReady }, sendToEngine: { commands.append($0) })
         var presentedMeetingID: String?
         processor.onNotesReady = { presentedMeetingID = $0 }
+        func job() -> String { commands.last?["id"] as? String ?? "" }
+        func last(_ key: String) -> String? { commands.last?[key] as? String }
+        func waiting(_ meetingID: String) -> MeetingProcessor.State {
+            .processing(meetingID: meetingID, label: "Waiting for speech engine…", fraction: 0)
+        }
 
+        // Both sides were captured; only the microphone's file is left.
         let missingTrackID = UUID().uuidString
-        let missingTrackDir = root.appendingPathComponent(
-            missingTrackID, isDirectory: true)
-        MeetingStore.ensurePrivateDirectory(missingTrackDir)
-        try? FileManager.default.copyItem(
-            at: audioDir.appendingPathComponent("me.caf"),
-            to: missingTrackDir.appendingPathComponent("me.caf"))
-        store.insertProcessing(MeetingRecord(
-            id: missingTrackID, title: "Two-sided retained meeting",
-            startedAt: Date(timeIntervalSince1970: 1_700_001_700),
-            endedAt: Date(timeIntervalSince1970: 1_700_001_760),
-            status: .processing, micPath: "\(missingTrackID)/me.caf",
-            systemPath: "\(missingTrackID)/them.caf"))
-        store.appendSegment(MeetingSegment(
-            meetingID: missingTrackID, speaker: .me, chunkIndex: 0,
-            startMs: 0, endMs: 10_000, text: "Existing microphone side."))
-        store.appendSegment(MeetingSegment(
-            meetingID: missingTrackID, speaker: .them, chunkIndex: 0,
-            startMs: 500, endMs: 10_500, text: "Existing remote side."))
-        store.complete(
-            meetingID: missingTrackID,
-            notes: MeetingNotes(summary: "Existing two-sided notes."))
-        expect(store.recordMetadata(id: missingTrackID).map {
-            store.hasAllCapturedAudio(for: $0)
-        } == false, "Recreate availability rejects a missing side before presenting Retry")
+        meetingTone(root.appendingPathComponent("\(missingTrackID)/me.caf"))
+        meetingSeed(store, "Two-sided retained meeting", id: missingTrackID, at: 1_700_001_700, mic: true, system: true)
+        store.appendSegment(meetingLine(missingTrackID, .me, "Existing microphone side.", to: 10_000))
+        store.appendSegment(meetingLine(missingTrackID, .them, "Existing remote side.", from: 500, to: 10_500))
+        store.complete(meetingID: missingTrackID, notes: MeetingNotes(summary: "Existing two-sided notes."))
+        expect(store.recordMetadata(id: missingTrackID).map(store.hasAllCapturedAudio(for:)) == false,
+               "Recreate availability rejects a missing side before presenting Retry")
         processor.reprocess(meetingID: missingTrackID)
-        expect(commands.isEmpty
-               && store.recordMetadata(id: missingTrackID)?.status == .ready
+        expect(commands.isEmpty && store.recordMetadata(id: missingTrackID)?.status == .ready
                && store.record(id: missingTrackID)?.segments.count == 2
-               && store.search("Existing two-sided", limit: 10)
-                    .contains(where: { $0.meetingID == missingTrackID })
+               && store.search("Existing two-sided", limit: 10).contains { $0.meetingID == missingTrackID }
                && !store.isReprocessing(meetingID: missingTrackID),
                "Recreate preflight preserves searchable two-sided notes when one captured track is missing")
 
         processor.enqueue(meetingID: id)
-
-        expect(commands.count == 1
-               && commands[0]["cmd"] as? String == "meeting_transcribe"
-               && commands[0]["speaker"] as? String == "me",
+        expect(commands.count == 1 && last("cmd") == "meeting_transcribe" && last("speaker") == "me",
                "two-track meeting processing starts with the microphone track")
-        guard let micJob = commands.first?["id"] as? String else {
-            expect(false, "microphone meeting command carries a job id")
-            return
-        }
-        processor.handle(.meetingSegment(
-            id: micJob,
-            segment: MeetingSegment(
-                meetingID: id, speaker: .me, chunkIndex: 0,
-                startMs: 0, endMs: 60_000, text: "I will send the proposal.")))
-        processor.handle(.meetingTranscribed(
-            id: micJob, meetingID: id, speaker: .me, durationS: 120, chunks: 1))
-
-        expect(commands.count == 2
-               && commands[1]["cmd"] as? String == "meeting_transcribe"
-               && commands[1]["speaker"] as? String == "them",
+        processor.handle(.meetingSegment(id: job(), segment: meetingLine(id, .me, "I will send the proposal.", to: 60_000)))
+        processor.handle(.meetingTranscribed(id: job(), meetingID: id, speaker: .me, durationS: 120, chunks: 1))
+        expect(commands.count == 2 && last("cmd") == "meeting_transcribe" && last("speaker") == "them",
                "two-track meeting processing continues with computer audio")
-        guard let systemJob = commands.last?["id"] as? String else {
-            expect(false, "system-audio meeting command carries a job id")
-            return
-        }
         processor.handle(.meetingSegment(
-            id: systemJob,
-            segment: MeetingSegment(
-                meetingID: id, speaker: .them, chunkIndex: 0,
-                startMs: 1_000, endMs: 61_000, text: "Please send it tomorrow.")))
-        processor.handle(.meetingTranscribed(
-            id: systemJob, meetingID: id, speaker: .them, durationS: 120, chunks: 1))
-
-        let notesCommand = commands.last
-        let notesTranscript = notesCommand?["transcript"] as? String
-        expect(commands.count == 3
-               && notesCommand?["cmd"] as? String == "meeting_notes"
-               && notesTranscript?.contains("Me: I will send") == true
-               && notesTranscript?.contains("Them: Please send") == true,
+            id: job(), segment: meetingLine(id, .them, "Please send it tomorrow.", from: 1_000, to: 61_000)))
+        processor.handle(.meetingTranscribed(id: job(), meetingID: id, speaker: .them, durationS: 120, chunks: 1))
+        let notesTranscript = last("transcript") ?? ""
+        expect(commands.count == 3 && last("cmd") == "meeting_notes"
+               && notesTranscript.contains("Me: I will send") && notesTranscript.contains("Them: Please send"),
                "meeting notes receive the complete chronological Me/Them transcript")
-        guard let notesJob = notesCommand?["id"] as? String else {
-            expect(false, "meeting notes command carries a job id")
-            return
-        }
-        let notes = MeetingNotes(
-            summary: "The proposal will be sent tomorrow.",
-            decisions: ["Send tomorrow"],
-            actionItems: ["Me: send the proposal"])
+        let notes = MeetingNotes(summary: "The proposal will be sent tomorrow.", decisions: ["Send tomorrow"],
+                                 actionItems: ["Me: send the proposal"])
         processor.handle(.meetingNotesFailed(
-            id: notesJob, meetingID: id,
-            error: "local notes generation failed (timeout_hard)",
-            code: "timeout_hard"))
-        expect(store.recordMetadata(id: id)?.status == .ready
-               && store.record(id: id)?.segments.count == 2
+            id: job(), meetingID: id, error: "local notes generation failed (timeout_hard)", code: "timeout_hard"))
+        expect(store.recordMetadata(id: id)?.status == .ready && store.record(id: id)?.segments.count == 2
                && store.recordMetadata(id: id)?.error != nil,
                "notes timeout preserves the completed transcript as a ready meeting")
-
         commands.removeAll()
         processor.enqueue(meetingID: id)
-        let retryNotesCommand = commands.last
-        expect(commands.count == 1
-               && retryNotesCommand?["cmd"] as? String == "meeting_notes",
+        expect(commands.count == 1 && last("cmd") == "meeting_notes",
                "Retry after notes failure skips already-completed transcription")
-        guard let retryNotesJob = retryNotesCommand?["id"] as? String else {
-            expect(false, "notes-only retry carries a job id")
-            return
-        }
-        processor.handle(.meetingNotesReady(
-            id: retryNotesJob, meetingID: id, notes: notes))
-
-        expect(store.record(id: id)?.status == .ready
-               && store.record(id: id)?.segments.count == 2,
+        processor.handle(.meetingNotesReady(id: job(), meetingID: id, notes: notes))
+        expect(store.record(id: id)?.status == .ready && store.record(id: id)?.segments.count == 2,
                "notes-ready atomically exposes the completed two-track meeting")
         expect(presentedMeetingID == id,
                "notes-ready publishes the meeting id for automatic focused-window presentation")
@@ -6957,10 +6498,8 @@ enum Selftest {
         model.show(meetingID: id)
         expect(Date().timeIntervalSince(start) < 0.1 && model.loading,
                "focused meeting presentation returns immediately while metadata loads")
-        expect(waitUntil { model.record?.id == id },
-               "focused meeting presentation loads completed notes asynchronously")
-        expect(model.hasTranscript,
-               "a meeting with transcript lines offers its Transcript card")
+        expect(waitUntil { model.record?.id == id }, "focused meeting presentation loads completed notes asynchronously")
+        expect(model.hasTranscript, "a meeting with transcript lines offers its Transcript card")
         expect(model.record?.notes == notes && model.record?.segments.isEmpty == true,
                "focused meeting presentation renders notes without eagerly loading transcript rows")
         model.transcript.setExpanded(true)
@@ -6971,388 +6510,189 @@ enum Selftest {
         model.show(meetingID: id)
         expect(model.transcript.expanded && model.transcript.segments?.count == 2,
                "presenting the meeting already shown keeps its transcript open")
-
         model.show(meetingID: UUID().uuidString)
-        expect(!model.transcript.expanded && model.transcript.segments == nil,
-               "another meeting's transcript starts closed")
+        expect(!model.transcript.expanded && model.transcript.segments == nil, "another meeting's transcript starts closed")
         model.show(meetingID: id)
-        expect(waitUntil { model.record?.id == id },
-               "a stale async meeting load cannot replace the latest selection")
+        expect(waitUntil { model.record?.id == id }, "a stale async meeting load cannot replace the latest selection")
 
         // A failed row is never resumed, so it can't disturb the jobs below.
-        let noLinesID = UUID().uuidString
-        store.insertProcessing(MeetingRecord(
-            id: noLinesID, title: "Nothing transcribed",
-            startedAt: Date(timeIntervalSince1970: 1_700_002_000),
-            endedAt: Date(timeIntervalSince1970: 1_700_002_060),
-            status: .processing))
+        let noLinesID = meetingSeed(store, "Nothing transcribed", at: 1_700_002_000)
         store.markFailed(meetingID: noLinesID, error: MeetingProcessor.noUsableAudioMessage)
         model.show(meetingID: noLinesID)
         expect(waitUntil { model.record?.id == noLinesID } && !model.hasTranscript,
                "a meeting without transcript lines has no Transcript card to offer")
 
-        let transcriptOnlyID = UUID().uuidString
-        store.insertProcessing(MeetingRecord(
-            id: transcriptOnlyID, title: "Audio already expired",
-            startedAt: Date(timeIntervalSince1970: 1_700_001_900),
-            endedAt: Date(timeIntervalSince1970: 1_700_001_960),
-            status: .processing))
-        store.appendSegment(MeetingSegment(
-            meetingID: transcriptOnlyID, speaker: .them, chunkIndex: 0,
-            startMs: 0, endMs: 20_000, text: "Use the saved transcript."))
-        store.markNotesFailed(
-            meetingID: transcriptOnlyID,
-            error: "local notes generation failed (timeout_hard)")
+        let transcriptOnlyID = meetingNotesFailed(
+            store, "Audio already expired", "Use the saved transcript.", at: 1_700_001_900)
         commands.removeAll()
         processor.enqueue(meetingID: transcriptOnlyID)
-        expect(commands.count == 1
-               && commands.first?["cmd"] as? String == "meeting_notes"
-               && commands.first?["transcript"] as? String
-                    == "[00:00] Them: Use the saved transcript.",
+        expect(commands.count == 1 && last("cmd") == "meeting_notes"
+               && last("transcript") == "[00:00] Them: Use the saved transcript.",
                "notes can be retried from the transcript after all audio is gone")
-        processorEngineReady = false
+        engineReady = false
         processor.handleEngineStateChange(.launching)
-        processorEngineReady = true
+        engineReady = true
         processor.handleEngineStateChange(.ready)
-        expect(commands.count == 2
-               && commands.last?["cmd"] as? String == "meeting_notes"
+        expect(commands.count == 2 && last("cmd") == "meeting_notes"
                && store.recordMetadata(id: transcriptOnlyID)?.status == .processing,
                "engine restart preserves an audio-free notes-only retry")
-        if let transcriptOnlyJob = commands.last?["id"] as? String {
-            processor.handle(.meetingNotesReady(
-                id: transcriptOnlyJob, meetingID: transcriptOnlyID,
-                notes: MeetingNotes(summary: "Recovered without audio.")))
-        }
+        processor.handle(.meetingNotesReady(
+            id: job(), meetingID: transcriptOnlyID, notes: MeetingNotes(summary: "Recovered without audio.")))
 
-        let partialID = UUID().uuidString
-        let partialDirectory = root.appendingPathComponent(
-            partialID, isDirectory: true)
-        MeetingStore.ensurePrivateDirectory(partialDirectory)
-        try? FileManager.default.copyItem(
-            at: audioDir.appendingPathComponent("me.caf"),
-            to: partialDirectory.appendingPathComponent("me.caf"))
-        store.insertProcessing(MeetingRecord(
-            id: partialID, title: "Interrupted transcription",
-            startedAt: Date(timeIntervalSince1970: 1_700_001_800),
-            endedAt: Date(timeIntervalSince1970: 1_700_001_860),
-            status: .processing, micPath: "\(partialID)/me.caf"))
-        store.appendSegment(MeetingSegment(
-            meetingID: partialID, speaker: .me, chunkIndex: 0,
-            startMs: 0, endMs: 10_000, text: "Only the first chunk exists."))
-        store.markFailed(
-            meetingID: partialID, error: "transcription failed mid-track")
+        let partialID = meetingSeed(store, "Interrupted transcription", at: 1_700_001_800, mic: true, tonesIn: root)
+        store.appendSegment(meetingLine(partialID, .me, "Only the first chunk exists.", to: 10_000))
+        store.markFailed(meetingID: partialID, error: "transcription failed mid-track")
         commands.removeAll()
         processor.enqueue(meetingID: partialID)
-        expect(commands.count == 1
-               && commands.first?["cmd"] as? String == "meeting_transcribe",
+        expect(commands.count == 1 && last("cmd") == "meeting_transcribe",
                "a partial transcription error never masquerades as notes-only recovery")
         processor.cancelAndForget(meetingID: partialID)
         store.delete(meetingID: partialID)
 
-        let crashRoot = FileManager.default.temporaryDirectory
-            .appendingPathComponent(
-                "velora-meeting-notes-crash-\(UUID().uuidString)",
-                isDirectory: true)
-        defer { try? FileManager.default.removeItem(at: crashRoot) }
-        let crashID = UUID().uuidString
-        var crashStore: MeetingStore? = MeetingStore(
-            url: crashRoot.appendingPathComponent("meetings.sqlite3"),
-            filesRoot: crashRoot)
-        let crashAudioDir = crashRoot.appendingPathComponent(
-            crashID, isDirectory: true)
-        MeetingStore.ensurePrivateDirectory(crashAudioDir)
-        try? FileManager.default.copyItem(
-            at: audioDir.appendingPathComponent("me.caf"),
-            to: crashAudioDir.appendingPathComponent("me.caf"))
-        crashStore?.insertProcessing(MeetingRecord(
-            id: crashID, title: "Crash during notes",
-            startedAt: Date(timeIntervalSince1970: 1_700_001_600),
-            endedAt: Date(timeIntervalSince1970: 1_700_001_660),
-            status: .processing, micPath: "\(crashID)/me.caf"))
+        // The app dies while notes run: a reopened store resumes the notes.
+        let crashRoot = scratchDirectory("meeting-notes-crash")
+        var crashID = ""
         var beforeCrashCommands: [[String: Any]] = []
-        var beforeCrash: MeetingProcessor? = crashStore.map { crashStore in
-            MeetingProcessor(
-                store: crashStore, engineIsReady: { true },
-                sendToEngine: { beforeCrashCommands.append($0) })
+        var notesBoundarySaved = false
+        do {
+            let crashStore = meetingStoreAt(crashRoot)
+            crashID = meetingSeed(crashStore, "Crash during notes", at: 1_700_001_600, mic: true, tonesIn: crashRoot)
+            let beforeCrash = MeetingProcessor(
+                store: crashStore, engineIsReady: { true }, sendToEngine: { beforeCrashCommands.append($0) })
+            beforeCrash.enqueue(meetingID: crashID)
+            let transcribeJob = beforeCrashCommands.first?["id"] as? String ?? ""
+            beforeCrash.handle(.meetingSegment(id: transcribeJob, segment: meetingLine(
+                crashID, .me, "The transcript was committed before the crash.", to: 8_000)))
+            beforeCrash.handle(.meetingTranscribed(
+                id: transcribeJob, meetingID: crashID, speaker: .me, durationS: 8, chunks: 1))
+            notesBoundarySaved = crashStore.hasPendingNotes(meetingID: crashID)
         }
-        beforeCrash?.enqueue(meetingID: crashID)
-        if let transcribeJob = beforeCrashCommands.first?["id"] as? String {
-            beforeCrash?.handle(.meetingSegment(
-                id: transcribeJob,
-                segment: MeetingSegment(
-                    meetingID: crashID, speaker: .me, chunkIndex: 0,
-                    startMs: 0, endMs: 8_000,
-                    text: "The transcript was committed before the crash.")))
-            beforeCrash?.handle(.meetingTranscribed(
-                id: transcribeJob, meetingID: crashID, speaker: .me,
-                durationS: 8, chunks: 1))
-        }
-        expect(beforeCrashCommands.last?["cmd"] as? String == "meeting_notes"
-               && crashStore?.hasPendingNotes(meetingID: crashID) == true,
+        expect(beforeCrashCommands.last?["cmd"] as? String == "meeting_notes" && notesBoundarySaved,
                "entering notes persists the notes-only crash boundary before engine send")
-        beforeCrash = nil
-        crashStore = nil
-
-        let reopenedCrashStore = MeetingStore(
-            url: crashRoot.appendingPathComponent("meetings.sqlite3"),
-            filesRoot: crashRoot)
         var afterCrashCommands: [[String: Any]] = []
         let afterCrash = MeetingProcessor(
-            store: reopenedCrashStore, engineIsReady: { true },
-            sendToEngine: { afterCrashCommands.append($0) })
+            store: meetingStoreAt(crashRoot), engineIsReady: { true }, sendToEngine: { afterCrashCommands.append($0) })
         afterCrash.resumeRecoverable()
-        expect(afterCrashCommands.count == 1
-               && afterCrashCommands.first?["cmd"] as? String == "meeting_notes",
+        expect(afterCrashCommands.count == 1 && afterCrashCommands.first?["cmd"] as? String == "meeting_notes",
                "hard app restart during notes resumes notes instead of retranscribing audio")
-        if let notesJob = afterCrashCommands.first?["id"] as? String {
-            afterCrash.handle(.meetingNotesReady(
-                id: notesJob, meetingID: crashID,
-                notes: MeetingNotes(summary: "Recovered after hard exit.")))
-        }
+        afterCrash.handle(.meetingNotesReady(
+            id: afterCrashCommands.first?["id"] as? String ?? "", meetingID: crashID,
+            notes: MeetingNotes(summary: "Recovered after hard exit.")))
 
-        let durableID = UUID().uuidString
-        store.insertProcessing(MeetingRecord(
-            id: durableID, title: "Restarted notes retry",
-            startedAt: Date(timeIntervalSince1970: 1_700_001_700),
-            endedAt: Date(timeIntervalSince1970: 1_700_001_760),
-            status: .processing))
-        store.appendSegment(MeetingSegment(
-            meetingID: durableID, speaker: .me, chunkIndex: 0,
-            startMs: 0, endMs: 12_000, text: "Notes survive app restart."))
-        store.markNotesFailed(
-            meetingID: durableID,
-            error: "local notes generation failed (timeout_hard)")
-        do {
-            let preRestart = MeetingProcessor(
-                store: store, engineIsReady: { false },
-                sendToEngine: { _ in
-                    expect(false, "unavailable engine cannot receive notes")
-                })
-            preRestart.enqueue(meetingID: durableID)
-        }
+        let durableID = meetingNotesFailed(
+            store, "Restarted notes retry", "Notes survive app restart.", speaker: .me, at: 1_700_001_700)
+        MeetingProcessor(store: store, engineIsReady: { false },
+                         sendToEngine: { _ in expect(false, "unavailable engine cannot receive notes") })
+            .enqueue(meetingID: durableID)
         var restartedCommands: [[String: Any]] = []
         let postRestart = MeetingProcessor(
-            store: store, engineIsReady: { true },
-            sendToEngine: { restartedCommands.append($0) })
+            store: store, engineIsReady: { true }, sendToEngine: { restartedCommands.append($0) })
         postRestart.resumeRecoverable()
-        expect(restartedCommands.count == 1
-               && restartedCommands.first?["cmd"] as? String == "meeting_notes",
+        expect(restartedCommands.count == 1 && restartedCommands.first?["cmd"] as? String == "meeting_notes",
                "notes-only retry is durable across an app-process restart")
-        if let restartedJob = restartedCommands.first?["id"] as? String {
-            postRestart.handle(.meetingNotesReady(
-                id: restartedJob, meetingID: durableID,
-                notes: MeetingNotes(summary: "Recovered after restart.")))
-        }
+        postRestart.handle(.meetingNotesReady(
+            id: restartedCommands.first?["id"] as? String ?? "", meetingID: durableID,
+            notes: MeetingNotes(summary: "Recovered after restart.")))
 
         commands.removeAll()
         processor.reprocess(meetingID: id)
         let rebuilding = store.record(id: id)
-        expect(commands.first?["speaker"] as? String == "me"
-               && rebuilding?.status == .processing
-               && rebuilding?.segments.count == 2
-               && store.reprocessRecord(id: id)?.segments.isEmpty == true
-               && rebuilding?.notes == notes,
+        expect(last("speaker") == "me" && rebuilding?.status == .processing && rebuilding?.segments.count == 2
+               && store.reprocessRecord(id: id)?.segments.isEmpty == true && rebuilding?.notes == notes,
                "explicit Recreate stages replacement while preserving the committed transcript and notes")
-
-        guard let replacementMicJob = commands.first?["id"] as? String else {
-            expect(false, "replacement microphone command carries a job id")
-            return
-        }
+        processor.handle(.meetingSegment(id: job(), segment: meetingLine(id, .me, "Replacement microphone text.", to: 50_000)))
+        processor.handle(.meetingTranscribed(id: job(), meetingID: id, speaker: .me, durationS: 120, chunks: 1))
         processor.handle(.meetingSegment(
-            id: replacementMicJob,
-            segment: MeetingSegment(
-                meetingID: id, speaker: .me, chunkIndex: 0,
-                startMs: 0, endMs: 50_000, text: "Replacement microphone text.")))
-        processor.handle(.meetingTranscribed(
-            id: replacementMicJob, meetingID: id, speaker: .me,
-            durationS: 120, chunks: 1))
-        guard let replacementSystemJob = commands.last?["id"] as? String else {
-            expect(false, "replacement system command carries a job id")
-            return
-        }
-        processor.handle(.meetingSegment(
-            id: replacementSystemJob,
-            segment: MeetingSegment(
-                meetingID: id, speaker: .them, chunkIndex: 0,
-                startMs: 1_000, endMs: 51_000, text: "Replacement system text.")))
-        processor.handle(.meetingTranscribed(
-            id: replacementSystemJob, meetingID: id, speaker: .them,
-            durationS: 120, chunks: 1))
-        guard let replacementNotesJob = commands.last?["id"] as? String else {
-            expect(false, "replacement notes command carries a job id")
-            return
-        }
+            id: job(), segment: meetingLine(id, .them, "Replacement system text.", from: 1_000, to: 51_000)))
+        processor.handle(.meetingTranscribed(id: job(), meetingID: id, speaker: .them, durationS: 120, chunks: 1))
         let replacementNotes = MeetingNotes(summary: "Replacement summary.")
-        processor.handle(.meetingNotesReady(
-            id: replacementNotesJob, meetingID: id, notes: replacementNotes))
+        processor.handle(.meetingNotesReady(id: job(), meetingID: id, notes: replacementNotes))
+        let replacedTexts = ["Replacement microphone text.", "Replacement system text."]
         let replaced = store.record(id: id)
-        expect(replaced?.status == .ready
-               && replaced?.segments.map(\.text) == [
-                    "Replacement microphone text.", "Replacement system text."]
-               && replaced?.notes == replacementNotes
-               && !store.isReprocessing(meetingID: id),
+        expect(replaced?.status == .ready && replaced?.segments.map(\.text) == replacedTexts
+               && replaced?.notes == replacementNotes && !store.isReprocessing(meetingID: id),
                "Recreate atomically swaps the staged transcript and notes only after success")
 
         commands.removeAll()
         processor.reprocess(meetingID: id)
-        guard let failingJob = commands.first?["id"] as? String else {
-            expect(false, "failing replacement command carries a job id")
-            return
-        }
-        processor.handle(.meetingSegment(
-            id: failingJob,
-            segment: MeetingSegment(
-                meetingID: id, speaker: .me, chunkIndex: 0,
-                startMs: 0, endMs: 10_000, text: "Uncommitted replacement.")))
+        processor.handle(.meetingSegment(id: job(), segment: meetingLine(id, .me, "Uncommitted replacement.", to: 10_000)))
         processor.handle(.meetingTranscribeFailed(
-            id: failingJob, meetingID: id, speaker: .me,
-            error: "decode failed", code: "invalid_file"))
-        expect(store.record(id: id)?.segments.map(\.text) == [
-                    "Replacement microphone text.", "Replacement system text."]
-               && store.record(id: id)?.notes == replacementNotes
+            id: job(), meetingID: id, speaker: .me, error: "decode failed", code: "invalid_file"))
+        expect(store.record(id: id)?.segments.map(\.text) == replacedTexts && store.record(id: id)?.notes == replacementNotes
                && store.recordMetadata(id: id)?.status == .ready
-               && store.search("Replacement", limit: 10).contains(where: { $0.meetingID == id })
-               && store.isReprocessing(meetingID: id),
+               && store.search("Replacement", limit: 10).contains { $0.meetingID == id } && store.isReprocessing(meetingID: id),
                "a failed Recreate keeps the committed meeting visible and searchable for Retry")
-        expect(store.recordMetadata(id: id)?.readyErrorMessage(
-                   recreating: store.isReprocessing(meetingID: id))?
-                   .hasPrefix("Recreate did not finish; the previous notes were kept.") == true,
+        expect(meetingReadyError(store, id).hasPrefix("Recreate did not finish; the previous notes were kept."),
                "a failed Recreate says so, and that the previous notes were kept")
         commands.removeAll()
         processor.enqueue(meetingID: id)
-        expect(commands.first?["speaker"] as? String == "me"
-               && commands.first?["start_chunk"] as? Int == 1,
+        expect(last("speaker") == "me" && commands.last?["start_chunk"] as? Int == 1,
                "Retry resumes the staged Recreate cursor instead of touching committed rows")
-        guard let resumedMicJob = commands.first?["id"] as? String else {
-            expect(false, "resumed replacement microphone command carries a job id")
-            return
-        }
-        processor.handle(.meetingTranscribed(
-            id: resumedMicJob, meetingID: id, speaker: .me,
-            durationS: 120, chunks: 1))
-        guard let emptySystemJob = commands.last?["id"] as? String else {
-            expect(false, "empty replacement system command carries a job id")
-            return
-        }
-        processor.handle(.meetingTranscribed(
-            id: emptySystemJob, meetingID: id, speaker: .them,
-            durationS: 120, chunks: 0))
-        expect(commands.last?["cmd"] as? String == "meeting_transcribe"
-               && store.record(id: id)?.segments.map(\.text) == [
-                    "Replacement microphone text.", "Replacement system text."]
+        processor.handle(.meetingTranscribed(id: job(), meetingID: id, speaker: .me, durationS: 120, chunks: 1))
+        processor.handle(.meetingTranscribed(id: job(), meetingID: id, speaker: .them, durationS: 120, chunks: 0))
+        expect(last("cmd") == "meeting_transcribe" && store.record(id: id)?.segments.map(\.text) == replacedTexts
                && store.recordMetadata(id: id)?.status == .ready,
                "Recreate refuses an incomplete captured track and preserves both committed sides")
 
         commands.removeAll()
         processor.reprocess(meetingID: id)
         processor.cancelCurrent()
-        expect(store.recordMetadata(id: id)?.status == .ready
-               && store.record(id: id)?.segments.count == 2
+        expect(store.recordMetadata(id: id)?.status == .ready && store.record(id: id)?.segments.count == 2
                && store.isReprocessing(meetingID: id),
                "cancelling Recreate preserves the last good meeting and a resumable retry")
 
         commands.removeAll()
         processor.enqueue(meetingID: id)
-        guard let busyJob = commands.first?["id"] as? String else {
-            expect(false, "busy retry carries a job id")
-            return
-        }
-        processor.handle(.meetingTranscribeFailed(
-            id: busyJob, meetingID: id, speaker: .me,
-            error: "engine busy", code: "busy"))
-        expect(processor.isPending(meetingID: id),
-               "busy backoff remains cancellable while active work is cleared")
+        processor.handle(.meetingTranscribeFailed(id: job(), meetingID: id, speaker: .me, error: "engine busy", code: "busy"))
+        expect(processor.isPending(meetingID: id), "busy backoff remains cancellable while active work is cleared")
         processor.cancelCurrent()
-        let commandsAfterBusyCancel = commands.count
+        let sentAfterBusyCancel = commands.count
         processor.handleEngineStateChange(.ready)
-        expect(processor.state == .failed(
-                    meetingID: id, message: "Processing cancelled")
-               && store.recordMetadata(id: id)?.status == .ready
-               && store.isReprocessing(meetingID: id)
-               && !processor.isPending(meetingID: id)
-               && commands.count == commandsAfterBusyCancel,
+        expect(processor.state == .failed(meetingID: id, message: "Processing cancelled")
+               && store.recordMetadata(id: id)?.status == .ready && store.isReprocessing(meetingID: id)
+               && !processor.isPending(meetingID: id) && commands.count == sentAfterBusyCancel,
                "Cancel stops a queued busy retry instead of silently restarting it")
 
         commands.removeAll()
         processor.enqueue(meetingID: id)
         expect(!commands.isEmpty, "engine-restart retry begins before interruption")
-        processorEngineReady = false
+        engineReady = false
         processor.handleEngineStateChange(.launching)
-        let interveningID = UUID().uuidString
-        let interveningDirectory = root.appendingPathComponent(
-            interveningID, isDirectory: true)
-        MeetingStore.ensurePrivateDirectory(interveningDirectory)
-        try? FileManager.default.copyItem(
-            at: audioDir.appendingPathComponent("me.caf"),
-            to: interveningDirectory.appendingPathComponent("me.caf"))
-        store.insertProcessing(MeetingRecord(
-            id: interveningID, title: "Intervening queued meeting",
-            startedAt: Date(timeIntervalSince1970: 1_700_002_500),
-            endedAt: Date(timeIntervalSince1970: 1_700_002_560),
-            status: .processing, micPath: "\(interveningID)/me.caf"))
+        let interveningID = meetingSeed(store, "Intervening queued meeting", at: 1_700_002_500, mic: true, tonesIn: root)
         processor.enqueue(meetingID: interveningID)
-        expect(processor.isPending(meetingID: id)
-               && processor.isPending(meetingID: interveningID)
-               && processor.state == .processing(
-                    meetingID: id,
-                    label: "Waiting for speech engine…", fraction: 0),
+        expect(processor.isPending(meetingID: id) && processor.isPending(meetingID: interveningID)
+               && processor.state == waiting(id),
                "new queued work cannot displace an engine-interrupted meeting")
         processor.cancel(meetingID: id)
-        let commandsAfterRestartCancel = commands.count
-        expect(!processor.isPending(meetingID: id)
-               && processor.isPending(meetingID: interveningID)
-               && processor.state == .processing(
-                    meetingID: interveningID,
-                    label: "Waiting for speech engine…", fraction: 0),
+        let sentAfterRestartCancel = commands.count
+        expect(!processor.isPending(meetingID: id) && processor.isPending(meetingID: interveningID)
+               && processor.state == waiting(interveningID),
                "targeted Cancel advances to the next queued meeting")
-        processorEngineReady = true
+        engineReady = true
         processor.handleEngineStateChange(.ready)
-        expect(store.recordMetadata(id: id)?.status == .ready
-               && store.isReprocessing(meetingID: id)
-               && !processor.isPending(meetingID: id)
-               && commands.count == commandsAfterRestartCancel + 1
-               && commands.last?["meeting_id"] as? String == interveningID,
+        expect(store.recordMetadata(id: id)?.status == .ready && store.isReprocessing(meetingID: id)
+               && !processor.isPending(meetingID: id) && commands.count == sentAfterRestartCancel + 1
+               && last("meeting_id") == interveningID,
                "engine recovery cannot resurrect the cancelled interrupted meeting")
         processor.cancel(meetingID: interveningID)
 
-        let firstQueuedID = UUID().uuidString
-        let secondQueuedID = UUID().uuidString
-        for queuedID in [firstQueuedID, secondQueuedID] {
-            let directory = root.appendingPathComponent(queuedID, isDirectory: true)
-            MeetingStore.ensurePrivateDirectory(directory)
-            try? FileManager.default.copyItem(
-                at: audioDir.appendingPathComponent("me.caf"),
-                to: directory.appendingPathComponent("me.caf"))
-            store.insertProcessing(MeetingRecord(
-                id: queuedID, title: "Queued meeting",
-                startedAt: Date(timeIntervalSince1970: 1_700_003_000),
-                endedAt: Date(timeIntervalSince1970: 1_700_003_060),
-                status: .processing, micPath: "\(queuedID)/me.caf"))
-        }
+        let firstQueuedID = meetingSeed(store, "Queued meeting", at: 1_700_003_000, mic: true, tonesIn: root)
+        let secondQueuedID = meetingSeed(store, "Queued meeting", at: 1_700_003_000, mic: true, tonesIn: root)
         let waitingProcessor = MeetingProcessor(
             store: store, engineIsReady: { false },
-            sendToEngine: { _ in
-                expect(false, "engine-unavailable queued work never sends a command")
-            })
+            sendToEngine: { _ in expect(false, "engine-unavailable queued work never sends a command") })
         waitingProcessor.enqueue(meetingID: firstQueuedID)
         waitingProcessor.enqueue(meetingID: secondQueuedID)
-        expect(waitingProcessor.isPending(meetingID: firstQueuedID)
-               && waitingProcessor.isPending(meetingID: secondQueuedID)
-               && waitingProcessor.state == .processing(
-                    meetingID: firstQueuedID,
-                    label: "Waiting for speech engine…", fraction: 0),
+        expect(waitingProcessor.isPending(meetingID: firstQueuedID) && waitingProcessor.isPending(meetingID: secondQueuedID)
+               && waitingProcessor.state == waiting(firstQueuedID),
                "prelaunch recovery exposes every queued meeting as pending")
         waitingProcessor.cancel(meetingID: secondQueuedID)
-        expect(waitingProcessor.isPending(meetingID: firstQueuedID)
-               && !waitingProcessor.isPending(meetingID: secondQueuedID)
-               && waitingProcessor.state == .processing(
-                    meetingID: firstQueuedID,
-                    label: "Waiting for speech engine…", fraction: 0),
+        expect(waitingProcessor.isPending(meetingID: firstQueuedID) && !waitingProcessor.isPending(meetingID: secondQueuedID)
+               && waitingProcessor.state == waiting(firstQueuedID),
                "targeted Cancel removes a queued meeting without cancelling the head")
         waitingProcessor.cancelAndForget(meetingID: firstQueuedID)
         store.delete(meetingID: firstQueuedID)
-        expect(waitingProcessor.state == .idle
-               && !waitingProcessor.isPending(meetingID: firstQueuedID),
+        expect(waitingProcessor.state == .idle && !waitingProcessor.isPending(meetingID: firstQueuedID),
                "deleting workless processing clears the processor presentation state")
     }
 
@@ -7360,578 +6700,381 @@ enum Selftest {
     /// valid computer-audio track because its all-zero Int16 microphone track
     /// was rejected and the whole meeting failed with it.
     private static func testMeetingTrackIssues() {
-        let root = FileManager.default.temporaryDirectory
-            .appendingPathComponent("velora-meeting-tracks-\(UUID().uuidString)", isDirectory: true)
-        let store = MeetingStore(
-            url: root.appendingPathComponent("meetings.sqlite3"), filesRoot: root)
-        defer { try? FileManager.default.removeItem(at: root) }
-        guard let float32 = AVAudioFormat(standardFormatWithSampleRate: 48_000, channels: 1),
-              let int16 = AVAudioFormat(
-                commonFormat: .pcmFormatInt16, sampleRate: 48_000, channels: 1,
-                interleaved: true)
-        else {
-            expect(false, "meeting track fixture formats build")
-            return
-        }
+        let (store, root) = meetingScratchStore("meeting-tracks")
+        let usbTrack = "\(UUID().uuidString)/me.caf"
+        meetingTone(root.appendingPathComponent(usbTrack), int16: true, silent: true)
+        expect(store.hasUsableAudio(relativePath: usbTrack), "a USB microphone's Int16 CAF is a usable meeting track")
 
-        // Writes one track the way capture does: the device's native PCM in
-        // CAF (a USB mic delivers Int16, the built-in mic Float32).
-        func writeTrack(_ relative: String, format: AVAudioFormat, silent: Bool) {
-            let url = root.appendingPathComponent(relative)
-            MeetingStore.ensurePrivateDirectory(url.deletingLastPathComponent())
-            guard let buffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: 9_600)
-            else { return }
-            buffer.frameLength = 9_600
-            for index in 0..<Int(buffer.frameLength) {
-                let tone = silent ? 0 : sin(Float(index) * 0.04) * 0.1
-                buffer.floatChannelData?[0][index] = tone
-                buffer.int16ChannelData?[0][index] = Int16(tone * 30_000)
-            }
-            autoreleasepool {
-                if let file = try? AVAudioFile(
-                    forWriting: url, settings: format.settings,
-                    commonFormat: format.commonFormat,
-                    interleaved: format.isInterleaved) {
-                    try? file.write(from: buffer)
-                }
-            }
-        }
-
-        let usbID = UUID().uuidString
-        writeTrack("\(usbID)/me.caf", format: int16, silent: true)
-        expect(store.hasUsableAudio(relativePath: "\(usbID)/me.caf"),
-               "a USB microphone's Int16 CAF is a usable meeting track")
-
-        let aacID = UUID().uuidString
-        let aacURL = root.appendingPathComponent("\(aacID)/them.m4a")
+        let aacTrack = "\(UUID().uuidString)/them.m4a"
+        let aacURL = root.appendingPathComponent(aacTrack)
         MeetingStore.ensurePrivateDirectory(aacURL.deletingLastPathComponent())
         autoreleasepool {
-            if let file = try? AVAudioFile(forWriting: aacURL, settings: [
-                AVFormatIDKey: kAudioFormatMPEG4AAC,
-                AVSampleRateKey: 48_000,
-                AVNumberOfChannelsKey: 1,
-            ]), let buffer = AVAudioPCMBuffer(
-                pcmFormat: file.processingFormat, frameCapacity: 96_000) {
-                buffer.frameLength = 96_000
-                for index in 0..<Int(buffer.frameLength) {
-                    buffer.floatChannelData?[0][index] = sin(Float(index) * 0.04) * 0.3
-                }
-                try? file.write(from: buffer)
+            let settings: [String: Any] = [
+                AVFormatIDKey: kAudioFormatMPEG4AAC, AVSampleRateKey: 48_000, AVNumberOfChannelsKey: 1,
+            ]
+            guard let file = try? AVAudioFile(forWriting: aacURL, settings: settings),
+                  let buffer = AVAudioPCMBuffer(pcmFormat: file.processingFormat, frameCapacity: 96_000) else { return }
+            buffer.frameLength = 96_000
+            for index in 0..<96_000 {
+                buffer.floatChannelData?[0][index] = sin(Float(index) * 0.04) * 0.3
             }
+            try? file.write(from: buffer)
         }
         expect(((try? AVAudioFile(forReading: aacURL))?.length ?? 0) > 0,
                "the compressed-track fixture is readable by Core Audio")
-        expect(store.hasUsableAudio(relativePath: "\(aacID)/them.m4a"),
+        expect(store.hasUsableAudio(relativePath: aacTrack),
                "a legacy AAC them.m4a stays usable: the engine's generic loader decodes it")
 
         // A tap that fails mid-meeting leaves the audio it already wrote.
-        let failedTapID = UUID().uuidString
-        writeTrack("\(failedTapID)/them.caf", format: float32, silent: false)
-        expect(MeetingAudioCapture.keepsSystemTrack(
-                at: root.appendingPathComponent("\(failedTapID)/them.caf")),
+        let tapTrack = root.appendingPathComponent("\(UUID().uuidString)/them.caf")
+        meetingTone(tapTrack)
+        expect(MeetingAudioCapture.keepsSystemTrack(at: tapTrack),
                "computer audio recorded before a mid-meeting tap failure is kept")
-        let headerOnlyURL = root.appendingPathComponent("\(failedTapID)/header.caf")
-        autoreleasepool {
-            _ = try? AVAudioFile(
-                forWriting: headerOnlyURL, settings: float32.settings,
-                commonFormat: float32.commonFormat, interleaved: float32.isInterleaved)
-        }
-        expect(!MeetingAudioCapture.keepsSystemTrack(at: headerOnlyURL)
-               && !MeetingAudioCapture.keepsSystemTrack(at: nil),
+        let headerOnly = tapTrack.deletingLastPathComponent().appendingPathComponent("header.caf")
+        meetingTone(headerOnly, frames: 0)
+        expect(!MeetingAudioCapture.keepsSystemTrack(at: headerOnly) && !MeetingAudioCapture.keepsSystemTrack(at: nil),
                "a computer-audio file without frames is not kept")
 
         var commands: [[String: Any]] = []
         var clock: TimeInterval = 1_000
         let processor = MeetingProcessor(
-            store: store, engineIsReady: { true },
-            sendToEngine: { commands.append($0) }, now: { clock })
+            store: store, engineIsReady: { true }, sendToEngine: { commands.append($0) }, now: { clock })
         func job() -> String { commands.last?["id"] as? String ?? "" }
+        func last(_ key: String) -> String? { commands.last?[key] as? String }
         func twoTrackMeeting(_ title: String) -> String {
             let id = UUID().uuidString
-            writeTrack("\(id)/me.caf", format: int16, silent: true)
-            writeTrack("\(id)/them.caf", format: float32, silent: false)
-            store.insertProcessing(MeetingRecord(
-                id: id, title: title,
-                startedAt: Date(timeIntervalSince1970: 1_700_004_000),
-                endedAt: Date(timeIntervalSince1970: 1_700_004_060),
-                status: .processing, micPath: "\(id)/me.caf",
-                systemPath: "\(id)/them.caf"))
-            return id
+            meetingTone(root.appendingPathComponent("\(id)/me.caf"), int16: true, silent: true)
+            meetingTone(root.appendingPathComponent("\(id)/them.caf"))
+            return meetingSeed(store, title, id: id, at: 1_700_004_000, mic: true, system: true)
         }
-        func remoteSegment(_ id: String, _ text: String) -> EngineEvent {
-            .meetingSegment(id: job(), segment: MeetingSegment(
-                meetingID: id, speaker: .them, chunkIndex: 0,
-                startMs: 0, endMs: 5_000, text: text))
+        func line(_ id: String, _ text: String, _ speaker: MeetingSpeaker = .them) {
+            processor.handle(.meetingSegment(id: job(), segment: meetingLine(id, speaker, text, to: 5_000)))
+        }
+        func transcribed(_ id: String, _ speaker: MeetingSpeaker, chunks: Int = 1, silent: Bool = false) {
+            processor.handle(.meetingTranscribed(
+                id: job(), meetingID: id, speaker: speaker, durationS: 5, chunks: chunks, silent: silent))
+        }
+        func failed(_ id: String, _ speaker: MeetingSpeaker, _ error: String, _ code: String) {
+            processor.handle(.meetingTranscribeFailed(id: job(), meetingID: id, speaker: speaker, error: error, code: code))
+        }
+        func ready(_ owner: MeetingProcessor, _ id: String, _ summary: String, partial: Bool = false) {
+            owner.handle(.meetingNotesReady(id: job(), meetingID: id, notes: MeetingNotes(summary: summary, partial: partial)))
         }
 
         let rejectedID = twoTrackMeeting("Rejected mic track")
         processor.enqueue(meetingID: rejectedID)
-        processor.handle(.meetingTranscribeFailed(
-            id: job(), meetingID: rejectedID, speaker: .me,
-            error: "unsupported meeting audio format", code: "unsupported_audio"))
-        expect(commands.last?["cmd"] as? String == "meeting_transcribe"
-               && commands.last?["speaker"] as? String == "them",
+        failed(rejectedID, .me, "unsupported meeting audio format", "unsupported_audio")
+        expect(last("cmd") == "meeting_transcribe" && last("speaker") == "them",
                "a rejected microphone track does not stop the computer-audio track")
-        processor.handle(remoteSegment(rejectedID, "Remote side still transcribed."))
-        processor.handle(.meetingTranscribed(
-            id: job(), meetingID: rejectedID, speaker: .them, durationS: 5, chunks: 1))
-        expect(commands.last?["cmd"] as? String == "meeting_notes",
-               "one transcribed track is enough to create notes")
-        processor.handle(.meetingNotesReady(
-            id: job(), meetingID: rejectedID, notes: MeetingNotes(summary: "Remote only.")))
+        line(rejectedID, "Remote side still transcribed.")
+        transcribed(rejectedID, .them)
+        expect(last("cmd") == "meeting_notes", "one transcribed track is enough to create notes")
+        ready(processor, rejectedID, "Remote only.")
         let rejected = store.recordMetadata(id: rejectedID)
-        expect(rejected?.status == .ready
-               && rejected?.micIssue == .failed("unsupported meeting audio format")
+        expect(rejected?.status == .ready && rejected?.micIssue == .failed("unsupported meeting audio format")
                && rejected?.systemIssue == nil,
                "the meeting is ready and names the track that could not be transcribed")
 
         let silentID = twoTrackMeeting("Lid closed")
         commands.removeAll()
         processor.enqueue(meetingID: silentID)
-        processor.handle(.meetingTranscribed(
-            id: job(), meetingID: silentID, speaker: .me, durationS: 5, chunks: 1,
-            silent: true))
-        processor.handle(remoteSegment(silentID, "Remote words."))
-        processor.handle(.meetingTranscribed(
-            id: job(), meetingID: silentID, speaker: .them, durationS: 5, chunks: 1))
-        processor.handle(.meetingNotesReady(
-            id: job(), meetingID: silentID,
-            notes: MeetingNotes(summary: "Remote.", partial: true)))
+        transcribed(silentID, .me, silent: true)
+        line(silentID, "Remote words.")
+        transcribed(silentID, .them)
+        ready(processor, silentID, "Remote.", partial: true)
         let silent = store.recordMetadata(id: silentID)
-        expect(silent?.status == .ready && silent?.micIssue == .silent
-               && silent?.systemIssue == nil,
+        expect(silent?.status == .ready && silent?.micIssue == .silent && silent?.systemIssue == nil,
                "a silent microphone track is labelled silent instead of failing the meeting")
-        expect(silent?.notes.partial == true,
-               "notes built from only some transcript sections stay marked partial")
+        expect(silent?.notes.partial == true, "notes built from only some transcript sections stay marked partial")
 
         // Resuming a meeting an older build transcribed: its silent mic
         // track already holds Whisper's "Thank you." lines.
         let staleID = twoTrackMeeting("Stale silent lines")
-        store.appendSegment(MeetingSegment(
-            meetingID: staleID, speaker: .me, chunkIndex: 0,
-            startMs: 0, endMs: 5_000, text: "Thank you."))
+        store.appendSegment(meetingLine(staleID, .me, "Thank you.", to: 5_000))
         commands.removeAll()
         processor.enqueue(meetingID: staleID)
-        processor.handle(.meetingTranscribed(
-            id: job(), meetingID: staleID, speaker: .me, durationS: 5, chunks: 0,
-            silent: true))
-        processor.handle(remoteSegment(staleID, "Remote words."))
-        processor.handle(.meetingTranscribed(
-            id: job(), meetingID: staleID, speaker: .them, durationS: 5, chunks: 1))
-        let staleTranscript = commands.last?["transcript"] as? String ?? ""
-        expect(commands.last?["cmd"] as? String == "meeting_notes"
-               && !staleTranscript.contains("Thank you."),
+        transcribed(staleID, .me, chunks: 0, silent: true)
+        line(staleID, "Remote words.")
+        transcribed(staleID, .them)
+        expect(last("cmd") == "meeting_notes" && !(last("transcript") ?? "").contains("Thank you."),
                "a silent track's earlier lines never reach the notes")
-        processor.handle(.meetingNotesReady(
-            id: job(), meetingID: staleID, notes: MeetingNotes(summary: "Remote.")))
+        ready(processor, staleID, "Remote.")
         expect(store.record(id: staleID)?.segments.map(\.text) == ["Remote words."],
                "a silent track's earlier lines are dropped from the transcript")
 
         commands.removeAll()
         processor.reprocess(meetingID: silentID)
-        processor.handle(.meetingTranscribed(
-            id: job(), meetingID: silentID, speaker: .me, durationS: 5, chunks: 1,
-            silent: true))
-        processor.handle(remoteSegment(silentID, "Recreated remote words."))
-        processor.handle(.meetingTranscribed(
-            id: job(), meetingID: silentID, speaker: .them, durationS: 5, chunks: 1))
-        expect(commands.last?["cmd"] as? String == "meeting_notes",
-               "Recreate accepts a captured track that is labelled silent")
-        processor.handle(.meetingNotesReady(
-            id: job(), meetingID: silentID, notes: MeetingNotes(summary: "Recreated.")))
+        transcribed(silentID, .me, silent: true)
+        line(silentID, "Recreated remote words.")
+        transcribed(silentID, .them)
+        expect(last("cmd") == "meeting_notes", "Recreate accepts a captured track that is labelled silent")
+        ready(processor, silentID, "Recreated.")
         expect(store.record(id: silentID)?.segments.map(\.text) == ["Recreated remote words."]
                && store.recordMetadata(id: silentID)?.status == .ready
-               && store.recordMetadata(id: silentID)?.notes.partial == false
-               && !store.isReprocessing(meetingID: silentID),
+               && store.recordMetadata(id: silentID)?.notes.partial == false && !store.isReprocessing(meetingID: silentID),
                "Recreate swaps in the remote transcript when the microphone was silent")
 
         let deadID = twoTrackMeeting("Nothing usable")
         commands.removeAll()
         processor.enqueue(meetingID: deadID)
-        processor.handle(.meetingTranscribeFailed(
-            id: job(), meetingID: deadID, speaker: .me,
-            error: "unsupported meeting audio format", code: "unsupported_audio"))
-        processor.handle(.meetingTranscribeFailed(
-            id: job(), meetingID: deadID, speaker: .them,
-            error: "no audio in file", code: "unsupported_audio"))
+        failed(deadID, .me, "unsupported meeting audio format", "unsupported_audio")
+        failed(deadID, .them, "no audio in file", "unsupported_audio")
         let dead = store.recordMetadata(id: deadID)
-        expect(dead?.status == .failed
-               && dead?.error == "unsupported meeting audio format"
-               && commands.last?["cmd"] as? String == "meeting_transcribe",
+        expect(dead?.status == .failed && dead?.error == "unsupported meeting audio format"
+               && last("cmd") == "meeting_transcribe",
                "a meeting fails only when no track yields a transcript, citing the first reason")
 
         let transientID = twoTrackMeeting("Engine hiccup")
         commands.removeAll()
         processor.enqueue(meetingID: transientID)
-        processor.handle(.meetingTranscribeFailed(
-            id: job(), meetingID: transientID, speaker: .me,
-            error: "transcription failed: metal out of memory", code: "failed"))
+        failed(transientID, .me, "transcription failed: metal out of memory", "failed")
         let transient = store.recordMetadata(id: transientID)
-        expect(transient?.status == .failed && transient?.micIssue == nil
-               && commands.last?["speaker"] as? String == "me",
+        expect(transient?.status == .failed && transient?.micIssue == nil && last("speaker") == "me",
                "a transient engine failure fails the job for Retry instead of dropping a side")
 
         // A file the engine could not read this time (converter timeout,
         // full disk) is retried a few times, then fails the job. It is
         // never skipped: the track may hold the whole conversation.
+        let timedOut = "meeting audio conversion timed out"
         let rereadID = twoTrackMeeting("Converter timed out")
         commands.removeAll()
         processor.enqueue(meetingID: rereadID)
-        processor.handle(.meetingTranscribeFailed(
-            id: job(), meetingID: rereadID, speaker: .me,
-            error: "meeting audio conversion timed out", code: "audio_load_failed"))
+        failed(rereadID, .me, timedOut, "audio_load_failed")
         let waiting = store.recordMetadata(id: rereadID)
-        expect(waiting?.status == .processing && waiting?.micIssue == nil
-               && processor.isPending(meetingID: rereadID),
+        expect(waiting?.status == .processing && waiting?.micIssue == nil && processor.isPending(meetingID: rereadID),
                "an audio file that could not be read this time waits for a retry")
         // An engine-ready inside the retry delay (an enqueue or a cancel
         // alike) must not start it early and spend every retry in seconds.
         let sentBeforeDelay = commands.count
         clock += 1
         processor.handleEngineStateChange(.ready)
-        expect(commands.count == sentBeforeDelay
-               && processor.isPending(meetingID: rereadID)
+        expect(commands.count == sentBeforeDelay && processor.isPending(meetingID: rereadID)
                && store.recordMetadata(id: rereadID)?.status == .processing,
                "an early engine-ready leaves an unreadable-now track waiting out its delay")
         // Past the 30 s delay, each engine-ready starts the next try.
         let pastRetryDelay: TimeInterval = 60
         var rereadAttempts = 1
-        while store.recordMetadata(id: rereadID)?.status == .processing,
-              rereadAttempts < 10 {
+        while store.recordMetadata(id: rereadID)?.status == .processing, rereadAttempts < 10 {
             clock += pastRetryDelay
             processor.handleEngineStateChange(.ready)
-            processor.handle(.meetingTranscribeFailed(
-                id: job(), meetingID: rereadID, speaker: .me,
-                error: "meeting audio conversion timed out", code: "audio_load_failed"))
+            failed(rereadID, .me, timedOut, "audio_load_failed")
             rereadAttempts += 1
         }
         let reread = store.recordMetadata(id: rereadID)
-        expect(reread?.status == .failed && rereadAttempts == 4
-               && reread?.error == "meeting audio conversion timed out"
-               && reread?.micIssue == nil
-               && !commands.contains {
-                   $0["meeting_id"] as? String == rereadID
-                       && $0["speaker"] as? String == "them"
-               },
+        expect(reread?.status == .failed && rereadAttempts == 4 && reread?.error == timedOut && reread?.micIssue == nil
+               && !commands.contains { $0["meeting_id"] as? String == rereadID && $0["speaker"] as? String == "them" },
                "an unreadable-now track fails the job after three retries and is never skipped")
 
         // A cancel during the retry delay ends the job for good: the timer
         // that was waiting for it fires and finds nothing to start.
         let cancelWaitID = twoTrackMeeting("Cancelled while waiting to reread")
         processor.enqueue(meetingID: cancelWaitID)
-        processor.handle(.meetingTranscribeFailed(
-            id: job(), meetingID: cancelWaitID, speaker: .me,
-            error: "meeting audio conversion timed out", code: "audio_load_failed"))
+        failed(cancelWaitID, .me, timedOut, "audio_load_failed")
         // 0.2 s before the 30 s delay ends, an engine-ready reschedules the
-        // wait as a 0.2 s timer, which fires inside this test.
+        // wait as a 0.2 s main-queue timer; ours, due later, fires after it.
         clock += 29.8
         processor.handleEngineStateChange(.ready)
         processor.cancel(meetingID: cancelWaitID)
         let sentAtCancel = commands.count
         clock += pastRetryDelay
-        waitUntil(timeout: 0.6) { false }
+        var retryTimerPassed = false
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { retryTimerPassed = true }
+        waitUntil { retryTimerPassed }
         let cancelledWait = store.recordMetadata(id: cancelWaitID)
-        expect(commands.count == sentAtCancel
-               && !processor.isPending(meetingID: cancelWaitID)
-               && cancelledWait?.status == .failed
-               && cancelledWait?.error == "Processing cancelled",
+        expect(commands.count == sentAtCancel && !processor.isPending(meetingID: cancelWaitID)
+               && cancelledWait?.status == .failed && cancelledWait?.error == "Processing cancelled",
                "a cancel during the retry delay stays cancelled after the timer fires")
 
         // A valid track under 0.2 s holds no speech, like a silent one:
         // the meeting keeps the other side and Recreate accepts it.
         let blipID = twoTrackMeeting("Blip of computer audio")
+        func blipPass(_ text: String) {
+            line(blipID, text, .me)
+            transcribed(blipID, .me)
+            failed(blipID, .them, "audio is too short to transcribe", "too_short")
+        }
         commands.removeAll()
         processor.enqueue(meetingID: blipID)
-        processor.handle(.meetingSegment(id: job(), segment: MeetingSegment(
-            meetingID: blipID, speaker: .me, chunkIndex: 0,
-            startMs: 0, endMs: 5_000, text: "Local words.")))
-        processor.handle(.meetingTranscribed(
-            id: job(), meetingID: blipID, speaker: .me, durationS: 5, chunks: 1))
-        processor.handle(.meetingTranscribeFailed(
-            id: job(), meetingID: blipID, speaker: .them,
-            error: "audio is too short to transcribe", code: "too_short"))
-        expect(commands.last?["cmd"] as? String == "meeting_notes",
-               "a too-short track does not stop the notes")
-        processor.handle(.meetingNotesReady(
-            id: job(), meetingID: blipID, notes: MeetingNotes(summary: "Local.")))
-        expect(store.recordMetadata(id: blipID)?.status == .ready
-               && store.recordMetadata(id: blipID)?.systemIssue == .tooShort
-               && store.recordMetadata(id: blipID)?.micIssue == nil,
+        blipPass("Local words.")
+        expect(last("cmd") == "meeting_notes", "a too-short track does not stop the notes")
+        ready(processor, blipID, "Local.")
+        let blip = store.recordMetadata(id: blipID)
+        expect(blip?.status == .ready && blip?.systemIssue == .tooShort && blip?.micIssue == nil,
                "a meeting with a too-short track is ready and names that track")
         commands.removeAll()
         processor.reprocess(meetingID: blipID)
-        processor.handle(.meetingSegment(id: job(), segment: MeetingSegment(
-            meetingID: blipID, speaker: .me, chunkIndex: 0,
-            startMs: 0, endMs: 5_000, text: "Recreated local words.")))
-        processor.handle(.meetingTranscribed(
-            id: job(), meetingID: blipID, speaker: .me, durationS: 5, chunks: 1))
-        processor.handle(.meetingTranscribeFailed(
-            id: job(), meetingID: blipID, speaker: .them,
-            error: "audio is too short to transcribe", code: "too_short"))
-        expect(commands.last?["cmd"] as? String == "meeting_notes",
-               "Recreate accepts a captured track that is too short")
-        processor.handle(.meetingNotesReady(
-            id: job(), meetingID: blipID, notes: MeetingNotes(summary: "Recreated.")))
+        blipPass("Recreated local words.")
+        expect(last("cmd") == "meeting_notes", "Recreate accepts a captured track that is too short")
+        ready(processor, blipID, "Recreated.")
         expect(store.record(id: blipID)?.segments.map(\.text) == ["Recreated local words."]
-               && store.recordMetadata(id: blipID)?.systemIssue == .tooShort
-               && !store.isReprocessing(meetingID: blipID),
+               && store.recordMetadata(id: blipID)?.systemIssue == .tooShort && !store.isReprocessing(meetingID: blipID),
                "Recreate swaps in the transcript when one track was too short")
 
         // A file that exists but cannot be read never reaches the engine;
         // the row must still say that side was not transcribed.
         let unreadableID = twoTrackMeeting("Unreadable computer audio")
-        try? Data(repeating: 0x5A, count: 8_192).write(
-            to: root.appendingPathComponent("\(unreadableID)/them.caf"))
+        try? Data(repeating: 0x5A, count: 8_192).write(to: root.appendingPathComponent("\(unreadableID)/them.caf"))
         commands.removeAll()
         processor.enqueue(meetingID: unreadableID)
-        processor.handle(.meetingTranscribed(
-            id: job(), meetingID: unreadableID, speaker: .me, durationS: 5, chunks: 0,
-            silent: true))
+        transcribed(unreadableID, .me, chunks: 0, silent: true)
         let unreadable = store.recordMetadata(id: unreadableID)
         expect(unreadable?.systemIssue == .failed("The audio file could not be read")
                && unreadable?.error == "The audio file could not be read",
                "a dropped track is recorded as not transcribed and named in the failure")
 
-        let pendingID = UUID().uuidString
-        store.insertProcessing(MeetingRecord(
-            id: pendingID, title: "Notes never finished",
-            startedAt: Date(timeIntervalSince1970: 1_700_004_100),
-            endedAt: Date(timeIntervalSince1970: 1_700_004_160),
-            status: .processing))
-        store.appendSegment(MeetingSegment(
-            meetingID: pendingID, speaker: .them, chunkIndex: 0,
-            startMs: 0, endMs: 4_000, text: "Waiting for notes."))
-        store.markNotesFailed(
-            meetingID: pendingID, error: "local notes generation failed (timeout_hard)")
+        let pendingID = meetingNotesFailed(store, "Notes never finished", "Waiting for notes.", at: 1_700_004_100)
         commands.removeAll()
         var presented: [MeetingProcessor.State] = []
         processor.onStateChange = { presented.append($0) }
         processor.handleEngineStateChange(.ready)
-        expect(commands.count == 1
-               && commands.last?["cmd"] as? String == "meeting_notes"
-               && commands.last?["meeting_id"] as? String == pendingID,
+        expect(commands.count == 1 && last("cmd") == "meeting_notes" && last("meeting_id") == pendingID,
                "engine ready retries notes for a transcript that never got them")
         processor.handle(.meetingNotesFailed(
-            id: job(), meetingID: pendingID,
-            error: "local notes generation failed (timeout_hard)", code: "timeout_hard"))
+            id: job(), meetingID: pendingID, error: "local notes generation failed (timeout_hard)", code: "timeout_hard"))
         processor.onStateChange = nil
         expect(!presented.contains { state in
             if case .failed(let failedID, _) = state { return failedID == pendingID }
             return false
         }, "an automatic notes retry fails quietly, without a failure HUD")
-        expect(store.recordMetadata(id: pendingID)?.readyErrorMessage(
-                   recreating: store.isReprocessing(meetingID: pendingID))?
-                   .hasPrefix("Notes were not generated.") == true,
+        expect(meetingReadyError(store, pendingID).hasPrefix("Notes were not generated."),
                "failed notes say the notes were not generated, not that Recreate failed")
         commands.removeAll()
         processor.handleEngineStateChange(.ready)
         expect(commands.isEmpty && store.recordMetadata(id: pendingID)?.status == .ready,
                "the automatic notes retry runs once, never in a loop")
-
-        let relaunched = MeetingProcessor(
-            store: store, engineIsReady: { true },
-            sendToEngine: { commands.append($0) })
+        let relaunched = MeetingProcessor(store: store, engineIsReady: { true }, sendToEngine: { commands.append($0) })
         commands.removeAll()
         relaunched.handleEngineStateChange(.ready)
-        expect(commands.isEmpty,
-               "the automatic notes retry is spent for good, not once per launch")
+        expect(commands.isEmpty, "the automatic notes retry is spent for good, not once per launch")
 
         // The automatic retry runs at launch or when the engine comes back.
         // Its success lands on the row; a notes window nobody asked for
         // must not pop up.
-        let foundID = UUID().uuidString
-        store.insertProcessing(MeetingRecord(
-            id: foundID, title: "Notes found later",
-            startedAt: Date(timeIntervalSince1970: 1_700_004_150),
-            endedAt: Date(timeIntervalSince1970: 1_700_004_190),
-            status: .processing))
-        store.appendSegment(MeetingSegment(
-            meetingID: foundID, speaker: .them, chunkIndex: 0,
-            startMs: 0, endMs: 4_000, text: "Notes arrive on retry."))
-        store.markNotesFailed(
-            meetingID: foundID, error: "local notes generation failed (timeout_hard)")
+        let foundID = meetingNotesFailed(store, "Notes found later", "Notes arrive on retry.", at: 1_700_004_150)
         var opened: [String] = []
-        let quiet = MeetingProcessor(
-            store: store, engineIsReady: { true },
-            sendToEngine: { commands.append($0) })
+        let quiet = MeetingProcessor(store: store, engineIsReady: { true }, sendToEngine: { commands.append($0) })
         quiet.onNotesReady = { opened.append($0) }
         commands.removeAll()
         quiet.handleEngineStateChange(.ready)
-        let foundJob = commands.last?["meeting_id"] as? String == foundID
-        quiet.handle(.meetingNotesReady(
-            id: job(), meetingID: foundID, notes: MeetingNotes(summary: "Found later.")))
-        expect(foundJob
-               && store.recordMetadata(id: foundID)?.notes.summary == "Found later."
+        let foundJob = last("meeting_id") == foundID
+        ready(quiet, foundID, "Found later.")
+        expect(foundJob && store.recordMetadata(id: foundID)?.notes.summary == "Found later."
                && !store.canRetryNotes(meetingID: foundID),
                "a successful automatic notes retry saves the notes on the row")
-        expect(opened.isEmpty,
-               "a successful automatic notes retry never opens the notes window")
+        expect(opened.isEmpty, "a successful automatic notes retry never opens the notes window")
 
         func transcriptOnly(_ title: String, _ text: String) -> String {
-            let id = UUID().uuidString
-            store.insertProcessing(MeetingRecord(
-                id: id, title: title,
-                startedAt: Date(timeIntervalSince1970: 1_700_004_200),
-                endedAt: Date(timeIntervalSince1970: 1_700_004_260),
-                status: .processing))
-            store.appendSegment(MeetingSegment(
-                meetingID: id, speaker: .them, chunkIndex: 0,
-                startMs: 0, endMs: 4_000, text: text))
+            let id = meetingSeed(store, title, at: 1_700_004_200)
+            store.appendSegment(meetingLine(id, .them, text))
             store.markProcessing(meetingID: id, notesPending: true)
             return id
         }
-
         let cancelledID = transcriptOnly("Notes cancelled", "Cancel these notes.")
-        commands.removeAll()
         relaunched.enqueue(meetingID: cancelledID)
         relaunched.cancel(meetingID: cancelledID)
         commands.removeAll()
         relaunched.handleEngineStateChange(.ready)
-        MeetingProcessor(
-            store: store, engineIsReady: { true },
-            sendToEngine: { commands.append($0) }
-        ).handleEngineStateChange(.ready)
+        MeetingProcessor(store: store, engineIsReady: { true }, sendToEngine: { commands.append($0) })
+            .handleEngineStateChange(.ready)
         expect(!commands.contains { $0["meeting_id"] as? String == cancelledID },
                "a cancelled notes job is never restarted automatically")
 
         // The automatic retry is claimed in SQLite before it is queued. A
         // claim SQLite refuses must not queue the job: nothing would stop
-        // the same retry on every relaunch.
-        func refuseAutoRetryMarker(_ id: String) -> OpaquePointer? {
-            var handle: OpaquePointer?
-            let installed = sqlite3_open(
-                root.appendingPathComponent("meetings.sqlite3").path, &handle) == SQLITE_OK
-                && sqlite3_exec(handle, """
-                    CREATE TRIGGER selftest_refuse_marker BEFORE UPDATE OF notes_auto_retried
-                    ON meetings WHEN NEW.id = '\(id)'
-                    BEGIN SELECT RAISE(ABORT, 'injected write failure'); END;
-                    """, nil, nil, nil) == SQLITE_OK
-            expect(installed, "the auto-retry marker write-failure fixture installs")
-            return handle
+        // the same retry on every relaunch. Triggers, installed from a
+        // second connection, refuse one meeting's writes.
+        let database = root.appendingPathComponent("meetings.sqlite3")
+        func refuseAutoRetryMarker(_ id: String) {
+            expect(storeFixtureSQL(database, """
+                CREATE TRIGGER selftest_refuse_marker BEFORE UPDATE OF notes_auto_retried ON meetings
+                WHEN NEW.id = '\(id)' BEGIN SELECT RAISE(ABORT, 'injected write failure'); END;
+                """), "the auto-retry marker write-failure fixture installs")
         }
-        func dropMarkerTrigger(_ handle: OpaquePointer?) {
-            sqlite3_exec(handle, "DROP TRIGGER IF EXISTS selftest_refuse_marker;", nil, nil, nil)
-            sqlite3_close(handle)
+        func dropTrigger(_ name: String) {
+            _ = storeFixtureSQL(database, "DROP TRIGGER IF EXISTS \(name);")
         }
-        let unclaimedID = UUID().uuidString
-        store.insertProcessing(MeetingRecord(
-            id: unclaimedID, title: "Claim refused",
-            startedAt: Date(timeIntervalSince1970: 1_700_004_170),
-            endedAt: Date(timeIntervalSince1970: 1_700_004_190),
-            status: .processing))
-        store.appendSegment(MeetingSegment(
-            meetingID: unclaimedID, speaker: .them, chunkIndex: 0,
-            startMs: 0, endMs: 4_000, text: "Claim these notes."))
-        store.markNotesFailed(
-            meetingID: unclaimedID, error: "local notes generation failed (timeout_hard)")
-        let claimRefusal = refuseAutoRetryMarker(unclaimedID)
-        let claimer = MeetingProcessor(
-            store: store, engineIsReady: { true },
-            sendToEngine: { commands.append($0) })
+        let unclaimedID = meetingNotesFailed(store, "Claim refused", "Claim these notes.", at: 1_700_004_170)
+        refuseAutoRetryMarker(unclaimedID)
+        let claimer = MeetingProcessor(store: store, engineIsReady: { true }, sendToEngine: { commands.append($0) })
         commands.removeAll()
         claimer.handleEngineStateChange(.ready)
-        expect(!commands.contains { $0["meeting_id"] as? String == unclaimedID }
-               && !claimer.isPending(meetingID: unclaimedID)
+        expect(!commands.contains { $0["meeting_id"] as? String == unclaimedID } && !claimer.isPending(meetingID: unclaimedID)
                && store.recordMetadata(id: unclaimedID)?.status == .ready,
                "an automatic notes retry SQLite refused to claim is never queued")
-        dropMarkerTrigger(claimRefusal)
+        dropTrigger("selftest_refuse_marker")
 
         // Cancel writes the failure and spends the automatic retry together.
         // If SQLite refuses, this run still honours the cancel.
         let unsavedCancelID = transcriptOnly("Cancel not saved", "Cancel these too.")
-        let cancelRefusal = refuseAutoRetryMarker(unsavedCancelID)
-        let canceller = MeetingProcessor(
-            store: store, engineIsReady: { true },
-            sendToEngine: { commands.append($0) })
+        refuseAutoRetryMarker(unsavedCancelID)
+        let canceller = MeetingProcessor(store: store, engineIsReady: { true }, sendToEngine: { commands.append($0) })
         commands.removeAll()
         canceller.enqueue(meetingID: unsavedCancelID)
-        let cancelStarted = commands.last?["meeting_id"] as? String == unsavedCancelID
+        let cancelStarted = last("meeting_id") == unsavedCancelID
         canceller.cancel(meetingID: unsavedCancelID)
         commands.removeAll()
         canceller.handleEngineStateChange(.ready)
-        expect(cancelStarted
-               && !commands.contains { $0["meeting_id"] as? String == unsavedCancelID }
+        expect(cancelStarted && !commands.contains { $0["meeting_id"] as? String == unsavedCancelID }
                && !canceller.isPending(meetingID: unsavedCancelID),
                "a cancel SQLite refused to save is not restarted in the same run")
-        dropMarkerTrigger(cancelRefusal)
+        dropTrigger("selftest_refuse_marker")
 
         // #12: notes that cover only part of the transcript can be retried
         // by hand, and never match the automatic retry.
         let partialID = transcriptOnly("Partial notes", "Only part summarized.")
-        store.complete(
-            meetingID: partialID, notes: MeetingNotes(summary: "Part.", partial: true))
-        expect(!store.stalledNotes().contains { $0.id == partialID }
-               && store.canRetryNotes(meetingID: partialID),
+        store.complete(meetingID: partialID, notes: MeetingNotes(summary: "Part.", partial: true))
+        expect(!store.stalledNotes().contains { $0.id == partialID } && store.canRetryNotes(meetingID: partialID),
                "partial notes offer Retry Notes but are never retried automatically")
         commands.removeAll()
         relaunched.enqueue(meetingID: partialID)
-        expect(commands.last?["cmd"] as? String == "meeting_notes"
-               && commands.last?["meeting_id"] as? String == partialID,
+        expect(last("cmd") == "meeting_notes" && last("meeting_id") == partialID,
                "Retry Notes on partial notes regenerates them from the saved transcript")
-        relaunched.handle(.meetingNotesReady(
-            id: job(), meetingID: partialID, notes: MeetingNotes(summary: "Whole.")))
+        ready(relaunched, partialID, "Whole.")
         expect(store.recordMetadata(id: partialID)?.notes.summary == "Whole."
                && store.recordMetadata(id: partialID)?.notes.partial == false,
                "complete notes replace the partial ones")
-
         let partialFailID = transcriptOnly("Partial notes retry fails", "Only part again.")
-        store.complete(
-            meetingID: partialFailID, notes: MeetingNotes(summary: "Part.", partial: true))
+        store.complete(meetingID: partialFailID, notes: MeetingNotes(summary: "Part.", partial: true))
         commands.removeAll()
         relaunched.enqueue(meetingID: partialFailID)
         relaunched.handle(.meetingNotesFailed(
-            id: job(), meetingID: partialFailID,
-            error: "local notes generation failed", code: "generation_failed"))
-        let partialFail = store.recordMetadata(id: partialFailID)
-        expect(partialFail?.notes.summary == "Part."
-               && partialFail?.readyErrorMessage(
-                   recreating: store.isReprocessing(meetingID: partialFailID))?
-                   .hasPrefix("Notes are incomplete.") == true,
+            id: job(), meetingID: partialFailID, error: "local notes generation failed", code: "generation_failed"))
+        expect(store.recordMetadata(id: partialFailID)?.notes.summary == "Part."
+               && meetingReadyError(store, partialFailID).hasPrefix("Notes are incomplete."),
                "a failed Retry Notes on partial notes says the notes are incomplete")
 
         // #9: SQLite can refuse writes (disk full, a lock held past the busy
-        // timeout). A trigger on a second connection refuses every UPDATE of
-        // this meeting's row: the worst case, where no status can be saved.
-        let unsavedID = transcriptOnly("Notes not saved", "Save these notes.")
-        var injector: OpaquePointer?
-        let injected = sqlite3_open(
-            root.appendingPathComponent("meetings.sqlite3").path, &injector) == SQLITE_OK
-            && sqlite3_exec(injector, """
-                CREATE TRIGGER selftest_refuse_notes BEFORE UPDATE ON meetings
-                WHEN OLD.id = '\(unsavedID)'
+        // timeout). A trigger refuses every UPDATE of this meeting's row:
+        // the worst case, where no status can be saved.
+        func refuseUpdates(_ trigger: String, of id: String) -> Bool {
+            storeFixtureSQL(database, """
+                CREATE TRIGGER \(trigger) BEFORE UPDATE ON meetings WHEN OLD.id = '\(id)'
                 BEGIN SELECT RAISE(ABORT, 'injected write failure'); END;
-                """, nil, nil, nil) == SQLITE_OK
-        expect(injected, "the SQLite write-failure fixture installs")
-        func notesCommands(_ id: String) -> Int {
-            commands.filter {
-                $0["cmd"] as? String == "meeting_notes" && $0["meeting_id"] as? String == id
-            }.count
+                """)
         }
+        func notesCommands(_ id: String) -> Int {
+            commands.filter { $0["cmd"] as? String == "meeting_notes" && $0["meeting_id"] as? String == id }.count
+        }
+        let unsavedID = transcriptOnly("Notes not saved", "Save these notes.")
+        expect(refuseUpdates("selftest_refuse_notes", of: unsavedID), "the SQLite write-failure fixture installs")
         commands.removeAll()
         relaunched.enqueue(meetingID: unsavedID)
-        relaunched.handle(.meetingNotesReady(
-            id: job(), meetingID: unsavedID, notes: MeetingNotes(summary: "Lost.")))
+        ready(relaunched, unsavedID, "Lost.")
         expect(notesCommands(unsavedID) == 1 && relaunched.isPending(meetingID: unsavedID),
                "notes SQLite refused to save are written again before anything is regenerated")
-        expect(waitUntil { notesCommands(unsavedID) == 2 },
-               "notes that still cannot be saved are generated again")
-        relaunched.handle(.meetingNotesReady(
-            id: job(), meetingID: unsavedID, notes: MeetingNotes(summary: "Lost again.")))
-        expect(waitUntil { !relaunched.isPending(meetingID: unsavedID) }
-               && store.canRetryNotes(meetingID: unsavedID),
+        expect(waitUntil { notesCommands(unsavedID) == 2 }, "notes that still cannot be saved are generated again")
+        ready(relaunched, unsavedID, "Lost again.")
+        expect(waitUntil { !relaunched.isPending(meetingID: unsavedID) } && store.canRetryNotes(meetingID: unsavedID),
                "notes that cannot be saved at all end the job and leave Retry Notes")
         commands.removeAll()
         relaunched.handleEngineStateChange(.ready)
         expect(notesCommands(unsavedID) == 0 && !relaunched.isPending(meetingID: unsavedID),
                "a meeting SQLite refused to update is not regenerated on every engine start")
-        sqlite3_exec(injector, "DROP TRIGGER selftest_refuse_notes;", nil, nil, nil)
-        let saver = MeetingProcessor(
-            store: store, engineIsReady: { true },
-            sendToEngine: { commands.append($0) })
+        dropTrigger("selftest_refuse_notes")
+        let saver = MeetingProcessor(store: store, engineIsReady: { true }, sendToEngine: { commands.append($0) })
         commands.removeAll()
         saver.enqueue(meetingID: unsavedID)
-        saver.handle(.meetingNotesReady(
-            id: job(), meetingID: unsavedID, notes: MeetingNotes(summary: "Saved.")))
+        ready(saver, unsavedID, "Saved.")
         expect(store.recordMetadata(id: unsavedID)?.status == .ready
                && store.recordMetadata(id: unsavedID)?.notes.summary == "Saved.",
                "Retry Notes saves once SQLite accepts writes again")
@@ -7939,69 +7082,48 @@ enum Selftest {
         // A lock that clears within a second: the same notes are saved on
         // the delayed write, and nothing is generated twice.
         let lateID = transcriptOnly("Notes saved late", "Save these later.")
-        sqlite3_exec(injector, """
-            CREATE TRIGGER selftest_refuse_late BEFORE UPDATE ON meetings
-            WHEN OLD.id = '\(lateID)'
-            BEGIN SELECT RAISE(ABORT, 'injected write failure'); END;
-            """, nil, nil, nil)
+        _ = refuseUpdates("selftest_refuse_late", of: lateID)
         commands.removeAll()
         saver.enqueue(meetingID: lateID)
-        saver.handle(.meetingNotesReady(
-            id: job(), meetingID: lateID, notes: MeetingNotes(summary: "Late.")))
-        sqlite3_exec(injector, "DROP TRIGGER selftest_refuse_late;", nil, nil, nil)
-        expect(waitUntil { store.recordMetadata(id: lateID)?.notes.summary == "Late." }
-               && notesCommands(lateID) == 1
+        ready(saver, lateID, "Late.")
+        dropTrigger("selftest_refuse_late")
+        expect(waitUntil { store.recordMetadata(id: lateID)?.notes.summary == "Late." } && notesCommands(lateID) == 1
                && !saver.isPending(meetingID: lateID),
                "notes refused once are saved on the delayed write without regenerating")
-        sqlite3_close(injector)
     }
-
     /// "Not Now" must hold for the whole call. A browser call's key flips
     /// between its meeting-URL identity and the anonymous episode key as
     /// Accessibility samples come and go; each flip used to re-prompt.
     private static func testMeetingSuggestionDebounce() {
-        func candidate(
-            key: String, channel: MeetingChannel, micBacked: Bool = true
-        ) -> MeetingCandidate {
-            MeetingCandidate(
-                key: key, title: "Standup", sourceApp: "Google Meet",
-                channel: channel, calendarEventID: nil, confidence: 90,
-                callConfirmed: true, micBacked: micBacked)
+        func candidate(_ key: String, _ channel: MeetingChannel) -> MeetingCandidate {
+            MeetingCandidate(key: key, title: "Standup", sourceApp: "Google Meet", channel: channel,
+                             calendarEventID: nil, confidence: 90, callConfirmed: true, micBacked: true)
         }
-        let meetTab = candidate(key: "meet:abc", channel: .browser("com.google.Chrome"))
-        let sameTabNoURL = candidate(
-            key: "episode:chrome", channel: .browser("com.google.Chrome"))
-        let zoomApp = candidate(key: "episode:zoom", channel: .native("Zoom"))
-
+        let meetTab = candidate("meet:abc", .browser("com.google.Chrome"))
+        let sameTabNoURL = candidate("episode:chrome", .browser("com.google.Chrome"))
+        let zoomApp = candidate("episode:zoom", .native("Zoom"))
         var debounce = MeetingSuggestionDebounce()
         expect(debounce.shouldSuggest(meetTab), "a new call is suggested")
         expect(!debounce.shouldSuggest(meetTab), "the same call is not suggested twice")
         expect(!debounce.shouldSuggest(sameTabNoURL),
                "a mic-backed call on the same browser is the same episode when its key flips")
-        expect(!debounce.shouldSuggest(meetTab),
-               "flipping back to the meeting-URL key still does not re-prompt")
+        expect(!debounce.shouldSuggest(meetTab), "flipping back to the meeting-URL key still does not re-prompt")
         debounce.observeAbsence()
         debounce.observeAbsence()
-        expect(!debounce.shouldSuggest(sameTabNoURL),
-               "two missed polls do not end the episode")
+        expect(!debounce.shouldSuggest(sameTabNoURL), "two missed polls do not end the episode")
         for _ in 0..<MeetingSuggestionDebounce.absentPollsToRearm {
             debounce.observeAbsence()
         }
-        expect(debounce.shouldSuggest(meetTab),
-               "sustained absence ends the episode, so a later call is suggested again")
-        expect(debounce.shouldSuggest(zoomApp),
-               "a call on a different transport is a different episode")
+        expect(debounce.shouldSuggest(meetTab), "sustained absence ends the episode, so a later call is suggested again")
+        expect(debounce.shouldSuggest(zoomApp), "a call on a different transport is a different episode")
         debounce.reset()
         expect(debounce.shouldSuggest(zoomApp), "reset re-arms the same call")
     }
 
     private static func testMeetingEndWatch() {
         var watch = MeetingEndWatch(threshold: 2)
-        expect(watch.observe(present: false) == .none
-               && watch.observe(present: false) == .none
-               && watch.observe(present: false) == .none,
+        expect((0..<3).allSatisfy { _ in watch.observe(present: false) == .none },
                "a manual recording with no detectable call never fires an end event")
-
         watch = MeetingEndWatch(threshold: 2)
         _ = watch.observe(present: true)
         expect(watch.observe(present: false) == .none,
@@ -8010,519 +7132,299 @@ enum Selftest {
                "two consecutive absent polls after a confirmed call fire the end event")
         expect(watch.observe(present: false) == .none,
                "the end event fires once; Keep Recording stays honored while absent")
-
         _ = watch.observe(present: true)
         _ = watch.observe(present: false)
-        expect(watch.observe(present: false) == .ended,
-               "after the call demonstrably resumes, its next end fires again")
-
+        expect(watch.observe(present: false) == .ended, "after the call demonstrably resumes, its next end fires again")
         watch = MeetingEndWatch(threshold: 2)
-        _ = watch.observe(present: true)
-        _ = watch.observe(present: false)
-        _ = watch.observe(present: true)
-        expect(watch.observe(present: false) == .none,
-               "a present poll resets the absence streak")
-
+        for present in [true, false, true] {
+            _ = watch.observe(present: present)
+        }
+        expect(watch.observe(present: false) == .none, "a present poll resets the absence streak")
         // A capture born from a title-confirmed call is pre-confirmed, so a
         // call that dies before the first watch poll still ends the meeting.
         watch = MeetingEndWatch(threshold: 2, confirmed: true)
         _ = watch.observe(present: false)
-        expect(watch.observe(present: false) == .ended,
-               "a seeded watch detects a call that ended before its first poll")
+        expect(watch.observe(present: false) == .ended, "a seeded watch detects a call that ended before its first poll")
 
         // Scope policy: display copy is not transport identity. In particular,
         // Zoom-in-Chrome must never become a native Zoom watch.
-        let huddlePresence = MeetingPresence(
-            source: "Slack Huddle", channel: .native("Slack Huddle"), micBacked: true)
-        let chromePresence = MeetingPresence(
-            source: "Browser meeting", channel: .browser("com.google.Chrome"),
-            micBacked: true)
-        let safariPresence = MeetingPresence(
-            source: "Browser meeting", channel: .browser("com.apple.Safari"),
-            micBacked: true)
-        let meetPresence = MeetingPresence(
-            source: "Google Meet", channel: .browser("com.google.Chrome"),
-            micBacked: false)
-        let zoomTitlePresence = MeetingPresence(
-            source: "Zoom", channel: .native("Zoom"), micBacked: false)
+        let chrome = MeetingChannel.browser("com.google.Chrome")
+        let huddle = MeetingPresence(source: "Slack Huddle", channel: .native("Slack Huddle"), micBacked: true)
+        let chromeMic = MeetingPresence(source: "Browser meeting", channel: chrome, micBacked: true)
+        let safariMic = MeetingPresence(source: "Browser meeting", channel: .browser("com.apple.Safari"), micBacked: true)
+        let meetTitle = MeetingPresence(source: "Google Meet", channel: chrome, micBacked: false)
+        let zoomTitle = MeetingPresence(source: "Zoom", channel: .native("Zoom"), micBacked: false)
 
         let manual = MeetingWatchScope.forChannel(.unknown)
         expect(manual == .unknown, "a manual recording has an unknown watch scope")
-        expect(!manual.matches(chromePresence) && !manual.matches(huddlePresence),
+        expect(!manual.matches(chromeMic) && !manual.matches(huddle),
                "mic activity elsewhere is never attributed to a manual recording")
-        expect(manual.matches(zoomTitlePresence),
-               "a manual recording still accepts title evidence for the ask flow")
-        expect(!manual.mayLatchMicEvidence(huddlePresence),
-               "a manual recording can never arm automatic stopping")
-
+        expect(manual.matches(zoomTitle), "a manual recording still accepts title evidence for the ask flow")
+        expect(!manual.mayLatchMicEvidence(huddle), "a manual recording can never arm automatic stopping")
         let slackScope = MeetingWatchScope.forChannel(.native("Slack Huddle"))
-        expect(slackScope.matches(huddlePresence) && !slackScope.matches(chromePresence),
+        expect(slackScope.matches(huddle) && !slackScope.matches(chromeMic),
                "a huddle watch only listens to Slack, not to a browser on the mic")
-        expect(slackScope.mayLatchMicEvidence(huddlePresence),
-               "the huddle's own mic evidence arms automatic stopping")
-        expect(!slackScope.mayLatchMicEvidence(zoomTitlePresence),
-               "title-only presence never arms automatic stopping")
-
-        let browserScope = MeetingWatchScope.forChannel(.browser("com.google.Chrome"))
-        expect(browserScope.matches(chromePresence) && browserScope.matches(meetPresence),
+        expect(slackScope.mayLatchMicEvidence(huddle), "the huddle's own mic evidence arms automatic stopping")
+        expect(!slackScope.mayLatchMicEvidence(zoomTitle), "title-only presence never arms automatic stopping")
+        let browserScope = MeetingWatchScope.forChannel(chrome)
+        expect(browserScope.matches(chromeMic) && browserScope.matches(meetTitle),
                "a browser watch accepts generic and titled presence from its own browser")
-        expect(!browserScope.matches(huddlePresence) && !browserScope.matches(safariPresence),
+        expect(!browserScope.matches(huddle) && !browserScope.matches(safariMic),
                "a browser watch ignores native calls and other browser processes")
-        let zoomWebScope = MeetingWatchScope.forChannel(.browser("com.google.Chrome"))
-        expect(zoomWebScope == browserScope && !zoomWebScope.mayAutoStop,
-               "browser-hosted Zoom remains browser transport and can never auto-stop")
-        expect(slackScope.mayAutoStop,
-               "an attributable native microphone may stop without another question")
-
+        expect(!browserScope.mayAutoStop, "browser-hosted Zoom remains browser transport and can never auto-stop")
+        expect(slackScope.mayAutoStop, "an attributable native microphone may stop without another question")
         // Streak lengths: native apps hold titles and mic through mutes and
         // device switches; browser calls pair a responsive 4-poll streak (~20s)
         // with the 15-second visible auto-close countdown in the HUD.
-        expect(slackScope.endThreshold == 2 && browserScope.endThreshold == 4
-               && manual.endThreshold == 4,
+        expect(slackScope.endThreshold == 2 && browserScope.endThreshold == 4 && manual.endThreshold == 4,
                "native, browser, and manual absence streaks match evidence quality")
     }
 
+    /// Detection input with no Calendar event unless `calendar` names one
+    /// (title, event id, provider, conference key), which has a conference link.
+    private static func meetingInput(
+        _ running: Set<String>, titles: [String: [String]] = [:], pages: [String: [MeetingBrowserPage]] = [:],
+        mic: Set<String>? = [], calendar: (String, String, String, String)? = nil
+    ) -> MeetingDetectionInput {
+        MeetingDetectionInput(
+            runningBundleIDs: running, windowTitles: titles, calendarTitle: calendar?.0,
+            calendarEventID: calendar?.1, calendarHasConferenceLink: calendar != nil, calendarSource: calendar?.2,
+            calendarConferenceKey: calendar?.3, browserPages: pages, micCapturingBundleIDs: mic)
+    }
+
     private static func testMeetingDetection() {
+        let slack = "com.tinyspeck.slackmacgap", chrome = "com.google.Chrome", zoom = "us.zoom.xos"
+        let candidate = MeetingDetector.candidate(from:)
+        let presence = MeetingDetector.activePresence(from:)
+        func micPresent(_ input: MeetingDetectionInput, _ channel: MeetingChannel) -> Bool {
+            MeetingDetector.activePresences(from: input).contains { $0.channel == channel && $0.micBacked }
+        }
+        // Built bare, as the detector's callers build it: no Calendar link,
+        // browser pages, or microphone probe.
         let slackOnly = MeetingDetectionInput(
-            runningBundleIDs: ["com.tinyspeck.slackmacgap"],
-            windowTitles: ["com.tinyspeck.slackmacgap": ["Velora team — Slack"]],
-            calendarTitle: nil, calendarEventID: nil, calendarHasConferenceLink: false)
-        expect(MeetingDetector.candidate(from: slackOnly) == nil,
-               "Slack merely running never triggers a meeting suggestion")
-
-        let huddleTitleOnly = MeetingDetectionInput(
-            runningBundleIDs: ["com.tinyspeck.slackmacgap"],
-            windowTitles: ["com.tinyspeck.slackmacgap": ["Huddle with Product"]],
-            calendarTitle: nil, calendarEventID: nil, calendarHasConferenceLink: false)
-        expect(MeetingDetector.candidate(from: huddleTitleOnly) == nil,
+            runningBundleIDs: [slack], windowTitles: [slack: ["Velora team — Slack"]], calendarTitle: nil,
+            calendarEventID: nil, calendarHasConferenceLink: false)
+        expect(candidate(slackOnly) == nil, "Slack merely running never triggers a meeting suggestion")
+        let huddleTitleOnly = meetingInput([slack], titles: [slack: ["Huddle with Product"]])
+        expect(candidate(huddleTitleOnly) == nil,
                "a call-looking window without live or matching Calendar evidence stays a lobby")
-
-        let huddle = MeetingDetectionInput(
-            runningBundleIDs: ["com.tinyspeck.slackmacgap"],
-            windowTitles: ["com.tinyspeck.slackmacgap": ["Huddle with Product"]],
-            calendarTitle: nil, calendarEventID: nil, calendarHasConferenceLink: false,
-            micCapturingBundleIDs: ["com.tinyspeck.slackmacgap.helper"])
-        let huddleCandidate = MeetingDetector.candidate(from: huddle)
-        expect(huddleCandidate?.sourceApp == "Slack Huddle"
-               && huddleCandidate?.channel == .native("Slack Huddle")
+        let huddle = meetingInput([slack], titles: [slack: ["Huddle with Product"]], mic: ["\(slack).helper"])
+        let huddleCandidate = candidate(huddle)
+        expect(huddleCandidate?.sourceApp == "Slack Huddle" && huddleCandidate?.channel == .native("Slack Huddle")
                && huddleCandidate?.micBacked == true,
                "Slack's own microphone produces an attributable native candidate")
-
-        let zoomLink = MeetingDetector.browserConference(
-            documentURL: "https://acme.zoom.us/j/123456789")!
-        let zoomCalendar = MeetingDetectionInput(
-            runningBundleIDs: ["us.zoom.xos"], windowTitles: [:],
-            calendarTitle: "Weekly planning", calendarEventID: "event-1",
-            calendarHasConferenceLink: true, calendarSource: "Zoom",
-            calendarConferenceKey: zoomLink.key)
-        expect(MeetingDetector.candidate(from: zoomCalendar) == nil,
+        let zoomURL = "https://acme.zoom.us/j/123456789"
+        let zoomLink = MeetingDetector.browserConference(documentURL: zoomURL)!
+        let zoomCalendar = meetingInput([zoom], calendar: ("Weekly planning", "event-1", "Zoom", zoomLink.key))
+        expect(candidate(zoomCalendar) == nil,
                "Calendar plus an idle Zoom process names a possibility but never claims it started")
 
         let meetURL = "https://meet.google.com/abc-defg-hij"
-        let browserMeet = MeetingDetectionInput(
-            runningBundleIDs: ["com.google.Chrome"],
-            windowTitles: ["com.google.Chrome": ["Harshi Ko"]],
-            calendarTitle: nil, calendarEventID: nil, calendarHasConferenceLink: false,
-            browserPages: ["com.google.Chrome": [
-                MeetingBrowserPage(title: "Harshi Ko", documentURL: meetURL),
-            ]],
-            micCapturingBundleIDs: ["com.google.Chrome.helper"])
-        let meetCandidate = MeetingDetector.candidate(from: browserMeet)
-        expect(meetCandidate?.sourceApp == "Google Meet"
-               && meetCandidate?.title == "Harshi Ko"
-               && meetCandidate?.channel == .browser("com.google.Chrome")
-               && meetCandidate?.micBacked == true,
+        let chromeHelper: Set<String> = ["\(chrome).helper"]
+        func page(_ title: String, _ url: String = meetURL) -> MeetingBrowserPage {
+            MeetingBrowserPage(title: title, documentURL: url)
+        }
+        let browserMeet = meetingInput(
+            [chrome], titles: [chrome: ["Harshi Ko"]], pages: [chrome: [page("Harshi Ko")]], mic: chromeHelper)
+        let meetCandidate = candidate(browserMeet)
+        expect(meetCandidate?.sourceApp == "Google Meet" && meetCandidate?.title == "Harshi Ko"
+               && meetCandidate?.channel == .browser(chrome) && meetCandidate?.micBacked == true,
                "a Meet URL plus Chrome's helper mic detects the reported person-name title case")
-
-        let browserZoom = MeetingDetectionInput(
-            runningBundleIDs: ["com.google.Chrome"],
-            windowTitles: ["com.google.Chrome": ["Client kickoff - Zoom"]],
-            calendarTitle: nil, calendarEventID: nil, calendarHasConferenceLink: false,
-            browserPages: ["com.google.Chrome": [MeetingBrowserPage(
-                title: "Client kickoff - Zoom",
-                documentURL: "https://acme.zoom.us/j/123456789")]],
-            micCapturingBundleIDs: ["com.google.Chrome.helper"])
-        let browserZoomCandidate = MeetingDetector.candidate(from: browserZoom)
-        expect(browserZoomCandidate?.sourceApp == "Zoom"
-               && browserZoomCandidate?.channel == .browser("com.google.Chrome"),
+        let browserZoom = candidate(meetingInput(
+            [chrome], titles: [chrome: ["Client kickoff - Zoom"]],
+            pages: [chrome: [page("Client kickoff - Zoom", zoomURL)]], mic: chromeHelper))
+        expect(browserZoom?.sourceApp == "Zoom" && browserZoom?.channel == .browser(chrome),
                "Zoom in Chrome stays browser transport instead of arming native Zoom auto-stop")
-
-        let renamedMeet = MeetingDetectionInput(
-            runningBundleIDs: ["com.google.Chrome"],
-            windowTitles: ["com.google.Chrome": ["Design review"]],
-            calendarTitle: nil, calendarEventID: nil, calendarHasConferenceLink: false,
-            browserPages: ["com.google.Chrome": [
-                MeetingBrowserPage(
-                    title: "Design review",
-                    documentURL: meetURL + "?authuser=1#ignored"),
-            ]],
-            micCapturingBundleIDs: ["com.google.Chrome.helper"])
-        expect(MeetingDetector.candidate(from: renamedMeet)?.key == meetCandidate?.key,
+        let renamedMeet = meetingInput(
+            [chrome], titles: [chrome: ["Design review"]],
+            pages: [chrome: [page("Design review", meetURL + "?authuser=1#ignored")]], mic: chromeHelper)
+        expect(candidate(renamedMeet)?.key == meetCandidate?.key,
                "query, fragment, and title changes do not create a second prompt for one call")
         expect(meetCandidate?.key.contains("abc-defg-hij") == false,
                "the in-memory candidate identity does not retain the meeting code")
-
-        let meetPrejoin = MeetingDetectionInput(
-            runningBundleIDs: ["com.google.Chrome"],
-            windowTitles: ["com.google.Chrome": ["Harshi Ko"]],
-            calendarTitle: nil, calendarEventID: nil, calendarHasConferenceLink: false,
-            browserPages: ["com.google.Chrome": [
-                MeetingBrowserPage(title: "Harshi Ko", documentURL: meetURL),
-            ]], micCapturingBundleIDs: [])
-        expect(MeetingDetector.candidate(from: meetPrejoin) == nil,
-               "a recognized Meet page without live evidence remains a prejoin surface")
+        let meetPrejoin = meetingInput([chrome], titles: [chrome: ["Harshi Ko"]], pages: [chrome: [page("Harshi Ko")]])
+        expect(candidate(meetPrejoin) == nil, "a recognized Meet page without live evidence remains a prejoin surface")
 
         // Chrome titles an active Meet tab with the meeting code, never the
         // words "Google Meet". With the mic it should use a provider default,
         // not persist the opaque code as the user's meeting title.
-        let meetCodeTab = MeetingDetectionInput(
-            runningBundleIDs: ["com.google.Chrome"],
-            windowTitles: ["com.google.Chrome": ["Meet – abc-defg-hij"]],
-            calendarTitle: nil, calendarEventID: nil, calendarHasConferenceLink: false,
-            micCapturingBundleIDs: ["com.google.Chrome.helper"])
-        expect(MeetingDetector.candidate(from: meetCodeTab)?.title == "Google Meet",
-               "a code-only active Meet tab falls back to the product name")
-
-        let unrelatedTab = MeetingDetectionInput(
-            runningBundleIDs: ["com.google.Chrome"],
-            windowTitles: ["com.google.Chrome": ["Meetups near me – Eventbrite"]],
-            calendarTitle: nil, calendarEventID: nil, calendarHasConferenceLink: false)
-        expect(MeetingDetector.candidate(from: unrelatedTab) == nil,
-               "a tab merely starting with 'meet' never reads as a call")
-
-        expect(MeetingDetector.browserConference(
-            documentURL: "https://meet.google.com/landing") == nil,
-               "the Meet homepage is not a call")
-        expect(MeetingDetector.browserConference(
-            documentURL: "https://meet.google.com.evil.example/abc-defg-hij") == nil,
-               "a lookalike host is never accepted as Google Meet")
-        expect(MeetingDetector.browserConference(
-            documentURL: "https://teams.microsoft.com/l/meetup-join/abc")?.source
-                == "Microsoft Teams"
-               && MeetingDetector.browserConference(
-                    documentURL: "https://acme.webex.com/meet/person")?.source == "Webex",
-               "Teams and Webex join URLs use the same provider parser")
+        let meetCodeTab = meetingInput([chrome], titles: [chrome: ["Meet – abc-defg-hij"]], mic: chromeHelper)
+        let codeTabCandidate = candidate(meetCodeTab)
+        expect(codeTabCandidate?.title == "Google Meet", "a code-only active Meet tab falls back to the product name")
+        let unrelatedTab = meetingInput([chrome], titles: [chrome: ["Meetups near me – Eventbrite"]])
+        expect(candidate(unrelatedTab) == nil, "a tab merely starting with 'meet' never reads as a call")
+        let conferences: [(String, String?)] = [
+            ("https://meet.google.com/landing", nil), ("https://meet.google.com.evil.example/abc-defg-hij", nil),
+            ("https://teams.microsoft.com/l/meetup-join/abc", "Microsoft Teams"),
+            ("https://acme.webex.com/meet/person", "Webex"),
+        ]
+        expectTable("join URL provider (no homepage, no lookalike host)", conferences) {
+            MeetingDetector.browserConference(documentURL: $0)?.source
+        }
 
         // End-watch presence via titles: only call-specific ones count. Zoom
         // idling in the dock must not pin a recording to "still in a meeting",
         // and calendar events cannot see a call that ended early.
-        expect(MeetingDetector.activePresences(from: huddle).contains(MeetingPresence(
-            source: "Slack Huddle", channel: .native("Slack Huddle"), micBacked: true)),
+        expect(MeetingDetector.activePresences(from: huddle).contains(
+            MeetingPresence(source: "Slack Huddle", channel: .native("Slack Huddle"), micBacked: true)),
                "a live huddle microphone reads as attributable presence")
-        expect(MeetingDetector.activePresence(from: zoomCalendar) == nil,
-               "calendar plus an idle Zoom process is not an active call")
-        expect(MeetingDetector.activePresences(from: meetCodeTab).contains(where: {
-            $0.channel == .browser("com.google.Chrome") && $0.micBacked
-        }),
-               "an active Meet tab reads as an active call")
-        expect(MeetingDetector.activePresence(from: slackOnly) == nil,
-               "Slack without a huddle window is not an active call")
-
+        expect(presence(zoomCalendar) == nil, "calendar plus an idle Zoom process is not an active call")
+        expect(micPresent(meetCodeTab, .browser(chrome)), "an active Meet tab reads as an active call")
+        expect(presence(slackOnly) == nil, "Slack off the microphone without a huddle window is not an active call")
         // Title presence terms are stricter than suggestion scoring: windows
         // whose titles merely contain "call"/"meeting" (Teams Calls tab,
         // Zoom scheduling sheet) would otherwise pin presence forever and
         // end detection would silently never fire.
-        let teamsCallsTab = MeetingDetectionInput(
-            runningBundleIDs: ["com.microsoft.teams2"],
-            windowTitles: ["com.microsoft.teams2": ["Calls | Microsoft Teams"]],
-            calendarTitle: nil, calendarEventID: nil, calendarHasConferenceLink: false)
-        expect(MeetingDetector.activePresence(from: teamsCallsTab) == nil,
-               "the Teams Calls tab is not an active call")
-        let teamsLiveMeeting = MeetingDetectionInput(
-            runningBundleIDs: ["com.microsoft.teams2"],
-            windowTitles: ["com.microsoft.teams2": ["Meeting with Design | Microsoft Teams"]],
-            calendarTitle: nil, calendarEventID: nil, calendarHasConferenceLink: false)
-        expect(MeetingDetector.activePresence(from: teamsLiveMeeting)?.source == "Microsoft Teams",
-               "a live Teams meeting window is an active call")
-        let zoomScheduling = MeetingDetectionInput(
-            runningBundleIDs: ["us.zoom.xos"],
-            windowTitles: ["us.zoom.xos": ["Schedule Meeting"]],
-            calendarTitle: nil, calendarEventID: nil, calendarHasConferenceLink: false)
-        expect(MeetingDetector.activePresence(from: zoomScheduling) == nil,
-               "a Zoom scheduling sheet is not an active call")
+        let teams = "com.microsoft.teams2"
+        let titlePresence: [((String, String), String?)] = [
+            ((teams, "Calls | Microsoft Teams"), nil),
+            ((teams, "Meeting with Design | Microsoft Teams"), "Microsoft Teams"),
+            ((zoom, "Schedule Meeting"), nil),
+        ]
+        expectTable("only a live call's window title is active presence", titlePresence) {
+            presence(meetingInput([$0.0], titles: [$0.0: [$0.1]]))?.source
+        }
 
         // The microphone is the authoritative signal: an app holding an
-        // input stream IS in a call, titles regardless — and releasing it
+        // input stream IS in a call, titles regardless, and releasing it
         // ends one. This is what makes auto-stop safe.
-        let zoomOnMic = MeetingDetectionInput(
-            runningBundleIDs: ["us.zoom.xos"], windowTitles: [:],
-            calendarTitle: nil, calendarEventID: nil, calendarHasConferenceLink: false,
-            micCapturingBundleIDs: ["us.zoom.xos"])
-        let zoomOnMicCandidate = MeetingDetector.candidate(from: zoomOnMic)
-        expect(zoomOnMicCandidate?.sourceApp == "Zoom"
-               && zoomOnMicCandidate?.channel == .native("Zoom")
-               && zoomOnMicCandidate?.micBacked == true
-               && zoomOnMicCandidate?.callConfirmed == true,
+        let zoomOnMic = meetingInput([zoom], mic: [zoom])
+        let zoomOnMicCandidate = candidate(zoomOnMic)
+        expect(zoomOnMicCandidate?.sourceApp == "Zoom" && zoomOnMicCandidate?.channel == .native("Zoom")
+               && zoomOnMicCandidate?.micBacked == true && zoomOnMicCandidate?.callConfirmed == true,
                "Zoom holding the microphone is a call even with no titles at all")
-        expect(MeetingDetector.activePresence(from: zoomOnMic)
-               == MeetingPresence(
-                    source: "Zoom", channel: .native("Zoom"), micBacked: true),
+        expect(presence(zoomOnMic) == MeetingPresence(source: "Zoom", channel: .native("Zoom"), micBacked: true),
                "Zoom holding the microphone reads as mic-backed presence")
-
-        let slackQuiet = MeetingDetectionInput(
-            runningBundleIDs: ["com.tinyspeck.slackmacgap"],
-            windowTitles: ["com.tinyspeck.slackmacgap": ["Velora team — Slack"]],
-            calendarTitle: nil, calendarEventID: nil, calendarHasConferenceLink: false,
-            micCapturingBundleIDs: [])
-        expect(MeetingDetector.activePresence(from: slackQuiet) == nil,
-               "Slack off the microphone with no huddle window is not a call")
 
         // A browser mic alone is ambiguous. A matching conference Calendar
         // event can name a background call when Accessibility cannot see its tab.
-        let hiddenMeetTab = MeetingDetectionInput(
-            runningBundleIDs: ["com.google.Chrome"],
-            windowTitles: ["com.google.Chrome": ["Roadmap doc — Google Docs"]],
-            calendarTitle: nil, calendarEventID: nil, calendarHasConferenceLink: false,
-            micCapturingBundleIDs: ["com.google.Chrome"])
-        expect(MeetingDetector.candidate(from: hiddenMeetTab) == nil,
-               "a browser merely holding the mic never suggests recording by itself")
-        let hiddenMeetWithCalendar = MeetingDetectionInput(
-            runningBundleIDs: ["com.google.Chrome"],
-            windowTitles: ["com.google.Chrome": ["Roadmap doc — Google Docs"]],
-            calendarTitle: "Design sync", calendarEventID: "ev9",
-            calendarHasConferenceLink: true, calendarSource: "Google Meet",
-            calendarConferenceKey: MeetingDetector.browserConference(
-                documentURL: meetURL)!.key,
-            micCapturingBundleIDs: ["com.google.Chrome"])
-        let hiddenCandidate = MeetingDetector.candidate(from: hiddenMeetWithCalendar)
+        let docsTitle = [chrome: ["Roadmap doc — Google Docs"]]
+        let hiddenMeetTab = meetingInput([chrome], titles: docsTitle, mic: [chrome])
+        expect(candidate(hiddenMeetTab) == nil, "a browser merely holding the mic never suggests recording by itself")
+        let meetKey = MeetingDetector.browserConference(documentURL: meetURL)!.key
+        let hiddenCandidate = candidate(meetingInput(
+            [chrome], titles: docsTitle, mic: [chrome], calendar: ("Design sync", "ev9", "Google Meet", meetKey)))
         expect(hiddenCandidate != nil && hiddenCandidate?.micBacked == true,
                "calendar plus a browser on the mic finds the call behind a background tab")
-        expect(MeetingDetector.activePresences(from: hiddenMeetTab).contains(where: {
-            $0.channel == .browser("com.google.Chrome") && $0.micBacked
-        }),
-               "a browser on the microphone sustains an armed end watch")
+        expect(micPresent(hiddenMeetTab, .browser(chrome)), "a browser on the microphone sustains an armed end watch")
 
         // The process on the mic is routinely a helper, not the app: Chrome
         // captures in "com.google.Chrome.helper", Safari in the shared
         // WebKit GPU process, Electron apps in "<bundle>.helper" children.
-        let chromeHelperMeet = MeetingDetectionInput(
-            runningBundleIDs: ["com.google.Chrome"],
-            windowTitles: ["com.google.Chrome": ["Meet – abc-defg-hij"]],
-            calendarTitle: nil, calendarEventID: nil, calendarHasConferenceLink: false,
-            micCapturingBundleIDs: ["com.google.Chrome.helper"])
-        let chromeHelperCandidate = MeetingDetector.candidate(from: chromeHelperMeet)
-        expect(chromeHelperCandidate?.micBacked == true
-               && chromeHelperCandidate?.sourceApp == "Google Meet",
+        expect(codeTabCandidate?.micBacked == true && codeTabCandidate?.sourceApp == "Google Meet",
                "Chrome's helper process on the mic counts as the browser capturing")
-
-        let canaryHelper = Set(["com.google.Chrome.canary.helper"])
-        expect(MeetingDetector.capturedBrowserBundles(canaryHelper)
-               == Set(["com.google.Chrome.canary"])
-               && !MeetingDetector.browserMicMatch(
-                    bundle: "com.google.Chrome", captured: canaryHelper),
+        let canary = "com.google.Chrome.canary"
+        let canaryHelper: Set<String> = ["\(canary).helper"]
+        expect(MeetingDetector.capturedBrowserBundles(canaryHelper) == [canary]
+               && !MeetingDetector.browserMicMatch(bundle: chrome, captured: canaryHelper),
                "Chrome Canary's helper belongs only to the longest matching browser bundle")
-        let stablePageWithCanaryMic = MeetingDetectionInput(
-            runningBundleIDs: ["com.google.Chrome", "com.google.Chrome.canary"],
-            windowTitles: ["com.google.Chrome": ["Harshi Ko"]],
-            calendarTitle: nil, calendarEventID: nil, calendarHasConferenceLink: false,
-            browserPages: ["com.google.Chrome": [
-                MeetingBrowserPage(title: "Harshi Ko", documentURL: meetURL),
-            ]], micCapturingBundleIDs: canaryHelper)
-        expect(MeetingDetector.candidate(from: stablePageWithCanaryMic) == nil,
+        let stablePageWithCanaryMic = meetingInput(
+            [chrome, canary], titles: [chrome: ["Harshi Ko"]], pages: [chrome: [page("Harshi Ko")]], mic: canaryHelper)
+        expect(candidate(stablePageWithCanaryMic) == nil,
                "Canary microphone evidence cannot confirm a Meet page open in stable Chrome")
-        let canaryMeet = MeetingDetectionInput(
-            runningBundleIDs: ["com.google.Chrome", "com.google.Chrome.canary"],
-            windowTitles: ["com.google.Chrome.canary": ["Harshi Ko"]],
-            calendarTitle: nil, calendarEventID: nil, calendarHasConferenceLink: false,
-            browserPages: ["com.google.Chrome.canary": [
-                MeetingBrowserPage(title: "Harshi Ko", documentURL: meetURL),
-            ]], micCapturingBundleIDs: canaryHelper)
-        expect(MeetingDetector.candidate(from: canaryMeet)?.channel
-               == .browser("com.google.Chrome.canary")
-               && MeetingDetector.candidate(from: canaryMeet)?.micBacked == true,
+        let canaryMeet = candidate(meetingInput(
+            [chrome, canary], titles: [canary: ["Harshi Ko"]], pages: [canary: [page("Harshi Ko")]], mic: canaryHelper))
+        expect(canaryMeet?.channel == .browser(canary) && canaryMeet?.micBacked == true,
                "Chrome Canary's own Meet page receives its helper microphone evidence")
-        let safariWebKitGPU = MeetingDetectionInput(
-            runningBundleIDs: ["com.apple.Safari"], windowTitles: [:],
-            calendarTitle: nil, calendarEventID: nil, calendarHasConferenceLink: false,
-            micCapturingBundleIDs: ["com.apple.WebKit.GPU"])
-        expect(MeetingDetector.activePresences(from: safariWebKitGPU).contains(where: {
-            $0.channel == .browser("com.apple.Safari") && $0.micBacked
-        }),
+        expect(micPresent(meetingInput(["com.apple.Safari"], mic: ["com.apple.WebKit.GPU"]), .browser("com.apple.Safari")),
                "Safari captures via the WebKit GPU process and still reads as present")
-        let slackHelperHuddle = MeetingDetectionInput(
-            runningBundleIDs: ["com.tinyspeck.slackmacgap"], windowTitles: [:],
-            calendarTitle: nil, calendarEventID: nil, calendarHasConferenceLink: false,
-            micCapturingBundleIDs: ["com.tinyspeck.slackmacgap.helper"])
-        expect(MeetingDetector.activePresence(from: slackHelperHuddle)
-               == MeetingPresence(
-                    source: "Slack Huddle", channel: .native("Slack Huddle"),
-                    micBacked: true),
+        expect(presence(meetingInput([slack], mic: ["\(slack).helper"]))
+               == MeetingPresence(source: "Slack Huddle", channel: .native("Slack Huddle"), micBacked: true),
                "Slack's Electron helper on the mic reads as a live huddle")
 
         let secondMeetURL = "https://meet.google.com/xyz-wxyz-xyz"
         let secondMeetKey = MeetingDetector.browserConference(documentURL: secondMeetURL)!.key
-        let multipleMeetTabs = MeetingDetectionInput(
-            runningBundleIDs: ["com.google.Chrome"], windowTitles: [:],
-            calendarTitle: nil, calendarEventID: nil, calendarHasConferenceLink: false,
-            browserPages: ["com.google.Chrome": [
-                MeetingBrowserPage(title: "Person One", documentURL: meetURL),
-                MeetingBrowserPage(title: "Person Two", documentURL: secondMeetURL),
-            ]], micCapturingBundleIDs: ["com.google.Chrome.helper"])
-        expect(MeetingDetector.candidate(from: multipleMeetTabs)?.title == "Google Meet",
+        let twoTabs = [chrome: [page("Person One"), page("Person Two", secondMeetURL)]]
+        expect(candidate(meetingInput([chrome], pages: twoTabs, mic: chromeHelper))?.title == "Google Meet",
                "two open Meet tabs never assign an arbitrary person's title to the mic")
-        let correlatedTabs = MeetingDetectionInput(
-            runningBundleIDs: multipleMeetTabs.runningBundleIDs,
-            windowTitles: multipleMeetTabs.windowTitles,
-            calendarTitle: "Weekly design", calendarEventID: "calendar-2",
-            calendarHasConferenceLink: true, calendarSource: "Google Meet",
-            calendarConferenceKey: secondMeetKey,
-            browserPages: multipleMeetTabs.browserPages,
-            micCapturingBundleIDs: multipleMeetTabs.micCapturingBundleIDs)
-        expect(MeetingDetector.candidate(from: correlatedTabs)?.title == "Weekly design"
-               && MeetingDetector.candidate(from: correlatedTabs)?.key == secondMeetKey,
+        let correlated = candidate(meetingInput(
+            [chrome], pages: twoTabs, mic: chromeHelper,
+            calendar: ("Weekly design", "calendar-2", "Google Meet", secondMeetKey)))
+        expect(correlated?.title == "Weekly design" && correlated?.key == secondMeetKey,
                "Calendar selects and names only the browser tab with the same conference identity")
-
-        let unrelatedCalendar = MeetingDetectionInput(
-            runningBundleIDs: browserMeet.runningBundleIDs,
-            windowTitles: browserMeet.windowTitles,
-            calendarTitle: "Unrelated Zoom sales call", calendarEventID: "wrong-event",
-            calendarHasConferenceLink: true, calendarSource: "Zoom",
-            calendarConferenceKey: zoomLink.key,
-            browserPages: browserMeet.browserPages,
-            micCapturingBundleIDs: browserMeet.micCapturingBundleIDs)
-        expect(MeetingDetector.candidate(from: unrelatedCalendar)?.title == "Harshi Ko",
+        let unrelatedCalendar = meetingInput(
+            [chrome], titles: browserMeet.windowTitles, pages: browserMeet.browserPages, mic: chromeHelper,
+            calendar: ("Unrelated Zoom sales call", "wrong-event", "Zoom", zoomLink.key))
+        expect(candidate(unrelatedCalendar)?.title == "Harshi Ko",
                "an overlapping event for another provider cannot rename the detected call")
+        let simultaneous = meetingInput(
+            [chrome, slack], titles: browserMeet.windowTitles, pages: browserMeet.browserPages,
+            mic: ["\(chrome).helper", "\(slack).helper"])
+        expect(micPresent(simultaneous, .browser(chrome)) && micPresent(simultaneous, .native("Slack Huddle")),
+               "simultaneous browser and native calls are both observable")
 
-        let simultaneous = MeetingDetectionInput(
-            runningBundleIDs: ["com.google.Chrome", "com.tinyspeck.slackmacgap"],
-            windowTitles: browserMeet.windowTitles,
-            calendarTitle: nil, calendarEventID: nil, calendarHasConferenceLink: false,
-            browserPages: browserMeet.browserPages,
-            micCapturingBundleIDs: [
-                "com.google.Chrome.helper", "com.tinyspeck.slackmacgap.helper",
-            ])
-        let simultaneousPresence = MeetingDetector.activePresences(from: simultaneous)
-        expect(simultaneousPresence.contains(where: {
-            $0.channel == .browser("com.google.Chrome") && $0.micBacked
-        }) && simultaneousPresence.contains(where: {
-            $0.channel == .native("Slack Huddle") && $0.micBacked
-        }), "simultaneous browser and native calls are both observable")
-
-        let hostile = "\u{202E}  Design\n\t sync \u{0007}" + String(repeating: "x", count: 100)
-        let sanitized = MeetingDetector.sanitizedMeetingTitle(hostile)
-        expect(sanitized?.contains("\u{202E}") == false
-               && sanitized?.contains("\n") == false
-               && sanitized?.count == 80,
+        let sanitized = MeetingDetector.sanitizedMeetingTitle(
+            "\u{202E}  Design\n\t sync \u{0007}" + String(repeating: "x", count: 100))
+        expect(sanitized?.contains("\u{202E}") == false && sanitized?.contains("\n") == false && sanitized?.count == 80,
                "meeting titles remove controls, collapse whitespace, and stay bounded")
-
         // Only call-confirmed candidates may seed end watching; Calendar plus
-        // an idle app and an uncorrelated title must not.
-        expect(MeetingDetector.candidate(from: huddle)?.callConfirmed == true,
-               "a mic-backed huddle candidate is call-confirmed")
-        expect(MeetingDetector.candidate(from: zoomCalendar) == nil,
-               "a calendar-plus-idle-app candidate is rejected")
-        expect(MeetingDetector.candidate(from: huddleTitleOnly) == nil,
-               "title evidence alone is never treated as a started call")
+        // an idle app and an uncorrelated title are rejected above.
+        expect(huddleCandidate?.callConfirmed == true, "a mic-backed huddle candidate is call-confirmed")
 
-        func revalidationCandidate(
-            key: String = "call-key", micBacked: Bool,
-            channel: MeetingChannel = .browser("com.google.Chrome")
-        ) -> MeetingCandidate {
-            MeetingCandidate(
-                key: key, title: "Call", sourceApp: "Google Meet", channel: channel,
-                calendarEventID: nil, confidence: 100, callConfirmed: true,
-                micBacked: micBacked)
+        func call(_ key: String = "call-key", mic: Bool) -> MeetingCandidate {
+            MeetingCandidate(key: key, title: "Call", sourceApp: "Google Meet", channel: .browser(chrome),
+                             calendarEventID: nil, confidence: 100, callConfirmed: true, micBacked: mic)
         }
-        expect(!MeetingDetector.revalidationMatches(
-            expected: revalidationCandidate(micBacked: true),
-            current: revalidationCandidate(micBacked: false)),
-               "consent to a mic-confirmed call cannot transfer to weaker title evidence")
-        expect(MeetingDetector.revalidationMatches(
-            expected: revalidationCandidate(micBacked: true),
-            current: revalidationCandidate(micBacked: true))
-               && MeetingDetector.revalidationMatches(
-                    expected: revalidationCandidate(micBacked: false),
-                    current: revalidationCandidate(micBacked: true)),
-               "revalidation accepts the same live call and allows evidence to strengthen")
-        expect(!MeetingDetector.revalidationMatches(
-            expected: revalidationCandidate(micBacked: true),
-            current: revalidationCandidate(
-                key: "other-call", micBacked: true)),
-               "revalidation cannot transfer consent to another call identity")
-
-        let unknownMicSample = MeetingDetectionInput(
-            runningBundleIDs: ["us.zoom.xos"],
-            windowTitles: ["us.zoom.xos": ["Zoom Meeting"]],
-            calendarTitle: nil, calendarEventID: nil, calendarHasConferenceLink: false,
-            micCapturingBundleIDs: nil)
-        expect(!MeetingDetector.endWatchSampleIsReliable(unknownMicSample)
-               && MeetingDetector.endWatchSampleIsReliable(MeetingDetectionInput(
-                    runningBundleIDs: unknownMicSample.runningBundleIDs,
-                    windowTitles: unknownMicSample.windowTitles,
-                    calendarTitle: nil, calendarEventID: nil,
-                    calendarHasConferenceLink: false,
-                    micCapturingBundleIDs: [])),
+        let revalidations: [((String, expectedMic: Bool, currentKey: String, currentMic: Bool), Bool)] = [
+            (("consent cannot transfer to weaker title evidence", true, "call-key", false), false),
+            (("the same live call", true, "call-key", true), true),
+            (("evidence may strengthen", false, "call-key", true), true),
+            (("consent cannot transfer to another call identity", true, "other-call", true), false),
+        ]
+        expectTable("revalidation of consent", revalidations) {
+            MeetingDetector.revalidationMatches(
+                expected: call(mic: $0.expectedMic), current: call($0.currentKey, mic: $0.currentMic))
+        }
+        let zoomMeeting = [zoom: ["Zoom Meeting"]]
+        expect(!MeetingDetector.endWatchSampleIsReliable(meetingInput([zoom], titles: zoomMeeting, mic: nil))
+               && MeetingDetector.endWatchSampleIsReliable(meetingInput([zoom], titles: zoomMeeting)),
                "an unavailable mic probe is unknown and cannot accrue an end-watch absence")
 
-        let segmentEvent = EngineEvent.parse([
-            "event": "meeting_segment", "id": "job", "meeting_id": "m1",
-            "speaker": "me", "chunk_index": 2, "start_ms": 60_000,
-            "end_ms": 120_000, "text": "status update",
-        ])
-        if case .meetingSegment(let job, let segment) = segmentEvent {
+        if case .meetingSegment(let job, let segment) = EngineEvent.parse([
+            "event": "meeting_segment", "id": "job", "meeting_id": "m1", "speaker": "me", "chunk_index": 2,
+            "start_ms": 60_000, "end_ms": 120_000, "text": "status update",
+        ]) {
             expect(job == "job" && segment.speaker == .me && segment.chunkIndex == 2,
                    "meeting segment engine events preserve resumable cursor and channel")
         } else { expect(false, "expected meeting segment event") }
-
-        let notesEvent = EngineEvent.parse([
-            "event": "meeting_notes_ready", "meeting_id": "m1",
-            "summary": "Summary", "decisions": ["Ship"],
+        if case .meetingNotesReady(_, let meetingID, let notes) = EngineEvent.parse([
+            "event": "meeting_notes_ready", "meeting_id": "m1", "summary": "Summary", "decisions": ["Ship"],
             "action_items": ["Me: test"],
-        ])
-        if case .meetingNotesReady(_, let meetingID, let notes) = notesEvent {
-            expect(meetingID == "m1" && notes.decisions == ["Ship"]
-                   && notes.actionItems == ["Me: test"] && !notes.partial,
+        ]) {
+            expect(meetingID == "m1" && notes.decisions == ["Ship"] && notes.actionItems == ["Me: test"] && !notes.partial,
                    "structured meeting notes parse without lossy string encoding")
         } else { expect(false, "expected meeting notes event") }
-
-        let partialNotesEvent = EngineEvent.parse([
-            "event": "meeting_notes_ready", "meeting_id": "m1",
-            "summary": "Summary", "partial": true,
-        ])
-        if case .meetingNotesReady(_, _, let notes) = partialNotesEvent {
-            expect(notes.partial,
-                   "notes built from only some transcript sections say so")
+        if case .meetingNotesReady(_, _, let notes) = EngineEvent.parse([
+            "event": "meeting_notes_ready", "meeting_id": "m1", "summary": "Summary", "partial": true,
+        ]) {
+            expect(notes.partial, "notes built from only some transcript sections say so")
         } else { expect(false, "expected partial meeting notes event") }
-
-        let silentTrackEvent = EngineEvent.parse([
-            "event": "meeting_transcribed", "id": "job", "meeting_id": "m1",
-            "speaker": "me", "duration_s": 60, "chunks": 2, "silent": true,
-        ])
-        if case .meetingTranscribed(_, _, let speaker, _, _, let silent) = silentTrackEvent {
-            expect(speaker == .me && silent,
-                   "a digitally silent meeting track reaches the app flagged silent")
+        if case .meetingTranscribed(_, _, let speaker, _, _, let silent) = EngineEvent.parse([
+            "event": "meeting_transcribed", "id": "job", "meeting_id": "m1", "speaker": "me", "duration_s": 60,
+            "chunks": 2, "silent": true,
+        ]) {
+            expect(speaker == .me && silent, "a digitally silent meeting track reaches the app flagged silent")
         } else { expect(false, "expected meeting transcribed event") }
-
-        let busyEvent = EngineEvent.parse([
-            "event": "meeting_transcribe_failed", "id": "job", "meeting_id": "m1",
-            "speaker": "me", "error": "localized text may change", "code": "busy",
-        ])
-        if case .meetingTranscribeFailed(_, _, _, _, let code) = busyEvent {
+        if case .meetingTranscribeFailed(_, _, _, _, let code) = EngineEvent.parse([
+            "event": "meeting_transcribe_failed", "id": "job", "meeting_id": "m1", "speaker": "me",
+            "error": "localized text may change", "code": "busy",
+        ]) {
             expect(code == "busy", "meeting retry policy parses a stable machine error code")
         } else { expect(false, "expected meeting transcription failure event") }
-
-        let reprocessFailure = EngineEvent.parse([
-            "event": "reprocess_failed", "id": 42,
-            "error": "audio unavailable", "code": "invalid_file",
-        ])
-        if case .reprocessFailed(let id, _, let code) = reprocessFailure {
-            expect(id == 42 && code == "invalid_file",
-                   "history reprocess failures preserve row id and stable code")
+        if case .reprocessFailed(let id, _, let code) = EngineEvent.parse([
+            "event": "reprocess_failed", "id": 42, "error": "audio unavailable", "code": "invalid_file",
+        ]) {
+            expect(id == 42 && code == "invalid_file", "history reprocess failures preserve row id and stable code")
         } else { expect(false, "expected reprocess failure event") }
-
-        let interrupted = EngineEvent.parse([
+        if case .interrupted(let session, let duration) = EngineEvent.parse([
             "event": "interrupted", "session": "session-1", "duration_s": 12.5,
-        ])
-        if case .interrupted(let session, let duration) = interrupted {
+        ]) {
             expect(session == "session-1" && duration == 12.5,
                    "termination interruption acknowledgements preserve session identity")
         } else { expect(false, "expected interrupted event") }
-
-        let recovered = EngineEvent.parse([
-            "event": "interrupted_dictation", "session": "session-1",
-            "audio": "session-1.flac", "duration_s": 12.5,
-        ])
-        if case .interruptedDictation(let session, let audio, let duration) = recovered {
+        if case .interruptedDictation(let session, let audio, let duration) = EngineEvent.parse([
+            "event": "interrupted_dictation", "session": "session-1", "audio": "session-1.flac", "duration_s": 12.5,
+        ]) {
             expect(session == "session-1" && audio == "session-1.flac" && duration == 12.5,
                    "recovery events remain separate from live final events")
         } else { expect(false, "expected interrupted dictation event") }
@@ -8532,46 +7434,35 @@ enum Selftest {
         let gate = MeetingCaptureReadiness(requiresSystemAudio: true)
         expect(!gate.recordMicrophone(frames: 0, peak: 0),
                "an empty microphone callback cannot make meeting capture ready")
-        expect(!gate.recordMicrophone(frames: 256, peak: 0.2),
-               "microphone frames alone cannot claim full meeting capture")
-        expect(gate.missingTracks == [.systemAudio],
-               "startup health reports the exact missing system-audio track")
-        expect(gate.recordSystemAudio(frames: 256),
-               "the first healthy frame from both tracks makes capture ready")
-        expect(!gate.recordSystemAudio(frames: 256),
-               "meeting readiness fires exactly once")
+        expect(!gate.recordMicrophone(frames: 256, peak: 0.2), "microphone frames alone cannot claim full meeting capture")
+        expect(gate.missingTracks == [.systemAudio], "startup health reports the exact missing system-audio track")
+        expect(gate.recordSystemAudio(frames: 256), "the first healthy frame from both tracks makes capture ready")
+        expect(!gate.recordSystemAudio(frames: 256), "meeting readiness fires exactly once")
 
         let fallback = MeetingCaptureReadiness(requiresSystemAudio: true)
-        expect(!fallback.recordMicrophone(frames: 128, peak: 0.1),
-               "full capture waits for computer audio")
+        expect(!fallback.recordMicrophone(frames: 128, peak: 0.1), "full capture waits for computer audio")
         expect(fallback.continueWithoutSystemAudio(),
                "an explicit mic-only fallback becomes ready after microphone proof")
-        expect(fallback.missingTracks.isEmpty,
-               "a deliberate mic-only fallback no longer waits on a failed track")
+        expect(fallback.missingTracks.isEmpty, "a deliberate mic-only fallback no longer waits on a failed track")
 
         let noMic = MeetingCaptureReadiness(requiresSystemAudio: false)
         expect(!noMic.continueWithoutSystemAudio(),
                "mic-only capture still cannot start before microphone frames arrive")
-        expect(noMic.missingTracks == [.microphone],
-               "startup health names a missing microphone track")
-        expect(!noMic.microphoneDeliveredOnlySilence
-               && !noMic.continueWithSilentMicrophone(),
+        expect(noMic.missingTracks == [.microphone], "startup health names a missing microphone track")
+        expect(!noMic.microphoneDeliveredOnlySilence && !noMic.continueWithSilentMicrophone(),
                "a microphone that delivered nothing still fails startup")
 
         // Sep 2 and Sep 14 meetings: the mic delivered frames of exact zeros,
         // passed the frame check, and recorded nothing for the whole call.
         let zeros = MeetingCaptureReadiness(requiresSystemAudio: false)
-        expect(!zeros.recordMicrophone(frames: 512, peak: 0),
-               "exact-zero microphone frames do not prove the microphone works")
-        expect(zeros.missingTracks == [.microphone]
-               && zeros.microphoneDeliveredOnlySilence,
+        expect(!zeros.recordMicrophone(frames: 512, peak: 0), "exact-zero microphone frames do not prove the microphone works")
+        expect(zeros.missingTracks == [.microphone] && zeros.microphoneDeliveredOnlySilence,
                "startup health tells a silent microphone apart from a missing one")
         expect(zeros.continueWithSilentMicrophone(),
                "a silent microphone starts degraded so computer audio is still recorded")
         let late = MeetingCaptureReadiness(requiresSystemAudio: false)
         _ = late.recordMicrophone(frames: 512, peak: 0)
-        expect(late.recordMicrophone(frames: 512, peak: 0.01),
-               "the first audible microphone frame makes capture ready")
+        expect(late.recordMicrophone(frames: 512, peak: 0.01), "the first audible microphone frame makes capture ready")
         _ = zeros.recordMicrophone(frames: 512, peak: 0.01)
         expect(zeros.heardMicrophoneSound,
                "sound after a degraded silent start is still recorded, so startup can drop the flag")
@@ -8581,12 +7472,10 @@ enum Selftest {
         let broken = MeetingCaptureReadiness(requiresSystemAudio: false)
         _ = broken.recordMicrophone(frames: 512, peak: 0)
         broken.recordMicrophoneFailure("The disk is full")
-        expect(broken.microphoneFailure == "The disk is full"
-               && !broken.microphoneDeliveredOnlySilence
+        expect(broken.microphoneFailure == "The disk is full" && !broken.microphoneDeliveredOnlySilence
                && !broken.continueWithSilentMicrophone(),
                "a microphone failure during a silent startup fails startup instead of degrading")
-        expect(!broken.recordMicrophone(frames: 512, peak: 0.2)
-               && broken.missingTracks == [.microphone],
+        expect(!broken.recordMicrophone(frames: 512, peak: 0.2) && broken.missingTracks == [.microphone],
                "sound after a microphone failure never makes startup ready")
 
         // The engine calls a track silent when its peak is within one 16-bit
@@ -8595,99 +7484,67 @@ enum Selftest {
         // here and have its track skipped there.
         let oneStep: Float = 1.0 / 32_768
         let dither = MeetingCaptureReadiness(requiresSystemAudio: false)
-        expect(!dither.recordMicrophone(frames: 512, peak: oneStep)
-               && dither.microphoneDeliveredOnlySilence,
+        expect(!dither.recordMicrophone(frames: 512, peak: oneStep) && dither.microphoneDeliveredOnlySilence,
                "a microphone within one 16-bit step of zero is silent, as the engine judges it")
-        expect(dither.recordMicrophone(frames: 512, peak: 2 * oneStep),
-               "anything louder than one 16-bit step is sound")
+        expect(dither.recordMicrophone(frames: 512, peak: 2 * oneStep), "anything louder than one 16-bit step is sound")
+
+        // Level watches, fed 0.1 s at a time.
+        typealias LevelEvent = MeetingMicrophoneLevelWatch.Event
+        func observe(_ watch: inout MeetingMicrophoneLevelWatch, peak: Float, tenths: Int) -> [LevelEvent] {
+            var events: [LevelEvent] = []
+            for _ in 0..<tenths {
+                events += watch.observe(peak: peak, frames: 4_800, sampleRate: 48_000)
+            }
+            return events
+        }
         var ditherWatch = MeetingMicrophoneLevelWatch()
-        var ditherEvents: [MeetingMicrophoneLevelWatch.Event] = []
-        for _ in 0..<300 {
-            ditherEvents += ditherWatch.observe(peak: oneStep, frames: 4_800, sampleRate: 48_000)
-        }
-        expect(ditherEvents.contains(.silent(afterSound: false)),
+        expect(observe(&ditherWatch, peak: oneStep, tenths: 300).contains(.silent(afterSound: false)),
                "30 s within one 16-bit step of zero raises the silent-microphone alert")
-
-        let rate = 48_000.0
-        let tenth = 4_800
         var watch = MeetingMicrophoneLevelWatch()
-        var events: [MeetingMicrophoneLevelWatch.Event] = []
-        for _ in 0..<100 {
-            events += watch.observe(peak: 0.3, frames: tenth, sampleRate: rate)
-        }
-        expect(events == [.firstWindow(peak: 0.3)],
+        expect(observe(&watch, peak: 0.3, tenths: 100) == [.firstWindow(peak: 0.3)],
                "the first-10 s microphone peak is reported once for diagnostics")
-        events.removeAll()
-        for _ in 0..<299 {
-            events += watch.observe(peak: 0, frames: tenth, sampleRate: rate)
-        }
-        expect(events.isEmpty, "under 30 s of exact zeros is not yet a silent microphone")
-        events += watch.observe(peak: 0, frames: tenth, sampleRate: rate)
-        expect(events == [.silent(afterSound: true)],
+        expect(observe(&watch, peak: 0, tenths: 299).isEmpty, "under 30 s of exact zeros is not yet a silent microphone")
+        expect(observe(&watch, peak: 0, tenths: 1) == [.silent(afterSound: true)],
                "30 s of exact-zero samples after real sound reports a silent microphone")
-        events.removeAll()
-        for _ in 0..<400 {
-            events += watch.observe(peak: 0, frames: tenth, sampleRate: rate)
-        }
-        expect(events.isEmpty, "a continuing silence is reported only once")
-        events += watch.observe(peak: 0.0001, frames: tenth, sampleRate: rate)
-        expect(events == [.recovered], "sound after a reported silence clears the warning")
+        expect(observe(&watch, peak: 0, tenths: 400).isEmpty, "a continuing silence is reported only once")
+        expect(observe(&watch, peak: 0.0001, tenths: 1) == [.recovered], "sound after a reported silence clears the warning")
+        // About -70 dBFS, ten 16-bit steps: quiet, but not silence.
         var quietRoom = MeetingMicrophoneLevelWatch()
-        events.removeAll()
-        for _ in 0..<700 {
-            // About -70 dBFS, ten 16-bit steps: quiet, but not silence.
-            events += quietRoom.observe(peak: 0.0003, frames: tenth, sampleRate: rate)
-        }
-        expect(!events.contains(.silent(afterSound: true))
-               && !events.contains(.silent(afterSound: false)),
+        let quiet = observe(&quietRoom, peak: 0.0003, tenths: 700)
+        expect(!quiet.contains(.silent(afterSound: true)) && !quiet.contains(.silent(afterSound: false)),
                "a quiet room's noise floor is not digital silence")
-
         // Bluetooth HFP and Krisp can open with seconds of exact zeros. The
         // startup check flags that mic silent; its first sound must clear it.
         var lateStart = MeetingMicrophoneLevelWatch()
-        events.removeAll()
-        for _ in 0..<60 {
-            events += lateStart.observe(peak: 0, frames: tenth, sampleRate: rate)
-        }
-        events += lateStart.observe(peak: 0.2, frames: tenth, sampleRate: rate)
-        expect(events == [.firstSound],
+        let opening = observe(&lateStart, peak: 0, tenths: 60)
+        expect(opening + observe(&lateStart, peak: 0.2, tenths: 1) == [.firstSound],
                "the first sound after opening zeros is reported")
         var deadMic = MeetingMicrophoneLevelWatch()
-        events.removeAll()
-        for _ in 0..<300 {
-            events += deadMic.observe(peak: 0, frames: tenth, sampleRate: rate)
-        }
-        expect(events.contains(.silent(afterSound: false)),
+        expect(observe(&deadMic, peak: 0, tenths: 300).contains(.silent(afterSound: false)),
                "a microphone that never delivered sound is reported as such")
 
         var alert = MeetingSilenceAlert()
-        expect(alert.update(.neverHeard) == .alert,
-               "a microphone that never delivered sound raises the alarm")
-        expect(alert.update(.neverHeard) == .none,
-               "the 30 s watch repeating the startup flag raises no second alarm")
-        expect(alert.update(.sound) == .clear,
-               "sound clears the flag")
-        expect(alert.update(.afterSound) == .mark,
-               "zeros after real sound only mark the row")
+        expect(alert.update(.neverHeard) == .alert, "a microphone that never delivered sound raises the alarm")
+        expect(alert.update(.neverHeard) == .none, "the 30 s watch repeating the startup flag raises no second alarm")
+        expect(alert.update(.sound) == .clear, "sound clears the flag")
+        expect(alert.update(.afterSound) == .mark, "zeros after real sound only mark the row")
         expect(alert.update(.sound) == .clear && alert.update(.neverHeard) == .mark,
                "the alarm sounds at most once per meeting")
 
         let healthyStart = MeetingCaptureStart(
-            startedAt: Date(), systemAudio: true, micRelativePath: "m/me.caf",
-            systemRelativePath: "m/them.caf", warning: nil)
+            startedAt: Date(), systemAudio: true, micRelativePath: "m/me.caf", systemRelativePath: "m/them.caf",
+            warning: nil)
         var silentStart = healthyStart
         silentStart.microphoneSilent = true
         let micOnlyStart = MeetingCaptureStart(
-            startedAt: Date(), systemAudio: false, micRelativePath: "m/me.caf",
-            systemRelativePath: nil, warning: "Computer audio could not start.")
+            startedAt: Date(), systemAudio: false, micRelativePath: "m/me.caf", systemRelativePath: nil,
+            warning: "Computer audio could not start.")
         expect(MeetingCoordinator.startSound(for: healthyStart) == .start
                && MeetingCoordinator.startSound(for: silentStart) == nil
                && MeetingCoordinator.startSound(for: micOnlyStart) == nil,
                "only a healthy start plays the start sound")
 
-        if let int16 = AVAudioFormat(
-            commonFormat: .pcmFormatInt16, sampleRate: 48_000, channels: 1,
-            interleaved: true),
+        if let int16 = AVAudioFormat(commonFormat: .pcmFormatInt16, sampleRate: 48_000, channels: 1, interleaved: true),
            let buffer = AVAudioPCMBuffer(pcmFormat: int16, frameCapacity: 256),
            let stereo = AVAudioFormat(standardFormatWithSampleRate: 48_000, channels: 2),
            let floatBuffer = AVAudioPCMBuffer(pcmFormat: stereo, frameCapacity: 256) {
@@ -8698,11 +7555,9 @@ enum Selftest {
                 floatBuffer.floatChannelData?[0][index] = 0
                 floatBuffer.floatChannelData?[1][index] = 0
             }
-            expect(MeetingPCMLevel.peak(buffer) == 0,
-                   "an all-zero Int16 USB-mic buffer measures exactly zero")
+            expect(MeetingPCMLevel.peak(buffer) == 0, "an all-zero Int16 USB-mic buffer measures exactly zero")
             buffer.int16ChannelData?[0][200] = -16_384
-            expect(MeetingPCMLevel.peak(buffer) == 0.5,
-                   "Int16 peaks are measured against full scale")
+            expect(MeetingPCMLevel.peak(buffer) == 0.5, "Int16 peaks are measured against full scale")
             floatBuffer.floatChannelData?[1][10] = 0.25
             expect(MeetingPCMLevel.peak(floatBuffer) == 0.25,
                    "every channel of a non-interleaved Float32 buffer is measured")
@@ -8713,12 +7568,8 @@ enum Selftest {
         // Every layout MeetingTrackFormat accepts measures against the
         // engine's line: one 16-bit step (negative, to cover the sign) is
         // still silence, two steps are sound.
-        func pcmLevel(
-            _ format: AVAudioFormat?, write: (UnsafeMutableRawPointer) -> Void
-        ) -> Float? {
-            guard let format,
-                  let buffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: 4)
-            else { return nil }
+        func pcmLevel(_ format: AVAudioFormat?, write: (UnsafeMutableRawPointer) -> Void) -> Float? {
+            guard let format, let buffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: 4) else { return nil }
             buffer.frameLength = 4
             let list = UnsafeMutableAudioBufferListPointer(buffer.mutableAudioBufferList)
             for audio in list {
@@ -8730,178 +7581,120 @@ enum Selftest {
             return MeetingPCMLevel.peak(buffer)
         }
         func pcmFormat(
-            bytes: UInt32, bits: UInt32, channels: UInt32,
-            flags: AudioFormatFlags = kAudioFormatFlagIsSignedInteger
+            bytes: UInt32, bits: UInt32, channels: UInt32, flags: AudioFormatFlags = kAudioFormatFlagIsSignedInteger
         ) -> AVAudioFormat? {
             var description = AudioStreamBasicDescription(
                 mSampleRate: 48_000, mFormatID: kAudioFormatLinearPCM,
                 mFormatFlags: flags | (bytes * 8 == bits ? kAudioFormatFlagIsPacked : 0),
-                mBytesPerPacket: bytes * channels, mFramesPerPacket: 1,
-                mBytesPerFrame: bytes * channels, mChannelsPerFrame: channels,
-                mBitsPerChannel: bits, mReserved: 0)
+                mBytesPerPacket: bytes * channels, mFramesPerPacket: 1, mBytesPerFrame: bytes * channels,
+                mChannelsPerFrame: channels, mBitsPerChannel: bits, mReserved: 0)
             return AVAudioFormat(streamDescription: &description)
         }
         /// Writes the low `width` bytes of `pattern` as sample `index`,
         /// least significant byte first unless `bigEndian`.
         func storeSample(
-            _ pattern: UInt64, width: Int, at index: Int,
-            in data: UnsafeMutableRawPointer, bigEndian: Bool = false
+            _ pattern: UInt64, width: Int, at index: Int, in data: UnsafeMutableRawPointer, bigEndian: Bool = false
         ) {
             for offset in 0..<width {
                 let shift = 8 * (bigEndian ? width - 1 - offset : offset)
-                data.storeBytes(
-                    of: UInt8(truncatingIfNeeded: pattern >> shift),
-                    toByteOffset: index * width + offset, as: UInt8.self)
+                data.storeBytes(of: UInt8(truncatingIfNeeded: pattern >> shift), toByteOffset: index * width + offset,
+                                as: UInt8.self)
             }
         }
         func pattern(_ value: Int32) -> UInt64 { UInt64(bitPattern: Int64(value)) }
+        func common(_ format: AVAudioCommonFormat, _ channels: AVAudioChannelCount) -> AVAudioFormat? {
+            AVAudioFormat(commonFormat: format, sampleRate: 48_000, channels: channels, interleaved: channels == 1)
+        }
         let bigEndianFloat = kAudioFormatFlagIsFloat | kAudioFormatFlagIsBigEndian
         let bigEndianInteger = kAudioFormatFlagIsSignedInteger | kAudioFormatFlagIsBigEndian
         let layouts: [(String, AVAudioFormat?, (Int32) -> (UnsafeMutableRawPointer) -> Void)] = [
-            ("Int16",
-             AVAudioFormat(commonFormat: .pcmFormatInt16, sampleRate: 48_000,
-                           channels: 1, interleaved: true),
+            ("Int16", common(.pcmFormatInt16, 1),
              { steps in { $0.assumingMemoryBound(to: Int16.self)[2] = Int16(-steps) } }),
-            ("Int32",
-             AVAudioFormat(commonFormat: .pcmFormatInt32, sampleRate: 48_000,
-                           channels: 1, interleaved: true),
+            ("Int32", common(.pcmFormatInt32, 1),
              { steps in { $0.assumingMemoryBound(to: Int32.self)[2] = -steps << 16 } }),
-            ("Float32",
-             AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: 48_000,
-                           channels: 2, interleaved: false),
+            ("Float32", common(.pcmFormatFloat32, 2),
              { steps in { $0.assumingMemoryBound(to: Float.self)[2] = -Float(steps) * oneStep } }),
-            ("Float64",
-             AVAudioFormat(commonFormat: .pcmFormatFloat64, sampleRate: 48_000,
-                           channels: 2, interleaved: false),
-             { steps in {
-                 $0.assumingMemoryBound(to: Double.self)[2] = -Double(steps) * Double(oneStep)
-             } }),
+            ("Float64", common(.pcmFormatFloat64, 2),
+             { steps in { $0.assumingMemoryBound(to: Double.self)[2] = -Double(steps) * Double(oneStep) } }),
             // Frame 1, channel 1 of interleaved stereo: sample 3.
-            ("packed 24-bit",
-             pcmFormat(bytes: 3, bits: 24, channels: 2),
+            ("packed 24-bit", pcmFormat(bytes: 3, bits: 24, channels: 2),
              { steps in { storeSample(pattern(-steps << 8), width: 3, at: 3, in: $0) } }),
-            ("24-bit in 32",
-             pcmFormat(bytes: 4, bits: 24, channels: 1),
+            ("24-bit in 32", pcmFormat(bytes: 4, bits: 24, channels: 1),
              { steps in { storeSample(pattern(-steps << 8), width: 4, at: 2, in: $0) } }),
             ("24-bit in 32, aligned high",
              pcmFormat(bytes: 4, bits: 24, channels: 1,
                        flags: kAudioFormatFlagIsSignedInteger | kAudioFormatFlagIsAlignedHigh),
              { steps in { storeSample(pattern(-steps << 16), width: 4, at: 2, in: $0) } }),
-            ("big-endian Int16",
-             pcmFormat(bytes: 2, bits: 16, channels: 1, flags: bigEndianInteger),
+            ("big-endian Int16", pcmFormat(bytes: 2, bits: 16, channels: 1, flags: bigEndianInteger),
+             { steps in { storeSample(pattern(-steps), width: 2, at: 2, in: $0, bigEndian: true) } }),
+            ("big-endian packed 24-bit", pcmFormat(bytes: 3, bits: 24, channels: 1, flags: bigEndianInteger),
+             { steps in { storeSample(pattern(-steps << 8), width: 3, at: 2, in: $0, bigEndian: true) } }),
+            ("big-endian Float32", pcmFormat(bytes: 4, bits: 32, channels: 1, flags: bigEndianFloat),
              { steps in {
-                 storeSample(pattern(-steps), width: 2, at: 2, in: $0, bigEndian: true)
+                 storeSample(UInt64((-Float(steps) * oneStep).bitPattern), width: 4, at: 2, in: $0, bigEndian: true)
              } }),
-            ("big-endian packed 24-bit",
-             pcmFormat(bytes: 3, bits: 24, channels: 1, flags: bigEndianInteger),
+            ("big-endian Float64", pcmFormat(bytes: 8, bits: 64, channels: 1, flags: bigEndianFloat),
              { steps in {
-                 storeSample(pattern(-steps << 8), width: 3, at: 2, in: $0, bigEndian: true)
-             } }),
-            ("big-endian Float32",
-             pcmFormat(bytes: 4, bits: 32, channels: 1, flags: bigEndianFloat),
-             { steps in {
-                 storeSample(
-                     UInt64((-Float(steps) * oneStep).bitPattern), width: 4, at: 2,
-                     in: $0, bigEndian: true)
-             } }),
-            ("big-endian Float64",
-             pcmFormat(bytes: 8, bits: 64, channels: 1, flags: bigEndianFloat),
-             { steps in {
-                 storeSample(
-                     (-Double(steps) * Double(oneStep)).bitPattern, width: 8, at: 2,
-                     in: $0, bigEndian: true)
+                 storeSample((-Double(steps) * Double(oneStep)).bitPattern, width: 8, at: 2, in: $0, bigEndian: true)
              } }),
         ]
         for (name, format, sample) in layouts {
             let oneStepPeak = pcmLevel(format, write: sample(1))
             let twoStepPeak = pcmLevel(format, write: sample(2))
-            expect(oneStepPeak.map(MeetingPCMLevel.isSilent) == true
-                   && twoStepPeak.map(MeetingPCMLevel.isSilent) == false,
+            expect(oneStepPeak.map(MeetingPCMLevel.isSilent) == true && twoStepPeak.map(MeetingPCMLevel.isSilent) == false,
                    "\(name): one 16-bit step is silence and two are sound")
         }
-        let bigEndianTenth = pcmLevel(
-            pcmFormat(bytes: 8, bits: 64, channels: 1, flags: bigEndianFloat)
-        ) { storeSample(0.1.bitPattern, width: 8, at: 2, in: $0, bigEndian: true) }
+        let bigEndianTenth = pcmLevel(pcmFormat(bytes: 8, bits: 64, channels: 1, flags: bigEndianFloat)) {
+            storeSample(0.1.bitPattern, width: 8, at: 2, in: $0, bigEndian: true)
+        }
         expect(bigEndianTenth.map { abs($0 - 0.1) < 0.000_001 } == true,
                "a big-endian Float64 sample is read in its own byte order")
         // A header without a bit depth gives no scale: any nonzero byte is
         // sound, never a shift that reads silence.
         let noDepth = pcmFormat(bytes: 4, bits: 0, channels: 1)
         let noDepthZeros = pcmLevel(noDepth) { _ in }
-        let noDepthByte = pcmLevel(noDepth) {
-            $0.storeBytes(of: UInt8(1), toByteOffset: 8, as: UInt8.self)
-        }
-        expect(noDepthZeros == 0
-               && noDepthByte.map(MeetingPCMLevel.isSilent) == false,
+        let noDepthByte = pcmLevel(noDepth) { $0.storeBytes(of: UInt8(1), toByteOffset: 8, as: UInt8.self) }
+        expect(noDepthZeros == 0 && noDepthByte.map(MeetingPCMLevel.isSilent) == false,
                "an integer layout without a bit depth treats any nonzero byte as sound")
     }
 
     private static func testMeetingFailurePresentation() {
-        expect(
-            MeetingFailurePresentation.hudMessage(
-                "local notes generation failed (timeout_hard); retry")
+        expect(MeetingFailurePresentation.hudMessage("local notes generation failed (timeout_hard); retry")
                 == "Meeting notes timed out",
-            "meeting timeout HUD names the failed stage instead of a generic warning")
-        let state = HUDState.meetingFailure(
-            meetingID: "meeting-1", message: "Meeting notes timed out")
-        expect(
-            state.usesNativeMouseControls
-                && HUDView.capsuleMetrics(for: state, context: nil).size.width
-                    == HUDGeometry.errorWidth(for: "Meeting notes timed out"),
-            "meeting failure HUD owns Open and Retry without starting dictation")
+               "meeting timeout HUD names the failed stage instead of a generic warning")
+        let state = HUDState.meetingFailure(meetingID: "meeting-1", message: "Meeting notes timed out")
+        expect(state.usesNativeMouseControls && HUDView.capsuleMetrics(for: state, context: nil).size.width
+                == HUDGeometry.errorWidth(for: "Meeting notes timed out"),
+               "meeting failure HUD owns Open and Retry without starting dictation")
         var failures = MeetingFailureHUDQueue()
         failures.retain(meetingID: "first", message: "First failed")
         failures.retain(meetingID: "second", message: "Second failed")
         failures.remove(meetingID: "second")
-        expect(failures.first == .meetingFailure(
-            meetingID: "first", message: "First failed"),
-            "processing a second queued meeting cannot discard the first actionable failure")
+        expect(failures.first == .meetingFailure(meetingID: "first", message: "First failed"),
+               "processing a second queued meeting cannot discard the first actionable failure")
         failures.retain(meetingID: "second", message: "Second failed")
         failures.remove(meetingID: "first")
-        expect(failures.first == .meetingFailure(
-            meetingID: "second", message: "Second failed"),
-            "opening or retrying one failure replays the next retained failure")
-        expect(MeetingFailureHUDReplayPolicy.shouldShow(
-            dictationIsIdle: true, meetingIsIdle: true,
-            processorAllowsFailure: true, hudIsAvailable: true,
-            ownsVisibleHUD: false)
-               && MeetingFailureHUDReplayPolicy.shouldShow(
-                    dictationIsIdle: true, meetingIsIdle: true,
-                    processorAllowsFailure: true, hudIsAvailable: false,
-                    ownsVisibleHUD: true)
-               && !MeetingFailureHUDReplayPolicy.shouldShow(
-                    dictationIsIdle: false, meetingIsIdle: true,
-                    processorAllowsFailure: true, hudIsAvailable: true,
-                    ownsVisibleHUD: false),
+        expect(failures.first == .meetingFailure(meetingID: "second", message: "Second failed"),
+               "opening or retrying one failure replays the next retained failure")
+        func replay(dictationIdle: Bool = true, processorAllows: Bool = true, hud: Bool = true, owns: Bool = false) -> Bool {
+            MeetingFailureHUDReplayPolicy.shouldShow(
+                dictationIsIdle: dictationIdle, meetingIsIdle: true, processorAllowsFailure: processorAllows,
+                hudIsAvailable: hud, ownsVisibleHUD: owns)
+        }
+        expect(replay() && replay(hud: false, owns: true) && !replay(dictationIdle: false),
                "meeting failure replay waits for dictation release and may replace its own progress HUD")
-
         var retainedDuringWork = MeetingFailureHUDQueue()
         retainedDuringWork.retain(meetingID: "meeting-a", message: "A failed")
         retainedDuringWork.remove(meetingID: "meeting-b")
-        let replayDeniedWhileBProcesses = !MeetingFailureHUDReplayPolicy.shouldShow(
-            dictationIsIdle: true, meetingIsIdle: true,
-            processorAllowsFailure: false, hudIsAvailable: true,
-            ownsVisibleHUD: false)
-        let replayAttemptedWhenBBecomesIdle = !retainedDuringWork.isEmpty
-        let replayAllowedWhenBBecomesIdle = MeetingFailureHUDReplayPolicy.shouldShow(
-            dictationIsIdle: true, meetingIsIdle: true,
-            processorAllowsFailure: true, hudIsAvailable: true,
-            ownsVisibleHUD: false)
-        expect(replayDeniedWhileBProcesses
-               && replayAttemptedWhenBBecomesIdle
-               && replayAllowedWhenBBecomesIdle,
+        expect(!replay(processorAllows: false) && !retainedDuringWork.isEmpty && replay(),
                "processor processing-to-idle replays a failure retained behind queued work")
     }
 
     private static func testMeetingSystemAudioBackendPolicy() {
-        expect(
-            MeetingSystemAudioPolicy.backend(for: OperatingSystemVersion(
-                majorVersion: 14, minorVersion: 2, patchVersion: 0)) == .coreAudioTap,
-            "macOS 14.2 uses an audio-only Core Audio process tap")
-        expect(
-            MeetingSystemAudioPolicy.backend(for: OperatingSystemVersion(
-                majorVersion: 14, minorVersion: 1, patchVersion: 0)) == .unavailable,
-            "older systems fail honestly instead of opening a display-capture stream")
+        let backends: [((Int, Int), MeetingSystemAudioPolicy.Backend)] = [((14, 2), .coreAudioTap), ((14, 1), .unavailable)]
+        expectTable("macOS 14.2 taps audio only; older systems fail honestly, never a display stream", backends) {
+            MeetingSystemAudioPolicy.backend(for: OperatingSystemVersion(majorVersion: $0.0, minorVersion: $0.1, patchVersion: 0))
+        }
         expect(MeetingSystemAudioPolicy.relativePath(meetingID: "m1") == "m1/them.caf",
                "computer audio is stored as a crash-resilient CAF track")
         expect(MeetingCoordinator.consentDescription.count <= 110
@@ -8909,30 +7702,28 @@ enum Selftest {
                "meeting consent stays minimal while naming both recorded sources")
         // The pane, the HUD's recording line and VoiceOver name a recording's
         // sources with this pair; "system" and "computer" audio are retired.
-        expect(MeetingCoordinator.sourcesLabel(systemAudio: true) == "Mic + Mac audio"
-               && MeetingCoordinator.sourcesLabel(systemAudio: false) == "Mic only",
-               "a recording's sources read Mic + Mac audio or Mic only")
+        expectTable("a recording's sources", [(true, "Mic + Mac audio"), (false, "Mic only")]) {
+            MeetingCoordinator.sourcesLabel(systemAudio: $0)
+        }
         // A failed meeting states its cause once. When any other cause left
         // it without audio (failed capture, missing files, retention), the
         // line under it says so without guessing which source was at fault.
-        expect(MeetingsSettingsView.failureCaption(
-                   error: MeetingProcessor.noUsableAudioMessage, recoverable: false) == nil,
-               "a meeting that failed for lack of audio says so once")
-        expect(MeetingsSettingsView.failureCaption(
-                   error: "Meeting audio is missing or unreadable",
-                   recoverable: false) == "This meeting has no audio left to transcribe.",
-               "a failed meeting whose audio is gone says so without naming a source")
-        expect(MeetingsSettingsView.failureCaption(
-                   error: "Meeting audio is missing or unreadable", recoverable: true) == nil,
-               "a failed meeting that still has audio adds no caption")
+        let missing = "Meeting audio is missing or unreadable"
+        let captions: [((String, Bool), String?)] = [
+            ((MeetingProcessor.noUsableAudioMessage, false), nil),
+            ((missing, false), "This meeting has no audio left to transcribe."), ((missing, true), nil),
+        ]
+        expectTable("failed meeting caption", captions) {
+            MeetingsSettingsView.failureCaption(error: $0.0, recoverable: $0.1)
+        }
         // The Transcript card shows while processing adds lines, and after
         // that only when the meeting has some.
-        expect(MeetingTranscriptCard.shows(status: .processing, hasTranscript: false),
-               "a processing meeting shows its Transcript card before the first line lands")
-        expect(MeetingTranscriptCard.shows(status: .ready, hasTranscript: true)
-               && !MeetingTranscriptCard.shows(status: .ready, hasTranscript: false)
-               && !MeetingTranscriptCard.shows(status: .failed, hasTranscript: false),
-               "a finished meeting shows its Transcript card only when it has lines")
+        let shows: [((MeetingStatus, Bool), Bool)] = [
+            ((.processing, false), true), ((.ready, true), true), ((.ready, false), false), ((.failed, false), false),
+        ]
+        expectTable("Transcript card shows (status, has lines)", shows) {
+            MeetingTranscriptCard.shows(status: $0.0, hasTranscript: $0.1)
+        }
         // VoiceOver hears the transcript link as what it does, plus its state.
         let collapsed = MeetingTranscriptCard.linkAccessibility(expanded: false)
         let expanded = MeetingTranscriptCard.linkAccessibility(expanded: true)
@@ -8940,145 +7731,128 @@ enum Selftest {
                && expanded.label == "Hide Transcript" && expanded.value == "Expanded",
                "the transcript link reads Show or Hide Transcript with its expanded state")
         // The meetings list is one Tab stop, as a native table is: the arrows
-        // move within it and Return opens the focused meeting.
+        // move within it, and Return or Space opens the focused meeting.
         let listIDs = ["a", "b", "c"]
-        expect(MeetingListKeys.tabStop(nil, in: listIDs) == "a"
-               && MeetingListKeys.tabStop("b", in: listIDs) == "b"
-               && MeetingListKeys.tabStop("gone", in: listIDs) == "a"
-               && MeetingListKeys.tabStop(nil, in: []) == nil,
-               "the meetings list's Tab stop is the last focused row, else the first")
-        expect(MeetingListKeys.command(for: .downArrow, on: "a", in: listIDs) == .focus("b")
-               && MeetingListKeys.command(for: .upArrow, on: "b", in: listIDs) == .focus("a")
-               && MeetingListKeys.command(for: .upArrow, on: "a", in: listIDs) == nil
-               && MeetingListKeys.command(for: .downArrow, on: "c", in: listIDs) == nil,
-               "the arrows move through the meetings list and stop at its ends")
-        expect(MeetingListKeys.command(for: .return, on: "b", in: listIDs) == .open("b"),
-               "Return opens the focused meeting")
-        expect(MeetingListKeys.keys.contains(.space)
-               && MeetingListKeys.command(for: .space, on: "b", in: listIDs) == .open("b"),
-               "Space opens the focused meeting, as it presses a focused button")
+        let tabStops: [((String?, [String]), String?)] = [
+            ((nil, listIDs), "a"), (("b", listIDs), "b"), (("gone", listIDs), "a"), ((nil, []), nil),
+        ]
+        expectTable("the meetings list's Tab stop is the last focused row, else the first", tabStops) {
+            MeetingListKeys.tabStop($0.0, in: $0.1)
+        }
+        let keyCommands: [((KeyEquivalent, String), MeetingListKeys.Command?)] = [
+            ((.downArrow, "a"), .focus("b")), ((.upArrow, "b"), .focus("a")), ((.upArrow, "a"), nil),
+            ((.downArrow, "c"), nil), ((.return, "b"), .open("b")), ((.space, "b"), .open("b")),
+        ]
+        expectTable("meetings list key", keyCommands) { MeetingListKeys.command(for: $0.0, on: $0.1, in: listIDs) }
+        expect(MeetingListKeys.keys.contains(.space), "Space opens the focused meeting, as it presses a focused button")
         // An engine that keeps restarting stops the job. The message says
         // what happened, then which button goes on, unless the notes will
         // retry on their own.
         let stopped = "Velora's speech engine kept restarting, so processing stopped."
-        let restartMessages: [(job: MeetingProcessor.RestartedJob, message: String)] = [
+        let restartMessages: [(MeetingProcessor.RestartedJob, String)] = [
             (.transcription, stopped + " In Meetings, open this meeting and choose Retry."),
             (.recreate, stopped + " In Meetings, open this meeting and choose Retry Recreate."),
             (.notes(autoRetryLeft: true), stopped),
             (.notes(autoRetryLeft: false), stopped + " In Meetings, open this meeting and choose Retry Notes."),
         ]
-        for item in restartMessages {
-            let message = MeetingProcessor.engineRestartsMessage(for: item.job)
-            expect(message == item.message,
-                   "a \(item.job) job the engine stopped reads \(item.message) (got \(message))")
+        expectTable("stopped job message", restartMessages) { MeetingProcessor.engineRestartsMessage(for: $0) }
+        // A stopped job is a Recreate, a transcription, or notes; notes whose
+        // automatic retry is spent, or partial notes (no automatic retry),
+        // wait for Retry Notes.
+        let partial = MeetingNotes(summary: "Part.", partial: true)
+        let restarted: [((reprocessing: Bool, notesOnly: Bool, autoRetried: Bool, notes: MeetingNotes?),
+                         MeetingProcessor.RestartedJob)] = [
+            ((true, false, false, nil), .recreate), ((false, false, false, nil), .transcription),
+            ((false, true, false, MeetingNotes()), .notes(autoRetryLeft: true)),
+            ((false, true, true, MeetingNotes()), .notes(autoRetryLeft: false)),
+            ((false, true, false, partial), .notes(autoRetryLeft: false)),
+        ]
+        expectTable("stopped job", restarted) {
+            MeetingProcessor.restartedJob(
+                reprocessing: $0.reprocessing, notesOnly: $0.notesOnly, autoRetried: $0.autoRetried, notes: $0.notes)
         }
-        expect(MeetingProcessor.restartedJob(
-                   reprocessing: true, notesOnly: false, autoRetried: false, notes: nil) == .recreate
-               && MeetingProcessor.restartedJob(
-                   reprocessing: false, notesOnly: false, autoRetried: false, notes: nil) == .transcription
-               && MeetingProcessor.restartedJob(
-                   reprocessing: false, notesOnly: true, autoRetried: false,
-                   notes: MeetingNotes()) == .notes(autoRetryLeft: true),
-               "a stopped job is a Recreate, a transcription, or notes that still retry once")
-        expect(MeetingProcessor.restartedJob(
-                   reprocessing: false, notesOnly: true, autoRetried: true,
-                   notes: MeetingNotes()) == .notes(autoRetryLeft: false),
-               "notes whose automatic retry is spent wait for Retry Notes")
-        expect(MeetingProcessor.restartedJob(
-                   reprocessing: false, notesOnly: true, autoRetried: false,
-                   notes: MeetingNotes(summary: "Part.", partial: true)) == .notes(autoRetryLeft: false),
-               "partial notes get no automatic retry, so they wait for Retry Notes")
         // Back from a meeting, the list focuses it only when it lists it.
-        expect(MeetingsSettingsView.returnFocus(closing: "b", listed: listIDs) == "b"
-               && MeetingsSettingsView.returnFocus(closing: nil, listed: listIDs) == nil,
-               "the list focuses the meeting just closed")
-        expect(MeetingsSettingsView.returnFocus(closing: "gone", listed: listIDs) == nil,
-               "a meeting the list doesn't show leaves no focus request behind")
+        let returns: [(String?, String?)] = [("b", "b"), (nil, nil), ("gone", nil)]
+        expectTable("the list focuses the meeting just closed, if listed", returns) {
+            MeetingsSettingsView.returnFocus(closing: $0, listed: listIDs)
+        }
         // Another meeting starts closed; a changed record or readability
         // reads the same meeting's lines again.
-        expect(MeetingTranscriptLoader.update(
-                   meetingChanged: true, recordChanged: true, readableChanged: true) == .show
-               && MeetingTranscriptLoader.update(
-                   meetingChanged: false, recordChanged: true, readableChanged: false) == .refresh
-               && MeetingTranscriptLoader.update(
-                   meetingChanged: false, recordChanged: false, readableChanged: true) == .refresh
-               && MeetingTranscriptLoader.update(
-                   meetingChanged: false, recordChanged: false, readableChanged: false) == .none,
-               "a transcript shows another meeting, refreshes a changed one, or stays as it is")
+        let loaderUpdates: [((meeting: Bool, record: Bool, readable: Bool), MeetingTranscriptLoader.Update)] = [
+            ((true, true, true), .show), ((false, true, false), .refresh), ((false, false, true), .refresh),
+            ((false, false, false), .none),
+        ]
+        expectTable("transcript update on a changed", loaderUpdates) {
+            MeetingTranscriptLoader.update(meetingChanged: $0.meeting, recordChanged: $0.record, readableChanged: $0.readable)
+        }
         let paneRecord = MeetingRecord(
-            id: "a", title: "A", startedAt: Date(timeIntervalSince1970: 0),
-            endedAt: Date(timeIntervalSince1970: 60), status: .ready)
-        expect(MeetingsSettingsView.transcriptUpdate(
-                   shownID: "a", shownRecord: paneRecord, shownReadable: true,
-                   freshID: "a", freshRecord: paneRecord, freshReadable: true) == .none
-               && MeetingsSettingsView.transcriptUpdate(
-                   shownID: "a", shownRecord: paneRecord, shownReadable: true,
-                   freshID: "b", freshRecord: paneRecord, freshReadable: true) == .show
-               && MeetingsSettingsView.transcriptUpdate(
-                   shownID: "a", shownRecord: paneRecord, shownReadable: true,
-                   freshID: nil, freshRecord: paneRecord, freshReadable: true) == .show,
-               "a pane reload keeps the same meeting's transcript and closes another's")
+            id: "a", title: "A", startedAt: Date(timeIntervalSince1970: 0), endedAt: Date(timeIntervalSince1970: 60),
+            status: .ready)
+        let paneUpdates: [(String?, MeetingTranscriptLoader.Update)] = [("a", .none), ("b", .show), (nil, .show)]
+        expectTable("a pane reload keeps the same meeting's transcript and closes another's", paneUpdates) {
+            MeetingsSettingsView.transcriptUpdate(
+                shownID: "a", shownRecord: paneRecord, shownReadable: true,
+                freshID: $0, freshRecord: paneRecord, freshReadable: true)
+        }
         // The first transcription hides the transcript. Retry Notes, a
         // Recreate and the automatic notes retry run over a finished one.
-        expect(!MeetingTranscriptCard.loads(status: .processing, reprocessing: false, notesPending: false)
-               && MeetingTranscriptCard.loads(status: .ready, reprocessing: false, notesPending: false),
-               "a transcript is read once its first transcription is done")
-        expect(MeetingTranscriptCard.loads(status: .processing, reprocessing: true, notesPending: false)
-               && MeetingTranscriptCard.loads(status: .processing, reprocessing: false, notesPending: true),
-               "a Recreate or a notes retry keeps the finished transcript readable")
-        expect(MeetingCoordinator.State.preparing(title: "Starting…").isActive
-               && MeetingCoordinator.State.recording(
-                    id: "m1", title: "Call", startedAt: Date(), systemAudio: true,
-                    endDetected: false).isActive
-               && !MeetingCoordinator.State.suggesting(
-                    title: "Call", sourceApp: "Google Meet").isActive
-               && !MeetingCoordinator.State.idle.isActive,
-               "meeting capture exclusion covers capture work, not an unanswered suggestion")
-        expect(MeetingProcessingHUDPolicy.shouldShow(
-            dictationIsIdle: true, meetingIsIdle: true, hudAllowsMeetingProgress: true),
-               "meeting-note progress stays visible while the foreground is free")
-        expect(!MeetingProcessingHUDPolicy.shouldShow(
-            dictationIsIdle: false, meetingIsIdle: true, hudAllowsMeetingProgress: true)
-               && !MeetingProcessingHUDPolicy.shouldShow(
-                    dictationIsIdle: true, meetingIsIdle: false,
-                    hudAllowsMeetingProgress: true)
-               && !MeetingProcessingHUDPolicy.shouldShow(
-                    dictationIsIdle: true, meetingIsIdle: true,
-                    hudAllowsMeetingProgress: false),
-               "background meeting-note progress never overwrites capture or error UI")
+        let loads: [((MeetingStatus, reprocessing: Bool, notesPending: Bool), Bool)] = [
+            ((.processing, false, false), false), ((.ready, false, false), true),
+            ((.processing, true, false), true), ((.processing, false, true), true),
+        ]
+        expectTable("transcript readable (status, Recreate, notes retry)", loads) {
+            MeetingTranscriptCard.loads(status: $0.0, reprocessing: $0.reprocessing, notesPending: $0.notesPending)
+        }
+        let states: [(MeetingCoordinator.State, Bool)] = [
+            (.preparing(title: "Starting…"), true),
+            (.recording(id: "m1", title: "Call", startedAt: Date(), systemAudio: true, endDetected: false), true),
+            (.suggesting(title: "Call", sourceApp: "Google Meet"), false), (.idle, false),
+        ]
+        expectTable("meeting capture exclusion covers capture work, not an unanswered suggestion", states) {
+            $0.isActive
+        }
+        // Meeting-note progress stays visible while the foreground is free,
+        // and never overwrites capture or error UI.
+        let progress: [((dictationIdle: Bool, meetingIdle: Bool, hudAllows: Bool), Bool)] = [
+            ((true, true, true), true), ((false, true, true), false), ((true, false, true), false),
+            ((true, true, false), false),
+        ]
+        expectTable("background meeting-note progress HUD", progress) {
+            MeetingProcessingHUDPolicy.shouldShow(
+                dictationIsIdle: $0.dictationIdle, meetingIsIdle: $0.meetingIdle, hudAllowsMeetingProgress: $0.hudAllows)
+        }
     }
 
     /// A transcript expanded while its meeting processes waits for the
     /// result. Lines commit without a notification, so an early read would
     /// stick at "No transcript is available." once the meeting finished.
     private static func testMeetingTranscriptEarlyExpand() {
-        let root = FileManager.default.temporaryDirectory
-            .appendingPathComponent("velora-early-expand-\(UUID().uuidString)", isDirectory: true)
-        let store = MeetingStore(url: root.appendingPathComponent("meetings.sqlite3"), filesRoot: root)
+        let (store, root) = meetingScratchStore("early-expand")
+        // The notes window below outlives this test. With its store gone, the
+        // next tests' change posts reload it to "Meeting not found", which
+        // is what takes its cards off screen (their `onDisappear`).
         defer { try? FileManager.default.removeItem(at: root) }
-        let id = UUID().uuidString
-        store.insertProcessing(MeetingRecord(
-            id: id, title: "Early expand",
-            startedAt: Date(timeIntervalSince1970: 1_700_000_000),
-            endedAt: Date(timeIntervalSince1970: 1_700_000_060),
-            status: .processing))
-
+        let id = meetingSeed(store, "Early expand")
+        /// Replaces the meeting's microphone lines with `count` new ones.
+        func rewriteLines(_ prefix: String, count: Int = 3) {
+            store.deleteSegments(meetingID: id, remoteTrack: false)
+            for index in 0..<count {
+                store.appendSegment(meetingLine(id, .me, "\(prefix) line \(index).", chunk: index,
+                                                from: index * 2_000, to: (index + 1) * 2_000))
+            }
+        }
         let model = MeetingNotesWindowModel(store: store)
         model.show(meetingID: id)
-        expect(waitUntil { model.record?.status == .processing },
-               "the notes window opens a meeting that is still processing")
+        expect(waitUntil { model.record?.status == .processing }, "the notes window opens a meeting that is still processing")
         model.transcript.setExpanded(true)
-        _ = waitUntil(timeout: 0.3) { model.transcript.segments != nil }
-        expect(model.transcript.segments == nil && !model.transcript.loading,
+        // No read started, so none can land later.
+        expect(model.transcript.readCount == 0 && model.transcript.segments == nil && !model.transcript.loading,
                "a transcript expanded while its meeting processes caches nothing")
 
-        store.appendSegment(MeetingSegment(
-            meetingID: id, speaker: .me, chunkIndex: 0,
-            startMs: 0, endMs: 2_000, text: "Finished line."))
+        store.appendSegment(meetingLine(id, .me, "Finished line.", to: 2_000))
         store.complete(meetingID: id, notes: MeetingNotes(summary: "Done."))
         model.reload()
-        expect(waitUntil { model.record?.status == .ready },
-               "the notes window sees the meeting finish")
+        expect(waitUntil { model.record?.status == .ready }, "the notes window sees the meeting finish")
         expect(waitUntil { model.transcript.segments?.count == 1 },
                "an open transcript reads the finished lines when processing ends "
                + "(got \(model.transcript.segments?.count ?? -1) lines)")
@@ -9087,12 +7861,7 @@ enum Selftest {
         // new lines: the changed record drops them and the open card reads
         // the new ones.
         store.markProcessing(meetingID: id)
-        store.deleteSegments(meetingID: id, remoteTrack: false)
-        for index in 0..<3 {
-            store.appendSegment(MeetingSegment(
-                meetingID: id, speaker: .me, chunkIndex: index,
-                startMs: index * 2_000, endMs: (index + 1) * 2_000, text: "Redone line \(index)."))
-        }
+        rewriteLines("Redone")
         store.complete(meetingID: id, notes: MeetingNotes(summary: "Redone."))
         model.reload()
         expect(waitUntil { model.transcript.segments?.count == 3 },
@@ -9102,58 +7871,44 @@ enum Selftest {
         // Retry Notes lands and presents the same meeting again: its open
         // transcript stays open and reads the changed record.
         store.markProcessing(meetingID: id, notesPending: true)
-        store.appendSegment(MeetingSegment(
-            meetingID: id, speaker: .them, chunkIndex: 3,
-            startMs: 6_000, endMs: 8_000, text: "Retried line."))
+        store.appendSegment(meetingLine(id, .them, "Retried line.", chunk: 3, from: 6_000, to: 8_000))
         store.complete(meetingID: id, notes: MeetingNotes(summary: "Retried."))
         let readsBeforeRetry = model.transcript.readCount
         model.show(meetingID: id)
-        expect(model.transcript.expanded,
-               "presenting the same meeting again keeps its transcript open")
+        expect(model.transcript.expanded, "presenting the same meeting again keeps its transcript open")
         expect(waitUntil { model.transcript.segments?.count == 4 },
                "presenting the same meeting again reads its changed transcript "
                + "(got \(model.transcript.segments?.count ?? -1) lines)")
-        _ = waitUntil { model.record?.notes.summary == "Retried." && !model.transcript.loading }
+        waitUntil { model.record?.notes.summary == "Retried." && !model.transcript.loading }
         expect(model.transcript.readCount == readsBeforeRetry + 1,
                "presenting the same meeting again reads its lines once "
                + "(got \(model.transcript.readCount - readsBeforeRetry) reads)")
 
         // A Recreate whose notes match the old ones changes only the lines,
         // which the metadata leaves out. Presenting it again still reads them.
-        store.deleteSegments(meetingID: id, remoteTrack: false)
-        for index in 0..<3 {
-            store.appendSegment(MeetingSegment(
-                meetingID: id, speaker: .me, chunkIndex: index,
-                startMs: index * 2_000, endMs: (index + 1) * 2_000, text: "Recreated line \(index)."))
-        }
+        rewriteLines("Recreated")
         store.complete(meetingID: id, notes: MeetingNotes(summary: "Retried."))
         let readsBeforeRecreate = model.transcript.readCount
         model.show(meetingID: id)
         expect(waitUntil { model.transcript.segments?.first?.text == "Recreated line 0." },
                "presenting the same meeting again reads lines that changed under identical notes")
-        _ = waitUntil { !model.transcript.loading }
+        waitUntil { !model.transcript.loading }
         expect(model.transcript.readCount == readsBeforeRecreate + 1,
                "unchanged metadata still reads the lines once "
                + "(got \(model.transcript.readCount - readsBeforeRecreate) reads)")
 
         // A notification's reload right after `show` replaces the one show
         // started. The read show asked for still happens, once.
-        store.deleteSegments(meetingID: id, remoteTrack: false)
-        for index in 0..<3 {
-            store.appendSegment(MeetingSegment(
-                meetingID: id, speaker: .me, chunkIndex: index,
-                startMs: index * 2_000, endMs: (index + 1) * 2_000, text: "Again line \(index)."))
-        }
+        rewriteLines("Again")
         store.complete(meetingID: id, notes: MeetingNotes(summary: "Retried."))
         let readsBeforeRace = model.transcript.readCount
         model.show(meetingID: id)
         model.reload()
         expect(waitUntil { model.transcript.segments?.first?.text == "Again line 0." },
                "a reload right after show still reads the lines show asked for")
-        _ = waitUntil { !model.transcript.loading }
+        waitUntil { !model.transcript.loading }
         expect(model.transcript.readCount == readsBeforeRace + 1,
-               "a reload right after show reads the lines once "
-               + "(got \(model.transcript.readCount - readsBeforeRace) reads)")
+               "a reload right after show reads the lines once (got \(model.transcript.readCount - readsBeforeRace) reads)")
 
         // Closing the window forgets the card, as 0.25.0 did. The
         // controller's window is never ordered in.
@@ -9164,8 +7919,7 @@ enum Selftest {
         controller.model.transcript.setExpanded(true)
         expect(waitUntil { controller.model.transcript.segments?.count == 4 },
                "the window's transcript opens on the meeting's lines")
-        controller.windowWillClose(Notification(
-            name: NSWindow.willCloseNotification, object: controller.window))
+        controller.windowWillClose(Notification(name: NSWindow.willCloseNotification, object: controller.window))
         expect(!controller.model.transcript.expanded && controller.model.transcript.segments == nil,
                "closing the notes window closes its transcript and drops its lines")
         controller.model.show(meetingID: id)
@@ -9177,66 +7931,51 @@ enum Selftest {
         let loader = MeetingTranscriptLoader(store: store)
         loader.show(meetingID: id, readable: true)
         loader.setExpanded(true)
-        expect(waitUntil { loader.segments?.count == 4 },
-               "the pane's transcript loads when opened")
-        store.appendSegment(MeetingSegment(
-            meetingID: id, speaker: .them, chunkIndex: 4,
-            startMs: 8_000, endMs: 10_000, text: "Late line."))
+        expect(waitUntil { loader.segments?.count == 4 }, "the pane's transcript loads when opened")
+        store.appendSegment(meetingLine(id, .them, "Late line.", chunk: 4, from: 8_000, to: 10_000))
         loader.refresh(readable: true)
-        expect(loader.expanded,
-               "a changed record keeps an open transcript open")
+        expect(loader.expanded, "a changed record keeps an open transcript open")
         expect(loader.segments?.count == 4,
                "a changed record keeps the reader's lines on screen until the new read lands "
                + "(got \(loader.segments?.count ?? -1) lines)")
         expect(waitUntil { loader.segments?.count == 5 },
                "a changed record reads an open transcript again (got \(loader.segments?.count ?? -1) lines)")
         loader.refresh(readable: false)
-        expect(loader.segments == nil,
-               "a transcript that can't be read drops its lines")
+        expect(loader.segments == nil, "a transcript that can't be read drops its lines")
 
         // Closed mid-read, the card ignores that read. The main run loop
         // turns while it is closed, so the read's result arrives then and
         // must not land; opening it again reads afresh.
         loader.refresh(readable: true)
         loader.setExpanded(false)
-        expect(!loader.loading,
-               "closing a transcript stops the read in flight")
-        _ = waitUntil(timeout: 0.3) { false }
+        expect(!loader.loading, "closing a transcript stops the read in flight")
+        settle(0.3)
         expect(loader.segments == nil,
-               "a read that finishes after its transcript closed is ignored "
-               + "(got \(loader.segments?.count ?? -1) lines)")
-        store.appendSegment(MeetingSegment(
-            meetingID: id, speaker: .them, chunkIndex: 5,
-            startMs: 10_000, endMs: 12_000, text: "After close."))
+               "a read that finishes after its transcript closed is ignored (got \(loader.segments?.count ?? -1) lines)")
+        store.appendSegment(meetingLine(id, .them, "After close.", chunk: 5, from: 10_000, to: 12_000))
         loader.setExpanded(true)
         expect(waitUntil { loader.segments?.count == 6 },
-               "reopening a transcript closed mid-read reads it afresh "
-               + "(got \(loader.segments?.count ?? -1) lines)")
+               "reopening a transcript closed mid-read reads it afresh (got \(loader.segments?.count ?? -1) lines)")
 
         // Hide then Show reopens on the cached lines at once, as 0.25.0
         // did, and reads them again behind them.
-        _ = waitUntil { !loader.loading }
+        waitUntil { !loader.loading }
         loader.setExpanded(false)
-        expect(loader.segments?.count == 6,
-               "hiding a transcript keeps its lines (got \(loader.segments?.count ?? -1))")
+        expect(loader.segments?.count == 6, "hiding a transcript keeps its lines (got \(loader.segments?.count ?? -1))")
         let readsBeforeShow = loader.readCount
         loader.setExpanded(true)
         expect(loader.segments?.count == 6,
-               "showing a hidden transcript puts its lines back at once "
-               + "(got \(loader.segments?.count ?? -1))")
-        expect(waitUntil { !loader.loading } && loader.segments?.count == 6,
-               "showing a hidden transcript reads its lines again")
+               "showing a hidden transcript puts its lines back at once (got \(loader.segments?.count ?? -1))")
+        expect(waitUntil { !loader.loading } && loader.segments?.count == 6, "showing a hidden transcript reads its lines again")
         expect(loader.readCount == readsBeforeShow + 1,
-               "showing a hidden transcript reads its lines once "
-               + "(got \(loader.readCount - readsBeforeShow) reads)")
+               "showing a hidden transcript reads its lines once (got \(loader.readCount - readsBeforeShow) reads)")
 
         // A closed card's lines may go stale: a refresh drops them and
         // reads nothing until the card opens.
         loader.setExpanded(false)
         let readsBeforeRefresh = loader.readCount
         loader.refresh(readable: true)
-        expect(loader.segments == nil && !loader.loading
-               && loader.readCount == readsBeforeRefresh,
+        expect(loader.segments == nil && !loader.loading && loader.readCount == readsBeforeRefresh,
                "a closed transcript drops its lines on refresh and reads nothing")
     }
 
@@ -9245,65 +7984,33 @@ enum Selftest {
     /// names Retry Notes; a Recreate or transcription hint means the call
     /// site passed the job's stage or retry state wrong.
     private static func testMeetingEngineRestartStop() {
-        let root = FileManager.default.temporaryDirectory
-            .appendingPathComponent("velora-restart-stop-\(UUID().uuidString)", isDirectory: true)
-        let store = MeetingStore(url: root.appendingPathComponent("meetings.sqlite3"), filesRoot: root)
-        defer { try? FileManager.default.removeItem(at: root) }
-        let id = UUID().uuidString
-        store.insertProcessing(MeetingRecord(
-            id: id, title: "Restart stop",
-            startedAt: Date(timeIntervalSince1970: 1_700_000_000),
-            endedAt: Date(timeIntervalSince1970: 1_700_000_060),
-            status: .processing))
-        store.appendSegment(MeetingSegment(
-            meetingID: id, speaker: .me, chunkIndex: 0,
-            startMs: 0, endMs: 2_000, text: "Only line."))
-        store.markNotesFailed(meetingID: id, error: "Notes failed.")
-
+        let store = meetingScratchStore("restart-stop").store
+        let id = meetingNotesFailed(store, "Restart stop", "Only line.", speaker: .me, error: "Notes failed.")
         var commands: [[String: Any]] = []
-        let processor = MeetingProcessor(
-            store: store, engineIsReady: { true },
-            sendToEngine: { commands.append($0) })
+        let processor = MeetingProcessor(store: store, engineIsReady: { true }, sendToEngine: { commands.append($0) })
         processor.handleEngineStateChange(.ready)
-        expect(commands.last?["cmd"] as? String == "meeting_notes"
-               && store.notesAutoRetried(meetingID: id),
+        expect(commands.last?["cmd"] as? String == "meeting_notes" && store.notesAutoRetried(meetingID: id),
                "engine ready starts the claimed automatic notes retry")
-
         // Each restart before the third queues the job for the next ready.
-        let restarts = 3
-        for restart in 1...restarts {
+        for restart in 1...3 {
             processor.handleEngineStateChange(.launching)
-            if restart < restarts {
+            if restart < 3 {
                 processor.handleEngineStateChange(.ready)
             }
         }
-        let expected = "Velora's speech engine kept restarting, so processing stopped. "
-            + "In Meetings, open this meeting and choose Retry Notes."
-        let error = store.recordMetadata(id: id)?.error
-        expect(error == expected,
-               "a notes job the engine stopped names Retry Notes (got \(error ?? "nil"))")
+        expectEqual(store.recordMetadata(id: id)?.error,
+                    "Velora's speech engine kept restarting, so processing stopped. "
+                    + "In Meetings, open this meeting and choose Retry Notes.",
+                    "a notes job the engine stopped names Retry Notes")
     }
 
     /// The pane lists the 100 most recent meetings, and a meeting opened
     /// from search can be older. Its reload keeps it open all the same.
     private static func testMeetingsPaneOpenMeeting() {
-        let root = FileManager.default.temporaryDirectory
-            .appendingPathComponent("velora-open-meeting-\(UUID().uuidString)", isDirectory: true)
-        let store = MeetingStore(url: root.appendingPathComponent("meetings.sqlite3"), filesRoot: root)
-        defer { try? FileManager.default.removeItem(at: root) }
+        let store = meetingScratchStore("open-meeting").store
         let listed = 100
-        var oldestID = ""
-        for index in 0...listed {
-            let id = UUID().uuidString
-            if index == 0 {
-                oldestID = id
-            }
-            store.insertProcessing(MeetingRecord(
-                id: id, title: "Meeting \(index)",
-                startedAt: Date(timeIntervalSince1970: 1_700_000_000 + Double(index) * 3_600),
-                endedAt: Date(timeIntervalSince1970: 1_700_000_060 + Double(index) * 3_600),
-                status: .processing))
-        }
+        let ids = (0...listed).map { meetingSeed(store, "Meeting \($0)", at: 1_700_000_000 + Double($0) * 3_600) }
+        let oldestID = ids[0]
         expect(!store.recentMetadata(limit: listed).contains { $0.id == oldestID },
                "the oldest meeting is past the listed \(listed)")
         expect(MeetingsSettingsView.openMeeting(oldestID, in: store)?.id == oldestID,
@@ -9316,28 +8023,16 @@ enum Selftest {
     /// A notes window showing a meeting that is deleted turns to "Meeting
     /// not found": the delete posts the change its view reloads on.
     private static func testMeetingDeleteNotifies() {
-        let root = FileManager.default.temporaryDirectory
-            .appendingPathComponent("velora-delete-notifies-\(UUID().uuidString)", isDirectory: true)
-        let store = MeetingStore(url: root.appendingPathComponent("meetings.sqlite3"), filesRoot: root)
-        defer { try? FileManager.default.removeItem(at: root) }
-        let id = UUID().uuidString
-        store.insertProcessing(MeetingRecord(
-            id: id, title: "Deleted while open",
-            startedAt: Date(timeIntervalSince1970: 1_700_000_000),
-            endedAt: Date(timeIntervalSince1970: 1_700_000_060),
-            status: .processing))
+        let store = meetingScratchStore("delete-notifies").store
+        let id = meetingSeed(store, "Deleted while open")
         store.complete(meetingID: id, notes: MeetingNotes(summary: "Soon gone."))
-
         let model = MeetingNotesWindowModel(store: store)
         // As `MeetingNotesWindowView` does.
         let observer = NotificationCenter.default.addObserver(
-            forName: .veloraMeetingsChanged, object: nil, queue: .main) { _ in
-            model.reload()
-        }
+            forName: .veloraMeetingsChanged, object: nil, queue: .main) { _ in model.reload() }
         defer { NotificationCenter.default.removeObserver(observer) }
         model.show(meetingID: id)
-        expect(waitUntil { model.record?.id == id },
-               "the notes window opens the meeting")
+        expect(waitUntil { model.record?.id == id }, "the notes window opens the meeting")
         store.delete(meetingID: id)
         expect(waitUntil { model.record == nil && !model.loading },
                "deleting the meeting a notes window shows leaves it on Meeting not found")
@@ -9347,135 +8042,96 @@ enum Selftest {
     /// its audio and its search entry too. A trigger that aborts the delete
     /// stands in for the busy database.
     private static func testMeetingDeleteRefused() {
-        let root = FileManager.default.temporaryDirectory
-            .appendingPathComponent("velora-delete-refused-\(UUID().uuidString)", isDirectory: true)
-        let databaseURL = root.appendingPathComponent("meetings.sqlite3")
-        let store = MeetingStore(url: databaseURL, filesRoot: root)
-        defer { try? FileManager.default.removeItem(at: root) }
+        let (store, root) = meetingScratchStore("delete-refused")
         let id = UUID().uuidString
         let directory = root.appendingPathComponent(id, isDirectory: true)
         MeetingStore.ensurePrivateDirectory(directory)
-        FileManager.default.createFile(
-            atPath: directory.appendingPathComponent("me.caf").path, contents: Data(count: 16))
-        store.insertProcessing(MeetingRecord(
-            id: id, title: "Refused delete",
-            startedAt: Date(timeIntervalSince1970: 1_700_000_000),
-            endedAt: Date(timeIntervalSince1970: 1_700_000_060),
-            status: .processing, micPath: "\(id)/me.caf"))
+        FileManager.default.createFile(atPath: directory.appendingPathComponent("me.caf").path, contents: Data(count: 16))
+        meetingSeed(store, "Refused delete", id: id, mic: true)
         store.complete(meetingID: id, notes: MeetingNotes(summary: "Quarterly roadmap."))
 
         var handle: OpaquePointer?
-        guard sqlite3_open(databaseURL.path, &handle) == SQLITE_OK else {
-            expect(false, "the test opens the meeting database beside the store")
-            return
+        guard sqlite3_open(root.appendingPathComponent("meetings.sqlite3").path, &handle) == SQLITE_OK else {
+            return expect(false, "the test opens the meeting database beside the store")
         }
         defer { sqlite3_close(handle) }
+        func sql(_ statement: String) -> Bool { sqlite3_exec(handle, statement, nil, nil, nil) == SQLITE_OK }
+        func refuseDeletes(_ action: String) -> Bool {
+            sql("CREATE TRIGGER refuse_delete BEFORE DELETE ON meetings BEGIN SELECT \(action); END;")
+        }
+        func kept() -> Bool {
+            store.recordMetadata(id: id) != nil && FileManager.default.fileExists(atPath: directory.path)
+                && store.search("roadmap").contains { $0.meetingID == id }
+        }
         // Nothing changes, so nothing is announced: a refused delete posts
         // no `.veloraMeetingsChanged`. Earlier posts land first.
-        _ = waitUntil(timeout: 0.1) { false }
+        meetingDrainMain()
         var posts = 0
         let observer = NotificationCenter.default.addObserver(
-            forName: .veloraMeetingsChanged, object: nil, queue: .main) { _ in
-            posts += 1
-        }
+            forName: .veloraMeetingsChanged, object: nil, queue: .main) { _ in posts += 1 }
         defer { NotificationCenter.default.removeObserver(observer) }
 
         // Each trigger refuses the delete its own way: ABORT fails the step;
         // IGNORE skips the row and still reports DONE.
-        let refusals: [(name: String, action: String)] = [
-            ("ABORT", "RAISE(ABORT, 'refused')"),
-            ("IGNORE", "RAISE(IGNORE)"),
-        ]
-        for refusal in refusals {
-            expect(sqlite3_exec(handle, """
-                CREATE TRIGGER refuse_delete BEFORE DELETE ON meetings
-                BEGIN SELECT \(refusal.action); END;
-                """, nil, nil, nil) == SQLITE_OK,
-                   "the test installs the refusing \(refusal.name) trigger")
-            expect(!store.delete(meetingID: id),
-                   "a delete refused by \(refusal.name) reports that it failed")
-            expect(store.recordMetadata(id: id) != nil,
-                   "a delete refused by \(refusal.name) keeps the meeting")
+        for (name, action) in [("ABORT", "RAISE(ABORT, 'refused')"), ("IGNORE", "RAISE(IGNORE)")] {
+            expect(refuseDeletes(action), "the test installs the refusing \(name) trigger")
+            expect(!store.delete(meetingID: id), "a delete refused by \(name) reports that it failed")
+            expect(store.recordMetadata(id: id) != nil, "a delete refused by \(name) keeps the meeting")
             expect(FileManager.default.fileExists(atPath: directory.path),
-                   "a delete refused by \(refusal.name) keeps the meeting's audio")
+                   "a delete refused by \(name) keeps the meeting's audio")
             expect(store.search("roadmap").contains { $0.meetingID == id },
-                   "a delete refused by \(refusal.name) keeps the meeting's search entry")
-            expect(sqlite3_exec(handle, "DROP TRIGGER refuse_delete;", nil, nil, nil) == SQLITE_OK,
-                   "the test removes the refusing \(refusal.name) trigger")
+                   "a delete refused by \(name) keeps the meeting's search entry")
+            expect(sql("DROP TRIGGER refuse_delete;"), "the test removes the refusing \(name) trigger")
         }
 
         // After IGNORE the row check decides. A check SQLite fails (busy,
         // an error) can't tell that the row is gone, so everything stays.
-        expect(sqlite3_exec(handle, """
-            CREATE TRIGGER refuse_delete BEFORE DELETE ON meetings
-            BEGIN SELECT RAISE(IGNORE); END;
-            """, nil, nil, nil) == SQLITE_OK,
-               "the test installs the refusing IGNORE trigger again")
+        expect(refuseDeletes("RAISE(IGNORE)"), "the test installs the refusing IGNORE trigger again")
         for failure in [SQLITE_BUSY, SQLITE_ERROR] {
             store.rowCheckStepOverride = failure
-            expect(!store.delete(meetingID: id)
-                   && store.recordMetadata(id: id) != nil
-                   && FileManager.default.fileExists(atPath: directory.path)
-                   && store.search("roadmap").contains { $0.meetingID == id },
+            expect(!store.delete(meetingID: id) && kept(),
                    "a delete whose row check fails (\(failure)) keeps the meeting, its audio and search entry")
         }
         store.rowCheckStepOverride = nil
-        expect(sqlite3_exec(handle, "DROP TRIGGER refuse_delete;", nil, nil, nil) == SQLITE_OK,
-               "the test removes the refusing IGNORE trigger again")
-        _ = waitUntil(timeout: 0.1) { false }
-        expect(posts == 0,
-               "a refused delete announces no change (got \(posts) posts)")
+        expect(sql("DROP TRIGGER refuse_delete;"), "the test removes the refusing IGNORE trigger again")
+        meetingDrainMain()
+        expect(posts == 0, "a refused delete announces no change (got \(posts) posts)")
 
-        expect(store.delete(meetingID: id)
-               && store.recordMetadata(id: id) == nil
+        expect(store.delete(meetingID: id) && store.recordMetadata(id: id) == nil
                && !FileManager.default.fileExists(atPath: directory.path),
                "the same delete, once SQLite allows it, removes the meeting and its audio")
         var searchRows: OpaquePointer?
         var searchEntries: Int32 = -1
-        if sqlite3_prepare_v2(
-            handle, "SELECT count(*) FROM meeting_search WHERE meeting_id = '\(id)';",
-            -1, &searchRows, nil) == SQLITE_OK,
+        if sqlite3_prepare_v2(handle, "SELECT count(*) FROM meeting_search WHERE meeting_id = '\(id)';",
+                              -1, &searchRows, nil) == SQLITE_OK,
            sqlite3_step(searchRows) == SQLITE_ROW {
             searchEntries = sqlite3_column_int(searchRows, 0)
         }
         sqlite3_finalize(searchRows)
-        expect(searchEntries == 0,
-               "the delete removes the meeting's search entry (got \(searchEntries))")
+        expect(searchEntries == 0, "the delete removes the meeting's search entry (got \(searchEntries))")
 
         // No row at all still clears the files: the coordinator's cleanup
         // of a meeting that was never saved relies on it. With no meeting
         // gone, it announces nothing.
-        _ = waitUntil(timeout: 0.1) { false }
+        meetingDrainMain()
         let postsBeforeUnsaved = posts
-        let unsavedID = UUID().uuidString
-        let unsavedDirectory = root.appendingPathComponent(unsavedID, isDirectory: true)
+        let unsavedDirectory = root.appendingPathComponent(UUID().uuidString, isDirectory: true)
         MeetingStore.ensurePrivateDirectory(unsavedDirectory)
-        expect(store.delete(meetingID: unsavedID)
+        expect(store.delete(meetingID: unsavedDirectory.lastPathComponent)
                && !FileManager.default.fileExists(atPath: unsavedDirectory.path),
                "deleting a meeting that has no row removes its leftover audio")
-        _ = waitUntil(timeout: 0.1) { false }
+        meetingDrainMain()
         expect(posts == postsBeforeUnsaved,
                "a delete with no row announces no change (got \(posts - postsBeforeUnsaved) posts)")
 
         // The pane deletes before it forgets the meeting's job: a refused
         // delete keeps a meeting, so it keeps its queued job too.
-        let queuedID = UUID().uuidString
-        store.insertProcessing(MeetingRecord(
-            id: queuedID, title: "Queued notes",
-            startedAt: Date(timeIntervalSince1970: 1_700_003_600),
-            endedAt: Date(timeIntervalSince1970: 1_700_003_660),
-            status: .processing))
-        store.appendSegment(MeetingSegment(
-            meetingID: queuedID, speaker: .me, chunkIndex: 0,
-            startMs: 0, endMs: 2_000, text: "Queued line."))
-        store.markNotesFailed(meetingID: queuedID, error: "Notes failed.")
-        let processor = MeetingProcessor(
-            store: store, engineIsReady: { false }, sendToEngine: { _ in })
+        let queuedID = meetingNotesFailed(store, "Queued notes", "Queued line.", speaker: .me, at: 1_700_003_600,
+                                          error: "Notes failed.")
+        let processor = MeetingProcessor(store: store, engineIsReady: { false }, sendToEngine: { _ in })
         processor.enqueue(meetingID: queuedID)
         func waitsForEngine() -> Bool {
-            guard case .processing(let meetingID, _, _) = processor.state else {
-                return false
-            }
+            guard case .processing(let meetingID, _, _) = processor.state else { return false }
             return meetingID == queuedID
         }
         expect(waitsForEngine(), "the Retry Notes job waits for the engine")
@@ -9485,31 +8141,9 @@ enum Selftest {
         // pane offers Delete instead of listing a recording nothing runs.
         // Each capture starts with a microphone track Retry would accept.
         func insertAbandoned(_ title: String) -> (id: String, directory: URL) {
-            let abandonedID = UUID().uuidString
-            let abandonedDirectory = root.appendingPathComponent(abandonedID, isDirectory: true)
-            MeetingStore.ensurePrivateDirectory(abandonedDirectory)
-            if let format = AVAudioFormat(standardFormatWithSampleRate: 48_000, channels: 1),
-               let buffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: 9_600) {
-                buffer.frameLength = 9_600
-                if let samples = buffer.floatChannelData?[0] {
-                    for index in 0..<Int(buffer.frameLength) {
-                        samples[index] = sin(Float(index) * 0.04) * 0.1
-                    }
-                }
-                autoreleasepool {
-                    if let file = try? AVAudioFile(
-                        forWriting: abandonedDirectory.appendingPathComponent("me.caf"),
-                        settings: format.settings) {
-                        try? file.write(from: buffer)
-                    }
-                }
-            }
-            store.insertRecording(MeetingRecord(
-                id: abandonedID, title: title,
-                startedAt: Date(timeIntervalSince1970: 1_700_007_200),
-                endedAt: Date(timeIntervalSince1970: 1_700_007_200),
-                status: .recording, micPath: "\(abandonedID)/me.caf"))
-            return (abandonedID, abandonedDirectory)
+            let abandonedID = meetingSeed(store, title, at: 1_700_007_200, length: 0, mic: true, status: .recording,
+                                          tonesIn: root)
+            return (abandonedID, root.appendingPathComponent(abandonedID, isDirectory: true))
         }
         let abandoned = insertAbandoned("Discarded")
         expect(store.hasUsableAudio(relativePath: "\(abandoned.id)/me.caf"),
@@ -9519,21 +8153,14 @@ enum Selftest {
         let stuck = insertAbandoned("Stuck")
         let stuckTrack = stuck.directory.appendingPathComponent("me.caf")
 
-        expect(sqlite3_exec(handle, """
-            CREATE TRIGGER refuse_delete BEFORE DELETE ON meetings
-            BEGIN SELECT RAISE(ABORT, 'refused'); END;
-            """, nil, nil, nil) == SQLITE_OK,
-               "the test installs the refusing trigger for the pane and a discard")
+        expect(refuseDeletes("RAISE(ABORT, 'refused')"), "the test installs the refusing trigger for the pane and a discard")
         expect(!MeetingsSettingsView.deleteMeeting(queuedID, store: store, processor: processor),
                "the pane's delete reports a refusal")
-        expect(waitsForEngine(),
-               "a refused delete keeps the meeting's queued job")
-        _ = waitUntil(timeout: 0.1) { false }
+        expect(waitsForEngine(), "a refused delete keeps the meeting's queued job")
+        meetingDrainMain()
         let postsBeforeDiscard = posts
         var logged: [String] = []
-        MeetingCoordinator.deleteAbandoned(meetingID: abandoned.id, in: store) {
-            logged.append($0)
-        }
+        MeetingCoordinator.deleteAbandoned(meetingID: abandoned.id, in: store) { logged.append($0) }
         let abandonedRecord = store.recordMetadata(id: abandoned.id)
         expect(abandonedRecord?.status == .failed && abandonedRecord?.error != nil,
                "a discarded recording SQLite won't delete is left failed, not recording "
@@ -9541,46 +8168,35 @@ enum Selftest {
         expect(!FileManager.default.fileExists(atPath: abandoned.directory.path)
                && abandonedRecord.map { !store.hasAnyUsableAudio(for: $0) } == true,
                "a refused discard still removes the recording's audio, so the failed row offers no Retry")
-        expect(FileManager.default.fileExists(atPath: stuckTrack.path),
-               "a refused discard leaves a sibling meeting's audio")
+        expect(FileManager.default.fileExists(atPath: stuckTrack.path), "a refused discard leaves a sibling meeting's audio")
         expect(logged.isEmpty,
-               "a refused discard that removes its audio and marks the row failed logs nothing "
-               + "(\(logged.count) lines)")
-        _ = waitUntil(timeout: 0.1) { false }
+               "a refused discard that removes its audio and marks the row failed logs nothing (\(logged.count) lines)")
+        meetingDrainMain()
         expect(posts == postsBeforeDiscard + 1,
-               "a refused discard that marks the row failed refreshes the pane "
-               + "(got \(posts - postsBeforeDiscard) posts)")
+               "a refused discard that marks the row failed refreshes the pane (got \(posts - postsBeforeDiscard) posts)")
 
         // SQLite refuses the failed mark too. The row stays a recording
         // (with its audio gone, the next launch's recovery drops it), nothing
         // changed to announce, and the log is the only trail.
-        expect(sqlite3_exec(handle, """
-            CREATE TRIGGER refuse_update BEFORE UPDATE ON meetings
-            BEGIN SELECT RAISE(ABORT, 'refused'); END;
-            """, nil, nil, nil) == SQLITE_OK,
+        expect(sql("CREATE TRIGGER refuse_update BEFORE UPDATE ON meetings BEGIN SELECT RAISE(ABORT, 'refused'); END;"),
                "the test installs the trigger that also refuses the failed mark")
-        _ = waitUntil(timeout: 0.1) { false }
+        meetingDrainMain()
         let postsBeforeStuck = posts
-        MeetingCoordinator.deleteAbandoned(meetingID: stuck.id, in: store) {
-            logged.append($0)
-        }
+        MeetingCoordinator.deleteAbandoned(meetingID: stuck.id, in: store) { logged.append($0) }
         expect(store.recordMetadata(id: stuck.id)?.status == .recording,
                "a discard SQLite neither deletes nor marks failed leaves the recording row")
         expect(!FileManager.default.fileExists(atPath: stuck.directory.path),
                "a discard SQLite neither deletes nor marks failed still removes its audio")
         expect(logged.contains { $0.contains(stuck.id) },
                "a discard SQLite neither deletes nor marks failed is logged (\(logged.count) lines)")
-        _ = waitUntil(timeout: 0.1) { false }
+        meetingDrainMain()
         expect(posts == postsBeforeStuck,
                "a discard SQLite neither deletes nor marks failed announces no change "
                + "(got \(posts - postsBeforeStuck) posts)")
-        expect(sqlite3_exec(handle, "DROP TRIGGER refuse_update;", nil, nil, nil) == SQLITE_OK,
-               "the test removes the trigger that refused the failed mark")
-        expect(sqlite3_exec(handle, "DROP TRIGGER refuse_delete;", nil, nil, nil) == SQLITE_OK,
-               "the test removes the refusing trigger for the pane and a discard")
+        expect(sql("DROP TRIGGER refuse_update;"), "the test removes the trigger that refused the failed mark")
+        expect(sql("DROP TRIGGER refuse_delete;"), "the test removes the refusing trigger for the pane and a discard")
 
-        expect(MeetingsSettingsView.deleteMeeting(queuedID, store: store, processor: processor)
-               && processor.state == .idle,
+        expect(MeetingsSettingsView.deleteMeeting(queuedID, store: store, processor: processor) && processor.state == .idle,
                "a delete that goes through forgets the meeting's job")
         expect(MeetingsSettingsView.deleteMeeting(abandoned.id, store: store, processor: processor)
                && store.recordMetadata(id: abandoned.id) == nil,
@@ -9599,10 +8215,7 @@ enum Selftest {
     ///   <root>/<id>          -> .                   directoryToRoot
     private static func testMeetingAudioRemovalLinks() {
         enum PlantedLink: CaseIterable {
-            case directoryToSibling
-            case trackToSibling
-            case trackToDatabase
-            case directoryToRoot
+            case directoryToSibling, trackToSibling, trackToDatabase, directoryToRoot
         }
         struct Fixture {
             let root: URL
@@ -9610,46 +8223,30 @@ enum Selftest {
             let store: MeetingStore
             let siblingTrack: URL
             let id: String
+            var directory: URL { root.appendingPathComponent(id, isDirectory: true) }
         }
-        var roots: [URL] = []
-        defer { roots.forEach { try? FileManager.default.removeItem(at: $0) } }
-
         // Whether anything sits at `url` itself; a link is never followed.
         func entryExists(_ url: URL) -> Bool {
             (try? FileManager.default.attributesOfItem(atPath: url.path)) != nil
         }
-
         // A fresh root holding the database, a sibling meeting (its row
         // keeps it through a reopened store's orphan sweep) with a track,
         // and a new meeting id with `link` planted, or a plain directory
         // holding a track when there is no link.
         func makeFixture(_ link: PlantedLink?) -> Fixture {
-            let root = FileManager.default.temporaryDirectory
-                .appendingPathComponent("velora-audio-links-\(UUID().uuidString)", isDirectory: true)
-            roots.append(root)
-            let database = root.appendingPathComponent("meetings.sqlite3")
-            let store = MeetingStore(url: database, filesRoot: root)
+            let (store, root) = meetingScratchStore("audio-links")
             let siblingID = UUID().uuidString
-            let siblingDirectory = root.appendingPathComponent(siblingID, isDirectory: true)
-            let siblingTrack = siblingDirectory.appendingPathComponent("me.caf")
-            MeetingStore.ensurePrivateDirectory(siblingDirectory)
+            let siblingTrack = root.appendingPathComponent("\(siblingID)/me.caf")
+            MeetingStore.ensurePrivateDirectory(siblingTrack.deletingLastPathComponent())
             FileManager.default.createFile(atPath: siblingTrack.path, contents: Data(count: 16))
-            store.insertProcessing(MeetingRecord(
-                id: siblingID, title: "Sibling",
-                startedAt: Date(timeIntervalSince1970: 1_700_010_000),
-                endedAt: Date(timeIntervalSince1970: 1_700_010_060),
-                status: .processing, micPath: "\(siblingID)/me.caf"))
-
-            let id = UUID().uuidString
-            let directory = root.appendingPathComponent(id, isDirectory: true)
-            let fixture = Fixture(
-                root: root, database: database, store: store,
-                siblingTrack: siblingTrack, id: id)
+            meetingSeed(store, "Sibling", id: siblingID, at: 1_700_010_000, mic: true)
+            let fixture = Fixture(root: root, database: root.appendingPathComponent("meetings.sqlite3"), store: store,
+                                  siblingTrack: siblingTrack, id: UUID().uuidString)
+            let directory = fixture.directory
             guard let link else {
                 MeetingStore.ensurePrivateDirectory(directory)
                 FileManager.default.createFile(
-                    atPath: directory.appendingPathComponent("me.caf").path,
-                    contents: Data(count: 16))
+                    atPath: directory.appendingPathComponent("me.caf").path, contents: Data(count: 16))
                 return fixture
             }
             var linkPath = directory.path
@@ -9657,159 +8254,103 @@ enum Selftest {
             switch link {
             case .directoryToSibling:
                 break
-            case .trackToSibling:
+            case .trackToSibling, .trackToDatabase:
                 MeetingStore.ensurePrivateDirectory(directory)
                 linkPath = directory.appendingPathComponent("them.caf").path
-                destination = "../\(siblingID)/me.caf"
-            case .trackToDatabase:
-                MeetingStore.ensurePrivateDirectory(directory)
-                linkPath = directory.appendingPathComponent("them.caf").path
-                destination = "../\(database.lastPathComponent)"
+                destination = link == .trackToSibling ? "../\(siblingID)/me.caf" : "../meetings.sqlite3"
             case .directoryToRoot:
                 destination = "."
             }
-            try? FileManager.default.createSymbolicLink(
-                atPath: linkPath, withDestinationPath: destination)
+            try? FileManager.default.createSymbolicLink(atPath: linkPath, withDestinationPath: destination)
             expect((try? FileManager.default.destinationOfSymbolicLink(atPath: linkPath)) != nil,
                    "the test plants a \(link) link")
             return fixture
         }
-
         // A trigger stored in the database refuses every delete, from any
         // connection, after this one closes.
         func refuseDeletes(in database: URL) -> Bool {
-            var handle: OpaquePointer?
-            defer { sqlite3_close(handle) }
-            guard sqlite3_open(database.path, &handle) == SQLITE_OK else {
-                return false
-            }
-            return sqlite3_exec(handle, """
-                CREATE TRIGGER refuse_delete BEFORE DELETE ON meetings
-                BEGIN SELECT RAISE(ABORT, 'refused'); END;
-                """, nil, nil, nil) == SQLITE_OK
+            storeFixtureSQL(database, "CREATE TRIGGER refuse_delete BEFORE DELETE ON meetings BEGIN SELECT RAISE(ABORT, 'refused'); END;")
         }
-
         func insertAbandoned(_ fixture: Fixture) {
-            fixture.store.insertRecording(MeetingRecord(
-                id: fixture.id, title: "Abandoned",
-                startedAt: Date(timeIntervalSince1970: 1_700_010_000),
-                endedAt: Date(timeIntervalSince1970: 1_700_010_000),
-                status: .recording))
+            meetingSeed(fixture.store, "Abandoned", id: fixture.id, at: 1_700_010_000, length: 0, status: .recording)
         }
-
         // A recording row naming both tracks, so a removal that reaches
         // them goes through whatever link is planted. The sibling's 16-byte
         // track takes recovery's tiny-file branch; the database, several
         // SQLite pages, takes its unreadable-audio branch.
         func insertWithTracks(_ fixture: Fixture) {
-            fixture.store.insertRecording(MeetingRecord(
-                id: fixture.id, title: "Tracked",
-                startedAt: Date(timeIntervalSince1970: 1_700_010_000),
-                endedAt: Date(timeIntervalSince1970: 1_700_010_060),
-                status: .recording, micPath: "\(fixture.id)/me.caf",
-                systemPath: "\(fixture.id)/them.caf"))
+            meetingSeed(fixture.store, "Tracked", id: fixture.id, at: 1_700_010_000, mic: true, system: true,
+                        status: .recording)
         }
-
         // Nothing a link pointed at went with the removal.
         func expectTargetsSurvive(_ fixture: Fixture, _ link: PlantedLink, by remover: String) {
-            expect(entryExists(fixture.siblingTrack),
-                   "\(remover) behind a \(link) link leaves the sibling meeting's audio")
-            expect(entryExists(fixture.database),
-                   "\(remover) behind a \(link) link leaves the filesRoot and the database")
+            expect(entryExists(fixture.siblingTrack), "\(remover) behind a \(link) link leaves the sibling meeting's audio")
+            expect(entryExists(fixture.database), "\(remover) behind a \(link) link leaves the filesRoot and the database")
         }
-
-        // `<root>/<id>` itself is gone, and nothing a link pointed at went
-        // with it.
+        // `<root>/<id>` itself is gone, and nothing a link pointed at went with it.
         func expectContained(_ fixture: Fixture, _ link: PlantedLink, by remover: String) {
-            let directory = fixture.root.appendingPathComponent(fixture.id, isDirectory: true)
-            expect(!entryExists(directory),
-                   "\(remover) behind a \(link) link removes the meeting's own entry")
+            expect(!entryExists(fixture.directory), "\(remover) behind a \(link) link removes the meeting's own entry")
             expectTargetsSurvive(fixture, link, by: remover)
         }
 
-        // The coordinator's cleanup of an unsaved meeting: `delete` finds no
-        // row and removes the directory.
         for link in PlantedLink.allCases {
-            let fixture = makeFixture(link)
-            expect(fixture.store.delete(meetingID: fixture.id),
+            // The coordinator's cleanup of an unsaved meeting: `delete` finds
+            // no row and removes the directory.
+            let unsaved = makeFixture(link)
+            expect(unsaved.store.delete(meetingID: unsaved.id),
                    "deleting an unsaved meeting behind a \(link) link succeeds")
-            expectContained(fixture, link, by: "a delete")
-        }
+            expectContained(unsaved, link, by: "a delete")
 
-        // A capture Velora abandoned whose delete SQLite refuses: the
-        // coordinator removes its audio through the store.
-        for link in PlantedLink.allCases {
-            let fixture = makeFixture(link)
-            insertAbandoned(fixture)
-            expect(refuseDeletes(in: fixture.database),
-                   "the test refuses deletes behind a \(link) link")
+            // A capture Velora abandoned whose delete SQLite refuses: the
+            // coordinator removes its audio through the store.
+            let discarded = makeFixture(link)
+            insertAbandoned(discarded)
+            expect(refuseDeletes(in: discarded.database), "the test refuses deletes behind a \(link) link")
             var logged: [String] = []
-            MeetingCoordinator.deleteAbandoned(meetingID: fixture.id, in: fixture.store) {
-                logged.append($0)
-            }
-            expectContained(fixture, link, by: "a refused discard")
-            expect(logged.isEmpty,
-                   "a refused discard behind a \(link) link logs nothing (\(logged.count) lines)")
-        }
+            MeetingCoordinator.deleteAbandoned(meetingID: discarded.id, in: discarded.store) { logged.append($0) }
+            expectContained(discarded, link, by: "a refused discard")
+            expect(logged.isEmpty, "a refused discard behind a \(link) link logs nothing (\(logged.count) lines)")
 
-        // Launch recovery drops a recording row that left no audio, and its
-        // directory with it.
-        for link in PlantedLink.allCases {
-            let fixture = makeFixture(link)
-            insertAbandoned(fixture)
-            _ = MeetingStore(url: fixture.database, filesRoot: fixture.root)
-            expectContained(fixture, link, by: "launch recovery")
-        }
+            // Launch recovery drops a recording row that left no audio, and
+            // its directory with it; it removes a named track it can't use
+            // (tiny or unreadable) before it drops the row.
+            let empty = makeFixture(link)
+            insertAbandoned(empty)
+            _ = meetingStoreAt(empty.root)
+            expectContained(empty, link, by: "launch recovery")
+            let tracked = makeFixture(link)
+            insertWithTracks(tracked)
+            _ = meetingStoreAt(tracked.root)
+            expectContained(tracked, link, by: "launch recovery of named tracks")
 
-        // Launch recovery removes a named track it can't use (tiny or
-        // unreadable) before it drops the row.
-        for link in PlantedLink.allCases {
-            let fixture = makeFixture(link)
-            insertWithTracks(fixture)
-            _ = MeetingStore(url: fixture.database, filesRoot: fixture.root)
-            expectContained(fixture, link, by: "launch recovery of named tracks")
-        }
-
-        // Audio retention removes a finished meeting's tracks and keeps its
-        // directory: a link planted as a track goes, and a link planted as
-        // the directory keeps retention out of what it points at.
-        let trackLinks: [PlantedLink] = [.trackToSibling, .trackToDatabase]
-        for link in PlantedLink.allCases {
-            let fixture = makeFixture(link)
-            insertWithTracks(fixture)
-            fixture.store.markFailed(meetingID: fixture.id, error: "Old capture.")
-            fixture.store.pruneAudio(olderThanDays: 1)
+            // Audio retention removes a finished meeting's tracks and keeps
+            // its directory: a link planted as a track goes, and a link
+            // planted as the directory keeps retention out of what it points at.
+            let retained = makeFixture(link)
+            insertWithTracks(retained)
+            retained.store.markFailed(meetingID: retained.id, error: "Old capture.")
+            retained.store.pruneAudio(olderThanDays: 1)
             // Retention runs on the store's queue; a read waits behind it.
-            let pruned = fixture.store.recordMetadata(id: fixture.id)
+            let pruned = retained.store.recordMetadata(id: retained.id)
             expect(pruned != nil && pruned?.micPath == nil && pruned?.systemPath == nil,
                    "retention behind a \(link) link clears the meeting's tracks")
-            expectTargetsSurvive(fixture, link, by: "retention")
-            guard trackLinks.contains(link) else {
-                continue
+            expectTargetsSurvive(retained, link, by: "retention")
+            if link == .trackToSibling || link == .trackToDatabase {
+                expect(!entryExists(retained.directory.appendingPathComponent("them.caf")),
+                       "retention removes the planted \(link) link itself")
             }
-            let planted = fixture.root.appendingPathComponent(fixture.id, isDirectory: true)
-                .appendingPathComponent("them.caf")
-            expect(!entryExists(planted),
-                   "retention removes the planted \(link) link itself")
         }
 
         // A removal the file system refuses leaves the audio in place, so the
         // coordinator logs it.
         let locked = makeFixture(nil)
-        let lockedDirectory = locked.root.appendingPathComponent(locked.id, isDirectory: true)
         insertAbandoned(locked)
-        expect(refuseDeletes(in: locked.database),
-               "the test refuses deletes for the locked discard")
-        try? FileManager.default.setAttributes(
-            [.posixPermissions: 0o500], ofItemAtPath: lockedDirectory.path)
+        expect(refuseDeletes(in: locked.database), "the test refuses deletes for the locked discard")
+        try? FileManager.default.setAttributes([.posixPermissions: 0o500], ofItemAtPath: locked.directory.path)
         var lockedLog: [String] = []
-        MeetingCoordinator.deleteAbandoned(meetingID: locked.id, in: locked.store) {
-            lockedLog.append($0)
-        }
-        try? FileManager.default.setAttributes(
-            [.posixPermissions: 0o700], ofItemAtPath: lockedDirectory.path)
-        expect(entryExists(lockedDirectory),
-               "the file system refuses to remove the locked discard's audio")
+        MeetingCoordinator.deleteAbandoned(meetingID: locked.id, in: locked.store) { lockedLog.append($0) }
+        try? FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: locked.directory.path)
+        expect(entryExists(locked.directory), "the file system refuses to remove the locked discard's audio")
         expect(lockedLog.contains { $0.contains(locked.id) },
                "a discard whose audio stays is logged (\(lockedLog.count) lines)")
     }
@@ -9819,29 +8360,16 @@ enum Selftest {
     /// look like no meetings and take every meeting's audio, so it sweeps
     /// nothing; a child that isn't a UUID-named capture is never swept.
     private static func testMeetingOrphanSweep() {
-        let root = FileManager.default.temporaryDirectory
-            .appendingPathComponent("velora-orphan-sweep-\(UUID().uuidString)", isDirectory: true)
-        let databaseURL = root.appendingPathComponent("meetings.sqlite3")
-        let store = MeetingStore(url: databaseURL, filesRoot: root)
-        defer { try? FileManager.default.removeItem(at: root) }
-        func exists(_ url: URL) -> Bool {
-            FileManager.default.fileExists(atPath: url.path)
-        }
-
+        let (store, root) = meetingScratchStore("orphan-sweep")
+        let exists = { (url: URL) in FileManager.default.fileExists(atPath: url.path) }
         // Two meetings, so the failing read returns one row before it stops.
-        var meetingDirectories: [URL] = []
-        for title in ["First", "Second"] {
+        let meetingDirectories = ["First", "Second"].map { title -> URL in
             let id = UUID().uuidString
             let directory = root.appendingPathComponent(id, isDirectory: true)
             MeetingStore.ensurePrivateDirectory(directory)
-            FileManager.default.createFile(
-                atPath: directory.appendingPathComponent("me.caf").path, contents: Data(count: 16))
-            store.insertProcessing(MeetingRecord(
-                id: id, title: title,
-                startedAt: Date(timeIntervalSince1970: 1_700_020_000),
-                endedAt: Date(timeIntervalSince1970: 1_700_020_060),
-                status: .processing, micPath: "\(id)/me.caf"))
-            meetingDirectories.append(directory)
+            FileManager.default.createFile(atPath: directory.appendingPathComponent("me.caf").path, contents: Data(count: 16))
+            meetingSeed(store, title, id: id, at: 1_700_020_000, mic: true)
+            return directory
         }
         let orphan = root.appendingPathComponent(UUID().uuidString, isDirectory: true)
         MeetingStore.ensurePrivateDirectory(orphan)
@@ -9849,29 +8377,23 @@ enum Selftest {
         MeetingStore.ensurePrivateDirectory(userFolder)
 
         MeetingStore.orphanSweepStepOverride = SQLITE_BUSY
-        let logged = captureStandardError {
-            _ = MeetingStore(url: databaseURL, filesRoot: root)
-        }
+        let logged = captureStandardError { _ = meetingStoreAt(root) }
         MeetingStore.orphanSweepStepOverride = nil
         expect(meetingDirectories.allSatisfy(exists) && exists(orphan) && exists(userFolder),
                "a launch whose read of meetings stops early sweeps nothing")
         expect(logged?.contains("orphan sweep skipped (\(SQLITE_BUSY))") == true,
                "a launch that skips the sweep logs why (stderr captured: \(logged != nil))")
-
-        _ = MeetingStore(url: databaseURL, filesRoot: root)
-        expect(!exists(orphan),
-               "a launch removes a capture directory no meeting names")
-        expect(meetingDirectories.allSatisfy(exists),
-               "a launch keeps every meeting's audio")
-        expect(exists(userFolder),
-               "a launch keeps a folder in the meetings directory that isn't a capture")
+        _ = meetingStoreAt(root)
+        expect(!exists(orphan), "a launch removes a capture directory no meeting names")
+        expect(meetingDirectories.allSatisfy(exists), "a launch keeps every meeting's audio")
+        expect(exists(userFolder), "a launch keeps a folder in the meetings directory that isn't a capture")
     }
 
     /// Runs `body` with standard error sent to a pipe and returns what was
     /// written there, so a test can read a store's NSLog line. One store's
-    /// lines stay far below the pipe's 64 KB, so `body` never blocks.
-    /// Nil when stderr couldn't be redirected (`body` then runs uncaptured)
-    /// or put back.
+    /// lines stay far below the pipe's 64 KB, so `body` never blocks. Nil
+    /// when stderr couldn't be redirected (`body` then runs uncaptured) or
+    /// put back.
     ///
     ///   saved = dup(2)      2 -> pipe      body()      2 -> saved (defer)
     private static func captureStandardError(_ body: () -> Void) -> String? {
@@ -9881,14 +8403,12 @@ enum Selftest {
             body()
             return nil
         }
-
         fflush(stderr)
         guard dup2(pipe.fileHandleForWriting.fileDescriptor, STDERR_FILENO) >= 0 else {
             close(saved)
             body()
             return nil
         }
-
         var restored = false
         do {
             defer {
@@ -9899,42 +8419,29 @@ enum Selftest {
             }
             body()
         }
-
         // Still on the pipe, fd 2 holds a write end open, so reading to
         // end of file would wait forever.
-        guard restored else {
-            return nil
-        }
-        let data = pipe.fileHandleForReading.readDataToEndOfFile()
-        return String(decoding: data, as: UTF8.self)
+        guard restored else { return nil }
+        return String(decoding: pipe.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
     }
 
     private static func testMeetingSystemAudioWarnings() {
-        let denied = MeetingAudioCapture.systemAudioWarning(for: NSError(
-            domain: "VeloraSystemAudioCapture", code: 1,
-            userInfo: [NSLocalizedDescriptionKey: "system-audio permission denied"]
-        ))
-        expect(denied.contains("Screen & System Audio Recording")
-               && !denied.contains("screen recording"),
+        func warning(_ domain: String, _ code: Int, _ description: String) -> String {
+            MeetingAudioCapture.systemAudioWarning(
+                for: NSError(domain: domain, code: code, userInfo: [NSLocalizedDescriptionKey: description]))
+        }
+        let denied = warning("VeloraSystemAudioCapture", 1, "system-audio permission denied")
+        expect(denied.contains("Screen & System Audio Recording") && !denied.contains("screen recording"),
                "a computer-audio denial gives the audio-only recovery path")
-
-        let encoder = MeetingAudioCapture.systemAudioWarning(for: NSError(
-            domain: "VeloraMeetingCapture", code: 3,
-            userInfo: [NSLocalizedDescriptionKey: "audio encoder is unavailable"]
-        ))
-        expect(encoder.contains("audio encoder is unavailable"),
+        expect(warning("VeloraMeetingCapture", 3, "audio encoder is unavailable").contains("audio encoder is unavailable"),
                "non-permission computer-audio failures retain their actionable detail")
     }
-
     // MARK: - Local CLI / MCP control plane
 
     private static func testLocalAgentAccessRevocationSignal() {
         let center = NotificationCenter()
         var revocations = 0
-        let observer = LocalAgentAccessRevocationObserver(center: center) {
-            revocations += 1
-        }
-
+        let observer = LocalAgentAccessRevocationObserver(center: center) { revocations += 1 }
         center.post(name: .veloraLocalAgentAccessChanged, object: true)
         expect(revocations == 0, "enabling local-agent access does not cancel work")
         center.post(name: .veloraLocalAgentAccessChanged, object: false)
@@ -9945,104 +8452,72 @@ enum Selftest {
     }
 
     private static func testControlProtocol() {
-        let valid: [String: Any] = [
-            "version": 1, "id": "request-1", "command": "recent",
-            "arguments": ["limit": 5],
-        ]
-        let data = try! JSONSerialization.data(withJSONObject: valid)
-        let parsed = try? ControlRequest.parse(data)
-        expect(parsed?.id == "request-1" && parsed?.command == "recent",
-               "control protocol parses a versioned request")
-        expect((parsed?.arguments["limit"] as? NSNumber)?.intValue == 5,
-               "control protocol preserves bounded arguments")
-
-        var invalid = valid
-        invalid["version"] = 99
-        expect((try? ControlRequest.parse(
-            try! JSONSerialization.data(withJSONObject: invalid))) == nil,
-               "control protocol rejects unknown versions")
-        invalid = valid
-        invalid["command"] = "recent; rm"
-        expect((try? ControlRequest.parse(
-            try! JSONSerialization.data(withJSONObject: invalid))) == nil,
-               "control protocol command is an identifier, never shell text")
-        expect((try? ControlRequest.parse(Data(repeating: 0x20,
-                                               count: ControlRequest.maxBytes + 1))) == nil,
+        let valid: [String: Any] = ["version": 1, "id": "request-1", "command": "recent", "arguments": ["limit": 5]]
+        func parse(_ changes: [String: Any]) -> ControlRequest? {
+            try? ControlRequest.parse(JSONSerialization.data(withJSONObject: valid.merging(changes) { $1 }))
+        }
+        let parsed = parse([:])
+        expect(parsed?.id == "request-1" && parsed?.command == "recent", "control protocol parses a versioned request")
+        expect((parsed?.arguments["limit"] as? NSNumber)?.intValue == 5, "control protocol preserves bounded arguments")
+        expect(parse(["version": 99]) == nil, "control protocol rejects unknown versions")
+        expect(parse(["command": "recent; rm"]) == nil, "control protocol command is an identifier, never shell text")
+        expect((try? ControlRequest.parse(Data(repeating: 0x20, count: ControlRequest.maxBytes + 1))) == nil,
                "control protocol rejects inputs over 1 MiB")
-
-        let encoded = ControlResponse.success(
-            id: "r", result: ["value": true]).encodedLine()
-        expect(encoded?.last == 0x0A, "control responses are newline-delimited JSON")
+        expect(ControlResponse.success(id: "r", result: ["value": true]).encodedLine()?.last == 0x0A,
+               "control responses are newline-delimited JSON")
     }
 
     private static func testControlRouter() {
         withHistoryStore { store, _ in
             store.insert(DictationRecord(
-                timestamp: Date(), bundleID: "SECRET_BUNDLE", appName: "Notes",
-                raw: "SECRET_RAW_TRANSCRIPT", final: "Budget is 100% approved",
-                mode: "Note", durationMs: 2_000, cleanupMs: 20,
-                audioPath: "SECRET_AUDIO.wav", sessionID: "SECRET_SESSION",
-                sttMs: 100, cleanupApplied: true))
+                timestamp: Date(), bundleID: "SECRET_BUNDLE", appName: "Notes", raw: "SECRET_RAW_TRANSCRIPT",
+                final: "Budget is 100% approved", mode: "Note", durationMs: 2_000, cleanupMs: 20,
+                audioPath: "SECRET_AUDIO.wav", sessionID: "SECRET_SESSION", sttMs: 100, cleanupApplied: true))
             var enabled = false
+            func request(_ command: String, _ arguments: [String: Any] = [:]) -> ControlRequest {
+                ControlRequest(id: command, command: command, arguments: arguments)
+            }
             let router = LocalControlRouter(
-                history: store, accessEnabled: { enabled },
-                engineReady: { true }, typingWPM: { 50 })
+                history: store, accessEnabled: { enabled }, engineReady: { true }, typingWPM: { 50 })
 
-            let status = router.handle(ControlRequest(
-                id: "s", command: "status", arguments: [:]))
-            expect(status.failure == nil
-                   && (status.result?["access_enabled"] as? Bool) == false,
+            let status = router.handle(request("status"))
+            expect(status.failure == nil && (status.result?["access_enabled"] as? Bool) == false,
                    "status remains available while local agent access is off")
-            expect(status.result?["safe_to_restart"] as? Bool == true
-                   && status.result?["restart_block_reason"] == nil,
+            expect(status.result?["safe_to_restart"] as? Bool == true && status.result?["restart_block_reason"] == nil,
                    "idle status explicitly permits a safe external restart")
-            let unsafeRouter = LocalControlRouter(
-                history: store, accessEnabled: { false },
-                engineReady: { true }, typingWPM: { 50 },
-                restartBlockReason: { "Waiting for active dictation" })
-            let unsafeStatus = unsafeRouter.handle(ControlRequest(
-                id: "unsafe", command: "status", arguments: [:]))
+            let unsafeStatus = LocalControlRouter(
+                history: store, accessEnabled: { false }, engineReady: { true }, typingWPM: { 50 },
+                restartBlockReason: { "Waiting for active dictation" }
+            ).handle(request("status"))
             expect(unsafeStatus.result?["safe_to_restart"] as? Bool == false
-                   && unsafeStatus.result?["restart_block_reason"] as? String
-                        == "Waiting for active dictation",
+                   && unsafeStatus.result?["restart_block_reason"] as? String == "Waiting for active dictation",
                    "busy status fails closed with the exact restart blocker")
-            let denied = router.handle(ControlRequest(
-                id: "r", command: "recent", arguments: [:]))
-            expect(denied.failure == .disabled,
+            expect(router.handle(request("recent")).failure == .disabled,
                    "history is deny-by-default until the user enables access")
 
             enabled = true
-            let recent = router.handle(ControlRequest(
-                id: "r", command: "recent", arguments: ["limit": 500]))
+            let recent = router.handle(request("recent", ["limit": 500]))
             let records = recent.result?["records"] as? [[String: Any]]
             expect(records?.count == 1, "recent returns the allow-listed projection")
             let serialized = VeloraCLI.json(recent.result ?? [:], pretty: false)
-            for secret in ["SECRET_RAW_TRANSCRIPT", "SECRET_BUNDLE",
-                           "SECRET_AUDIO.wav", "SECRET_SESSION"] {
-                expect(!serialized.contains(secret),
-                       "public control response omits \(secret)")
+            for secret in ["SECRET_RAW_TRANSCRIPT", "SECRET_BUNDLE", "SECRET_AUDIO.wav", "SECRET_SESSION"] {
+                expect(!serialized.contains(secret), "public control response omits \(secret)")
             }
-            expect(serialized.contains("Budget is 100% approved")
-                   && serialized.contains("Notes"),
+            expect(serialized.contains("Budget is 100% approved") && serialized.contains("Notes"),
                    "public control response includes requested final text and app label")
-            expect(records?.first?["id"] == nil,
-                   "public control response omits internal history row ids")
+            expect(records?.first?["id"] == nil, "public control response omits internal history row ids")
 
-            let escaped = router.handle(ControlRequest(
-                id: "q", command: "search", arguments: ["query": "100%", "limit": 1]))
+            let escaped = router.handle(request("search", ["query": "100%", "limit": 1]))
             expect((escaped.result?["records"] as? [[String: Any]])?.count == 1,
                    "control search preserves literal LIKE metacharacters")
-            let stats = router.handle(ControlRequest(
-                id: "t", command: "stats", arguments: [:]))
-            expect(stats.result?["typing_wpm"] as? Int == 50,
-                   "control stats use the configured typing speed")
+            let stats = router.handle(request("stats"))
+            expect(stats.result?["typing_wpm"] as? Int == 50, "control stats use the configured typing speed")
             expect(stats.result?["apps"] == nil && stats.result?["modes"] == nil,
                    "control stats expose aggregates, not app/mode labels")
 
             var receivedArguments: [String: Any]?
             let actionRouter = LocalControlRouter(
-                history: store, accessEnabled: { enabled },
-                engineReady: { true }, typingWPM: { 50 },
+                history: store, accessEnabled: { enabled }, engineReady: { true }, typingWPM: { 50 },
                 transcribeFile: { arguments, completion in
                     receivedArguments = arguments
                     completion(.success(["text": "agent transcript"]))
@@ -10053,71 +8528,46 @@ enum Selftest {
                     completion(.success(["text": "voice answer"]))
                     return {}
                 })
-            var actionResponse: ControlResponse?
-            actionRouter.handle(ControlRequest(
-                id: "file", command: "transcribe",
-                arguments: ["path": "/tmp/../tmp/memo.wav", "mode": " Note "]
-            )) { actionResponse = $0 }
-            expect(actionResponse?.failure == nil
-                   && actionResponse?.result?["text"] as? String == "agent transcript",
+            func act(_ command: String, _ arguments: [String: Any]) -> ControlResponse? {
+                var response: ControlResponse?
+                actionRouter.handle(request(command, arguments)) { response = $0 }
+                return response
+            }
+            let transcribed = act("transcribe", ["path": "/tmp/../tmp/memo.wav", "mode": " Note "])
+            expect(transcribed?.failure == nil && transcribed?.result?["text"] as? String == "agent transcript",
                    "control router completes an enabled file transcription capability")
             expect(receivedArguments?["path"] as? String == "/tmp/memo.wav"
                    && receivedArguments?["mode"] as? String == "Note",
                    "control router normalizes bounded path and mode arguments")
-
-            actionResponse = nil
-            actionRouter.handle(ControlRequest(
-                id: "bad", command: "transcribe", arguments: ["path": "relative.wav"]
-            )) { actionResponse = $0 }
-            expect(actionResponse?.failure?.code == "invalid_arguments",
+            expect(act("transcribe", ["path": "relative.wav"])?.failure?.code == "invalid_arguments",
                    "control router rejects relative file paths")
-
-            actionResponse = nil
-            actionRouter.handle(ControlRequest(
-                id: "listen", command: "listen", arguments: ["mode": "Raw"]
-            )) { actionResponse = $0 }
-            expect(actionResponse?.result?["text"] as? String == "voice answer"
+            expect(act("listen", ["mode": "Raw"])?.result?["text"] as? String == "voice answer"
                    && receivedArguments?["mode"] as? String == "Raw",
                    "control router exposes the consent-owned listening capability")
 
             var cancelled = false
-            let cancellableRouter = LocalControlRouter(
-                history: store, accessEnabled: { true },
-                engineReady: { true }, typingWPM: { 50 },
-                listen: { _, _ in { cancelled = true } })
-            let cancel = cancellableRouter.handle(ControlRequest(
-                id: "cancel", command: "listen", arguments: [:]
-            )) { _ in }
+            let cancel = LocalControlRouter(
+                history: store, accessEnabled: { true }, engineReady: { true }, typingWPM: { 50 },
+                listen: { _, _ in { cancelled = true } }
+            ).handle(request("listen")) { _ in }
             cancel?()
-            expect(cancelled,
-                   "long-running control capabilities return a timeout cancellation hook")
+            expect(cancelled, "long-running control capabilities return a timeout cancellation hook")
         }
     }
 
     private static func testCLIParsing() {
-        let recent = try? CLIInvocation.parse(["recent", "--limit", "500", "--json"])
-        expect(recent == CLIInvocation(command: .recent(limit: 100), json: true),
-               "CLI clamps recent limits and accepts JSON mode")
-        let search = try? CLIInvocation.parse(
-            ["search", "quarterly", "plan", "--limit", "7"])
-        expect(search == CLIInvocation(
-            command: .search(query: "quarterly plan", limit: 7), json: false),
-               "CLI parses multi-word searches and limits")
-        expect((try? CLIInvocation.parse(["search"])) == nil,
-               "CLI rejects a missing search query")
-        expect((try? CLIInvocation.parse(["recent", "--wat"])) == nil,
-               "CLI rejects unknown options")
-        let transcribe = try? CLIInvocation.parse([
-            "transcribe", "voice memo.m4a", "--mode", "Note", "--json",
-        ])
-        expect(transcribe == CLIInvocation(
-            command: .transcribe(path: "voice memo.m4a", mode: "Note"), json: true),
-               "CLI parses file transcription path, mode, and JSON output")
-        expect((try? CLIInvocation.parse(["listen", "--mode", "Raw"]))
-               == CLIInvocation(command: .listen(mode: "Raw"), json: false),
-               "CLI parses an explicitly formatted listening request")
-        expect((try? CLIInvocation.parse(["transcribe"])) == nil,
-               "CLI rejects file transcription without a path")
+        let parsed: [([String], CLIInvocation?)] = [
+            (["recent", "--limit", "500", "--json"], CLIInvocation(command: .recent(limit: 100), json: true)),
+            (["search", "quarterly", "plan", "--limit", "7"],
+             CLIInvocation(command: .search(query: "quarterly plan", limit: 7), json: false)),
+            (["search"], nil), (["recent", "--wat"], nil),
+            (["transcribe", "voice memo.m4a", "--mode", "Note", "--json"],
+             CLIInvocation(command: .transcribe(path: "voice memo.m4a", mode: "Note"), json: true)),
+            (["listen", "--mode", "Raw"], CLIInvocation(command: .listen(mode: "Raw"), json: false)),
+            (["transcribe"], nil),
+        ]
+        expectTable("CLI parses (recent limit clamps; a missing search query or path and unknown options fail)",
+                    parsed) { try? CLIInvocation.parse($0) }
         expect(VeloraCLI.shouldRun(arguments: ["/Applications/Velora.app/Contents/Resources/bin/velora", "status"]),
                "lowercase bundled symlink selects CLI mode")
         expect(!VeloraCLI.shouldRun(arguments: ["/Applications/Velora.app/Contents/MacOS/Velora"]),
@@ -10126,71 +8576,46 @@ enum Selftest {
 
     private static func testMCPProtocol() {
         var called: (String, [String: Any])?
-        let caller: MCPStdioServer.Caller = { command, arguments in
-            called = (command, arguments)
-            return .success(["records": []])
+        func process(_ id: Any?, _ method: String, _ params: [String: Any]? = nil) -> [String: Any]? {
+            var message: [String: Any] = ["jsonrpc": "2.0", "method": method]
+            message["id"] = id
+            message["params"] = params
+            return MCPStdioServer.process(message) { command, arguments in
+                called = (command, arguments)
+                return .success(["records": []])
+            }
         }
-        let initialized = MCPStdioServer.process([
-            "jsonrpc": "2.0", "id": 1, "method": "initialize", "params": [:],
-        ], caller: caller)
-        let initResult = initialized?["result"] as? [String: Any]
+        let initResult = process(1, "initialize", [:])?["result"] as? [String: Any]
         expect(initResult?["protocolVersion"] as? String == "2025-06-18",
                "MCP initialize negotiates the supported stable protocol")
-        let serverInfo = initResult?["serverInfo"] as? [String: Any]
-        let bundleVersion = Bundle.main.object(
-            forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "dev"
-        expect(serverInfo?["version"] as? String == bundleVersion,
+        let bundleVersion = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "dev"
+        expect((initResult?["serverInfo"] as? [String: Any])?["version"] as? String == bundleVersion,
                "MCP initialize advertises the running bundle version")
-        expect(MCPStdioServer.process([
-            "jsonrpc": "2.0", "method": "notifications/initialized",
-        ], caller: caller) == nil,
-               "MCP notifications produce no stdout response")
+        expect(process(nil, "notifications/initialized") == nil, "MCP notifications produce no stdout response")
+        let tools = (process("tools", "tools/list")?["result"] as? [String: Any])?["tools"] as? [[String: Any]]
+        expect(tools?.count == 20, "MCP lists bounded workflow tools behind the app capability grants")
 
-        let listed = MCPStdioServer.process([
-            "jsonrpc": "2.0", "id": "tools", "method": "tools/list",
-        ], caller: caller)
-        let tools = (listed?["result"] as? [String: Any])?["tools"] as? [[String: Any]]
-        expect(tools?.count == 20,
-               "MCP lists bounded workflow tools behind the app capability grants")
-
-        let calledTool = MCPStdioServer.process([
-            "jsonrpc": "2.0", "id": 2, "method": "tools/call",
-            "params": [
-                "name": "search_dictations",
-                "arguments": ["query": "roadmap", "limit": 3],
-            ],
-        ], caller: caller)
-        expect(called?.0 == "search"
-               && (called?.1["query"] as? String) == "roadmap",
+        let calledTool = process(2, "tools/call", [
+            "name": "search_dictations", "arguments": ["query": "roadmap", "limit": 3],
+        ])
+        expect(called?.0 == "search" && (called?.1["query"] as? String) == "roadmap",
                "MCP search tool maps to the bounded app broker command")
-        let toolResult = calledTool?["result"] as? [String: Any]
-        expect(toolResult?["isError"] as? Bool == false,
+        expect((calledTool?["result"] as? [String: Any])?["isError"] as? Bool == false,
                "MCP tool success uses a protocol-level successful result")
-
-        _ = MCPStdioServer.process([
-            "jsonrpc": "2.0", "id": 3, "method": "tools/call",
-            "params": ["name": "request_voice_input", "arguments": ["mode": "Raw"]],
-        ], caller: caller)
+        _ = process(3, "tools/call", ["name": "request_voice_input", "arguments": ["mode": "Raw"]])
         expect(called?.0 == "listen" && called?.1["mode"] as? String == "Raw",
                "MCP voice input maps to the app's consent-requiring command")
-
-        let invalidArguments = MCPStdioServer.process([
-            "jsonrpc": "2.0", "id": 4, "method": "tools/call",
-            "params": ["name": "velora_status", "arguments": "wrong"],
-        ], caller: caller)
-        let invalidError = invalidArguments?["error"] as? [String: Any]
-        expect((invalidError?["code"] as? NSNumber)?.intValue == -32602,
-               "MCP rejects present non-object tool arguments")
+        let invalidError = process(4, "tools/call", ["name": "velora_status", "arguments": "wrong"])?["error"]
+            as? [String: Any]
+        expect((invalidError?["code"] as? NSNumber)?.intValue == -32602, "MCP rejects present non-object tool arguments")
     }
 
     private static func testLocalControlSocket() {
         var pair = [Int32](repeating: -1, count: 2)
         if socketpair(AF_UNIX, SOCK_STREAM, 0, &pair) == 0 {
-            expect(!UnixSocket.peerDisconnected(pair[0]),
-                   "control peer liveness keeps a connected caller active")
+            expect(!UnixSocket.peerDisconnected(pair[0]), "control peer liveness keeps a connected caller active")
             close(pair[1])
-            expect(UnixSocket.peerDisconnected(pair[0]),
-                   "control peer liveness detects a disconnected caller")
+            expect(UnixSocket.peerDisconnected(pair[0]), "control peer liveness detects a disconnected caller")
             close(pair[0])
         } else {
             expect(false, "socketpair fixture opens")
@@ -10200,14 +8625,12 @@ enum Selftest {
             // sockaddr_un.sun_path is only 104 bytes on Darwin; use a short
             // explicit fixture path so the test exercises the socket, not the
             // randomized macOS temporary-directory prefix.
-            let dir = URL(fileURLWithPath: "/tmp", isDirectory: true)
-                .appendingPathComponent("vc-\(UUID().uuidString.prefix(8))")
+            let dir = URL(fileURLWithPath: "/tmp", isDirectory: true).appendingPathComponent("vc-\(UUID().uuidString.prefix(8))")
             let path = dir.appendingPathComponent("control.sock").path
             let longRequestStarted = DispatchSemaphore(value: 0)
             let longRequestCancelled = DispatchSemaphore(value: 0)
             let router = LocalControlRouter(
-                history: store, accessEnabled: { true },
-                engineReady: { true }, typingWPM: { 40 },
+                history: store, accessEnabled: { true }, engineReady: { true }, typingWPM: { 40 },
                 listen: { _, _ in
                     longRequestStarted.signal()
                     return { longRequestCancelled.signal() }
@@ -10218,33 +8641,24 @@ enum Selftest {
                 server.stop()
                 try? FileManager.default.removeItem(at: dir)
             }
+            func signalled(_ semaphore: DispatchSemaphore) -> Bool { semaphore.wait(timeout: .now() + 2) == .success }
 
             var info = stat()
             let statOK = lstat(path, &info) == 0
             expect(statOK && (info.st_mode & mode_t(S_IFMT)) == mode_t(S_IFSOCK),
                    "control endpoint is a Unix socket, never TCP")
-            expect(statOK && (info.st_mode & 0o777) == 0o600,
-                   "control socket is owner-readable/writable only")
-            let parentMode = (try? FileManager.default.attributesOfItem(atPath: dir.path)[.posixPermissions]
-                              as? NSNumber)?.intValue ?? -1
-            expect(parentMode & 0o777 == 0o700,
-                   "control socket directory is owner-only")
+            expect(statOK && (info.st_mode & 0o777) == 0o600, "control socket is owner-readable/writable only")
+            expect(posixMode(dir) == 0o700, "control socket directory is owner-only")
 
-            let result = try? LocalControlClient.send(
-                command: "status", path: path, timeoutSeconds: 2)
-            expect((result?["engine_ready"] as? Bool) == true,
-                   "same-UID client completes the real socket round-trip")
-
+            let result = try? LocalControlClient.send(command: "status", path: path, timeoutSeconds: 2)
+            expect((result?["engine_ready"] as? Bool) == true, "same-UID client completes the real socket round-trip")
             let competing = LocalControlServer(path: path, router: router)
-            expect(!competing.start(),
-                   "a second app instance cannot steal a live control socket")
-            let afterCompetition = try? LocalControlClient.send(
-                command: "status", path: path, timeoutSeconds: 2)
+            expect(!competing.start(), "a second app instance cannot steal a live control socket")
+            let afterCompetition = try? LocalControlClient.send(command: "status", path: path, timeoutSeconds: 2)
             expect((afterCompetition?["app_running"] as? Bool) == true,
                    "failed second-instance startup leaves the first socket reachable")
             competing.stop()
-            expect(FileManager.default.fileExists(atPath: path),
-                   "a server that never owned the socket cannot unlink it")
+            expect(FileManager.default.fileExists(atPath: path), "a server that never owned the socket cannot unlink it")
 
             let cancellation = ControlClientCancellation()
             let callerReturned = DispatchSemaphore(value: 0)
@@ -10253,13 +8667,10 @@ enum Selftest {
                 _ = try? LocalControlClient.send(command: "listen", path: path, timeoutSeconds: 30,
                                                  cancellation: cancellation)
             }
-            expect(longRequestStarted.wait(timeout: .now() + 2) == .success,
-                   "cancellable client begins a broker request")
+            expect(signalled(longRequestStarted), "cancellable client begins a broker request")
             cancellation.cancel()
-            expect(callerReturned.wait(timeout: .now() + 2) == .success,
-                   "Shortcut cancellation promptly unblocks its socket client")
-            expect(longRequestCancelled.wait(timeout: .now() + 2) == .success,
-                   "Shortcut cancellation reaches app-owned work through disconnect")
+            expect(signalled(callerReturned), "Shortcut cancellation promptly unblocks its socket client")
+            expect(signalled(longRequestCancelled), "Shortcut cancellation reaches app-owned work through disconnect")
             let preCancelled = ControlClientCancellation()
             preCancelled.cancel()
             do {
@@ -10270,38 +8681,30 @@ enum Selftest {
             } catch { expect(false, "pre-cancelled client reports cancellation") }
 
             DispatchQueue.global(qos: .userInitiated).async {
-                _ = try? LocalControlClient.send(
-                    command: "listen", path: path, timeoutSeconds: 3)
+                _ = try? LocalControlClient.send(command: "listen", path: path, timeoutSeconds: 3)
             }
-            expect(longRequestStarted.wait(timeout: .now() + 2) == .success,
-                   "control server begins a real long-running request")
+            expect(signalled(longRequestStarted), "control server begins a real long-running request")
             server.stop()
-            expect(longRequestCancelled.wait(timeout: .now() + 2) == .success,
-                   "stopping control server cancels active client work")
-            expect(!FileManager.default.fileExists(atPath: path),
-                   "stopping the server removes the stale socket")
+            expect(signalled(longRequestCancelled), "stopping control server cancels active client work")
+            expect(!FileManager.default.fileExists(atPath: path), "stopping the server removes the stale socket")
         }
 
         // Agent integration: the skill must tell agents the truth about the
         // surface — command names, flags, the socket path, and the gate.
-        let skill = AgentIntegration.skillMarkdown(
-            cliPath: "/opt/homebrew/bin/velora", version: "9.9.9")
+        let skill = AgentIntegration.skillMarkdown(cliPath: "/opt/homebrew/bin/velora", version: "9.9.9")
         for token in [
-            "velora status", "velora recent", "velora search", "velora stats",
-            "velora transcribe", "velora listen", "--json",
-            "~/.velora/control.sock", "access_disabled",
-            "/opt/homebrew/bin/velora", "velora mcp", "name: velora",
+            "velora status", "velora recent", "velora search", "velora stats", "velora transcribe", "velora listen",
+            "--json", "~/.velora/control.sock", "access_disabled", "/opt/homebrew/bin/velora", "velora mcp",
+            "name: velora",
         ] {
             expect(skill.contains(token), "agent skill documents \(token)")
         }
         expect(skill.contains("Velora 9.9.9"), "agent skill stamps the real version")
         let dirs = AgentIntegration.candidateBinDirectories()
-        expect(!dirs.isEmpty && dirs.allSatisfy { $0.path.hasPrefix("/") },
-               "CLI install candidates are absolute paths")
+        expect(!dirs.isEmpty && dirs.allSatisfy { $0.path.hasPrefix("/") }, "CLI install candidates are absolute paths")
         expect(dirs.contains { $0.path.hasSuffix("/.local/bin") },
                "CLI install candidates include the personal bin fallback")
     }
-
     // MARK: - Mode categories
 
     private static func testModeCategories() {
