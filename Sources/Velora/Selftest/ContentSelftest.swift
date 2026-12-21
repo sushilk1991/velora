@@ -1100,15 +1100,18 @@ extension Selftest {
         let window = dictionaryListWindow(probe)
         defer { dictionaryListClose(window) }
         guard let (scroller, visible, pitch) = dictionaryListLayout(window, probe) else { return }
+        // Fixed settles, as at baseline: a still-frame poll can land
+        // mid-scroll here and read row 60 a row off.
         probe.selection = "row 5"
-        dictionaryListSettle(probe)
+        settle(0.2)
         dictionaryListScroll(scroller, probe, to: 58 * pitch) { probe.frames["row 60"].map(visible.contains) == true }
+        settle(0.2)
         let shown = probe.frames["row 60"]
 
         // The scroll view keeps the rows in view where they were as a row
         // above them leaves; a scroll to the new selection would drop them.
         probe.rows.removeAll { $0.id == "row 5" }
-        dictionaryListSettle(probe) { probe.selection == "row 6" }
+        settle(0.4)
         expect(probe.selection == "row 6", "a sync hands the selection to the next row (got \(probe.selection ?? "nil"))")
         let still = probe.frames["row 60"]
         expect(shown != nil && still.map { abs($0.minY - shown!.minY) <= 1 } == true,
