@@ -414,7 +414,9 @@ struct ModelSettingsView: View {
 
         return VStack(alignment: .leading, spacing: 0) {
             HStack(alignment: .center, spacing: VeloraSpacing.s) {
-                Button(action: onSelect) {
+                // The chosen row never dims: a stale engine report only blocks
+                // the tap (which would re-pick what is already picked).
+                Button(action: { if !disabled { onSelect() } }) {
                     HStack(alignment: .top, spacing: VeloraSpacing.m) {
                         Image(systemName: isChosen ? "checkmark.circle.fill" : "circle")
                             .font(.system(size: 14, weight: .medium))
@@ -430,7 +432,7 @@ struct ModelSettingsView: View {
                                     .foregroundStyle(.primary)
                                     .lineLimit(1)
                                 if choice.isRecommended {
-                                    VeloraTag(L10n.text("Recommended"))
+                                    VeloraBadge(L10n.text("Recommended"), tint: VeloraBrand.accent)
                                 }
                                 if phase == .downloaded {
                                     Text(L10n.text("Downloaded"))
@@ -451,7 +453,7 @@ struct ModelSettingsView: View {
                     .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
-                .disabled(disabled)
+                .disabled(disabled && !isChosen)
                 .accessibilityAddTraits(isChosen ? .isSelected : [])
 
                 VStack(alignment: .trailing, spacing: 3) {
@@ -492,7 +494,7 @@ struct ModelSettingsView: View {
         }
         .padding(.horizontal, 14)
         .padding(.vertical, 10)
-        .background(isChosen ? VeloraPanel.accentSoft : Color.clear)
+        .background(isChosen ? VeloraBrand.accent.opacity(0.07) : Color.clear)
         .animation(reduceMotion ? nil : VeloraMotion.quick, value: phase)
     }
 

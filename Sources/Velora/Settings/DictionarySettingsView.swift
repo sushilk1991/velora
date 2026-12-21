@@ -355,13 +355,13 @@ enum DictionarySettingsLogic {
 
 /// How the pane shows iCloud sync: four states, one line each.
 ///
-///     ☁ Synced   ·   ⟳ Syncing…   ·   ☁⃠ Off   ·   ⚠ Problem
+///     ☁ Synced with iCloud  ·  ⟳ Syncing…  ·  ☁⃠ iCloud sync is off  ·  ⚠ iCloud sync problem
 struct DictionarySyncPresentation: Equatable {
     enum Indicator: String, Equatable {
-        case synced = "Synced"
+        case synced = "Synced with iCloud"
         case syncing = "Syncing…"
-        case off = "Off"
-        case problem = "Problem"
+        case off = "iCloud sync is off"
+        case problem = "iCloud sync problem"
     }
 
     let indicator: Indicator
@@ -476,6 +476,35 @@ struct DictionaryScopes: Equatable {
         return Display(name: mode, symbol: "square.dashed", removed: true)
     }
 
+    /// The scope bar: All, Everywhere, then the modes that hold an entry, at
+    /// most `limit` chips; the rest go to a More menu. A selected mode
+    /// shows as a chip whether or not it holds an entry.
+    func chips(
+        rows: [DictionaryRow], selected: DictionarySettingsLogic.ScopeFilter, limit: Int = 6
+    ) -> (visible: [Chip], overflow: [Chip]) {
+        let used = Set(rows.filter { $0.source == .added }.compactMap { $0.mode.map(DictionaryScope.key) })
+        var chips = [Chip(filter: .all, title: "All", symbol: nil),
+                     Chip(filter: .everywhere, title: "Everywhere", symbol: "globe")]
+        for item in items where used.contains(item.key) || selected == .mode(item.key) {
+            chips.append(Chip(filter: .mode(item.key), title: item.name, symbol: item.symbol))
+        }
+        guard chips.count > limit else { return (chips, []) }
+        var visible = Array(chips.prefix(limit))
+        var overflow = Array(chips.dropFirst(limit))
+        // The selected chip never hides in the menu: it takes the last slot.
+        if let index = overflow.firstIndex(where: { $0.filter == selected }) {
+            overflow.append(visible.removeLast())
+            visible.append(overflow.remove(at: index))
+        }
+        return (visible, overflow)
+    }
+
+    struct Chip: Equatable {
+        let filter: DictionarySettingsLogic.ScopeFilter
+        let title: String
+        let symbol: String?
+    }
+
     /// Where `row` can go: everywhere, or any mode, except where it is.
     func moveTargets(for row: DictionaryRow) -> [(key: String?, title: String, symbol: String)] {
         let current = row.mode.map(DictionaryScope.key)
@@ -492,9 +521,8 @@ struct DictionaryScopes: Equatable {
 /// write instead of what it hears) and Snippets, with a live test of what the
 /// engine does to a sentence.
 ///
-///     Dictionary                       ☁ Synced  [Search]  [+ Add]  ⋯
-///     [ Words | Snippets ]
-///     (Everywhere) (Agent) (Message) …  (All)
+///     Dictionary  [ Words | Snippets ]        [Search]  [+ Add]  ⋯
+///     (All) (Everywhere) (Agent) (Message) … (More ⌄)
 ///     ┌ Test Dictionary ─────────────────────────────────────────┐
 ///     ├ Learned (review) ─────────────────────────────────────────┤
 ///     └ Entries ──────────────────────────────────────────────────┘
@@ -576,8 +604,6 @@ struct DictionarySettingsView: View {
                     "Dictionary section", selection: $section,
                     options: Page.allCases.map { ($0, $0.rawValue) })
                 Spacer(minLength: VeloraSpacing.s)
-                syncIndicator
-                    .layoutPriority(-1)
                 if section == .words {
                     SettingsSearchBox(
                         prompt: "Search", query: $query,
@@ -629,6 +655,9 @@ struct DictionarySettingsView: View {
                 // scroll bars" must not narrow the cards.
                 .background(OverlayScrollStyle())
             }
+
+            syncIndicator
+                .padding(.top, VeloraSpacing.s)
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .onAppear(perform: reloadModes)
@@ -692,7 +721,7 @@ struct DictionarySettingsView: View {
             .font(.system(size: 12))
             .lineLimit(1)
             .foregroundStyle(presentation.isWarning
-                ? AnyShapeStyle(VeloraStatus.warningText) : AnyShapeStyle(VeloraPanel.ink2))
+                ? AnyShapeStyle(VeloraStatus.warningText) : AnyShapeStyle(VeloraPanel.ink3))
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
@@ -745,15 +774,21 @@ struct DictionarySettingsView: View {
 
     // MARK: Scope filter
 
-    /// Everywhere · one item per mode · All.
+    /// All · Everywhere · the modes that hold entries, then a More menu.
     private var scopeBar: some View {
-        // Wraps to a second line when the modes outgrow the pane.
-        ChipFlow(spacing: 6) {
-            scopeChip(.everywhere, title: "Everywhere", symbol: "globe")
-            ForEach(scopes.items) { item in
-                scopeChip(.mode(item.key), title: item.name, symbol: item.symbol)
+        let chips = scopes.chips(rows: model.dictionaryRows, selected: filter)
+        return HStack(spacing: 6) {
+            ForEach(chips.visible, id: \.filter) { chip in
+                scopeChip(chip.filter, title: chip.title, symbol: chip.symbol)
             }
-            scopeChip(.all, title: "All", symbol: nil)
+            if !chips.overflow.isEmpty {
+                CapsuleOptionMenu(
+                    "More scopes", title: "More", systemImage: "ellipsis",
+                    items: chips.overflow.map { CapsuleMenuItem($0.filter, title: $0.title) },
+                    selected: nil
+                ) { filter = $0 }
+            }
+            Spacer(minLength: 0)
         }
         .accessibilityElement(children: .contain)
         .accessibilityLabel("Show entries for")
@@ -847,7 +882,7 @@ struct DictionarySettingsView: View {
                                 Text("“\(rule.heard)” → “\(rule.written)”")
                                     .font(.system(size: 12))
                                     .lineLimit(1)
-                                ScopeTag(display: ruleScope(rule.scope))
+                                ScopeTag(display: ruleScope(rule.scope), neutral: rule.scope == "global" || rule.scope == "learned")
                                 Spacer(minLength: 0)
                             }
                         }
@@ -1192,15 +1227,22 @@ struct DictionaryRowLayout<Trailing: View>: View {
     }
 }
 
-/// The tag naming where a rule applies: accent for a mode, warm once the mode
-/// is gone. An entry for Everywhere has no display, so it carries no tag.
+/// The badge naming where a rule applies: the mode's own colour, a warm
+/// one once the mode is gone, a neutral one for Everywhere and Learned. An
+/// entry for Everywhere has no display, so it carries no badge.
 private struct ScopeTag: View {
     let display: DictionaryScopes.Display?
+    var neutral = false
 
     var body: some View {
         if let display {
-            VeloraTag(display.name, tone: display.removed ? .warm : .accent)
+            VeloraBadge(display.name, tint: tint(display))
         }
+    }
+
+    private func tint(_ display: DictionaryScopes.Display) -> Color? {
+        if display.removed { return VeloraPanel.warmInk }
+        return neutral ? nil : VeloraTileColor.mode(named: display.name)
     }
 }
 

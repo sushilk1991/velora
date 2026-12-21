@@ -68,6 +68,60 @@ enum ModesAppCatalog {
     }
 }
 
+/// The tile an app gets when its icon can't be found: one or two initials on
+/// a muted hue taken from the name, the same on every launch.
+struct AppMonogram: Equatable {
+    let initials: String
+    /// 0..<1.
+    let hue: Double
+
+    init(name: String) {
+        let tokens = name.split { $0 == " " || $0 == "-" || $0 == "." }.map(String.init)
+        let first = tokens.first ?? ""
+        let capitals = first.filter(\.isUppercase)
+        if capitals.count >= 2 {
+            // "IntelliJ" → IJ, "PyCharm" → PC
+            initials = String(capitals.prefix(2))
+        } else if tokens.count >= 2 {
+            // "Visual Studio Code" → VS
+            initials = tokens.prefix(2).compactMap(\.first).map { String($0).uppercased() }.joined()
+        } else {
+            // "Cursor" → Cu
+            initials = String(first.prefix(1)).uppercased() + String(first.dropFirst().prefix(1)).lowercased()
+        }
+        // FNV-1a over the lowercased name: unlike `hashValue`, it never changes between launches.
+        var hash: UInt64 = 0xcbf29ce484222325
+        for byte in name.lowercased().utf8 {
+            hash = (hash ^ UInt64(byte)) &* 0x100000001b3
+        }
+        hue = Double(hash % 360) / 360
+    }
+}
+
+/// How a mode's rules are listed: apps with an icon on this Mac first, then
+/// the rest, then websites, the first eight unless expanded. Display only:
+/// the mode's own order, which decides precedence, is never touched.
+enum ModesRuleChips {
+    static let collapsedLimit = 8
+
+    enum Item: Hashable {
+        case app(String)
+        case site(String)
+    }
+
+    static func ordered(apps: [String], sites: [String], isInstalled: (String) -> Bool) -> [Item] {
+        let installed = apps.filter(isInstalled)
+        let others = apps.filter { !isInstalled($0) }
+        return (installed + others).map(Item.app) + sites.map(Item.site)
+    }
+
+    /// What shows, and how many chips "+ N more" stands for.
+    static func visible(_ items: [Item], expanded: Bool) -> (shown: [Item], hidden: Int) {
+        guard !expanded, items.count > collapsedLimit else { return (items, 0) }
+        return (Array(items.prefix(collapsedLimit)), items.count - collapsedLimit)
+    }
+}
+
 /// Lays chips out left to right and wraps to the next line.
 struct ChipFlow: Layout {
     var spacing: CGFloat = VeloraSpacing.s
@@ -122,8 +176,12 @@ struct RuleChip: View {
     var body: some View {
         HStack(spacing: 6) {
             switch kind {
-            case .app(let bundleID, _):
-                AppIconImage(bundleID: bundleID, size: 18)
+            case .app(let bundleID, let installed):
+                if installed {
+                    AppIconImage(bundleID: bundleID, size: 18)
+                } else {
+                    MonogramTile(name: title)
+                }
             case .site:
                 Image(systemName: "globe")
                     .font(.system(size: 10, weight: .semibold))
@@ -151,13 +209,47 @@ struct RuleChip: View {
         .padding(.trailing, 5)
         .frame(height: 28)
         .veloraWell()
-        .opacity(dimmed ? 0.55 : 1)
+        .opacity(dimmed ? 0.75 : 1)
         .help(dimmed ? L10n.text("Not installed on this Mac") : title)
     }
 
     private var dimmed: Bool {
         if case .app(_, let installed) = kind { return !installed }
         return false
+    }
+}
+
+/// An 18 pt squircle with an app's initials, for an app that isn't installed.
+struct MonogramTile: View {
+    let name: String
+
+    var body: some View {
+        let monogram = AppMonogram(name: name)
+        Text(monogram.initials)
+            .font(.system(size: 8.5, weight: .bold))
+            .foregroundStyle(.white)
+            .frame(width: 18, height: 18)
+            .background(
+                RoundedRectangle(cornerRadius: 5, style: .continuous)
+                    .fill(Color(hue: monogram.hue, saturation: 0.5, brightness: 0.56)))
+            .accessibilityHidden(true)
+    }
+}
+
+/// A quiet chip on the selection fill: "+ 9 more", "Show fewer".
+struct MoreRulesChip: View {
+    let title: String
+
+    var body: some View {
+        Text(title)
+            .font(.system(size: 12.5))
+            .foregroundStyle(VeloraPanel.ink2)
+            .padding(.horizontal, 10)
+            .frame(height: 28)
+            .background(
+                RoundedRectangle(cornerRadius: VeloraRadius.tile, style: .continuous)
+                    .fill(VeloraPanel.selection))
+            .contentShape(RoundedRectangle(cornerRadius: VeloraRadius.tile, style: .continuous))
     }
 }
 

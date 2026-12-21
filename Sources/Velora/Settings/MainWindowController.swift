@@ -544,7 +544,7 @@ struct MainSidebar: View {
                             selected: selection.current == pane,
                             focus: focus, tint: pane.tint
                         ) {
-                            Kbd(pane.shortcutHint)
+                            Kbd(pane.shortcutHint, style: .ghost)
                         }
                     }
                     .buttonStyle(.plain)
@@ -564,7 +564,7 @@ struct MainSidebar: View {
                         selected: selection.current == .settings,
                         focus: focus, tint: MainPane.settings.tint
                     ) {
-                        Kbd(MainPane.settings.shortcutHint)
+                        Kbd(MainPane.settings.shortcutHint, style: .ghost)
                     }
                 }
                 .buttonStyle(.plain)
@@ -575,12 +575,12 @@ struct MainSidebar: View {
             .onMoveCommand { direction in
                 selection.request(selection.current.moved(direction))
             }
-            VStack(alignment: .leading, spacing: VeloraSpacing.xs) {
+            VStack(alignment: .leading, spacing: 6) {
                 EngineStatusLine(supervisor: supervisor)
                 SidebarUpdateRow(model: model)
             }
-            .padding(.horizontal, VeloraSpacing.s)
-            .padding(.vertical, VeloraSpacing.s)
+            .padding(.horizontal, 10)
+            .padding(.vertical, 8)
         }
     }
 }
@@ -672,11 +672,11 @@ struct SidebarUpdateRow: View {
             case .upToDate:
                 caption(state.title)
                 Spacer(minLength: VeloraSpacing.xs)
-                linkButton("Check now", action: model.checkForUpdatesNow)
+                quietButton("Check", label: "Check now", action: model.checkForUpdatesNow)
             case .failed(let reason):
                 caption(state.title)
                 Spacer(minLength: VeloraSpacing.xs)
-                linkButton("Try again", action: model.checkForUpdatesNow)
+                quietButton("Try again", label: "Try again", action: model.checkForUpdatesNow)
                     .help(reason)
             case .checking, .downloading, .verifying, .installing:
                 ProgressView().controlSize(.mini)
@@ -691,6 +691,18 @@ struct SidebarUpdateRow: View {
             .font(.system(size: 11.5))
             .foregroundStyle(VeloraPanel.ink2)
             .lineLimit(1)
+    }
+
+    /// A quiet action on the row's trailing edge: ink2 text, no web-blue.
+    private func quietButton(_ title: String, label: String, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Text(L10n.text(title))
+                .font(.system(size: 11.5, weight: .medium))
+                .foregroundStyle(VeloraPanel.ink2)
+                .lineLimit(1)
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(L10n.text(label))
     }
 
     private func linkButton(_ title: String, action: @escaping () -> Void) -> some View {
@@ -737,6 +749,17 @@ struct EngineStatusLine: View {
         return (font.ascender + font.descender) / 2
     }()
 
+    /// The caption is "Ready · 0.44.0" once ready: the state reads on the
+    /// left and the version sits right-aligned in muted ink.
+    private var captionParts: (state: String, version: String?) {
+        let parts = status.caption.components(separatedBy: " · ")
+        guard parts.count == 2 else { return (status.caption, nil) }
+        return (parts[0], parts[1])
+    }
+
+    private var stateText: String { captionParts.state }
+    private var version: String? { captionParts.version }
+
     var body: some View {
         HStack(alignment: .firstTextBaseline, spacing: VeloraSpacing.s) {
             Circle()
@@ -744,7 +767,7 @@ struct EngineStatusLine: View {
                 .frame(width: Self.dotDiameter, height: Self.dotDiameter)
                 .alignmentGuide(.firstTextBaseline) { $0[VerticalAlignment.center] + Self.dotLift }
             VStack(alignment: .leading, spacing: 2) {
-                Text(L10n.text(status.caption))
+                Text(L10n.text(stateText))
                     .font(.system(size: Self.captionSize))
                     .foregroundStyle(VeloraPanel.ink2)
                     .fixedSize(horizontal: false, vertical: true)
@@ -754,6 +777,14 @@ struct EngineStatusLine: View {
                         .foregroundStyle(VeloraPanel.ink3)
                         .fixedSize(horizontal: false, vertical: true)
                 }
+            }
+            if let version {
+                Spacer(minLength: VeloraSpacing.xs)
+                Text(version)
+                    .font(.system(size: Self.captionSize))
+                    .foregroundStyle(VeloraPanel.ink3)
+                    .monospacedDigit()
+                    .lineLimit(1)
             }
         }
         .onAppear { status.refresh() }

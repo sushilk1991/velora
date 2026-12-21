@@ -39,7 +39,7 @@ struct PermissionsCard: View {
     private func row(_ kind: PermissionKind) -> some View {
         let status = statuses[kind] ?? .onUse
         return HStack(spacing: VeloraSpacing.m) {
-            IconTile(symbol: Self.symbol(kind), color: VeloraBrand.accent, side: 26)
+            IconTile(symbol: Self.symbol(kind), color: Self.tint(kind), side: 26)
             VStack(alignment: .leading, spacing: 2) {
                 Text(L10n.text(Self.title(kind))).font(.system(size: 13, weight: .medium))
                 Text(L10n.text(Self.purpose(kind)))
@@ -101,6 +101,20 @@ struct PermissionsCard: View {
         case .inputMonitoring: return "Notices your shortcut in every app."
         case .systemAudio: return "Records the other side of meetings."
         }
+    }
+
+    /// One tile colour per permission, as the sidebar tiles do.
+    static func tint(_ kind: PermissionKind) -> Color {
+        let hex: UInt32
+        switch kind {
+        case .microphone: hex = 0xE5484D
+        case .accessibility: hex = 0x0F74C5
+        case .inputMonitoring: hex = 0x8E4EC6
+        case .systemAudio: hex = 0x30A46C
+        }
+        return Color(
+            .sRGB, red: Double((hex >> 16) & 0xFF) / 255,
+            green: Double((hex >> 8) & 0xFF) / 255, blue: Double(hex & 0xFF) / 255)
     }
 
     static func symbol(_ kind: PermissionKind) -> String {

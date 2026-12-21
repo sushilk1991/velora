@@ -60,10 +60,11 @@ reserved for the headline's full stop and "learned" moments.
 
 Dynamic pairs pick the right side per appearance: `VeloraBrand.accent`
 (sky / sky-deep), `VeloraBrand.warm` (apricot / apricot-deep),
-`VeloraBrand.link`. Glass sidebar fill is white 6 % on dark / 62 % on light
+`VeloraBrand.link`. The sidebar is opaque `#1b1816` on dark (darker than a
+card, a step up from the canvas) and white 62 % glass on light
 (`VeloraPanel.sidebar`, border `.sidebarLine`, top highlight
-`.sidebarHighlight`); the selected row and quiet pills are white 13 % / ink
-8.5 % (`.selection`); card borders and dividers use `.hairline` (white 10 %
+`.sidebarHighlight`); the selected row and quiet pills are white 12 % / ink
+8.5 % (`.selection`); card borders and dividers use `.hairline` (white 9 %
 / ink 11 %). Secondary text is `.ink2`, hints and placeholders `.ink3`. A
 selected or active surface takes `.accentSoft` (sky 14 % / sky-deep 10 %)
 with accent text; `.warmSoft` with `.warmInk` marks a kind or a caution tag. A primary button is sky with ink text on dark, sky-deep with
@@ -105,7 +106,8 @@ App (`HUDStyle.swift`, `SettingsDesign.swift`):
 | `VeloraRadius.sidebar / capsule / window` | 14 / 14 / 18 pt (window is cosmetic; AppKit owns the corners) |
 | `HUDGeometry.height` | 56 pt pill |
 | Card | `VeloraPanel.card` fill, hairline `separatorColor` at 0.8, shadow black 5 % radius 2 y 1 |
-| Group card | `VeloraPanel.card` fill, `VeloraPanel.hairline` border, no shadow (`.veloraCard()`) |
+| Group card | `VeloraPanel.card` fill, `VeloraPanel.hairline` border; on light a paper shadow (ink 4.5 %, radius 6, y 2), on dark a 0.5 pt top sheen (`.veloraCard()`) |
+| Card header | `CardHeaderBar`: 13 pt above, 9 pt below, 14 pt sides, then a 0.5 pt hairline |
 | Well | `VeloraPanel.raised` fill, `VeloraPanel.hairline` border (`.veloraWell()`): fields, editors, segmented tracks, chips, sample boxes |
 | Sidebar | inset 8 pt, glass over `VeloraPanel.sidebar`, rows 32 pt |
 | Window glow | `WindowGlow`, behind About, Onboarding, Update and Meeting Notes only. The main window is plain `VeloraPanel.canvas` |
@@ -182,8 +184,10 @@ person who types for a living and does not trust "AI" claims.
 | Element | Style | Example |
 |---|---|---|
 | Buttons, menu items, tabs | Title Case | `Download for Mac`, `Open History` |
+| Pane action buttons that read as a phrase | Sentence case | `Start meeting notes…`, `Open data folder`, `Add example` |
 | Pane titles, row labels | Sentence case | `Personal dictionary` |
-| Card headers, tags | Written in sentence case, drawn in capitals | `WRITING BACKEND`, `BUILT-IN` |
+| Card headers, header tags | Written in sentence case, drawn in capitals | `WRITING BACKEND`, `BUILT-IN` |
+| Row badges (mode, source, state) | Title Case, never capitals | `Email`, `Slack Huddle`, `Recommended` |
 | Labels, toggles | Sentence case, no period | `Pause music while dictating` |
 | Helper / subtitle text | Sentence, ends with a period | `Fix spelling and grammar in selected text, no microphone needed.` |
 | Menu items that open a window or ask | trailing `…` (U+2026) | `Transcribe File…` |
@@ -232,8 +236,8 @@ The pill by the cursor is the product's face. Rules:
 ## 7. Settings
 
 - The main window's sidebar is a `FloatingSidebar` of `SidebarRow`s, each a
-  22 pt flat-colour `IconTile` (`VeloraTileColor`), a title and a `Kbd`
-  shortcut hint. Modes take a tile colour too (`VeloraTileColor.mode(named:)`).
+  22 pt flat-colour `IconTile` (`VeloraTileColor`), a title and a ghost
+  `Kbd` shortcut hint (text only, no box). Modes take a tile colour too (`VeloraTileColor.mode(named:)`).
   The window ground is plain `VeloraPanel.canvas`.
 - Both windows carry an empty unified `NSToolbar` (`applyShellChrome`), so
   the traffic lights sit inside the floating sidebar's rounded corner and
@@ -251,8 +255,9 @@ The pill by the cursor is the product's face. Rules:
   full-width `GroupDivider`s, and an optional `SettingsFooter` below.
   `VeloraPanel.groupFill` is for the other windows only.
 - A choice among two to four options is a `VeloraSegmented` (raised track,
-  `card` pill on the selection), not a native segmented picker. A state or
-  kind label is a `VeloraTag`.
+  `card` pill on the selection), not a native segmented picker. A badge on
+  a list row is a `VeloraBadge`, tinted with its mode's colour or neutral;
+  `VeloraTag` (small capitals) is for a header only.
 - Buttons outside Forms use `.buttonStyle(.capsule)` (glass, 28 pt) or
   `.primaryCapsule` (accent fill). One primary per pane.
 - A pane's one sentence of welcome or celebration is a `SerifHeadline`.

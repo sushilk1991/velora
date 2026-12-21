@@ -361,11 +361,10 @@ extension Selftest {
             case .inputMonitoring: return .denied
             case .systemAudio: return .onUse
             }
-        }, isDevelopmentBuild: false).frame(width: SettingsPageContent.columnWidth))
+        }, isDevelopmentBuild: false).frame(width: 860))
         let size = card.fittingSize
-        expect(size.width <= SettingsPageContent.columnWidth && size.height > 200,
-               "the permissions card fits the 860 pt page width")
-        expect(SettingsPageContent.columnWidth == 860, "the page is up to 860 pt wide, leading-aligned")
+        expect(size.width <= 860 && size.height > 200,
+               "the permissions card fits an 860 pt column")
         let live = Permissions.status(of: .microphone)
         expect([.granted, .needed, .denied].contains(live),
                "the microphone status is one of Granted, Needed, Denied")

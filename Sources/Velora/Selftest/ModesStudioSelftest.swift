@@ -26,6 +26,7 @@ extension Selftest {
         testModesAppendExampleKeepsParkedDraft()
         testModesNameCommitsOnlyOnCommit()
         testModesDefaultAndAddRuleHelpers()
+        testModesRuleChipDisplay()
     }
 
     // MARK: - Fixtures
@@ -516,6 +517,45 @@ extension Selftest {
     }
 
     // MARK: - Default mode and the add-app-or-site list
+
+    /// An app without an icon gets initials and a hue that never change; a long
+    /// rule list shows installed apps first and eight chips until expanded,
+    /// without reordering what the mode stores.
+    private static func testModesRuleChipDisplay() {
+        let names = [
+            "Visual Studio Code": "VS", "Cursor": "Cu", "IntelliJ IDEA": "IJ", "PyCharm CE": "PC",
+            "WebStorm": "WS", "Xcode": "Xc", "Sublime Text 3": "ST",
+        ]
+        for (name, initials) in names {
+            expect(AppMonogram(name: name).initials == initials,
+                   "\(name) is drawn as \(initials) (\(AppMonogram(name: name).initials))")
+        }
+        let cursor = AppMonogram(name: "Cursor")
+        expect(cursor == AppMonogram(name: "Cursor") && AppMonogram(name: "cursor").hue == cursor.hue,
+               "a monogram is the same every time, whatever the case of the name")
+        expect(Int((cursor.hue * 360).rounded()) == 279 && Int((AppMonogram(name: "Xcode").hue * 360).rounded()) == 222,
+               "the hue comes from a fixed hash of the name, not a per-launch one")
+        expect(names.keys.allSatisfy { (0..<1).contains(AppMonogram(name: $0).hue) },
+               "every hue is a valid hue")
+
+        let apps = (1...12).map { "com.example.app\($0)" }
+        let sites = ["a.com", "b.com", "c.com", "d.com", "e.com"]
+        let installed: Set<String> = ["com.example.app4", "com.example.app9"]
+        let items = ModesRuleChips.ordered(apps: apps, sites: sites, isInstalled: { installed.contains($0) })
+        expect(items.count == 17, "no rule is dropped from the display")
+        expect(Array(items.prefix(2)) == [.app("com.example.app4"), .app("com.example.app9")],
+               "apps with an icon here come first")
+        expect(Array(items.dropFirst(2).prefix(3)) == [.app("com.example.app1"), .app("com.example.app2"), .app("com.example.app3")],
+               "the rest keep the mode's own order")
+        expect(Array(items.suffix(5)) == sites.map { .site($0) }, "websites follow the apps in order")
+        let collapsed = ModesRuleChips.visible(items, expanded: false)
+        expect(collapsed.shown.count == 8 && collapsed.hidden == 9, "17 rules show 8 chips and \"+ 9 more\"")
+        let open = ModesRuleChips.visible(items, expanded: true)
+        expect(open.shown.count == 17 && open.hidden == 0, "expanding shows every rule")
+        let few = ModesRuleChips.visible(Array(items.prefix(8)), expanded: false)
+        expect(few.shown.count == 8 && few.hidden == 0, "eight rules need no \"more\" chip")
+        expect(apps == (1...12).map { "com.example.app\($0)" }, "display order never touches the stored list")
+    }
 
     private static func testModesDefaultAndAddRuleHelpers() {
         let directory = studioFolder(["a": studioJSON("Alpha"), "b": studioJSON("Beta")])

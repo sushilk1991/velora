@@ -29,6 +29,7 @@ struct HotkeyRecorderView: View {
     var onClear: (() -> Void)?
 
     @State private var isRecording = false
+    @State private var clearHovered = false
     @State private var monitor: Any?
     /// Set when a modifier goes down during capture; consumed when all
     /// modifiers are released without a keyDown (records the bare modifier).
@@ -39,13 +40,14 @@ struct HotkeyRecorderView: View {
             HStack(spacing: VeloraSpacing.xs) {
                 if isSet, let onClear, !isRecording {
                     Button(action: onClear) {
-                        Image(systemName: "xmark.circle.fill")
-                            .font(.system(size: 13))
-                            .foregroundStyle(.tertiary)
+                        Image(systemName: "xmark")
+                            .font(.system(size: 10, weight: .semibold))
+                            .foregroundStyle(Color.secondary.opacity(clearHovered ? 0.9 : 0.55))
                             .frame(width: 22, height: 22)
                             .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
+                    .onHover { clearHovered = $0 }
                     .help("Clear the shortcut to turn this off.")
                     .accessibilityLabel(feature.map { "Clear \($0) shortcut" } ?? "Clear shortcut")
                 }
@@ -78,19 +80,24 @@ struct HotkeyRecorderView: View {
                         .foregroundStyle(VeloraPanel.ink3)
                 }
             }
-            .frame(minWidth: 80)
-            .padding(.horizontal, 8)
-            .padding(.vertical, 2)
-            .frame(minWidth: 96, minHeight: 28)
-            // The raised well keycaps sit in; accent while it listens.
-            .background(
-                RoundedRectangle(cornerRadius: VeloraRadius.tile, style: .continuous)
-                    .fill(isRecording ? VeloraPanel.accentSoft : VeloraPanel.raised))
-            .overlay(
-                RoundedRectangle(cornerRadius: VeloraRadius.tile, style: .continuous)
-                    .strokeBorder(
-                        isRecording ? VeloraBrand.accent : VeloraPanel.hairline,
-                        lineWidth: 1))
+            .padding(.horizontal, showsWell ? 8 : 0)
+            .frame(minWidth: showsWell ? 96 : 0, minHeight: 28)
+            // Bordered keycaps sit bare, so there is one border, not two. The
+            // well frames only the text states: accent while it listens.
+            .background {
+                if showsWell {
+                    RoundedRectangle(cornerRadius: VeloraRadius.tile, style: .continuous)
+                        .fill(isRecording ? VeloraPanel.accentSoft : VeloraPanel.raised)
+                }
+            }
+            .overlay {
+                if showsWell {
+                    RoundedRectangle(cornerRadius: VeloraRadius.tile, style: .continuous)
+                        .strokeBorder(
+                            isRecording ? VeloraBrand.accent : VeloraPanel.hairline,
+                            lineWidth: 1)
+                }
+            }
             .contentShape(RoundedRectangle(cornerRadius: VeloraRadius.tile, style: .continuous))
         }
         .buttonStyle(.plain)
@@ -98,6 +105,8 @@ struct HotkeyRecorderView: View {
         .accessibilityLabel(
             isRecording ? "Recording shortcut; press keys now" : changeLabel)
     }
+
+    private var showsWell: Bool { isRecording || !isSet }
 
     /// "Change Stream Typing shortcut", so Settings' recorders don't all
     /// read "Change shortcut".

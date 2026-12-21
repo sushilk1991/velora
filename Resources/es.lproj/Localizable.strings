@@ -78,7 +78,7 @@
 "Downloading" = "Descargando";
 "Downloads run in the background. Your current models keep working until the new ones are ready." = "Las descargas se hacen en segundo plano. Tus modelos actuales siguen funcionando hasta que los nuevos estén listos.";
 "Duck other audio" = "Bajar el volumen de otros audios";
-"EXPERIMENTAL" = "EXPERIMENTAL";
+"Experimental" = "Experimental";
 "Edit selected text" = "Editar el texto seleccionado";
 "Edit…" = "Editar…";
 "Engine logs" = "Registros del motor";
@@ -237,6 +237,7 @@
 "Speech model" = "Modelo de voz";
 "Start Dictation" = "Iniciar dictado";
 "Start Meeting Notes…" = "Iniciar notas de reunión…";
+"Start meeting notes…" = "Iniciar notas de reunión…";
 "Start meeting notes" = "Iniciar notas de reunión";
 "Stats" = "Estadísticas";
 "Stop %@ & Create Notes" = "Detener %@ y crear notas";

@@ -462,6 +462,26 @@ extension Selftest {
         expect(scopes.moveTargets(for: rows[0]).map(\.title) == ["Agent", "Message"]
                && scopes.moveTargets(for: rows[1]).map(\.title) == ["Everywhere", "Message"],
                "an entry can move to every other scope")
+
+        // The scope bar: All, Everywhere, then only modes holding an entry.
+        func titles(_ chips: (visible: [DictionaryScopes.Chip], overflow: [DictionaryScopes.Chip])) -> [String] {
+            chips.visible.map(\.title)
+        }
+        expect(titles(scopes.chips(rows: rows, selected: .all)) == ["All", "Everywhere", "Agent"],
+               "the bar lists All, Everywhere, then the modes that hold an entry")
+        expect(titles(scopes.chips(rows: rows, selected: .mode("message"))) == ["All", "Everywhere", "Agent", "Message"],
+               "a mode selected from elsewhere shows as a chip with no entries")
+        let many = DictionaryScopes(modes: (1...8).map {
+            Mode(name: "M\($0)", prompt: "", formatting: "full", apps: [], vocabulary: [], replacements: [])
+        })
+        let manyRows = (1...8).map { row("w\($0)", mode: "M\($0)") }
+        let capped = many.chips(rows: manyRows, selected: .all)
+        expect(capped.visible.count == 6 && capped.overflow.count == 4,
+               "more than six chips keep six and move the rest to a More menu")
+        let pinned = many.chips(rows: manyRows, selected: .mode("m8"))
+        expect(pinned.visible.last?.filter == .mode("m8") && pinned.overflow.count == 4
+               && !pinned.overflow.contains { $0.filter == .mode("m8") },
+               "a selected mode in the overflow takes the last visible chip")
     }
 
     // MARK: - Test Dictionary

@@ -106,8 +106,8 @@ enum SettingsSection: String, CaseIterable, Identifiable {
     }
 }
 
-/// Settings as one scrolling page, no tabs: cards under the pane title, up to
-/// 860 pt wide, in the order of `SettingsSection`. Setting `scrollTarget`
+/// Settings as one scrolling page, no tabs: cards under the pane title, the
+/// full detail width, in the order of `SettingsSection`. Setting `scrollTarget`
 /// scrolls to that section (and opens Advanced for it); the page clears it
 /// once it has.
 struct SettingsPage: View {
@@ -141,8 +141,8 @@ struct SettingsPage: View {
     }
 }
 
-/// The page's cards, leading-aligned under the pane title and up to 860 pt
-/// wide. Separate from the scroll view so the snapshot harness can draw it
+/// The page's cards, leading-aligned under the pane title and as wide as the
+/// detail column. Separate from the scroll view so the snapshot harness can draw it
 /// at full height.
 struct SettingsPageContent: View {
     @ObservedObject private var interfaceLocale = InterfaceLocale.shared
@@ -151,7 +151,6 @@ struct SettingsPageContent: View {
     let openSetupAssistant: () -> Void
     var sections: [SettingsSection] = SettingsSection.allCases
 
-    static let columnWidth: CGFloat = 860
     static let sectionGap: CGFloat = 16
 
     var body: some View {
@@ -172,7 +171,6 @@ struct SettingsPageContent: View {
                 }
             }
         }
-        .frame(maxWidth: Self.columnWidth, alignment: .leading)
         .frame(maxWidth: .infinity, alignment: .leading)
     }
 }
@@ -352,7 +350,7 @@ private struct ShortcutRow: View {
                 VStack(alignment: .leading, spacing: 2) {
                     HStack(spacing: VeloraSpacing.s) {
                         Text(L10n.text(title)).font(.system(size: 13, weight: .medium))
-                        if badge { VeloraTag(L10n.text("EXPERIMENTAL"), tone: .warm) }
+                        if badge { VeloraBadge(L10n.text("Experimental"), tint: VeloraPanel.warmInk) }
                     }
                     Text(L10n.text(hint))
                         .font(.system(size: 12))

@@ -1121,7 +1121,7 @@ private struct JournalEntry: View {
             }
         }
         .padding(.horizontal, 14)
-        .padding(.vertical, 11)
+        .padding(.vertical, 12)
         .frame(maxWidth: .infinity, alignment: .leading)
         .background(hovering ? VeloraPanel.selection.opacity(Self.hoverOpacity) : Color.clear)
         .contentShape(Rectangle())
@@ -1223,13 +1223,21 @@ private struct JournalEntry: View {
             .lineLimit(1)
     }
 
+    /// The mode's real name in Title Case, softly tinted with the mode's own
+    /// colour; Default stays neutral.
+    @ViewBuilder private var modeBadge: some View {
+        let name = HistoryJournal.modeName(record.mode)
+        VeloraBadge(
+            name, tint: name.lowercased() == "default" ? nil : VeloraTileColor.mode(named: name))
+    }
+
     private var appHeader: some View {
         HStack(alignment: .center, spacing: VeloraSpacing.s) {
             Text(record.appName ?? "Unknown app")
                 .font(.system(size: 13, weight: .bold))
                 .lineLimit(1)
             if hasTranscript {
-                VeloraTag(HistoryJournal.modeName(record.mode))
+                modeBadge
             }
             Text(HistoryJournal.entryDetail(record))
                 .font(.system(size: 12))
@@ -1247,7 +1255,7 @@ private struct JournalEntry: View {
         let pointSize = isCode ? Self.codeTextSize : size
         let shown = Text(hasTranscript ? text : "No transcript. Re-transcribe the saved audio.")
             .font(.system(size: pointSize, design: isCode ? .monospaced : .default))
-            .lineSpacing(pointSize * Self.extraLeadingRatio)
+            .lineSpacing(2.5)
             .foregroundStyle(hasTranscript ? .primary : .secondary)
             .italic(!hasTranscript)
             .lineLimit(lineLimit)

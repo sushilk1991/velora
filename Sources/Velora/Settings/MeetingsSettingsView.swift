@@ -5,7 +5,7 @@ import SwiftUI
 /// The Meetings pane: one card of meetings that opens a meeting's notes in
 /// place, like a System Settings detail page.
 ///
-///     Meetings         [Search…] [Start Meeting Notes…] [⚙] [⋯]
+///     Meetings         [Search…] [Start meeting notes…] [⚙] [⋯]
 ///     ┌──────────────────────────────────────────────────────┐
 ///     │ ◉ Recording Standup          [Discard…] [Finish Notes] │  ← only while active
 ///     │   12:04 · Mic only                                     │
@@ -208,7 +208,7 @@ struct MeetingsSettingsView: View {
                     }
             }
             if coordinator.state == .idle {
-                Button("Start Meeting Notes…") { coordinator.startManual() }
+                Button("Start meeting notes…") { coordinator.startManual() }
                     .buttonStyle(.primaryCapsule)
             }
             preferencesButton
@@ -313,7 +313,7 @@ struct MeetingsSettingsView: View {
                     .foregroundStyle(badge.warns ? AnyShapeStyle(VeloraStatus.warningText) : AnyShapeStyle(VeloraPanel.ink2))
             }
             if let source = record.sourceApp, !source.isEmpty {
-                VeloraTag(source)
+                VeloraBadge(source)
             }
             disclosureChevron
         }

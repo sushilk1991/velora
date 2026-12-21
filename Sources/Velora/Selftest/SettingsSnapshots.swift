@@ -23,6 +23,13 @@ enum SettingsSnapshots {
         model.updateCheckStatus = SettingsModel.statusAfterSuccessfulUpdateCheck(
             availableUpdate: nil, currentVersion: VeloraAppInfo.shortVersion)
         render(model: model, into: dir)
+
+        // The engine has not reported yet (starting, or not running): rows the
+        // user cannot pick dim, the selected one must still read as selected.
+        let stale = SettingsModel(
+            supervisor: nil, dictionary: dictionary,
+            dictionarySync: ICloudDictionarySync(repository: dictionary))
+        page(stale, sections: [.models], expanded: false, name: "settings-section-models-stale", dir: dir)
     }
 
     /// A running engine with both models loaded, as a real user's page shows.

@@ -79,7 +79,7 @@
 "Downloading" = "Downloading";
 "Downloads run in the background. Your current models keep working until the new ones are ready." = "Downloads run in the background. Your current models keep working until the new ones are ready.";
 "Duck other audio" = "Duck other audio";
-"EXPERIMENTAL" = "EXPERIMENTAL";
+"Experimental" = "Experimental";
 "Edit selected text" = "Edit selected text";
 "Edit…" = "Edit…";
 "Engine logs" = "Engine logs";
@@ -238,6 +238,7 @@
 "Speech model" = "Speech model";
 "Start Dictation" = "Start Dictation";
 "Start Meeting Notes…" = "Start Meeting Notes…";
+"Start meeting notes…" = "Start meeting notes…";
 "Start meeting notes" = "Start meeting notes";
 "Stats" = "Stats";
 "Stop %@ & Create Notes" = "Stop %@ & Create Notes";

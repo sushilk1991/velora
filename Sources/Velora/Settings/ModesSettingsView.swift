@@ -223,7 +223,7 @@ private struct ModeRailRow: View {
                 }
                 Spacer(minLength: 0)
                 if let label = mode.shortcut.flatMap(Hotkey.init(modeShortcut:))?.displayLabel {
-                    Kbd(label)
+                    Kbd(label, style: .ghost)
                 }
             }
             .padding(.horizontal, 8)
@@ -366,10 +366,10 @@ struct ModeCards: View {
             ModeTopRow {
                 ModeStyleCard(vm: vm)
                 ModeShortcutCard(vm: vm)
+                ModeContextCard(vm: vm)
             }
             ModeInstructionsCard(vm: vm)
             ModeRulesCard(vm: vm)
-            ModeContextCard(vm: vm)
             ModeExamplesCard(vm: vm)
             vocabularyLine
             ModeTestCard(vm: vm)
