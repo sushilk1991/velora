@@ -438,6 +438,7 @@ enum Selftest {
         testSelftestIsolation(preferencesBaseline: preferencesBaseline)
         testHeadlessWindowParking()
         testNothingLeftOnScreen()
+        removeScratchRoot()
         print(failures == 0
             ? "selftest OK — \(checks) checks"
             : "selftest FAILED — \(failures)/\(checks) checks failed")
@@ -588,27 +589,6 @@ enum Selftest {
     private static var preferencesDirectory: URL {
         WindowSnapshot.realHome
             .appendingPathComponent("Library/Preferences", isDirectory: true)
-    }
-
-    /// A scratch UserDefaults domain named by absolute path, so its plist
-    /// lives in a temporary directory. A named domain lands in
-    /// ~/Library/Preferences, and cfprefsd rewrites an emptied domain's file
-    /// there seconds after removePersistentDomain, even if the test deleted it.
-    ///
-    ///     scratchDomain("legacy") → $TMPDIR/velora-selftest-prefs-<run>/legacy.<uuid>
-    private static func scratchDomain(_ label: String) -> String {
-        try? FileManager.default.createDirectory(
-            at: scratchPreferencesDirectory, withIntermediateDirectories: true)
-        return scratchPreferencesDirectory
-            .appendingPathComponent("\(label).\(UUID().uuidString)").path
-    }
-
-    private static let scratchPreferencesDirectory = FileManager.default.temporaryDirectory
-        .appendingPathComponent("velora-selftest-prefs-\(UUID().uuidString)", isDirectory: true)
-
-    private static func removeScratchDomain(_ name: String) {
-        UserDefaults.standard.removePersistentDomain(forName: name)
-        try? FileManager.default.removeItem(atPath: "\(name).plist")
     }
 
     /// Scratch plists in `directory` that `baseline` did not hold, by name.

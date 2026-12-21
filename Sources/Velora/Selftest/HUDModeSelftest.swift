@@ -53,13 +53,6 @@ extension Selftest {
         ]
     }
 
-    private static func scratchDirectory(_ label: String) -> URL {
-        let url = FileManager.default.temporaryDirectory
-            .appendingPathComponent("velora-hudmode-\(label)-\(UUID().uuidString)")
-        try! FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
-        return url
-    }
-
     // MARK: - Which mode a dictation gets
 
     /// Mirrors engine/tests/test_modes_v2.py
