@@ -529,6 +529,7 @@ struct DictionaryScopes: Equatable {
 struct DictionarySettingsView: View {
     @ObservedObject var model: SettingsModel
     @StateObject private var tester: DictionaryTester
+    @FocusState private var testerFocused: Bool
     @State private var query = ""
     @State private var section: Page = .words
     @State private var filter: DictionarySettingsLogic.ScopeFilter
@@ -728,7 +729,7 @@ struct DictionarySettingsView: View {
         .help(presentation.title)
         .accessibilityLabel("iCloud sync")
         .accessibilityValue(presentation.title)
-        .popover(isPresented: $showsSyncDetail, arrowEdge: .bottom) {
+        .veloraPopover(isPresented: $showsSyncDetail, label: "iCloud sync") {
             VStack(alignment: .leading, spacing: VeloraSpacing.s) {
                 Text(presentation.title)
                     .font(.system(size: 12))
@@ -756,16 +757,18 @@ struct DictionarySettingsView: View {
     /// brings its own ellipsis capsule, tooltip and VoiceOver label.
     private var dictionaryMenu: some View {
         HeaderMenu(actions: "Dictionary actions") {
-            Button("Import Dictionary…", systemImage: "square.and.arrow.down") {
+            ActionMenuItem("Import Dictionary…", symbol: "square.and.arrow.down") {
                 model.importDictionary()
             }
-            Button("Export Dictionary…", systemImage: "square.and.arrow.up") {
+            ActionMenuItem(
+                "Export Dictionary…", symbol: "square.and.arrow.up",
+                enabled: !model.dictionaryRows.isEmpty
+            ) {
                 model.exportDictionary()
             }
-            .disabled(model.dictionaryRows.isEmpty)
             if model.dictionaryRows.contains(where: { $0.source != .added }) {
-                Divider()
-                Button("Forget learned…", systemImage: "trash") {
+                ActionMenuItem.divider
+                ActionMenuItem("Forget learned…", symbol: "trash") {
                     confirmation = .forgetLearned
                 }
             }
@@ -832,7 +835,8 @@ struct DictionarySettingsView: View {
                     .font(.system(size: 13))
                     .padding(.horizontal, VeloraSpacing.m)
                     .frame(height: DictionaryMetrics.testerFieldHeight)
-                    .veloraWell(radius: DictionaryMetrics.wellRadius)
+                    .focused($testerFocused)
+                    .veloraWell(radius: DictionaryMetrics.wellRadius, focused: testerFocused)
                     .accessibilityLabel("Test Dictionary")
                 CapsuleOptionMenu(
                     "Test in",

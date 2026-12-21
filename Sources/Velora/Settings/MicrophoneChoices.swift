@@ -1,4 +1,4 @@
-import SwiftUI
+import Foundation
 
 /// The microphone chooser's value and the row that keeps an unplugged chosen
 /// mic selected. Without that row no menu item carries the selection's tag,
@@ -25,10 +25,10 @@ enum HomeMicrophone {
     }
 }
 
-/// The chooser's rows, each tagged with the `String?` its binding holds:
-/// System Default (nil), every connected mic, and the chosen one while it
-/// is unplugged. A tag of any other type never selects.
-struct HomeMicrophoneRows: View {
+/// The chooser's rows, each with the `String?` its binding holds: System
+/// Default (nil), every connected mic, and the chosen one while it is
+/// unplugged.
+enum HomeMicrophoneRows {
     /// One row's title and the microphone id it selects.
     struct Row: Equatable {
         let title: String
@@ -36,9 +36,6 @@ struct HomeMicrophoneRows: View {
     }
 
     static let systemDefault = Row(title: "System Default", uid: nil)
-
-    let selected: String?
-    let devices: [AudioInputDevices.Device]
 
     /// The rows below the divider: every connected mic, then the chosen
     /// one while it is unplugged.
@@ -53,13 +50,5 @@ struct HomeMicrophoneRows: View {
             rows.append(Row(title: HomeMicrophone.unpluggedRowTitle, uid: uid))
         }
         return rows
-    }
-
-    var body: some View {
-        Text(Self.systemDefault.title).tag(Self.systemDefault.uid)
-        Divider()
-        ForEach(Self.choices(selected: selected, devices: devices), id: \.uid) { row in
-            Text(row.title).tag(row.uid)
-        }
     }
 }

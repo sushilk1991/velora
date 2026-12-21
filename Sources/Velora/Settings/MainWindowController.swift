@@ -2,14 +2,14 @@ import AppKit
 import Combine
 import SwiftUI
 
-/// The panes of the one "Velora" window, in sidebar order: four content
+/// The panes of the one "Velora" window, in sidebar order: five content
 /// panes, then Settings below a divider. Settings owns its own sections.
 enum MainPane: String, CaseIterable, Identifiable {
-    case modes, history, dictionary, meetings, settings
+    case modes, history, stats, dictionary, meetings, settings
 
-    /// The four content panes reachable via View › ⌘1–⌘4. Settings is reached
+    /// The five content panes reachable via View › ⌘1–⌘5. Settings is reached
     /// via ⌘, in the App menu (and ↑/↓ or click in the sidebar).
-    static let contentPanes: [MainPane] = [.modes, .history, .dictionary, .meetings]
+    static let contentPanes: [MainPane] = [.modes, .history, .stats, .dictionary, .meetings]
 
     var id: String { rawValue }
 
@@ -17,6 +17,7 @@ enum MainPane: String, CaseIterable, Identifiable {
         switch self {
         case .modes: return L10n.text("Modes")
         case .history: return L10n.text("History")
+        case .stats: return L10n.text("Stats")
         case .dictionary: return L10n.text("Dictionary")
         case .meetings: return L10n.text("Meetings")
         case .settings: return L10n.text("Settings")
@@ -28,19 +29,21 @@ enum MainPane: String, CaseIterable, Identifiable {
         switch self {
         case .modes: return VeloraTileColor.modes
         case .history: return VeloraTileColor.history
+        case .stats: return VeloraTileColor.stats
         case .dictionary: return VeloraTileColor.dictionary
         case .meetings: return VeloraTileColor.meetings
         case .settings: return VeloraTileColor.settings
         }
     }
 
-    /// The key hint on the row's trailing edge (⌘1–⌘4 and ⌘,).
+    /// The key hint on the row's trailing edge (⌘1–⌘5 and ⌘,).
     var shortcutHint: String {
         switch self {
         case .modes: return "⌘1"
         case .history: return "⌘2"
-        case .dictionary: return "⌘3"
-        case .meetings: return "⌘4"
+        case .stats: return "⌘3"
+        case .dictionary: return "⌘4"
+        case .meetings: return "⌘5"
         case .settings: return "⌘,"
         }
     }
@@ -50,6 +53,7 @@ enum MainPane: String, CaseIterable, Identifiable {
         switch self {
         case .modes: return "slider.horizontal.3"
         case .history: return "clock.arrow.circlepath"
+        case .stats: return "chart.bar.xaxis"
         case .dictionary: return "character.book.closed"
         case .meetings: return "person.2.wave.2"
         case .settings: return "gearshape"
@@ -89,7 +93,7 @@ final class MainWindowSelection: ObservableObject {
 
     var current: MainPane { pane ?? .modes }
 
-    /// Every switch: a sidebar click, ⌘1–⌘4, ⌘,, Open Velora and deep links
+    /// Every switch: a sidebar click, ⌘1–⌘5, ⌘,, Open Velora and deep links
     /// (`MainWindowController.show(selecting:)`). Switches unless the open
     /// pane holds it.
     func request(_ target: MainPane) {
@@ -444,7 +448,10 @@ struct MainRootView: View {
             // swaps list and editor in place.
             ModesSettingsView(supervisor: supervisor, selection: selection)
         case .history:
-            HistoryPane(model: model, history: history, supervisor: supervisor)
+            HistoryPane(model: model, selection: selection, history: history, supervisor: supervisor)
+        case .stats:
+            // Draws its own PaneHeader: the range and Share live inside it.
+            StatsPane(model: model, selection: selection, history: history)
         case .dictionary:
             // Draws its own PaneHeader: the search and Add state live inside it.
             DictionarySettingsView(model: model)
@@ -482,17 +489,20 @@ struct SettingsPane: View {
 
 /// History: the pane title with the search box and app filter beside it,
 /// a one-line stats strip, then the journal. One view model, owned here,
-/// feeds the header, the strip and the journal; the strip opens the Stats
-/// sheet.
+/// feeds the header and the journal; the strip opens the Stats pane.
 struct HistoryPane: View {
     @ObservedObject private var interfaceLocale = InterfaceLocale.shared
     @ObservedObject var model: SettingsModel
+    let selection: MainWindowSelection
     @StateObject private var viewModel: HistoryViewModel
     @StateObject private var stats: StatsViewModel
-    @State private var showsStats = false
 
-    init(model: SettingsModel, history: HistoryStore, supervisor: EngineSupervisor?) {
+    init(
+        model: SettingsModel, selection: MainWindowSelection, history: HistoryStore,
+        supervisor: EngineSupervisor?
+    ) {
         self.model = model
+        self.selection = selection
         _viewModel = StateObject(wrappedValue: HistoryViewModel(history: history, supervisor: supervisor))
         _stats = StateObject(wrappedValue: StatsViewModel(history: history))
     }
@@ -502,21 +512,17 @@ struct HistoryPane: View {
             PaneHeader(title: MainPane.history.title) {
                 HistoryHeaderControls(viewModel: viewModel)
             }
-            StatsStrip(viewModel: stats) { showsStats = true }
+            StatsStrip(viewModel: stats) { selection.request(.stats) }
             HistorySettingsView(model: model, viewModel: viewModel)
         }
         .onAppear { stats.reload() }
         .onReceive(NotificationCenter.default.publisher(for: .veloraHistoryChanged)) { _ in
             stats.reload()
         }
-        .sheet(isPresented: $showsStats) {
-            StatsSheet(model: model, viewModel: stats)
-                .tint(VeloraBrand.accent)
-        }
     }
 }
 
-/// The main window's glass sidebar: the four content panes, a divided
+/// The main window's glass sidebar: the five content panes, a divided
 /// Settings row with the ⌘, hint, and at the bottom the engine status and
 /// the updater.
 struct MainSidebar: View {
@@ -526,9 +532,11 @@ struct MainSidebar: View {
     let model: SettingsModel
     @FocusState private var listFocused: Bool
     @Environment(\.controlActiveState) private var controlActiveState
+    @Environment(\.sidebarFocusOverride) private var focusOverride
 
     var body: some View {
-        let focus = SidebarFocus(listFocused: listFocused, window: controlActiveState)
+        let focus = focusOverride
+            ?? SidebarFocus(listFocused: listFocused, window: controlActiveState)
         FloatingSidebar {
             SidebarTopSpace()
             // Focusable as one list, like Finder's sidebar: Tab lands on it

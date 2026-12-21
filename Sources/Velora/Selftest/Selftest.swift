@@ -245,6 +245,8 @@ enum Selftest {
         testHistoryEdit()
         testHistoryClearAll()
         testIntelligenceAggregates()
+        testShareCardPrivacy()
+        testStatsRangeSwitchMidLoad()
         if ProcessInfo.processInfo.environment["VELORA_PERF_SELFTEST"] == "1" {
             testIntelligencePerformance100K()
         }
@@ -420,6 +422,7 @@ enum Selftest {
         testStorageCleanupRetry()
         MeetingReliabilitySelftest.run()
         MicSurfaceSelftest.run()
+        testShellClicks()
         testScratchPreferenceCheck()
         testSelftestIsolation(preferencesBaseline: preferencesBaseline)
         testNothingLeftOnScreen()
@@ -4127,7 +4130,7 @@ enum Selftest {
         try? FileManager.default.removeItem(at: dir)
     }
 
-    private struct DictionaryRepositoryFixture {
+    struct DictionaryRepositoryFixture {
         let directory: URL
         let state: URL
         let config: URL
@@ -4583,7 +4586,7 @@ enum Selftest {
         syncFixture.remove()
     }
 
-    private final class FakeDictionarySyncTransport: DictionarySyncTransport {
+    final class FakeDictionarySyncTransport: DictionarySyncTransport {
         var identityResult: Result<DictionaryAccountIdentity, DictionarySyncTransportError> =
             .success(DictionaryAccountIdentity.fixture("account-a"))
         var versionsResult: Result<[Data], DictionarySyncTransportError> = .success([])
@@ -4650,7 +4653,7 @@ enum Selftest {
 
     /// A repository on the fixture's files. `now` defaults to a fixed instant
     /// so entry timestamps are stable across checks.
-    private static func makeSyncRepository(
+    static func makeSyncRepository(
         _ fixture: DictionaryRepositoryFixture,
         deviceID: String = "mac-a",
         now: @escaping () -> Date = { Date(timeIntervalSince1970: 100) },
@@ -5825,6 +5828,119 @@ enum Selftest {
         print(String(format: "intelligence benchmark — 100k rows %.3fs", elapsed))
     }
 
+    /// The share card is built from numbers and fixed labels only, so no
+    /// dictated text, app name, bundle id or contact can reach the image.
+    /// A range picked while the pane's first load is still running must not
+    /// strand it unloaded: the range detail has its own load generation.
+    private static func testStatsRangeSwitchMidLoad() {
+        withHistoryStore { store, _ in
+            store.insert(dictation(
+                daysAgo: 0, words: 12, app: "Notes", bundle: "com.apple.Notes", session: "race-1"))
+            store.insert(dictation(
+                daysAgo: 3, words: 40, app: "Mail", bundle: "com.apple.mail", session: "race-2"))
+            let model = StatsViewModel(history: store)
+            let rangeBefore = model.range
+            defer { model.range = rangeBefore }
+            model.range = .sevenDays
+            model.reloadFull()
+            model.range = .today
+            let today = StatsRangeDetail.make(
+                summary: store.rangeSummary(daysBack: StatsRange.today.daysBack),
+                weekdayHour: store.weekdayHourWords(daysBack: StatsRange.today.daysBack))
+            let week = StatsRangeDetail.make(
+                summary: store.rangeSummary(daysBack: StatsRange.sevenDays.daysBack),
+                weekdayHour: store.weekdayHourWords(daysBack: StatsRange.sevenDays.daysBack))
+            let deadline = Date().addingTimeInterval(5)
+            while !(model.loaded && model.detail == today) && Date() < deadline {
+                RunLoop.current.run(until: Date().addingTimeInterval(0.02))
+            }
+            expect(today != week, "the two ranges differ, so a stale detail would show")
+            expect(model.loaded && model.insights.allTime.count == 2,
+                   "a range switch during the first Stats load still loads the pane")
+            expect(model.detail == today,
+                   "the pane ends on the detail of the range picked last, not the one the full load began with")
+        }
+    }
+
+    private static func testShareCardPrivacy() {
+        withHistoryStore { store, _ in
+            store.insert(dictation(
+                daysAgo: 0, words: 0, durationMs: 90_000,
+                app: "SENTINEL_APP_NAME", bundle: "com.sentinel.contact",
+                mode: "Message",
+                raw: "SECRET_TRANSCRIPT_SENTINEL raw",
+                final: "SECRET_TRANSCRIPT_SENTINEL wrote to ContactAlice today",
+                session: "share-1"))
+            store.insert(dictation(
+                daysAgo: 1, words: 12, app: "SENTINEL_APP_NAME",
+                bundle: "com.sentinel.contact", session: "share-2"))
+
+            // The card exactly as the Stats pane builds it, for every range.
+            let model = StatsViewModel(history: store)
+            StatsViewModel.loadsInline = true
+            defer { StatsViewModel.loadsInline = false }
+            model.reloadFull()
+            // The pane remembers its range for the run; put it back after.
+            let rangeBefore = model.range
+            defer { model.range = rangeBefore }
+            for range in StatsRange.allCases {
+                model.range = range
+                let card = model.shareCard
+                let rendered = card.renderedStrings.joined(separator: "\n")
+                for sentinel in [
+                    "SECRET_TRANSCRIPT_SENTINEL", "SENTINEL_APP_NAME",
+                    "com.sentinel.contact", "ContactAlice", "Message",
+                ] {
+                    expect(!rendered.contains(sentinel),
+                           "the \(range.title) share card never renders \(sentinel)")
+                }
+                expect(card.period == range.sharePeriod && card.metrics.count >= 2,
+                       "the \(range.title) card carries its period and aggregate metrics")
+            }
+        }
+
+        expect(IntelligenceShareCard.compact(12_345) == "12.3k" && IntelligenceShareCard.compact(9_840) == "9,840",
+               "share card numbers group below ten thousand and compact above")
+        let noStreak = IntelligenceShareCard(
+            period: .today, words: 10, dictations: 1,
+            minutesSaved: 95, currentStreakDays: 1)
+        expect(!noStreak.metrics.contains(where: { $0.label == "streak" }),
+               "a 1-day streak isn't bragged about")
+        expect(noStreak.hero == .init(value: "10", label: "words dictated")
+                && noStreak.metrics.first == .init(value: "1 h 35 m", label: "saved"),
+               "with no speed to quote the words are the hero, never repeated below (got \(noStreak.metrics))")
+        let paced = IntelligenceShareCard(
+            period: .month, words: 32_739, dictations: 412,
+            minutesSaved: 556, currentStreakDays: 9, speakingWPM: 125)
+        expect(paced.hero == .init(value: "125", label: "words per minute, spoken")
+                && paced.metrics.map(\.value) == ["32.7k", "9 h 16 m", "412", "9 days"],
+               "a quoted speed is the hero over words, time saved, dictations and streak (got \(paced.metrics))")
+
+        for theme in [StatsShareTheme.ink, .paper] {
+            let image = MainActor.assumeIsolated {
+                IntelligenceShareCardRenderer.image(for: paced, theme: theme)
+            }
+            expect(image?.size == StatsShareCardView.size,
+                   "the \(theme) card renders at its fixed size (got \(String(describing: image?.size)))")
+            let png = MainActor.assumeIsolated {
+                try? IntelligenceShareCardRenderer.pngData(for: paced, theme: theme)
+            }
+            let pixels = png.flatMap { NSBitmapImageRep(data: $0) }
+            expect(pixels?.pixelsWide == 1_200 && pixels?.pixelsHigh == 630,
+                   "the \(theme) card exports a 1200 × 630 PNG (got \(pixels?.pixelsWide ?? 0) × \(pixels?.pixelsHigh ?? 0))")
+        }
+
+        // Copy Image puts the card on a pasteboard as PNG (and TIFF for
+        // apps that only paste that). A private board, never the user's.
+        let board = NSPasteboard.withUniqueName()
+        defer { board.releaseGlobally() }
+        let copied = MainActor.assumeIsolated {
+            StatsShareExport.copy(paced, theme: .ink, to: board)
+        }
+        expect(copied && (board.data(forType: .png)?.count ?? 0) > 1_000 && board.data(forType: .tiff) != nil,
+               "Copy Image writes the card as PNG and TIFF")
+    }
+
     // MARK: - History journal + Stats presentation
 
     /// Pure maths behind the journal headings and the Stats pane: range
@@ -5895,12 +6011,40 @@ enum Selftest {
         expect(StatsHeadline.words(320, range: .sevenDays) == "320 words in the last 7 days", "7-day headline")
         expect(StatsHeadline.words(0, range: .allTime) == "0 words all time", "all-time headline")
 
-        // Range detail: hour buckets.
-        let detail = StatsRangeDetail.make(hours: [
-            HistoryStore.HourSample(hour: 9, count: 20, words: 200, spokenMs: 0),
-        ])
-        expect(detail.hourlyWords.reduce(0, +) == 200 && detail.hourlyCounts[9] == 20,
-               "hour buckets hold every word")
+        // Top-app shares: percentages are of the whole range, so the shown
+        // four never sum past 100 and equal 100 when they are the whole.
+        let even = (1...4).map { HistoryStore.BreakdownSlice(name: "App \($0)", count: 1, words: 250) }
+        expect(StatsTopApps.shares(even).map(\.percent) == [25, 25, 25, 25],
+               "four equal apps split 100 evenly")
+        let five = [
+            HistoryStore.BreakdownSlice(name: "Slack", count: 1, words: 500),
+            HistoryStore.BreakdownSlice(name: "Notes", count: 1, words: 300),
+            HistoryStore.BreakdownSlice(name: "Mail", count: 1, words: 100),
+            HistoryStore.BreakdownSlice(name: "Safari", count: 1, words: 60),
+            HistoryStore.BreakdownSlice(name: "Terminal", count: 1, words: 40),
+        ]
+        let shares = StatsTopApps.shares(five)
+        expect(shares.count == 4 && shares.first?.name == "Slack" && shares.first?.percent == 50,
+               "top apps are the four biggest, ranked")
+        expect(shares.map(\.percent).reduce(0, +) == 96,
+               "shown percentages leave room for the apps below the cut")
+        expect(StatsTopApps.shares([]).isEmpty, "no words → no shares")
+
+        // Range detail: hour buckets and nearest-rank latency percentiles.
+        var summary = HistoryStore.RangeSummary()
+        summary.hours = [HistoryStore.HourSample(hour: 9, count: 20, words: 200, spokenMs: 0)]
+        summary.apps = [
+            HistoryStore.BreakdownSlice(name: "Slack", count: 10, words: 100),
+            HistoryStore.BreakdownSlice(name: "Notes", count: 10, words: 100),
+        ]
+        summary.readyMs = (1...20).map { $0 * 100 }
+        let detail = StatsRangeDetail.make(summary: summary)
+        expect(detail.readyMedianMs == 1_000 && detail.readySlowestMs == 1_900,
+               "median and slowest-5% are nearest-rank, got \(String(describing: detail.readyMedianMs)) / \(String(describing: detail.readySlowestMs))")
+        expect(detail.hourlyWords.reduce(0, +) == 200 && detail.apps.count == 2,
+               "hour buckets hold every word and apps are split")
+        expect(StatsRangeDetail.percentile([], 0.5) == nil, "no samples → no percentile")
+
 
         // Chart series shape per range.
         let insights = HistoryStore.Insights()
@@ -11484,7 +11628,7 @@ enum Selftest {
 
         // Every route into another pane asks the open Modes pane first, which
         // saves its edit and lets it through:
-        // the sidebar, ⌘1–⌘4, Open Velora and deep links all end in
+        // the sidebar, ⌘1–⌘5, Open Velora and deep links all end in
         // `request` (MainWindowController.show(selecting:)).
         let selection = MainWindowSelection()
         selection.pane = .modes
@@ -12980,11 +13124,31 @@ enum Selftest {
 
     private static func testShellNavigation() {
         expect(
-            MainPane.contentPanes == [.modes, .history, .dictionary, .meetings],
-            "the content sidebar runs Modes, History, Dictionary, Meetings")
+            MainPane.contentPanes == [.modes, .history, .stats, .dictionary, .meetings],
+            "the content sidebar runs Modes, History, Stats, Dictionary, Meetings")
         expect(
-            MainPane.allCases == [.modes, .history, .dictionary, .meetings, .settings],
+            MainPane.allCases == [.modes, .history, .stats, .dictionary, .meetings, .settings],
             "the unified main window sidebar ends with Settings")
+        expect(
+            MainPane.allCases.map(\.shortcutHint) == ["⌘1", "⌘2", "⌘3", "⌘4", "⌘5", "⌘,"],
+            "each sidebar row shows its own key, got \(MainPane.allCases.map(\.shortcutHint))")
+        expect(
+            MainPane.history.moved(.down) == .stats && MainPane.stats.symbol == "chart.bar.xaxis",
+            "Stats sits right below History")
+
+        // The selected row is the neutral pill whether or not the list has
+        // keyboard focus; focus adds a ring and never an accent fill.
+        expect(
+            SidebarRowChrome.fill(selected: true, hovering: false) == VeloraPanel.sidebarSelection
+                && SidebarRowChrome.fill(selected: true, hovering: true) == VeloraPanel.sidebarSelection
+                && SidebarRowChrome.fill(selected: false, hovering: true) == VeloraPanel.sidebarHover
+                && SidebarRowChrome.fill(selected: false, hovering: false) == .clear,
+            "a sidebar row fills neutral when selected, half that under the pointer, never accent")
+        expect(
+            SidebarRowChrome.showsFocusRing(selected: true, focus: .focused)
+                && !SidebarRowChrome.showsFocusRing(selected: true, focus: .inactive)
+                && !SidebarRowChrome.showsFocusRing(selected: false, focus: .focused),
+            "only the selected row of a focused sidebar draws the focus ring")
         expect(
             Set(SettingsSection.allCases.map(\.title)).count == SettingsSection.allCases.count
                 && SettingsSection.allCases.first == .shortcuts && SettingsSection.allCases.last == .advanced,
@@ -13015,7 +13179,7 @@ enum Selftest {
                 && MainPane.meetings.moved(.down) == .settings
                 && MainPane.settings.moved(.down) == .settings
                 && MainPane.settings.moved(.up) == .meetings,
-            "sidebar ↑/↓ steps through the five rows and stops at both ends")
+            "sidebar ↑/↓ steps through the six rows and stops at both ends")
     }
 
     // MARK: - Pill visibility
@@ -13115,7 +13279,7 @@ enum Selftest {
             window.close()
         }
 
-        // View › panes: every content sidebar pane, in sidebar order, on ⌘1…⌘4
+        // View › panes: every content sidebar pane, in sidebar order, on ⌘1…⌘5
         // (HIG: frequent destinations get shortcuts; Settings stays on ⌘,).
         let viewMenu = MainMenu.viewMenu(target: NSObject())
         expect(viewMenu.items.map { $0.representedObject as? MainPane } == MainPane.contentPanes,
@@ -13129,7 +13293,7 @@ enum Selftest {
                },
                "every View menu pane routes through menuShowPane on ⌘")
 
-        // The menu bar as installed: View › panes on ⌘1…⌘4, no two items
+        // The menu bar as installed: View › panes on ⌘1…⌘5, no two items
         // anywhere sharing key + modifiers, and no AppKit tab items.
         _ = NSApplication.shared
         let savedMainMenu = NSApp.mainMenu
@@ -13138,8 +13302,10 @@ enum Selftest {
         let menuTarget = NSObject()
         MainMenu.install(target: menuTarget, hotkeys: [])
         let installedView = NSApp.mainMenu?.items.first { $0.title == "View" }?.submenu
-        expect(installedView?.items.map(\.keyEquivalent) == ["1", "2", "3", "4"],
-               "the installed View menu takes ⌘1 to ⌘4")
+        expect(installedView?.items.map(\.keyEquivalent) == ["1", "2", "3", "4", "5"]
+                && installedView?.items.map(\.title)
+                    == ["Modes", "History", "Stats", "Dictionary", "Meetings"].map { L10n.text($0) },
+               "the installed View menu takes ⌘1 to ⌘5 in sidebar order")
         var shortcutOwners: [String: String] = [:]
         var clashes: [String] = []
         func collectShortcuts(in menu: NSMenu) {
@@ -13173,7 +13339,7 @@ enum Selftest {
             target: menuTarget,
             hotkeys: [Hotkey(keyCode: kVKANSI3, modifiers: command, isModifierOnly: false)])
         let takenView = NSApp.mainMenu?.items.first { $0.title == "View" }?.submenu
-        expect(takenView?.items.map(\.keyEquivalent) == ["1", "2", "", "4"],
+        expect(takenView?.items.map(\.keyEquivalent) == ["1", "2", "", "4", "5"],
                "a ⌘3 hotkey drops ⌘3 from View › \(MainPane.allCases[2].title)")
         expect(takenView?.items[2].keyEquivalentModifierMask == [],
                "the dropped pane item shows no stray ⌘")
@@ -13185,7 +13351,7 @@ enum Selftest {
                    isModifierOnly: false),
             .rightOption,
         ])
-        expect(takenView?.items.prefix(4).map(\.keyEquivalent) == ["1", "2", "3", "4"],
+        expect(takenView?.items.prefix(5).map(\.keyEquivalent) == ["1", "2", "3", "4", "5"],
                "a hotkey change off ⌘3 gives View its ⌘3 back; ⇧⌘3 takes nothing")
         expect(takenView?.items[2].keyEquivalentModifierMask == [.command],
                "the restored pane item is on ⌘ again")
@@ -15489,12 +15655,12 @@ private final class RecordingOutputVolume: OutputVolumeControlling {
         press(downArrow.key, downArrow.character)
         expect(selection.current == .history,
                "Tab then ↓ in the sidebar selects History (got \(selection.current.title))")
-        for _ in 0..<4 {
+        for _ in 0..<5 {
             press(downArrow.key, downArrow.character)
         }
         expect(selection.current == .settings,
-               "↓ walks the sidebar down through all five rows to Settings (got \(selection.current.title))")
-        for _ in 0..<4 {
+               "↓ walks the sidebar down through all six rows to Settings (got \(selection.current.title))")
+        for _ in 0..<5 {
             press(upArrow.key, upArrow.character)
         }
         expect(selection.current == .modes,
@@ -15912,10 +16078,7 @@ private final class RecordingOutputVolume: OutputVolumeControlling {
 
     /// Home's microphone rows select through the chooser's own binding:
     /// System Default, a connected mic, and the unplugged chosen one, which
-    /// keeps a checked row of its own. The rows' titles and ids are checked
-    /// on every macOS; from macOS 15, NSHostingMenu builds the NSMenu
-    /// SwiftUI shows for the chooser, and its items run the Picker's
-    /// selection.
+    /// keeps a checked row of its own.
     private static func testHomeMicrophoneRows() {
         let builtin = AudioInputDevices.Device(uid: "builtin", name: "MacBook Pro Microphone", id: 1)
         typealias Row = HomeMicrophoneRows.Row
@@ -15931,54 +16094,16 @@ private final class RecordingOutputVolume: OutputVolumeControlling {
         let connectedRows = HomeMicrophoneRows.choices(selected: "builtin", devices: [builtin])
         expect(connectedRows == [Row(title: "MacBook Pro Microphone", uid: "builtin")],
                "a connected chosen mic has no extra row (got \(connectedRows))")
-
-        guard #available(macOS 15, *) else {
-            return
-        }
-
-        final class Choice {
-            var uid: String? = "usb-gone"
-        }
-        let choice = Choice()
-        let binding = Binding<String?>(get: { choice.uid }, set: { choice.uid = $0 })
-        let devices = [AudioInputDevices.Device(uid: "builtin", name: "MacBook Pro Microphone", id: 1)]
-        let menu = NSHostingMenu(rootView: HeaderMenuChoices(
-            label: "Microphone", selection: binding,
-            options: HomeMicrophoneRows(selected: choice.uid, devices: devices)))
-        menu.update()
-
-        func index(of title: String) -> Int? {
-            menu.items.firstIndex { $0.title == title }
-        }
-        let unplugged = index(of: HomeMicrophone.unpluggedRowTitle)
-        expect(unplugged.map { menu.items[$0].state } == .on,
-               "the unplugged chosen mic's row is checked (items \(menu.items.map(\.title)))")
-
-        let picks: [(String, String?)] = [
-            ("MacBook Pro Microphone", "builtin"),
-            ("System Default", nil),
-            (HomeMicrophone.unpluggedRowTitle, "usb-gone"),
-        ]
-        for (title, uid) in picks {
-            guard let row = index(of: title) else {
-                expect(false, "the chooser lists \(title) (items \(menu.items.map(\.title)))")
-                continue
-            }
-
-            menu.performActionForItem(at: row)
-            waitUntil(timeout: 0.2) { choice.uid == uid }
-            expect(choice.uid == uid,
-                   "choosing \(title) sets the microphone to \(uid ?? "nil") (got \(choice.uid ?? "nil"))")
-        }
     }
 
     // MARK: - Shell copy
 
     /// Pane shortcuts warn on conflicts; recorder cancellation stays explicit.
     private static func testHotkeyRecorderConflicts() {
-        // ⌘1…⌘4 open panes from the View menu; a global dictation shortcut
-        // there would swallow them in every app. kVK_ANSI_1…4 by View-menu key.
-        let digitKeyCodes: [String: Int64] = ["1": 18, "2": 19, "3": 20, "4": 21]
+        // ⌘1…⌘5 open panes from the View menu; a global dictation shortcut
+        // there would swallow them in every app. kVK_ANSI_1…5 by View-menu
+        // key (kVK_ANSI_5 is 23; 22 is the 6 key).
+        let digitKeyCodes: [String: Int64] = ["1": 18, "2": 19, "3": 20, "4": 21, "5": 23]
         func commandHotkey(_ keyCode: Int64) -> Hotkey {
             Hotkey(keyCode: keyCode, modifiers: CGEventFlags.maskCommand.rawValue, isModifierOnly: false)
         }

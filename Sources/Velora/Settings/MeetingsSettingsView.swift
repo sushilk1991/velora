@@ -213,8 +213,7 @@ struct MeetingsSettingsView: View {
             }
             preferencesButton
             HeaderMenu(actions: Self.actionsLabel) {
-                Button("Import Recording…", action: importRecording)
-                    .disabled(importer.importing)
+                ActionMenuItem("Import Recording…", enabled: !importer.importing, action: importRecording)
             }
         }
     }
@@ -250,9 +249,8 @@ struct MeetingsSettingsView: View {
         .buttonStyle(.capsule)
         .help("Meeting settings")
         .accessibilityLabel("Meeting settings")
-        .popover(isPresented: $showsPreferences, arrowEdge: .bottom) {
+        .veloraPopover(isPresented: $showsPreferences, label: "Meeting settings") {
             MeetingPreferencesPopover(model: model, coordinator: coordinator)
-                .tint(VeloraBrand.accent)
         }
     }
 
@@ -378,20 +376,20 @@ struct MeetingsSettingsView: View {
         }
         preferencesButton
         HeaderMenu(actions: Self.actionsLabel) {
-            Button("Copy Notes and Transcript") { copy(recordID: record.id) }
-            Button("Copy Follow-up") {
+            ActionMenuItem("Copy Notes and Transcript") { copy(recordID: record.id) }
+            ActionMenuItem("Copy Follow-up") {
                 NSPasteboard.general.clearContents()
                 NSPasteboard.general.setString(record.followUpText, forType: .string)
             }
-            Button("Export…") { export(record) }
+            ActionMenuItem("Export…") { export(record) }
             if record.status == .ready && selectedCanRecreate
                 && !selectedIsReprocessing && !processing {
-                Divider()
-                Button("Recreate Transcript and Notes…") { reprocess(record) }
+                ActionMenuItem.divider
+                ActionMenuItem("Recreate Transcript and Notes…") { reprocess(record) }
             }
             if record.status != .recording {
-                Divider()
-                Button("Delete Meeting…", role: .destructive) { delete(record) }
+                ActionMenuItem.divider
+                ActionMenuItem("Delete Meeting…", destructive: true) { delete(record) }
             }
         }
     }

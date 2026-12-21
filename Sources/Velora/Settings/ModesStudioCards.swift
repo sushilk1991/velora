@@ -476,7 +476,7 @@ struct ModeRulesCard: View {
                 }
                 Button { showsPicker = true } label: { AddRuleChip() }
                     .buttonStyle(.plain)
-                    .popover(isPresented: $showsPicker, arrowEdge: .bottom) { picker }
+                    .veloraPopover(isPresented: $showsPicker, label: L10n.text("Add app or site")) { picker }
                     .accessibilityLabel(L10n.text("Add app or site"))
             }
             .padding(.horizontal, ModesMetrics.rowInset)

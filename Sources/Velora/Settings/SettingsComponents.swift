@@ -130,10 +130,11 @@ struct CapsuleMenuItem<Value: Hashable> {
 /// Quiet pill chooser backed directly by an AppKit `NSView` overlay that
 /// opens `NSMenu.popUp(positioning:at:in:)` on `mouseDown`.
 ///
-/// Using an AppKit `mouseDown` responder (like `NSPopUpButton`) avoids both
-/// SwiftUI `Menu` click drops in `ScrollView`/full-screen Spaces and background
-/// `NSView` hit-test interception, and opens on the very first click even when
-/// the window is inactive (`acceptsFirstMouse = true`).
+/// Using an AppKit `mouseDown` responder (`ShellTriggerView`, like
+/// `NSPopUpButton`) avoids both SwiftUI `Menu` click drops in
+/// `ScrollView`/full-screen Spaces and background `NSView` hit-test
+/// interception, and opens on the very first click even when the window is
+/// inactive (`acceptsFirstMouse = true`).
 struct CapsuleOptionMenu<Value: Hashable>: View {
     let label: String
     let valueTitle: String
@@ -251,31 +252,26 @@ private struct CapsuleMenuTrigger<Value: Hashable>: NSViewRepresentable {
     }
 }
 
-final class CapsuleMenuTriggerNSView<Value: Hashable>: NSView {
+final class CapsuleMenuTriggerNSView<Value: Hashable>: ShellTriggerView {
+    /// The AppKit call that shows the menu; a test swaps it.
+    var present: (CapsuleMenuTriggerNSView<Value>, NSMenu) -> Void = { view, menu in
+        view.bringForward()
+        _ = menu.popUp(positioning: nil, at: NSPoint(x: 0, y: view.bounds.height + 4), in: view)
+    }
     var menuLabel: String = ""
     var valueTitle: String = ""
     var items: [CapsuleMenuItem<Value>] = []
     var selectedValue: Value?
     var isMenuEnabled: Bool = true
     var onSelect: (Value) -> Void = { _ in }
-    var onPressedChange: (Bool) -> Void = { _ in }
-
-    override var isFlipped: Bool { true }
-
-    override func acceptsFirstMouse(for event: NSEvent?) -> Bool {
-        true
-    }
 
     override func hitTest(_ point: NSPoint) -> NSView? {
         guard isMenuEnabled else { return nil }
         return super.hitTest(point)
     }
 
-    override func mouseDown(with event: NSEvent) {
-        guard isMenuEnabled, !items.isEmpty else {
-            super.mouseDown(with: event)
-            return
-        }
+    override func trigger() {
+        guard isMenuEnabled, !items.isEmpty else { return }
         presentMenu()
     }
 
@@ -323,16 +319,9 @@ final class CapsuleMenuTriggerNSView<Value: Hashable>: NSView {
     }
 
     func presentMenu() {
-        if let window {
-            NSApp.activate(ignoringOtherApps: true)
-            window.makeKey()
-        }
         onPressedChange(true)
         defer { onPressedChange(false) }
-
-        let menu = buildMenu()
-        let origin = NSPoint(x: 0, y: bounds.height + 4)
-        _ = menu.popUp(positioning: nil, at: origin, in: self)
+        present(self, buildMenu())
     }
 
     @objc private func picked(_ sender: NSMenuItem) {

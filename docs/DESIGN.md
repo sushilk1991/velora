@@ -238,7 +238,23 @@ The pill by the cursor is the product's face. Rules:
 - The main window's sidebar is a `FloatingSidebar` of `SidebarRow`s, each a
   22 pt flat-colour `IconTile` (`VeloraTileColor`), a title and a ghost
   `Kbd` shortcut hint (text only, no box). Modes take a tile colour too (`VeloraTileColor.mode(named:)`).
-  The window ground is plain `VeloraPanel.canvas`.
+  The window ground is plain `VeloraPanel.canvas`. Rows run Modes ⌘1,
+  History ⌘2, Stats ⌘3, Dictionary ⌘4, Meetings ⌘5, then Settings ⌘, at the
+  foot.
+- The selected sidebar row is always the neutral `sidebarSelection` pill
+  with a semibold label, never an accent fill; an unselected row under the
+  pointer takes `sidebarHover`. Keyboard focus adds one thing: a 1.5 pt
+  accent ring at 65 % on the selected pill (`SidebarRowChrome`). Typing
+  fields use the same ring (`veloraFocusRing`), since plain fields draw none.
+- A menu or popover opened from the main window goes through
+  `ShellTriggers.swift`: `HeaderMenu` (the `···` button, `ActionMenuItem`
+  entries), `CapsuleOptionMenu`, or `.veloraPopover`. Each puts a real
+  `NSView` under the pointer that opens an `NSMenu` or `NSPopover` on mouse
+  down. Do not use SwiftUI `Menu` or `.popover` in this window.
+- Stats is its own pane: range `VeloraSegmented` and Share in the header, a
+  serif headline, four tiles, then chart `GroupCard`s and the share card.
+  The share card (`IntelligenceShareCard`) carries totals only, never
+  dictated words or app names. History keeps a one-line strip linking to it.
 - Both windows carry an empty unified `NSToolbar` (`applyShellChrome`), so
   the traffic lights sit inside the floating sidebar's rounded corner and
   level with the pane title (`WindowShellMetrics.detailTop`,
@@ -285,7 +301,7 @@ The pill by the cursor is the product's face. Rules:
   | Learned word (Dictionary) | `pencil.line` |
   | Auto-learned word (Dictionary) | `text.magnifyingglass` |
   | History | `clock.arrow.circlepath` |
-  | Stats | `chart.bar.fill` |
+  | Stats | `chart.bar.xaxis` |
   | Shortcuts | `keyboard.fill` |
   | About | `info.circle.fill` |
 

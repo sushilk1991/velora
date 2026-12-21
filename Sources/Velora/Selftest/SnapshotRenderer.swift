@@ -512,31 +512,32 @@ enum SnapshotRenderer {
 
     // MARK: - Sidebar rows
 
-    /// The sidebar's vibrancy (NSVisualEffectView) doesn't survive offscreen
-    /// cacheDisplay, so the REAL rows (`SettingsSidebarRow`, selection
-    /// included) are also rendered in a plain context where every pixel is
-    /// faithful — this is the proof the selected state actually draws.
+    /// The sidebar's glass doesn't survive offscreen cacheDisplay, so the
+    /// real rows (tile, title, key hint, selection) are also drawn in a
+    /// plain context where every pixel is faithful. One strip per selected
+    /// pane, without and with keyboard focus: the selected row is the
+    /// neutral pill both times, and focus adds only the thin accent ring.
     @MainActor
     private static func renderSidebarRows(into dir: URL) {
-        // The main sidebar's rows with History selected, without and with
-        // keyboard focus: grey, then accent, as Finder shows it.
-        for (focus, name) in [
-            (SidebarFocus.inactive, "main-sidebar-rows"),
-            (SidebarFocus.focused, "main-sidebar-rows-focused"),
-        ] {
-            let mainRows = VStack(alignment: .leading, spacing: WindowShellMetrics.rowSpacing) {
-                ForEach(MainPane.allCases) { pane in
-                    SidebarRow(
-                        symbol: pane.symbol, title: pane.title,
-                        selected: pane == .history, focus: focus)
+        for selected in [MainPane.modes, .stats, .dictionary] {
+            for (focus, suffix) in [(SidebarFocus.inactive, ""), (.focused, "-focused")] {
+                let rows = VStack(alignment: .leading, spacing: WindowShellMetrics.rowSpacing) {
+                    ForEach(MainPane.allCases) { pane in
+                        SidebarRow(
+                            symbol: pane.symbol, title: pane.title,
+                            selected: pane == selected, focus: focus, tint: pane.tint
+                        ) {
+                            Kbd(pane.shortcutHint, style: .ghost)
+                        }
+                    }
                 }
+                .padding(VeloraSpacing.s)
+                .frame(width: WindowShellMetrics.sidebarWidth - 2 * WindowShellMetrics.railInset)
+                .background(VeloraPanel.canvas)
+                snapshot(
+                    NSHostingView(rootView: rows), size: NSSize(width: 184, height: 222),
+                    name: "sidebar-rows-\(selected.rawValue)\(suffix)", dir: dir)
             }
-            .padding(VeloraSpacing.m)
-            .frame(width: 215)
-            .background(VeloraPanel.canvas)
-            snapshot(
-                NSHostingView(rootView: mainRows), size: NSSize(width: 215, height: 240),
-                name: name, dir: dir)
         }
     }
 
@@ -578,16 +579,34 @@ enum SnapshotRenderer {
         // through ImageRenderer instead (StatsChartBox).
         StatsSnapshot.rasterizesCharts = true
         let mainSelection = MainWindowSelection()
-        let mainRoot = MainRootView(
-            model: model, selection: mainSelection, supervisor: nil,
-            history: history, meetings: meetings,
-            meetingCoordinator: coordinator, meetingProcessor: processor,
-            actions: MainWindowActions(openSetupAssistant: {}))
+        let sidebarFocus = SidebarFocusSwitch()
+        let mainRoot = SidebarFocusSwitched(
+            state: sidebarFocus,
+            content: MainRootView(
+                model: model, selection: mainSelection, supervisor: nil,
+                history: history, meetings: meetings,
+                meetingCoordinator: coordinator, meetingProcessor: processor,
+                actions: MainWindowActions(openSetupAssistant: {})))
         let mainWindow = shellWindow(root: mainRoot, size: NSSize(width: 1180, height: 760))
         for pane in MainPane.allCases {
             mainSelection.pane = pane
             writeShell(mainWindow, name: "main-\(pane.rawValue)", into: dir)
         }
+        // The sidebar as it looks with keyboard focus, which no snapshot
+        // window can have: the selected row keeps its neutral pill and
+        // gains the accent ring, on the blue, amber and green tiles.
+        sidebarFocus.focus = .focused
+        for pane in [MainPane.modes, .stats, .dictionary] {
+            mainSelection.pane = pane
+            writeShell(mainWindow, name: "sidebar-focused-\(pane.rawValue)", into: dir)
+        }
+        sidebarFocus.focus = nil
+        // Stats scrolled to its end: the calendar, the learning card and
+        // the share card with its three actions.
+        mainSelection.pane = .stats
+        RunLoop.current.run(until: Date(timeIntervalSinceNow: 0.8))
+        scrollToEnd(in: mainWindow.contentView)
+        writeShell(mainWindow, name: "main-stats-lower", into: dir)
         // Dictionary scrolled to its end: the last rows, built by the lazy
         // list, above the pinned sync footer.
         mainSelection.pane = .dictionary
@@ -595,10 +614,10 @@ enum SnapshotRenderer {
         scrollToEnd(in: mainWindow.contentView)
         writeShell(mainWindow, name: "main-dictionary-end", into: dir)
         // Every pane at the window's minimum size (MainWindowController's
-        // contentMinSize): the five sidebar rows and the footer, engine
+        // contentMinSize): the six sidebar rows and the footer, engine
         // line over update line, must stay whole.
         mainWindow.setContentSize(NSSize(width: 960, height: 620))
-        for pane in [MainPane.history, .meetings, .settings] {
+        for pane in [MainPane.history, .stats, .meetings, .settings] {
             mainSelection.pane = pane
             writeShell(mainWindow, name: "main-\(pane.rawValue)-min", into: dir)
         }
@@ -760,15 +779,19 @@ enum SnapshotRenderer {
         return own + view.subviews.flatMap { scrollViews(in: $0) }
     }
 
-    /// The Stats sheet over a deterministic 12-week fixture history, at its
-    /// own size, for each range: the pace headline, the three tiles and the
-    /// words-per-day chart.
+    /// The whole Stats pane over a deterministic 12-week fixture history,
+    /// tall enough that nothing scrolls, for each range
+    /// (`stats-pane-<range>.png`): headline, tiles, every chart and the
+    /// share section on one page. Then the share card itself exactly as
+    /// Copy Image and Save PNG… export it, in both of its themes
+    /// (`stats-share-card.png`, `stats-share-card-paper.png`).
     @MainActor
     private static func renderSeededStats(model: SettingsModel, into dir: URL) {
         let fixtureRoot = FileManager.default.temporaryDirectory
             .appendingPathComponent("velora-stats-snapshot-\(UUID().uuidString)", isDirectory: true)
         try? FileManager.default.createDirectory(
             at: fixtureRoot, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: fixtureRoot) }
         let store = HistoryStore(
             url: fixtureRoot.appendingPathComponent("history.sqlite3"),
             removeArchivedClip: { _ in })
@@ -778,18 +801,28 @@ enum SnapshotRenderer {
         // Standalone view, no window: paint the canvas so dark text has a
         // dark page behind it instead of a transparent PNG. Loads run inline
         // (`StatsViewModel.loadsInline`), so the first frame has real numbers.
-        for range in [StatsRange.sevenDays, .thirtyDays] {
+        let selection = MainWindowSelection()
+        let pageSize = NSSize(width: 960, height: 1_560)
+        var card: IntelligenceShareCard?
+        for range in StatsRange.allCases {
             let vm = StatsViewModel(history: store)
             vm.range = range
             vm.reloadFull()
+            if range == .thirtyDays { card = vm.shareCard }
             let view = NSHostingView(
-                rootView: StatsSheet(model: model, viewModel: vm)
+                rootView: StatsPane(model: model, selection: selection, viewModel: vm)
+                    .padding(VeloraSpacing.xl)
                     .background(VeloraPanel.canvas))
-            snapshot(
-                view, size: NSSize(width: StatsSheet.size.width, height: StatsSheet.size.height),
-                name: "stats-sheet-\(range.rawValue)", dir: dir)
+            snapshot(view, size: pageSize, name: "stats-pane-\(range.rawValue)", dir: dir)
         }
-        try? FileManager.default.removeItem(at: fixtureRoot)
+        guard let card else { return }
+        for (theme, name) in [(StatsShareTheme.ink, "stats-share-card"), (.paper, "stats-share-card-paper")] {
+            guard let png = try? IntelligenceShareCardRenderer.pngData(for: card, theme: theme) else {
+                print("snapshot \(name) FAILED: the share card did not render")
+                continue
+            }
+            try? png.write(to: dir.appendingPathComponent("\(name).png"))
+        }
     }
 
     /// The sidebar footer in each state worth looking at: ready and up to
@@ -1117,6 +1150,21 @@ enum SnapshotRenderer {
         guard let data = rep.representation(using: .png, properties: [:]) else { return }
         try? data.write(to: url)
         NSLog("Velora: snapshot wrote %@", url.path)
+    }
+}
+
+/// Switches the sidebar's keyboard-focus look on for a snapshot window,
+/// which is never key and so can't show it for real.
+final class SidebarFocusSwitch: ObservableObject {
+    @Published var focus: SidebarFocus?
+}
+
+struct SidebarFocusSwitched<Content: View>: View {
+    @ObservedObject var state: SidebarFocusSwitch
+    let content: Content
+
+    var body: some View {
+        content.environment(\.sidebarFocusOverride, state.focus)
     }
 }
 #endif

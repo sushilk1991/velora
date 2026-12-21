@@ -51,6 +51,11 @@ enum VeloraPanel {
     static let sidebarSelectionColor = dynamic(
         dark: NSColor.white.withAlphaComponent(0.12),
         light: srgb(29, 26, 24, alpha: 0.085))
+    /// A sidebar row under the pointer, white 5 % on dark / ink 4 % on
+    /// light: half the selection's weight, so hover never reads as selected.
+    static let sidebarHoverColor = dynamic(
+        dark: NSColor.white.withAlphaComponent(0.05),
+        light: srgb(29, 26, 24, alpha: 0.04))
     /// Hairline for card borders and dividers, white 9 % / ink 11 %.
     static let hairlineColor = dynamic(
         dark: NSColor.white.withAlphaComponent(0.09),
@@ -96,6 +101,7 @@ enum VeloraPanel {
     static let sidebarLine = Color(nsColor: sidebarLineColor)
     static let sidebarHighlight = Color(nsColor: sidebarHighlightColor)
     static let sidebarSelection = Color(nsColor: sidebarSelectionColor)
+    static let sidebarHover = Color(nsColor: sidebarHoverColor)
     static let hairline = Color(nsColor: hairlineColor)
     static let hairlineStrong = Color(nsColor: hairlineStrongColor)
     /// Hover, quiet buttons and keycaps share the sidebar's selection fill.
@@ -152,6 +158,7 @@ enum VeloraTileColor {
 
     static let modes = hex(0x0F74C5)
     static let history = hex(0x8E4EC6)
+    static let stats = hex(0xE78A45)
     static let dictionary = hex(0x30A46C)
     static let meetings = hex(0xE5484D)
     static let settings = hex(0x6F6E77)
@@ -402,13 +409,27 @@ struct VeloraSegmented<Value: Hashable>: View {
 extension View {
     /// The raised well a field, an editor, a chip or a preview box sits in on
     /// a card: `raised` fill with a hairline border.
-    func veloraWell(radius: CGFloat = VeloraRadius.tile) -> some View {
+    func veloraWell(radius: CGFloat = VeloraRadius.tile, focused: Bool = false) -> some View {
         background(
             RoundedRectangle(cornerRadius: radius, style: .continuous)
                 .fill(VeloraPanel.raised))
         .overlay(
             RoundedRectangle(cornerRadius: radius, style: .continuous)
                 .strokeBorder(VeloraPanel.hairline, lineWidth: 1))
+        .veloraFocusRing(focused, radius: radius)
+    }
+
+    /// The one keyboard-focus mark: the sidebar's thin accent ring, on the
+    /// shape of the control it belongs to. Plain text fields draw no AppKit
+    /// ring, so a field that takes typing shows this one instead.
+    func veloraFocusRing(_ focused: Bool, radius: CGFloat) -> some View {
+        overlay(
+            RoundedRectangle(cornerRadius: radius, style: .continuous)
+                .strokeBorder(
+                    VeloraBrand.accent.opacity(SidebarRowChrome.focusRingOpacity),
+                    lineWidth: SidebarRowChrome.focusRingWidth)
+                .opacity(focused ? 1 : 0)
+                .allowsHitTesting(false))
     }
 
     /// The card surface, radius 12: `card` fill and a hairline border, with
@@ -584,12 +605,24 @@ struct SidebarTopSpace: View {
 }
 
 /// Shared row chrome: one height, one horizontal inset, one selection fill.
-/// Main rows drop a monochrome symbol into this; Settings rows drop a
-/// coloured `IconTile` — the one deliberate difference.
+/// The selected row is always the neutral pill, never the accent, so the
+/// row's coloured tile, its title and its key hint read the same whether
+/// or not the list has keyboard focus. Focus adds a thin accent ring.
+///
+///     ┌──────────────────────────┐  selected: neutral pill
+///     │ ▣  Modes            ⌘1   │  + focused: 1.5 pt accent ring
+///     └──────────────────────────┘  hover (unselected): half-weight wash
 struct SidebarRowFrame<Content: View>: View {
     let selected: Bool
     private let focus: SidebarFocus
     private let content: Content
+    @State private var hovering = false
+
+    private static var shape: RoundedRectangle {
+        RoundedRectangle(cornerRadius: VeloraRadius.row, style: .continuous)
+    }
+    /// The focus ring: thin and translucent, so it marks the row without
+    /// competing with the tile's colour.
 
     init(
         selected: Bool, focus: SidebarFocus = .inactive,
@@ -600,14 +633,8 @@ struct SidebarRowFrame<Content: View>: View {
         self.content = content()
     }
 
-    /// Accent on the selected row while the list has keyboard focus, grey
-    /// otherwise.
     private var fill: Color {
-        guard selected else {
-            return .clear
-        }
-
-        return focus == .focused ? VeloraBrand.accent : VeloraPanel.sidebarSelection
+        SidebarRowChrome.fill(selected: selected, hovering: hovering)
     }
 
     var body: some View {
@@ -615,11 +642,35 @@ struct SidebarRowFrame<Content: View>: View {
             .padding(.horizontal, WindowShellMetrics.railInset)
             .frame(height: WindowShellMetrics.rowHeight)
             .frame(maxWidth: .infinity, alignment: .leading)
-            .background(
-                RoundedRectangle(cornerRadius: VeloraRadius.row, style: .continuous)
-                    .fill(fill))
-            .contentShape(
-                RoundedRectangle(cornerRadius: VeloraRadius.row, style: .continuous))
+            .background(Self.shape.fill(fill))
+            .overlay {
+                if SidebarRowChrome.showsFocusRing(selected: selected, focus: focus) {
+                    Self.shape.strokeBorder(
+                        VeloraBrand.accent.opacity(SidebarRowChrome.focusRingOpacity),
+                        lineWidth: SidebarRowChrome.focusRingWidth)
+                }
+            }
+            .contentShape(Self.shape)
+            .onHover { hovering = $0 }
+    }
+}
+
+/// The sidebar row's fill and ring as plain rules, so a test can hold them:
+/// no state of a row is ever filled with the accent.
+enum SidebarRowChrome {
+    static let focusRingWidth: CGFloat = 1.5
+    static let focusRingOpacity: Double = 0.65
+
+    static func fill(selected: Bool, hovering: Bool) -> Color {
+        if selected {
+            return VeloraPanel.sidebarSelection
+        }
+
+        return hovering ? VeloraPanel.sidebarHover : .clear
+    }
+
+    static func showsFocusRing(selected: Bool, focus: SidebarFocus) -> Bool {
+        selected && focus == .focused
     }
 }
 
@@ -744,17 +795,8 @@ struct SidebarRow<Trailing: View>: View {
     var tint: Color?
     @ViewBuilder var trailing: Trailing
 
-    /// The selected row on the accent fill reads in on-accent ink.
-    private var onAccentFill: Bool {
-        selected && focus == .focused
-    }
-
     private var symbolStyle: AnyShapeStyle {
-        if onAccentFill {
-            return AnyShapeStyle(VeloraPanel.onAccent)
-        }
-
-        return selected ? AnyShapeStyle(VeloraBrand.accent) : AnyShapeStyle(.secondary)
+        selected ? AnyShapeStyle(VeloraBrand.accent) : AnyShapeStyle(.secondary)
     }
 
     var body: some View {
@@ -776,10 +818,7 @@ struct SidebarRow<Trailing: View>: View {
                 // backdrop, which drew dark titles on the dark sidebar.
                 Text(title)
                     .font(.system(size: 13, weight: selected ? .semibold : .regular))
-                    .foregroundStyle(
-                        onAccentFill
-                            ? AnyShapeStyle(VeloraPanel.onAccent)
-                            : AnyShapeStyle(Color(nsColor: .labelColor)))
+                    .foregroundStyle(Color(nsColor: .labelColor))
                     .lineLimit(1)
                 Spacer(minLength: 0)
                 trailing
@@ -802,9 +841,9 @@ extension SidebarRow where Trailing == EmptyView {
     }
 }
 
-/// Whether a sidebar list has keyboard focus. As in Finder, the selected
-/// row turns accent while its list has focus and stays grey otherwise; a
-/// focus ring around the whole list is never drawn.
+/// Whether a sidebar list has keyboard focus. The selected row keeps its
+/// neutral pill either way and gains a thin accent ring while its list has
+/// focus (`SidebarRowFrame`); a ring around the whole list is never drawn.
 enum SidebarFocus {
     case inactive
     case focused
@@ -814,6 +853,19 @@ enum SidebarFocus {
     /// list keeps its focus for when the window comes back.
     init(listFocused: Bool, window: ControlActiveState) {
         self = listFocused && window == .key ? .focused : .inactive
+    }
+}
+
+/// Lets a snapshot draw the sidebar as it looks with keyboard focus: its
+/// windows are never key, so the real state can't be reached there.
+private struct SidebarFocusOverrideKey: EnvironmentKey {
+    static let defaultValue: SidebarFocus? = nil
+}
+
+extension EnvironmentValues {
+    var sidebarFocusOverride: SidebarFocus? {
+        get { self[SidebarFocusOverrideKey.self] }
+        set { self[SidebarFocusOverrideKey.self] = newValue }
     }
 }
 
@@ -1175,114 +1227,4 @@ extension ButtonStyle where Self == CapsuleButtonStyle {
 extension ButtonStyle where Self == PrimaryCapsuleButtonStyle {
     /// `.buttonStyle(.primaryCapsule)`
     static var primaryCapsule: PrimaryCapsuleButtonStyle { PrimaryCapsuleButtonStyle() }
-}
-
-/// Every pane-header menu, on the 28 pt glass capsule. A chooser shows its
-/// current value and a trailing chevron, like a pop-up button, and checks
-/// the current row; an actions menu is an ellipsis. One look for Home's
-/// microphone, History's app filter, and the Dictionary and Meetings menus.
-///
-///     [🎤 MacBook Mic ⌄]   chooser: rows are a Picker, current one checked
-///     [ ⋯ ]                actions: rows are Buttons
-///
-///     HeaderMenu("Microphone", value: name, systemImage: "mic",
-///                selection: $model.inputDeviceUID) {
-///         Text("System Default").tag(String?.none)
-///         ForEach(devices, id: \.uid) { Text($0.name).tag(Optional($0.uid)) }
-///     }
-///     HeaderMenu(actions: "Meeting actions") {
-///         Button("Export…") { … }
-///     }
-struct HeaderMenu<Content: View>: View {
-    private enum Kind {
-        case chooser(value: String, systemImage: String?)
-        case actions
-    }
-
-    private static var chevronSize: CGFloat { 9 }
-
-    private let label: String
-    private let kind: Kind
-    private let content: Content
-
-    /// An actions menu: an ellipsis capsule. `label` names it for VoiceOver
-    /// and the tooltip.
-    init(actions label: String, @ViewBuilder content: () -> Content) {
-        self.label = label
-        self.kind = .actions
-        self.content = content()
-    }
-
-    var body: some View {
-        Menu {
-            content
-        } label: {
-            menuLabel
-        }
-        .menuStyle(.button)
-        .buttonStyle(.capsule)
-        .menuIndicator(.hidden)
-        .fixedSize()
-        .help(label)
-        .accessibilityLabel(label)
-        .accessibilityValue(accessibilityValue)
-    }
-
-    @ViewBuilder private var menuLabel: some View {
-        switch kind {
-        case let .chooser(value, systemImage):
-            HStack(spacing: VeloraSpacing.xs) {
-                if let systemImage {
-                    Image(systemName: systemImage)
-                }
-                Text(value)
-                    .lineLimit(1)
-                Image(systemName: "chevron.down")
-                    .font(.system(size: Self.chevronSize, weight: .semibold))
-                    .foregroundStyle(.secondary)
-            }
-        case .actions:
-            Image(systemName: "ellipsis.circle")
-        }
-    }
-
-    private var accessibilityValue: String {
-        guard case let .chooser(value, _) = kind else {
-            return ""
-        }
-
-        return value
-    }
-}
-
-/// A chooser's rows: an inline Picker, so the menu lists the options as
-/// items and checks the selected one.
-struct HeaderMenuChoices<Value: Hashable, Options: View>: View {
-    let label: String
-    let selection: Binding<Value>
-    let options: Options
-
-    var body: some View {
-        Picker(label, selection: selection) {
-            options
-        }
-        .pickerStyle(.inline)
-        .labelsHidden()
-    }
-}
-
-extension HeaderMenu {
-    /// A chooser: shows `value` (the current option's name) and a chevron;
-    /// its rows are `options`, each tagged with its `Value`.
-    init<Value: Hashable, Options: View>(
-        _ label: String,
-        value: String,
-        systemImage: String? = nil,
-        selection: Binding<Value>,
-        @ViewBuilder options: () -> Options
-    ) where Content == HeaderMenuChoices<Value, Options> {
-        self.label = label
-        self.kind = .chooser(value: value, systemImage: systemImage)
-        self.content = HeaderMenuChoices(label: label, selection: selection, options: options())
-    }
 }

@@ -99,6 +99,7 @@ extension Mode {
 private struct ModeRail: View {
     @ObservedObject var vm: ModesViewModel
     @State private var showsTemplates = false
+    @State private var hoveringNewMode = false
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
@@ -128,25 +129,32 @@ private struct ModeRail: View {
         .padding(.trailing, 10)
     }
 
-    /// The dashed row that opens the template list.
+    /// The dashed row that opens the template list. The whole row is the
+    /// target: it fills under the pointer, and stays filled while the list
+    /// is open.
     private var newModeRow: some View {
-        Button { showsTemplates = true } label: {
+        let shape = RoundedRectangle(cornerRadius: VeloraRadius.row, style: .continuous)
+        let lit = hoveringNewMode || showsTemplates
+        return Button { showsTemplates = true } label: {
             HStack(spacing: 6) {
                 Image(systemName: "plus").font(.system(size: 11, weight: .semibold))
                 Text(L10n.text("New mode")).font(.system(size: 13))
             }
-            .foregroundStyle(VeloraPanel.ink2)
+            .foregroundStyle(lit ? AnyShapeStyle(Color(nsColor: .labelColor)) : AnyShapeStyle(VeloraPanel.ink2))
             .frame(maxWidth: .infinity)
             .frame(height: 36)
+            .background(shape.fill(lit ? VeloraPanel.selection : Color.clear))
             .overlay(
-                RoundedRectangle(cornerRadius: VeloraRadius.row, style: .continuous)
-                    .strokeBorder(VeloraPanel.hairlineStrong, style: StrokeStyle(lineWidth: 1, dash: [4, 3])))
-            .contentShape(RoundedRectangle(cornerRadius: VeloraRadius.row, style: .continuous))
+                shape.strokeBorder(VeloraPanel.hairlineStrong, style: StrokeStyle(lineWidth: 1, dash: [4, 3])))
+            .contentShape(shape)
         }
         .buttonStyle(.plain)
         .keyboardShortcut("n", modifiers: .command)
         .help(L10n.text("Add a mode"))
-        .popover(isPresented: $showsTemplates, arrowEdge: .top) {
+        .veloraPopover(
+            isPresented: $showsTemplates, label: L10n.text("New mode"), arrowEdge: .top,
+            onHoverChange: { hoveringNewMode = $0 }
+        ) {
             ModeTemplateList(
                 onPick: { template in
                     showsTemplates = false
@@ -444,6 +452,7 @@ private struct ModeHeader: View {
                     .background(
                         RoundedRectangle(cornerRadius: VeloraRadius.control, style: .continuous)
                             .fill(nameFocused ? VeloraPanel.raised : hoveringName ? VeloraPanel.selection : Color.clear))
+                    .veloraFocusRing(nameFocused, radius: VeloraRadius.control)
                     .onHover { hoveringName = $0 }
                     .padding(.leading, -4)
             }
@@ -463,21 +472,21 @@ private struct ModeHeader: View {
                 .accessibilityHidden(!vm.justSaved)
 
             HeaderMenu(actions: L10n.text("Mode actions")) {
-                Button(L10n.text("Duplicate")) { if vm.flush() { vm.duplicate() } }
-                Button(L10n.text("Export…"), action: export)
-                Button(L10n.text("Revert")) { vm.revert() }
-                    .disabled(!vm.canRevert)
-                Divider()
+                ActionMenuItem(L10n.text("Duplicate")) { if vm.flush() { vm.duplicate() } }
+                ActionMenuItem(L10n.text("Export…"), action: export)
+                ActionMenuItem(L10n.text("Revert"), enabled: vm.canRevert) { vm.revert() }
+                ActionMenuItem.divider
                 if vm.resetsToDefault {
-                    Button(L10n.text("Reset to default…"), role: .destructive, action: askReset)
-                        .disabled(!vm.canReset)
+                    ActionMenuItem(
+                        L10n.text("Reset to default…"), enabled: vm.canReset, destructive: true,
+                        action: askReset)
                 } else {
-                    Button(L10n.text("Delete…"), role: .destructive, action: askDelete)
-                        .disabled(!vm.canDelete)
+                    ActionMenuItem(
+                        L10n.text("Delete…"), enabled: vm.canDelete, destructive: true,
+                        action: askDelete)
                 }
-                Divider()
-                Button(L10n.text("Set as default")) { vm.setAsDefault() }
-                    .disabled(vm.isDefaultMode)
+                ActionMenuItem.divider
+                ActionMenuItem(L10n.text("Set as default"), enabled: !vm.isDefaultMode) { vm.setAsDefault() }
             }
         }
         .frame(height: WindowShellMetrics.titleHeight)

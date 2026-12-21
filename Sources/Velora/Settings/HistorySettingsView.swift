@@ -680,7 +680,7 @@ private enum AppIconLookup {
 
 /// An app's icon at `side`, falling back to a crisp initial/waveform tile when
 /// the app isn't installed or its icon can't be read.
-private struct AppIconView: View {
+struct AppIconView: View {
     let bundleID: String?
     var appName: String? = nil
     let side: CGFloat
@@ -735,20 +735,15 @@ struct HistoryHeaderControls: View {
         HStack(spacing: VeloraSpacing.s) {
             SettingsSearchBox(prompt: "Search what you said", query: $viewModel.searchText)
                 .frame(width: Self.searchWidth)
-            // The shared header chooser, like Home's microphone menu; it
-            // brings its own capsule, tooltip and VoiceOver label.
-            HeaderMenu(
+            // The shared capsule chooser; it brings its own capsule,
+            // tooltip and VoiceOver label, and checks the current app.
+            CapsuleOptionMenu(
                 "Filter by app", value: viewModel.appFilter ?? Self.allApps,
-                selection: $viewModel.appFilter
-            ) {
-                Text(Self.allApps).tag(String?.none)
-                if !viewModel.appNames.isEmpty {
-                    Divider()
-                    ForEach(viewModel.appNames, id: \.self) { name in
-                        Text(name).tag(String?.some(name))
-                    }
-                }
-            }
+                selection: $viewModel.appFilter,
+                items: [CapsuleMenuItem(String?.none, title: Self.allApps)]
+                    + viewModel.appNames.enumerated().map { index, name in
+                        CapsuleMenuItem(String?.some(name), title: name, separatorBefore: index == 0)
+                    })
             .onChange(of: viewModel.appFilter) { viewModel.fillFilteredPage() }
         }
     }
@@ -1392,26 +1387,26 @@ private struct JournalEntry: View {
     private var moreMenu: some View {
         HeaderMenu(actions: "More actions") {
             if hasTranscript {
-                Button("Insert Again", action: onPaste)
+                ActionMenuItem("Insert Again", action: onPaste)
             }
             if hasAudio {
-                Menu("Re-transcribe") {
+                ActionMenuItem.submenu("Re-transcribe") {
                     if sttModels.isEmpty {
-                        Button("Current Speech Model") { onReprocess(nil, nil) }
+                        ActionMenuItem("Current Speech Model") { onReprocess(nil, nil) }
                     } else {
-                        ForEach(sttModels, id: \.id) { model in
-                            Button(model.displayName) { onReprocess(model.id, nil) }
+                        for model in sttModels {
+                            ActionMenuItem(model.displayName) { onReprocess(model.id, nil) }
                         }
                     }
                 }
             }
             if let mode = HistoryExample.exampleMode(record) {
-                Button(String(format: L10n.text("Save as example for %@"), mode)) {
+                ActionMenuItem(String(format: L10n.text("Save as example for %@"), mode)) {
                     exampleResult = HistoryExample.save(record)
                 }
             }
             if record.previousFinal != nil {
-                Button("Undo Last Correction", action: onUndo)
+                ActionMenuItem("Undo Last Correction", action: onUndo)
             }
         }
     }

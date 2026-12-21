@@ -1154,7 +1154,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         showMain()
     }
 
-    /// View › Modes … Meetings (⌘1–⌘4): each item carries its `MainPane`.
+    /// View › Modes … Meetings (⌘1–⌘5): each item carries its `MainPane`.
     @objc func menuShowPane(_ sender: NSMenuItem) {
         guard let pane = sender.representedObject as? MainPane else { return }
         showMain(selecting: pane)

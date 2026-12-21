@@ -141,8 +141,8 @@ extension Selftest {
                "Settings… opens on ⌘,")
 
         let titles = app.mainMenu?.items.flatMap { $0.submenu?.items.map(\.title) ?? [] } ?? []
-        expect(!titles.contains("Edit Selected Text") && !titles.contains("Home") && !titles.contains("Stats"),
-               "the main menu lists no cut presets and no Home or Stats pane (got \(titles))")
+        expect(!titles.contains("Edit Selected Text") && !titles.contains("Home"),
+               "the main menu lists no cut presets and no Home pane (got \(titles))")
         app.mainMenu = savedMainMenu
         app.windowsMenu = savedWindowsMenu
         app.helpMenu = savedHelpMenu

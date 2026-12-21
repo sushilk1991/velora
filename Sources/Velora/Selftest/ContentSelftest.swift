@@ -17,7 +17,8 @@ extension Selftest {
         testStatsWindowComparisons()
         testStatsMonthlySeries()
         testStatsWeekStrip()
-        testStatsHourSamples()
+        testStatsWeekdayHourGrid()
+        testStatsRangeSummary()
         testStatsPresentationMaths()
         testStatsHoursAcrossDST()
         testHistoryLocaleTimes()
@@ -114,6 +115,8 @@ extension Selftest {
                    "previous 7 days are days 7–13 back, got \(insights.previousWeek.words)")
             expect(insights.previousMonth.words == 1_000,
                    "previous 30 days are days 30–59 back, got \(insights.previousMonth.words)")
+            expect(insights.activeDayCount == 7,
+                   "active days count every distinct day, got \(insights.activeDayCount)")
             let key = DateFormatter()
             key.locale = Locale(identifier: "en_US_POSIX")
             key.dateFormat = "yyyy-MM-dd"
@@ -176,28 +179,72 @@ extension Selftest {
         }
     }
 
-    /// Today's chart reads per-hour words, dictations and speaking time from
-    /// SQL over every row in the window.
-    private static func testStatsHourSamples() {
+    /// The heatmap buckets words by local weekday and hour, bounded by range.
+    private static func testStatsWeekdayHourGrid() {
         withContentStore { store in
-            store.insert(contentRecord(at: localTime(daysAgo: 400, hour: 9), words: 30))
-            store.insert(contentRecord(at: localTime(daysAgo: 1, hour: 9), words: 10, durationMs: 2_000))
-            store.insert(contentRecord(at: localTime(daysAgo: 0, hour: 21), words: 5, durationMs: 1_000))
-            store.insert(contentRecord(at: localTime(daysAgo: 0, hour: 22), words: 7))
+            let morning = localTime(daysAgo: 2, hour: 9)
+            store.insert(contentRecord(at: morning, words: 10))
+            store.insert(contentRecord(at: morning.addingTimeInterval(600), words: 5))
+            store.insert(contentRecord(at: localTime(daysAgo: 2, hour: 21), words: 7))
+            store.insert(contentRecord(at: localTime(daysAgo: 10, hour: 9), words: 100))
 
-            let month = store.hourSamples(daysBack: 29)
-            expect(month.first { $0.hour == 21 }?.words == 5
-                    && month.first { $0.hour == 9 }?.spokenMs == 2_000
-                    && month.first { $0.hour == 9 }?.words == 10,
-                   "hours bucket by local wall-clock hour and skip older rows, got \(month)")
+            let weekday = Calendar.current.component(.weekday, from: morning)
+            let week = store.weekdayHourWords(daysBack: 6)
+            expect(week.first { $0.weekday == weekday && $0.hour == 9 }?.words == 15,
+                   "one weekday × hour cell sums its rows, got \(week)")
+            expect(week.first { $0.weekday == weekday && $0.hour == 21 }?.words == 7,
+                   "evening rows land in their own hour")
+            expect(week.reduce(0) { $0 + $1.words } == 22,
+                   "a 7-day grid leaves out older rows")
+            let all = store.weekdayHourWords(daysBack: nil)
+            expect(all.reduce(0) { $0 + $1.words } == 122, "all time covers every row")
+            expect(all.allSatisfy { (1...7).contains($0.weekday) && (0..<24).contains($0.hour) },
+                   "weekdays are 1–7 (Sunday first) and hours 0–23")
+        }
+    }
 
-            let detail = StatsRangeDetail.make(hours: month)
+    /// A range's apps, modes, hours and ready times come from SQL over
+    /// every row in the window. There is no scan cap, so all time reaches
+    /// the oldest row, the same population as the headline.
+    private static func testStatsRangeSummary() {
+        withContentStore { store in
+            var old = contentRecord(at: localTime(daysAgo: 400, hour: 9), words: 30, app: "Mail", mode: "email")
+            old.finalizationMs = 3_000
+            store.insert(old)
+            var morning = contentRecord(
+                at: localTime(daysAgo: 1, hour: 9), words: 10, durationMs: 2_000,
+                app: "Slack", mode: "", bundle: "com.old.slack")
+            morning.finalizationMs = 800
+            store.insert(morning)
+            var evening = contentRecord(
+                at: localTime(daysAgo: 0, hour: 21), words: 5, durationMs: 1_000,
+                app: "Slack", mode: "message", bundle: "com.new.slack")
+            evening.finalizationMs = 1_200
+            store.insert(evening)
+            store.insert(contentRecord(at: localTime(daysAgo: 0, hour: 22), words: 7, app: "", mode: "message", bundle: ""))
+
+            let month = store.rangeSummary(daysBack: 29)
+            expect(month.apps.map(\.name) == ["Slack", "Unknown app"] && month.apps.first?.words == 15,
+                   "30-day apps skip older rows and name blank apps, got \(month.apps)")
+            expect(month.appBundles["Slack"] == "com.new.slack",
+                   "an app's icon comes from its newest bundle id, got \(month.appBundles)")
+            expect(month.readyMs == [800, 1_200],
+                   "ready times ascend and skip rows without one, got \(month.readyMs)")
+            expect(month.hours.first { $0.hour == 21 }?.words == 5
+                    && month.hours.first { $0.hour == 9 }?.spokenMs == 2_000,
+                   "hours bucket by local wall-clock hour, got \(month.hours)")
+
+            let detail = StatsRangeDetail.make(summary: month)
+            expect(detail.modes.map(\.name) == ["Message", "Default"] && detail.modes.first?.words == 12,
+                   "modes fold to display names, most words first, got \(detail.modes)")
             expect(detail.hourlyWords[21] == 5 && detail.hourlyCounts[22] == 1,
                    "hour samples fill the 24 buckets")
+            expect(detail.readyMedianMs == 800 && detail.readySlowestMs == 1_200,
+                   "percentiles read the SQL ready times")
 
-            let all = store.hourSamples(daysBack: nil)
-            expect(all.first { $0.hour == 9 }?.words == 40,
-                   "all time reaches the oldest row, got \(all)")
+            let all = store.rangeSummary(daysBack: nil)
+            expect(all.apps.contains { $0.name == "Mail" } && all.readyMs == [800, 1_200, 3_000],
+                   "all time covers the oldest row, got \(all.apps) / \(all.readyMs)")
         }
     }
 
@@ -253,10 +300,68 @@ extension Selftest {
                "all time names its best month")
         expect(StatsSeries.average(months) == 37.5, "average spans every bar, empty ones included")
 
-        // The three kept range labels.
+        // The range picker's labels, and the file each range exports as.
         expect(StatsRange.allCases.map(\.title) == ["Today", "7 Days", "30 Days", "All Time"],
-               "the Stats sheet's range picker reads Today, 7 Days, 30 Days, All Time")
+               "the Stats range picker reads Today, 7 Days, 30 Days, All Time")
+        expect(StatsRange.allCases.map(\.exportFileName)
+                == ["velora-stats-today.png", "velora-stats-7-days.png",
+                    "velora-stats-30-days.png", "velora-stats-all-time.png"],
+               "each range saves under its own name, got \(StatsRange.allCases.map(\.exportFileName))")
+
+        // Ready-in histogram: 1 s bins with a 10 s+ overflow.
+        let bins = StatsLatency.bins([400, 900, 1_500, 2_200, 12_000, 30_000])
+        expect(bins.count == StatsLatency.binCount && bins.map(\.count).reduce(0, +) == 6,
+               "every sample lands in one bin")
+        expect(bins[0].count == 2 && bins[1].count == 1 && bins.last?.count == 2,
+               "sub-second, 1–2 s and 10 s+ bins, got \(bins.map(\.count))")
+
+        // Modes: the top three by words, the rest folded into Other.
+        let modeShares = StatsModes.shares([
+            HistoryStore.BreakdownSlice(name: "Default", count: 1, words: 600),
+            HistoryStore.BreakdownSlice(name: "Terminal", count: 1, words: 200),
+            HistoryStore.BreakdownSlice(name: "Message", count: 1, words: 100),
+            HistoryStore.BreakdownSlice(name: "Email", count: 1, words: 60),
+            HistoryStore.BreakdownSlice(name: "Note", count: 1, words: 40),
+        ])
+        expect(modeShares.map(\.name) == ["Default", "Terminal", "Message", "Other"],
+               "modes fold the tail into Other, got \(modeShares.map(\.name))")
+        expect(modeShares.map(\.percent) == [60, 20, 10, 10], "mode shares are of all words")
+
+        // Calendar: twelve weekday-aligned columns ending today.
+        let daily = [HistoryStore.DaySample(day: "2026-09-08", count: 1, words: 9)]
+        let cells = StatsCalendar.cells(daily: daily, now: now, calendar: calendar)
+        expect(cells.count == HistoryStore.heatmapDays, "one cell per day of the 12 weeks")
+        expect(cells.last?.words == 9 && cells.last?.row == 1,
+               "today is the last cell, on Tuesday's row when weeks start Monday")
+        expect(Set(cells.map(\.column)).count == 13 && cells.first?.row == 2,
+               "84 days starting on a Wednesday span 13 week columns")
+        expect(StatsWeekdays.order(calendar: calendar).first == 2,
+               "heatmap rows start on the locale's first weekday")
+
+        // Active days read against the range length (all time: since the first day).
+        insights.activeDayCount = 63
         insights.firstDay = "2026-06-11"
+        insights.daily = (0..<5).map { HistoryStore.DaySample(day: "2026-09-0\($0 + 1)", count: 1, words: 1) }
+        expect(StatsActivity.activeDays(range: .thirtyDays, insights: insights, now: now, calendar: calendar)
+                == StatsActivity.Days(active: 5, total: 30),
+               "30-day active days count the daily series")
+        expect(StatsActivity.activeDays(range: .allTime, insights: insights, now: now, calendar: calendar)
+                == StatsActivity.Days(active: 63, total: 90),
+               "all-time active days run from the first day, inclusive")
+
+        // Shares use largest-remainder rounding, so they total exactly 100
+        // (plain rounding gives 335/335/330 → 34 + 34 + 33 = 101).
+        let thirds = [335, 335, 330].enumerated().map {
+            HistoryStore.BreakdownSlice(name: "M\($0.offset)", count: 1, words: $0.element)
+        }
+        let modeThirds = StatsModes.shares(thirds).map(\.percent)
+        expect(modeThirds == [34, 33, 33], "mode shares total 100, got \(modeThirds)")
+        let appThirds = StatsTopApps.shares(thirds).map(\.percent)
+        expect(appThirds.reduce(0, +) == 100, "app shares total 100, got \(appThirds)")
+        let sevenths = (0..<7).map { HistoryStore.BreakdownSlice(name: "M\($0)", count: 1, words: 1) }
+        let modeSevenths = StatsModes.shares(sevenths).map(\.percent)
+        expect(modeSevenths.reduce(0, +) == 100 && modeSevenths.last == 57,
+               "top three plus Other total 100 with repeating sevenths, got \(modeSevenths)")
 
         // All time draws at most 24 months; a longer history says so.
         var long = HistoryStore.Insights()
@@ -270,6 +375,52 @@ extension Selftest {
         expect(StatsSeries.title(range: .sevenDays, insights: long, now: now, calendar: calendar) == "Words per day",
                "day ranges chart words per day")
 
+        // The calendar's shades, month labels and live streak.
+        expect((0...4).map { StatsCalendar.level(words: $0 * 25, peak: 100) } == [0, 1, 2, 3, 4]
+                && StatsCalendar.level(words: 1, peak: 100) == 1
+                && StatsCalendar.level(words: 5, peak: 0) == 0,
+               "a day's shade is its quarter of the peak; any words at all shade it")
+        let labels = StatsCalendar.monthLabels(cells, calendar: calendar)
+        expect(labels.map(\.column) == [0, 3, 7, 12] && labels.allSatisfy { !$0.text.isEmpty },
+               "June to September are named over their first week columns, got \(labels)")
+        let streakDaily = ["2026-09-04", "2026-09-06", "2026-09-07"].map {
+            HistoryStore.DaySample(day: $0, count: 1, words: 3)
+        }
+        let streakCells = StatsCalendar.cells(daily: streakDaily, now: now, calendar: calendar)
+        let streak = StatsCalendar.streakDates(streakCells, currentStreak: 2)
+        expect(streak.count == 2 && streak == Set(streakCells.suffix(3).prefix(2).map(\.date)),
+               "a streak that ends yesterday is still live and stops at the gap, got \(streak.count) days")
+        let staleCells = StatsCalendar.cells(
+            daily: Array(streakDaily.prefix(1)), now: now, calendar: calendar)
+        expect(StatsCalendar.streakDates(staleCells, currentStreak: 1).isEmpty
+                && StatsCalendar.streakDates(streakCells, currentStreak: 0).isEmpty,
+               "a run that ended days ago highlights nothing")
+
+        // Accuracy & learning: what cleanup and the user's own edits did.
+        var quality = HistoryStore.WindowStats()
+        expect(StatsLearning.qualityNotes(quality).isEmpty, "no data, no quality notes")
+        quality.cleanupKnown = 400
+        quality.cleanupChanged = 120
+        quality.qualityUnchanged = 38
+        quality.qualityEdited = 3
+        expect(StatsLearning.qualityNotes(quality)
+                == ["Cleanup rewrote 120 of 400 dictations", "You edited 3 of 41 afterwards"],
+               "quality notes, got \(StatsLearning.qualityNotes(quality))")
+
+        // The Active days tile's dot strip: one flag per day, oldest first,
+        // today last. Today and 7 days draw a week; 30 days and all time
+        // draw the last 30 days (the daily series holds 84 days, too many
+        // dots for a tile).
+        let week = StatsActivity.strip(range: .sevenDays, insights: insights, now: now, calendar: calendar)
+        expect(week == [true, true, true, true, false, false, false],
+               "7-day strip runs Sep 2 through today, got \(week)")
+        expect(StatsActivity.strip(range: .today, insights: insights, now: now, calendar: calendar) == week,
+               "the Streak tile draws the same week")
+        let month = StatsActivity.strip(range: .thirtyDays, insights: insights, now: now, calendar: calendar)
+        expect(month.count == 30 && month.filter { $0 }.count == 5 && month.suffix(3) == [false, false, false],
+               "30-day strip holds 30 days with the 5 active ones, got \(month)")
+        expect(StatsActivity.strip(range: .allTime, insights: insights, now: now, calendar: calendar) == month,
+               "all time draws the last 30 days")
     }
 
     /// Today's hour bars follow SQLite's wall-clock %H buckets. On the

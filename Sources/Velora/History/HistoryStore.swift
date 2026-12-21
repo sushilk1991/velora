@@ -887,6 +887,21 @@ final class HistoryStore {
         let spokenMs: Int
     }
 
+    /// Words in one local weekday × hour cell. `weekday` follows
+    /// `Calendar.component(.weekday, …)`: 1 = Sunday … 7 = Saturday.
+    struct WeekdayHourSample: Equatable {
+        let weekday: Int
+        let hour: Int
+        let words: Int
+    }
+
+    /// One app's or mode's share of a range.
+    struct BreakdownSlice: Equatable {
+        let name: String
+        let count: Int
+        let words: Int
+    }
+
     /// One local wall-clock hour of a range (SQLite `%H`).
     struct HourSample: Equatable {
         let hour: Int
@@ -895,7 +910,22 @@ final class HistoryStore {
         let spokenMs: Int
     }
 
-    /// The Stats sheet's (and `velora stats`') whole data set. Every query returns aggregates
+    /// The Stats pane's per-range detail, aggregated in SQL over every row
+    /// in the window. No scan cap: all time describes the same rows as the
+    /// headline number.
+    struct RangeSummary: Equatable {
+        var hours: [HourSample] = []
+        /// Words per app, most first; a blank name reads "Unknown app".
+        var apps: [BreakdownSlice] = []
+        /// App name → its newest non-empty bundle id (the Top apps icons).
+        var appBundles: [String: String] = [:]
+        /// Words per stored mode ("" when none), most first.
+        var modes: [BreakdownSlice] = []
+        /// Every stop-to-final wall time in the window, ascending.
+        var readyMs: [Int] = []
+    }
+
+    /// The Stats pane's (and `velora stats`') whole data set. Every query returns aggregates
     /// or day/slice-bounded rows — a 100k-row history never streams into
     /// Swift memory.
     struct Insights: Equatable {
@@ -907,6 +937,9 @@ final class HistoryStore {
         var longestStreak = 0
         /// Days with activity in the last 30 (ascending; gaps omitted).
         var daily: [DaySample] = []
+        /// Days with activity in the last `heatmapDays` (ascending; gaps
+        /// omitted): the Stats pane's 12-week calendar.
+        var heatmapDaily: [DaySample] = []
         /// The equal-length window just before `today` / `week` / `month`,
         /// for the tiles' deltas:
         ///
@@ -921,7 +954,12 @@ final class HistoryStore {
         var monthly: [MonthSample] = []
         /// Oldest active day (`yyyy-MM-dd`); nil for an empty history.
         var firstDay: String?
+        /// Distinct active days, all time.
+        var activeDayCount = 0
     }
+
+    /// Calendar span of the Stats pane's activity calendar (12 weeks).
+    static let heatmapDays = 84
 
     private static let localDay = "date(ts, 'unixepoch', 'localtime')"
 
@@ -938,10 +976,12 @@ final class HistoryStore {
             result.previousMonth = windowStatsOnQueue(daysBack: 59, throughDaysBack: 30)
             result.monthly = monthlySeriesOnQueue()
             result.daily = dailySeriesOnQueue(daysBack: 29)
+            result.heatmapDaily = dailySeriesOnQueue(daysBack: Self.heatmapDays - 1)
             let days = activeDaysOnQueue()
             result.currentStreak = Self.streak(days: days)
             result.longestStreak = Self.longestStreak(days: days)
             result.firstDay = days.last
+            result.activeDayCount = days.count
             return result
         }
     }
@@ -955,13 +995,52 @@ final class HistoryStore {
         }
     }
 
-    /// Dictations, words and speaking time per local hour over the last
-    /// `daysBack + 1` calendar days (nil = all time): today's chart bars.
-    func hourSamples(daysBack: Int?) -> [HourSample] {
+    /// Words per local weekday × hour over the last `daysBack + 1` calendar
+    /// days (nil = all time). Only non-empty cells are returned.
+    ///
+    ///     SQLite %w: 0 = Sunday … 6 = Saturday  →  weekday 1 … 7
+    func weekdayHourWords(daysBack: Int?) -> [WeekdayHourSample] {
         queue.sync { [self] in
             guard db != nil else { return [] }
+            var sql = """
+                SELECT CAST(strftime('%w', ts, 'unixepoch', 'localtime') AS INTEGER),
+                    CAST(strftime('%H', ts, 'unixepoch', 'localtime') AS INTEGER),
+                    \(Self.wordsExpr)
+                FROM dictations WHERE \(Self.nonEmpty)
+                """
+            if let daysBack {
+                sql += " AND \(Self.localDay) >= date('now', 'localtime', '-\(daysBack) days')"
+            }
+            sql += " GROUP BY 1, 2;"
+            var stmt: OpaquePointer?
+            guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else {
+                NSLog("Velora: weekday-hour query failed: %@", lastError)
+                return []
+            }
+            defer { sqlite3_finalize(stmt) }
+            var cells: [WeekdayHourSample] = []
+            while sqlite3_step(stmt) == SQLITE_ROW {
+                cells.append(WeekdayHourSample(
+                    weekday: Int(sqlite3_column_int64(stmt, 0)) + 1,
+                    hour: Int(sqlite3_column_int64(stmt, 1)),
+                    words: Int(sqlite3_column_int64(stmt, 2))))
+            }
+            return cells
+        }
+    }
+
+    /// Hours, apps, modes and ready times for the last `daysBack + 1`
+    /// calendar days (nil = all time), each one GROUP BY over the window.
+    func rangeSummary(daysBack: Int?) -> RangeSummary {
+        queue.sync { [self] in
+            guard db != nil else { return RangeSummary() }
             let window = daysBack.map { " AND \(Self.localDay) >= date('now', 'localtime', '-\($0) days')" } ?? ""
-            return hourSamplesOnQueue(window: window)
+            var summary = RangeSummary()
+            summary.hours = hourSamplesOnQueue(window: window)
+            (summary.apps, summary.appBundles) = appSlicesOnQueue(window: window)
+            summary.modes = modeSlicesOnQueue(window: window)
+            summary.readyMs = readyTimesOnQueue(window: window)
+            return summary
         }
     }
 
@@ -989,6 +1068,82 @@ final class HistoryStore {
                 spokenMs: Int(sqlite3_column_int64(stmt, 3))))
         }
         return samples
+    }
+
+    /// Words per app inside `window`, plus each app's newest non-empty
+    /// bundle id. SQLite fills the bare `bundle_id` from the row that holds
+    /// the single MAX(), i.e. the newest row that has one. MUST be called
+    /// on `queue`.
+    private func appSlicesOnQueue(window: String) -> ([BreakdownSlice], [String: String]) {
+        let sql = """
+            SELECT COALESCE(NULLIF(app_name, ''), 'Unknown app'), COUNT(*), \(Self.wordsExpr),
+                bundle_id, MAX(CASE WHEN COALESCE(bundle_id, '') != '' THEN ts END)
+            FROM dictations WHERE \(Self.nonEmpty)\(window)
+            GROUP BY 1 ORDER BY 3 DESC, 1 ASC;
+            """
+        var stmt: OpaquePointer?
+        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else {
+            NSLog("Velora: range apps query failed: %@", lastError)
+            return ([], [:])
+        }
+        defer { sqlite3_finalize(stmt) }
+        var slices: [BreakdownSlice] = []
+        var bundles: [String: String] = [:]
+        while sqlite3_step(stmt) == SQLITE_ROW {
+            let name = columnText(stmt, 0) ?? "Unknown app"
+            slices.append(BreakdownSlice(
+                name: name,
+                count: Int(sqlite3_column_int64(stmt, 1)),
+                words: Int(sqlite3_column_int64(stmt, 2))))
+            if sqlite3_column_type(stmt, 4) != SQLITE_NULL, let bundle = columnText(stmt, 3), !bundle.isEmpty {
+                bundles[name] = bundle
+            }
+        }
+        return (slices, bundles)
+    }
+
+    /// Words per stored mode inside `window`. MUST be called on `queue`.
+    private func modeSlicesOnQueue(window: String) -> [BreakdownSlice] {
+        let sql = """
+            SELECT COALESCE(mode, ''), COUNT(*), \(Self.wordsExpr)
+            FROM dictations WHERE \(Self.nonEmpty)\(window)
+            GROUP BY 1 ORDER BY 3 DESC, 1 ASC;
+            """
+        var stmt: OpaquePointer?
+        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else {
+            NSLog("Velora: range modes query failed: %@", lastError)
+            return []
+        }
+        defer { sqlite3_finalize(stmt) }
+        var slices: [BreakdownSlice] = []
+        while sqlite3_step(stmt) == SQLITE_ROW {
+            slices.append(BreakdownSlice(
+                name: columnText(stmt, 0) ?? "",
+                count: Int(sqlite3_column_int64(stmt, 1)),
+                words: Int(sqlite3_column_int64(stmt, 2))))
+        }
+        return slices
+    }
+
+    /// Stop-to-final times inside `window`, ascending, for the Speed
+    /// histogram and its percentiles. MUST be called on `queue`.
+    private func readyTimesOnQueue(window: String) -> [Int] {
+        let sql = """
+            SELECT finalization_ms FROM dictations
+            WHERE \(Self.nonEmpty) AND finalization_ms > 0\(window)
+            ORDER BY 1 ASC;
+            """
+        var stmt: OpaquePointer?
+        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else {
+            NSLog("Velora: range ready query failed: %@", lastError)
+            return []
+        }
+        defer { sqlite3_finalize(stmt) }
+        var times: [Int] = []
+        while sqlite3_step(stmt) == SQLITE_ROW {
+            times.append(Int(sqlite3_column_int64(stmt, 0)))
+        }
+        return times
     }
 
     /// Aggregates one calendar-day window. `daysBack` 0 = today only,
