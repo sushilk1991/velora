@@ -3,27 +3,15 @@
 import asyncio
 import threading
 
-import pytest
-
-from test_server import connect, engine  # noqa: F401
+from test_runtime_preferences import WHISPER, keyboard_client, start_routed
+from test_server import cancel, engine, ready_client, wait_for  # noqa: F401
 from test_transcribe_file import _write_wav
 from velora_engine import models, server
 from velora_engine.config import Mode
 
 
-async def _wait_for(condition):
-    for _ in range(200):
-        if condition():
-            return
-        await asyncio.sleep(0.005)
-    raise AssertionError("condition did not settle")
-
-
 async def test_keyboard_admission_does_not_change_language_of_running_decode(engine):
-    eng, sock = engine
-    client = await connect(sock)
-    await client.recv_event("ready")
-    eng.config.data["follow_keyboard_language"] = True
+    eng, client = await keyboard_client(engine)
     eng.stt.language = "en"
     entered, release = threading.Event(), threading.Event()
     languages = []
@@ -37,9 +25,8 @@ async def test_keyboard_admission_does_not_change_language_of_running_decode(eng
     decode = asyncio.create_task(eng._stt_call(batch_decode))
     try:
         assert await asyncio.to_thread(entered.wait, 1)
-        await client.send_json({"cmd": "start", "session": "serialized-language", "context": {
-            "keyboard_route": {"input_source": "test.source", "language": "hi", "model": eng.stt.model_id}}})
-        await _wait_for(lambda: eng._starting)
+        await start_routed(client, "serialized-language", "hi", eng.stt.model_id)
+        await wait_for(lambda: eng._starting, timeout_s=1.0)
         await asyncio.sleep(.02)
         assert eng.stt.language == "en"
         release.set()
@@ -47,18 +34,14 @@ async def test_keyboard_admission_does_not_change_language_of_running_decode(eng
         await client.recv_event("session_route")
         assert languages == ["en", "en"]
         assert eng._session_stt(eng.session).language == "hi"
-        await client.send_json({"cmd": "cancel", "session": "serialized-language"})
-        await client.recv_event("cancelled")
+        await cancel(client, "serialized-language")
     finally:
         release.set()
         await decode
 
 
 async def test_failed_admission_restores_the_backend_language(engine, monkeypatch):
-    eng, sock = engine
-    client = await connect(sock)
-    await client.recv_event("ready")
-    eng.config.data["follow_keyboard_language"] = True
+    eng, client = await keyboard_client(engine)
     eng.stt.language = "en"
     eng.stt.initial_prompt = "existing batch hints"
 
@@ -67,20 +50,16 @@ async def test_failed_admission_restores_the_backend_language(engine, monkeypatc
         raise RuntimeError("cannot begin the take")
 
     monkeypatch.setattr(eng.stt, "start_session", fails)
-    await client.send_json({"cmd": "start", "session": "failed-language", "context": {
-        "keyboard_route": {"input_source": "test.source", "language": "hi", "model": eng.stt.model_id}}})
+    await start_routed(client, "failed-language", "hi", eng.stt.model_id)
     await client.recv_event("error")
-    await _wait_for(lambda: eng._start_task is None)
+    await wait_for(lambda: eng._start_task is None, timeout_s=1.0)
     assert eng.stt.language == "en"
     assert eng.stt.initial_prompt == "existing batch hints"
     assert eng.session is None
 
 
 async def test_cancelled_admission_restores_language_before_the_next_take(engine, monkeypatch):
-    eng, sock = engine
-    client = await connect(sock)
-    await client.recv_event("ready")
-    eng.config.data["follow_keyboard_language"] = True
+    eng, client = await keyboard_client(engine)
     eng.config.data["language"] = "en"
     eng.stt.language = "en"
     entered, release = threading.Event(), threading.Event()
@@ -97,29 +76,23 @@ async def test_cancelled_admission_restores_language_before_the_next_take(engine
 
     monkeypatch.setattr(eng.stt, "start_session", blocked_begin)
     try:
-        await client.send_json({"cmd": "start", "session": "cancelled-language", "context": {
-            "keyboard_route": {"input_source": "test.source", "language": "hi", "model": eng.stt.model_id}}})
+        await start_routed(client, "cancelled-language", "hi", eng.stt.model_id)
         assert await asyncio.to_thread(entered.wait, 1)
-        await client.send_json({"cmd": "cancel", "session": "cancelled-language"})
-        await client.recv_event("cancelled", timeout=1)
-        await client.send_json({"cmd": "start", "session": "next-language", "context": {
-            "keyboard_route": {"input_source": "test.source", "language": "es", "model": eng.stt.model_id}}})
+        await cancel(client, "cancelled-language", timeout=1)
+        await start_routed(client, "next-language", "es", eng.stt.model_id)
         release.set()
         route = await client.recv_event("session_route")
         assert route["session"] == "next-language" and eng.stt.language == "es"
-        await client.send_json({"cmd": "cancel", "session": "next-language"})
-        await client.recv_event("cancelled")
-        await _wait_for(lambda: eng._cancel_active_task is None and not eng._starting)
+        await cancel(client, "next-language")
+        await wait_for(lambda: eng._cancel_active_task is None and not eng._starting,
+                       timeout_s=1.0)
         assert eng.stt.language == "en"
     finally:
         release.set()
 
 
 async def test_cold_keyboard_load_announces_stop_wait_bound(engine, monkeypatch, tmp_path):
-    eng, sock = engine
-    client = await connect(sock)
-    await client.recv_event("ready")
-    eng.config.data["follow_keyboard_language"] = True
+    eng, client = await keyboard_client(engine)
     entered, release = asyncio.Event(), asyncio.Event()
     monkeypatch.setattr(models, "cached_model_path", lambda _: str(tmp_path))
 
@@ -129,9 +102,7 @@ async def test_cold_keyboard_load_announces_stop_wait_bound(engine, monkeypatch,
 
     monkeypatch.setattr(eng, "_load_stt_local", load)
     try:
-        await client.send_json({"cmd": "start", "session": "cold-language", "context": {
-            "keyboard_route": {"input_source": "test.source", "language": "es",
-                               "model": "mlx-community/whisper-large-v3-mlx"}}})
+        await start_routed(client, "cold-language", "es", WHISPER)
         await asyncio.wait_for(entered.wait(), 1)
         assert eng._start_wait_deadline is not None
         await client.send_json({"cmd": "stop", "session": "cold-language"})
@@ -157,8 +128,7 @@ async def test_agent_file_formatting_cannot_read_personal_dictionary(engine, mon
         return "project"
 
     monkeypatch.setattr(server, "transcribe_clip", transcribe)
-    client = await connect(sock)
-    await client.recv_event("ready")
+    client = await ready_client(sock)
     await client.send_json({"cmd": "transcribe_file", "path": str(clip), "id": "supplied",
                             "mode": "Default", "personal_context": False})
     result = await client.recv_event("transcribed")
@@ -171,8 +141,7 @@ async def test_agent_file_rejects_saved_custom_mode(engine, tmp_path):
     clip = tmp_path / "supplied.wav"
     _write_wav(clip)
     eng.config.modes["private"] = Mode(name="Private", formatting="off", prompt="Private instructions")
-    client = await connect(sock)
-    await client.recv_event("ready")
+    client = await ready_client(sock)
     await client.send_json({"cmd": "transcribe_file", "path": str(clip), "id": "private-mode",
                             "mode": "Private", "personal_context": False})
     result = await client.recv_event("transcribe_failed")

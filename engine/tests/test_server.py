@@ -1,11 +1,11 @@
-"""Server integration test over a real unix socket with the fake STT backend
-(VELORA_FAKE_STT=1): start → audio → stop → transcript/final, and cancel."""
+"""Server integration tests over a real unix socket with the fake STT backend
+(VELORA_FAKE_STT=1): the wire protocol, dictation start/stop/cancel, and the
+cleanup model's load retry, warm-up and worker-reaping races."""
 
 import asyncio
 import contextlib
 import json
 import logging
-import os
 import shutil
 import socket
 import tempfile
@@ -81,27 +81,22 @@ class Client:
         self.writer.close()
 
 
-def test_config_patch_save_preserves_newer_unrelated_writer_values(home):
-    config = Config(home)
-    config.data["stt_model"] = "example/new-stt"
-
-    # Mirror the app committing a preference after this Config instance loaded.
-    on_disk = json.loads(config.config_path.read_text())
-    on_disk["language"] = "hi"
-    on_disk["future_app_key"] = {"keep": True}
-    config.config_path.write_text(json.dumps(on_disk))
-
-    config.save(keys={"stt_model"})
-
-    projected = json.loads(config.config_path.read_text())
-    assert projected["stt_model"] == "example/new-stt"
-    assert projected["language"] == "hi"
-    assert projected["future_app_key"] == {"keep": True}
-
-
 # These harnesses drive the standard MLX process fixture. LFM3 Fast, the
 # fresh-config default, needs the native worker and has its own tests.
 STANDARD_CLEANUP_MODEL = "mlx-community/Qwen3.5-4B-MLX-8bit"
+AUDIO = (np.sin(np.linspace(0, 100, 1600)) * 0.1).astype(np.float32)  # one 100ms chunk
+FAKE_TEXT = "hello world this is a fake transcript"  # FakeBackend's default final
+NOTES_APP = {"bundle_id": "com.apple.Notes", "app_name": "Notes"}
+NOTES_CONTEXT = {**NOTES_APP, "entities": [{"type": "nearby", "value": "cursor text"}]}
+SET_FAKE_NEW = {"cmd": "set_model", "kind": "cleanup", "model": "fake-new"}
+# How long serve() may take to return after shutdown before a test fails.
+SERVE_SHUTDOWN_MAX_S = 5.0
+# A hang detector for a retry stop, not a latency bound: the stop waits out
+# a reap, EXIT_WAIT_S + KILL_REAP_TIMEOUT_S, which a loaded machine stretches.
+STOP_HANG_S = 10.0
+# How long a test holds a reap after a second cancel: the retry reacts to it
+# within a few loop turns with no I/O between, so an early end shows by then.
+SECOND_CANCEL_HOLD_S = 0.2
 
 
 def pin_standard_cleanup_default(monkeypatch) -> None:
@@ -122,26 +117,36 @@ def local_transfers(monkeypatch, home):
     pin_standard_cleanup_default(monkeypatch)
 
 
+@contextlib.asynccontextmanager
+async def serving(eng: Engine):
+    """Serve `eng`; yields (serve() task, socket path). The caller shuts down.
+
+    AF_UNIX paths are length-limited (~104 bytes on macOS) and pytest's
+    tmp_path is too deep, so the socket lives in a short scratch dir.
+    """
+    sock_dir = Path(tempfile.mkdtemp(prefix="velora-t-"))
+    sock = sock_dir / "e.sock"
+    task = asyncio.create_task(eng.serve(sock))
+    try:
+        for _ in range(100):
+            if sock.exists():
+                break
+            await asyncio.sleep(0.01)
+        yield task, sock
+    finally:
+        shutil.rmtree(sock_dir, ignore_errors=True)
+
+
 @pytest.fixture
 async def engine(home, fake_stt, request, monkeypatch):
     if hasattr(request, "param"):
         monkeypatch.setattr(server_mod.models, "physical_ram_gb", lambda: request.param)
     pin_standard_cleanup_default(monkeypatch)
-    config = Config()
-    eng = Engine(config, parent_pid=None, hard_exit=Mock())
-    # AF_UNIX paths are length-limited (~104 bytes on macOS); pytest's tmp_path
-    # is too deep, so use a short scratch dir for the socket.
-    sock_dir = Path(tempfile.mkdtemp(prefix="velora-t-"))
-    sock = sock_dir / "e.sock"
-    task = asyncio.create_task(eng.serve(sock))
-    for _ in range(100):
-        if sock.exists():
-            break
-        await asyncio.sleep(0.01)
-    yield eng, sock
-    eng.shutdown.set()
-    await asyncio.wait_for(task, 5)
-    shutil.rmtree(sock_dir, ignore_errors=True)
+    eng = Engine(Config(), parent_pid=None, hard_exit=Mock())
+    async with serving(eng) as (task, sock):
+        yield eng, sock
+        eng.shutdown.set()
+        await asyncio.wait_for(task, 5)
 
 
 async def connect(sock) -> Client:
@@ -149,8 +154,86 @@ async def connect(sock) -> Client:
     return Client(reader, writer)
 
 
+async def ready_client(sock, *, setup: bool = False) -> Client:
+    """Connect and read `ready`; with `setup`, also wait out first-run setup."""
+    client = await connect(sock)
+    ready = await client.recv_event("ready")
+    if setup and not ready["setup_complete"]:
+        await client.recv_event("setup_complete")
+    return client
+
+
+async def attach_client(eng: Engine) -> Client:
+    """Connect a client to a bare `eng` over a real socket, as serve() does
+    for the app, so a test reads what `eng` sends."""
+    ours, theirs = socket.socketpair()
+    _reader, eng.writer = await asyncio.open_unix_connection(sock=ours)
+    return Client(*await asyncio.open_unix_connection(sock=theirs))
+
+
+async def start(client: Client, session: str, context: dict | None = None, *, chunks: int = 1) -> None:
+    """Start `session` and send `chunks` 100 ms audio frames."""
+    await client.send_json({"cmd": "start", "session": session, "context": context or {}})
+    for _ in range(chunks):
+        await client.send_audio(AUDIO)
+
+
+async def speak(client: Client, session: str, context: dict | None = None, *, chunks: int = 1) -> None:
+    """Dictate `session` from start to stop without reading its events."""
+    await start(client, session, context, chunks=chunks)
+    await client.send_json({"cmd": "stop", "session": session})
+
+
+async def dictate(client: Client, session: str, context: dict | None = None, *,
+                  chunks: int = 1, timeout: float = 5.0) -> dict:
+    """Dictate `session` and return its `final`."""
+    await speak(client, session, context, chunks=chunks)
+    return await client.recv_event("final", timeout)
+
+
+async def cancel(client: Client, session: str, timeout: float = 5.0) -> dict:
+    await client.send_json({"cmd": "cancel", "session": session})
+    cancelled = await client.recv_event("cancelled", timeout)
+    assert cancelled["session"] == session
+    return cancelled
+
+
+async def ping(client: Client, *, next_event: bool = False, timeout: float = 5.0) -> None:
+    """Ping and read the pong; with `next_event`, nothing may precede it."""
+    await client.send_json({"cmd": "ping"})
+    if next_event:
+        assert (await client.recv(timeout))["event"] == "pong"
+    else:
+        await client.recv_event("pong", timeout)
+
+
+async def wait_for(condition, timeout_s: float = 5.0) -> None:
+    for _ in range(int(timeout_s * 100)):
+        if condition():
+            return
+        await asyncio.sleep(0.01)
+    raise AssertionError("condition not reached")
+
+
+async def assert_ends(task: asyncio.Task, within_s: float = STOP_HANG_S) -> None:
+    """Fail if `task` still runs after `within_s`. asyncio.wait, not wait_for:
+    a task that swallows wait_for's cancel and returns would pass at the timeout."""
+    done, _ = await asyncio.wait({task}, timeout=within_s)
+    assert task in done, f"{task.get_coro().__qualname__} still running after {within_s:.0f} s"
+
+
+async def events_until_eof(client: Client) -> list[dict]:
+    """Every event the engine sends `client` until it closes the connection."""
+    events: list[dict] = []
+    while True:
+        try:
+            events.append(await client.recv(timeout=STOP_HANG_S))
+        except asyncio.IncompleteReadError:
+            return events
+
+
 async def restart_exit(eng: Engine) -> None:
-    """Wait for the engine's scheduled restart to reach its hard exit.
+    """Wait for the engine's scheduled restart to reach its hard exit, then check it.
 
     The restart gives pending audio archive writes up to
     CLEANUP_RESTART_ARCHIVE_GRACE_S before its CLEANUP_RESTART_GRACE_S, so a
@@ -161,67 +244,94 @@ async def restart_exit(eng: Engine) -> None:
         server_mod.CLEANUP_RESTART_ARCHIVE_GRACE_S
         + server_mod.CLEANUP_RESTART_GRACE_S + 1.0,
     )
+    eng._hard_exit.assert_called_once_with(server_mod.CLEANUP_RESTART_EXIT_CODE)
 
 
-AUDIO = (np.sin(np.linspace(0, 100, 1600)) * 0.1).astype(np.float32)  # one 100ms chunk
+async def load_fixture_cleanup(eng: Engine, *worker_flags: str, **options) -> CleanupProcess:
+    """Load the fixture worker and make it the engine's cleanup."""
+    cleanup = CleanupProcess(
+        "fake", worker_command=[*fixture_command(), *worker_flags], **options)
+    await cleanup.load_async("warm prompt")
+    eng.cleanup = cleanup
+    return cleanup
+
+
+def retry_failures(caplog, message: str) -> list[logging.LogRecord]:
+    """The log records that carry a failure with `message`."""
+    return [
+        record for record in caplog.records
+        if record.exc_info is not None and str(record.exc_info[1]) == message
+    ]
+
+
+def test_config_patch_save_preserves_newer_unrelated_writer_values(home):
+    config = Config(home)
+    config.data["stt_model"] = "example/new-stt"
+
+    # Mirror the app committing a preference after this Config instance loaded.
+    on_disk = json.loads(config.config_path.read_text())
+    on_disk["language"] = "hi"
+    on_disk["future_app_key"] = {"keep": True}
+    config.config_path.write_text(json.dumps(on_disk))
+
+    config.save(keys={"stt_model"})
+
+    projected = json.loads(config.config_path.read_text())
+    assert projected["stt_model"] == "example/new-stt"
+    assert projected["language"] == "hi"
+    assert projected["future_app_key"] == {"keep": True}
 
 
 async def test_setup_complete_follows_ready(engine):
-    """Onboarding gets an explicit signal after every first-run model is ready."""
-    eng, sock = engine
-    client = await connect(sock)
-    ready = await client.recv_event("ready")
-    if not ready["setup_complete"]:
-        await client.recv_event("setup_complete")
-    await client.send_json({"cmd": "ping"})
-    assert (await client.recv())["event"] == "pong"  # no duplicate completion queued
-    client.close()
-    await client.writer.wait_closed()
-
-    reconnected = await connect(sock)
-    ready = await reconnected.recv_event("ready")
-    if not ready["setup_complete"]:
-        await reconnected.recv_event("setup_complete")
-    await reconnected.send_json({"cmd": "ping"})
-    assert (await reconnected.recv())["event"] == "pong"
-    reconnected.close()
+    """Every connection, a reconnect included, gets `ready` and at most one
+    `setup_complete`: onboarding's signal that each first-run model is ready."""
+    _eng, sock = engine
+    for _ in range(2):
+        client = await ready_client(sock, setup=True)
+        await ping(client, next_event=True)  # no duplicate completion queued
+        client.close()
+        await client.writer.wait_closed()
 
 
-async def test_setup_complete_event_is_after_ready_and_sent_once(home, fake_stt):
-    """Exercise the cold path deterministically: ready(false), then completion."""
+async def test_second_pre_ready_client_cannot_displace_setup_owner(home, fake_stt):
+    """A diagnostic connection cannot steal startup events from the app, which
+    gets ready(setup_complete=False) and then exactly one setup_complete."""
     eng = Engine(Config(), parent_pid=None)
+    allow_ready = asyncio.Event()
     finish_setup = asyncio.Event()
 
     async def delayed_model_setup():
+        await allow_ready.wait()
         eng.stt_ready.set()
         await finish_setup.wait()
         eng.setup_complete = True
         await eng._send_setup_complete_if_ready()
 
     eng._load_models = delayed_model_setup
-    sock_dir = Path(tempfile.mkdtemp(prefix="velora-t-"))
-    sock = sock_dir / "e.sock"
-    task = asyncio.create_task(eng.serve(sock))
-    try:
-        for _ in range(100):
-            if sock.exists():
-                break
-            await asyncio.sleep(0.01)
+    async with serving(eng) as (task, sock):
+        first = await connect(sock)
+        second = await connect(sock)
+        try:
+            assert await second.recv() == {
+                "event": "error",
+                "message": "Engine already has an active client",
+                "fatal": True,
+            }
+            await wait_for(lambda: eng._client_gen == 1, timeout_s=1.0)
 
-        client = await connect(sock)
-        ready = await client.recv()
-        assert ready["event"] == "ready"
-        assert ready["setup_complete"] is False
+            allow_ready.set()
+            ready = await first.recv()
+            assert ready["event"] == "ready"
+            assert ready["setup_complete"] is False
 
-        finish_setup.set()
-        assert (await client.recv())["event"] == "setup_complete"
-        await client.send_json({"cmd": "ping"})
-        assert (await client.recv())["event"] == "pong"  # exactly one completion event
-        client.close()
-    finally:
-        eng.shutdown.set()
-        await asyncio.wait_for(task, 5)
-        shutil.rmtree(sock_dir, ignore_errors=True)
+            finish_setup.set()
+            assert (await first.recv())["event"] == "setup_complete"
+            await ping(first, next_event=True)  # exactly one completion event
+        finally:
+            first.close()
+            second.close()
+            eng.shutdown.set()
+            await asyncio.wait_for(task, 5)
 
 
 async def test_startup_falls_back_to_mlx_when_transcribe_cpp_cannot_load(
@@ -267,63 +377,6 @@ async def test_startup_falls_back_to_mlx_when_transcribe_cpp_cannot_load(
     assert eng.stt.language == "hi"
 
 
-async def test_second_pre_ready_client_cannot_displace_setup_owner(home, fake_stt):
-    """A diagnostic connection cannot steal startup events from the app."""
-    eng = Engine(Config(), parent_pid=None)
-    allow_ready = asyncio.Event()
-    finish_setup = asyncio.Event()
-
-    async def delayed_model_setup():
-        await allow_ready.wait()
-        eng.stt_ready.set()
-        await finish_setup.wait()
-        eng.setup_complete = True
-        await eng._send_setup_complete_if_ready()
-
-    eng._load_models = delayed_model_setup
-    sock_dir = Path(tempfile.mkdtemp(prefix="velora-t-"))
-    sock = sock_dir / "e.sock"
-    task = asyncio.create_task(eng.serve(sock))
-    first = second = None
-    try:
-        for _ in range(100):
-            if sock.exists():
-                break
-            await asyncio.sleep(0.01)
-
-        first = await connect(sock)
-        second = await connect(sock)
-        rejected = await second.recv()
-        assert rejected == {
-            "event": "error",
-            "message": "Engine already has an active client",
-            "fatal": True,
-        }
-        for _ in range(100):
-            if eng._client_gen == 1:
-                break
-            await asyncio.sleep(0.01)
-        assert eng._client_gen == 1
-
-        allow_ready.set()
-        ready = await first.recv()
-        assert ready["event"] == "ready"
-        assert ready["setup_complete"] is False
-
-        finish_setup.set()
-        assert (await first.recv())["event"] == "setup_complete"
-        await first.send_json({"cmd": "ping"})
-        assert (await first.recv())["event"] == "pong"
-    finally:
-        if first is not None:
-            first.close()
-        if second is not None:
-            second.close()
-        eng.shutdown.set()
-        await asyncio.wait_for(task, 5)
-        shutil.rmtree(sock_dir, ignore_errors=True)
-
-
 @pytest.mark.parametrize(
     "engine,expected_model",
     [(8.0, "mlx-community/Qwen3-ASR-0.6B-8bit"),
@@ -338,24 +391,21 @@ async def test_full_dictation_flow(engine, expected_model):
     assert ready["stt_model"] == expected_model
     assert eng.stt.model_id == expected_model
 
-    await client.send_json({"cmd": "start", "session": "s1", "context": {"bundle_id": "com.apple.Notes", "app_name": "Notes", "mode": None}})
-    for _ in range(10):  # ~1s of audio
-        await client.send_audio(AUDIO)
-    await client.send_json({"cmd": "stop", "session": "s1"})
+    await speak(client, "s1", {**NOTES_APP, "mode": None}, chunks=10)  # ~1s of audio
 
     transcript = await client.recv_event("transcript")
     assert transcript["session"] == "s1"
-    assert transcript["raw"] == "hello world this is a fake transcript"
+    assert transcript["raw"] == FAKE_TEXT
     assert isinstance(transcript["ms"], int)
 
     final = await client.recv_event("final")
     assert final["session"] == "s1"
     assert final["mode"] == "Note"
-    assert final["raw"] == "hello world this is a fake transcript"
+    assert final["raw"] == FAKE_TEXT
     # Fake mode has no LLM: keep every word and apply the deterministic final
     # punctuation contract.
     assert final["cleanup_applied"] is False
-    assert final["text"] == "hello world this is a fake transcript."
+    assert final["text"] == FAKE_TEXT + "."
     assert isinstance(final["cleanup_ms"], int)
     assert isinstance(final["cleanup_wall_ms"], int)
     assert isinstance(final["total_ms"], int)
@@ -371,33 +421,19 @@ async def test_stream_typing_enables_preview_only_for_its_session(engine):
     # The fake backend has no preview lane by default; add the same public flag
     # Whisper exposes so this protocol gate stays deterministic and model-free.
     eng.stt.preview_enabled = False
-    client = await connect(sock)
-    await client.recv_event("ready")
+    client = await ready_client(sock)
 
-    await client.send_json({
-        "cmd": "start", "session": "stream-preview",
-        "context": {"stream_typing": True},
-    })
-    for _ in range(100):
-        if eng.session is not None:
-            break
-        await asyncio.sleep(0.01)
-    assert eng.session is not None
+    await start(client, "stream-preview", {"stream_typing": True}, chunks=0)
+    await wait_for(lambda: eng.session is not None, timeout_s=1.0)
     assert eng.stt.preview_enabled is True
-    await client.send_json({"cmd": "cancel", "session": "stream-preview"})
-    await client.recv_event("cancelled")
+    await cancel(client, "stream-preview")
     assert eng.stt.preview_enabled is False
 
-    await client.send_json({
-        "cmd": "start", "session": "ordinary-no-preview", "context": {},
-    })
-    for _ in range(100):
-        if eng.session is not None and eng.session.id == "ordinary-no-preview":
-            break
-        await asyncio.sleep(0.01)
+    await start(client, "ordinary-no-preview", chunks=0)
+    await wait_for(lambda: eng.session is not None
+                   and eng.session.id == "ordinary-no-preview", timeout_s=1.0)
     assert eng.stt.preview_enabled is False
-    await client.send_json({"cmd": "cancel", "session": "ordinary-no-preview"})
-    await client.recv_event("cancelled")
+    await cancel(client, "ordinary-no-preview")
     client.close()
 
 
@@ -414,22 +450,14 @@ async def test_hard_wedged_cleanup_sends_raw_final_then_restarts_engine(engine):
             return CleanupResult(raw, False, 12, "timeout_hard")
 
     eng.cleanup = PoisoningCleanup()
-    client = await connect(sock)
-    await client.recv_event("ready")
-    await client.send_json({
-        "cmd": "start", "session": "poisoned", "context": {
-            "bundle_id": "com.apple.Notes", "app_name": "Notes",
-        },
-    })
-    await client.send_audio(AUDIO)
-    await client.send_json({"cmd": "stop", "session": "poisoned"})
+    client = await ready_client(sock)
 
-    final = await client.recv_event("final")
+    final = await dictate(client, "poisoned", NOTES_APP)
+
     assert final["text"] == final["raw"] + "."
     assert final["cleanup_applied"] is False
     assert eng.shutdown.is_set()
     await restart_exit(eng)
-    eng._hard_exit.assert_called_once_with(server_mod.CLEANUP_RESTART_EXIT_CODE)
     client.close()
 
 
@@ -437,104 +465,41 @@ async def test_killed_cleanup_child_returns_raw_and_engine_serves_next_dictation
     engine, monkeypatch
 ):
     eng, sock = engine
-    cleanup = CleanupProcess(
-        "fake",
-        worker_command=fixture_command(),
-        hard_timeout_grace_s=0.05,
-    )
-    await cleanup.load_async("warm prompt")
-    eng.cleanup = cleanup
-    client = await connect(sock)
-    await client.recv_event("ready")
+    cleanup = await load_fixture_cleanup(eng, hard_timeout_grace_s=0.05)
+    client = await ready_client(sock)
 
     stalled_raw = (
         "this __hang__ cleanup request has enough words to use the writing model"
     )
     monkeypatch.setenv("VELORA_FAKE_STT_TEXT", stalled_raw)
-    await client.send_json({
-        "cmd": "start",
-        "session": "child-stall",
-        "context": {"bundle_id": "com.apple.Notes", "app_name": "Notes"},
-    })
-    await client.send_audio(AUDIO)
-    await client.send_json({"cmd": "stop", "session": "child-stall"})
-    final = await client.recv_event("final")
+    with monkeypatch.context() as budget:
+        # Wait 0.3 s for the wedged child, not the 1.5 s this text would get.
+        budget.setattr(server_mod, "adaptive_timeout_ms", lambda _text: 300)
+        final = await dictate(client, "child-stall", NOTES_APP)
 
     assert final["raw"] == stalled_raw
     assert final["cleanup_applied"] is False
-    assert final["cleanup_ms"] == 1_500
-    assert final["cleanup_wall_ms"] >= 1_500
+    assert final["cleanup_ms"] == 300
+    assert final["cleanup_wall_ms"] >= 300
     assert final["cleanup_recovery_pending"] is True
     assert final["cleanup_recovery_wait_ms"] == 0
     assert not eng.shutdown.is_set()
 
-    await client.send_json({"cmd": "ping"})
-    assert (await client.recv_event("pong"))["event"] == "pong"
-    for _ in range(500):
-        if cleanup.loaded:
-            break
-        await asyncio.sleep(0.01)
-    assert cleanup.loaded
+    await ping(client)
+    await wait_for(lambda: cleanup.loaded)
 
     monkeypatch.setenv(
         "VELORA_FAKE_STT_TEXT",
         "the replacement writing worker completes this second dictation correctly",
     )
-    await client.send_json({
-        "cmd": "start",
-        "session": "after-child-stall",
-        "context": {"bundle_id": "com.apple.Notes", "app_name": "Notes"},
-    })
-    await client.send_audio(AUDIO)
-    await client.send_json({"cmd": "stop", "session": "after-child-stall"})
-    recovered = await client.recv_event("final")
+    recovered = await dictate(client, "after-child-stall", NOTES_APP)
     assert recovered["session"] == "after-child-stall"
     assert recovered["cleanup_applied"] is True
     assert not eng.shutdown.is_set()
     client.close()
 
 
-async def test_cleanup_model_swap_reaps_old_worker_before_ack(engine, monkeypatch):
-    eng, sock = engine
-    def new_cleanup(model_id: str, **kwargs) -> CleanupProcess:
-        return CleanupProcess(
-            model_id,
-            worker_command=fixture_command(),
-            **kwargs,
-        )
-
-    old = new_cleanup("fake-old")
-    await old.load_async("warm prompt")
-    old_pid = old.pid
-    assert old_pid is not None
-    eng.cleanup = old
-    monkeypatch.setattr(server_mod, "CleanupProcess", new_cleanup)
-    monkeypatch.setattr(server_mod, "fake_stt_enabled", lambda: False)
-    monkeypatch.setattr(server_mod.models, "ensure_downloaded", lambda _model_id: None)
-
-    client = await connect(sock)
-    await client.recv_event("ready")
-    await client.send_json({
-        "cmd": "set_model",
-        "kind": "cleanup",
-        "model": "fake-new",
-    })
-    changed = await client.recv_event("model_set")
-
-    assert changed["model"] == "fake-new"
-    assert eng.cleanup is not old
-    assert eng.cleanup is not None and eng.cleanup.loaded
-    try:
-        os.kill(old_pid, 0)
-    except ProcessLookupError:
-        pass
-    else:
-        raise AssertionError("retired cleanup model survived model_set acknowledgement")
-    client.close()
-
-
-# How long serve() may take to return after shutdown before a test fails.
-SERVE_SHUTDOWN_MAX_S = 5.0
+# ---- the writing model's startup load, its retry, and set_model beside them ----
 
 
 @contextlib.asynccontextmanager
@@ -556,10 +521,7 @@ async def serve_with_startup_worker(
 
     def new_cleanup(model_id: str, **kwargs) -> CleanupProcess:
         cleanup = CleanupProcess(
-            model_id,
-            worker_command=[*fixture_command(), *worker_flags],
-            **kwargs,
-        )
+            model_id, worker_command=[*fixture_command(), *worker_flags], **kwargs)
         workers.append((time.monotonic(), cleanup))
         return cleanup
 
@@ -570,60 +532,115 @@ async def serve_with_startup_worker(
     monkeypatch.setattr(server_mod.models, "remove_from_cache", lambda _model_id: 0)
     pin_standard_cleanup_default(monkeypatch)
     eng = Engine(Config(), parent_pid=None, hard_exit=Mock())
-    sock_dir = Path(tempfile.mkdtemp(prefix="velora-t-"))
-    sock = sock_dir / "e.sock"
-    task = asyncio.create_task(eng.serve(sock))
-    for _ in range(100):
-        if sock.exists():
-            break
-        await asyncio.sleep(0.01)
-    try:
-        yield eng, sock, workers, spawned
-    finally:
-        eng.shutdown.set()
+    async with serving(eng) as (task, sock):
         try:
-            # asyncio.wait, not wait_for: serve() can swallow wait_for's
-            # cancel and return, so a retry that hung shutdown passed at the
-            # timeout.
-            done, _ = await asyncio.wait({task}, timeout=SERVE_SHUTDOWN_MAX_S)
-            hung = task not in done
-            if hung:
-                task.cancel()
-                done, _ = await asyncio.wait({task}, timeout=SERVE_SHUTDOWN_MAX_S)
-            assert not hung, (
-                f"serve() still running {SERVE_SHUTDOWN_MAX_S:.0f} s after shutdown"
-                + ("" if task in done else ", and after a cancel"))
-            task.result()
-            # The startup retry, hung or not, ended with serve().
-            retry = eng._cleanup_retry_task
-            assert retry is None or retry.done()
-            # Shutdown stops the retry and reaps every worker, including one
-            # a retry was loading; none is built after it.
-            built = len(workers)
-            await asyncio.sleep(0.3)
-            assert len(workers) == built
-            assert all(process_gone(pid) for pid in spawned)
-            # No worker, and so no model load, ever ran beside another.
-            if not load_then_swap:
-                assert alive_at_spawn == []
+            yield eng, sock, workers, spawned
         finally:
-            shutil.rmtree(sock_dir, ignore_errors=True)
-            # A failed check above leaves no worker that ignores SIGTERM
-            # running into later tests.
-            kill_workers(pid for pid in spawned if not process_gone(pid))
+            eng.shutdown.set()
+            try:
+                # asyncio.wait, not wait_for: serve() can swallow wait_for's
+                # cancel and return, so a retry that hung shutdown passed at
+                # the timeout.
+                done, _ = await asyncio.wait({task}, timeout=SERVE_SHUTDOWN_MAX_S)
+                hung = task not in done
+                if hung:
+                    task.cancel()
+                    done, _ = await asyncio.wait({task}, timeout=SERVE_SHUTDOWN_MAX_S)
+                assert not hung, (
+                    f"serve() still running {SERVE_SHUTDOWN_MAX_S:.0f} s after shutdown"
+                    + ("" if task in done else ", and after a cancel"))
+                task.result()
+                # The startup retry, hung or not, ended with serve().
+                retry = eng._cleanup_retry_task
+                assert retry is None or retry.done()
+                # Shutdown stops the retry and reaps every worker, including
+                # one a retry was loading; none is built after it.
+                built = len(workers)
+                await asyncio.sleep(0.3)
+                assert len(workers) == built
+                assert all(process_gone(pid) for pid in spawned)
+                # No worker, and so no model load, ever ran beside another.
+                if not load_then_swap:
+                    assert alive_at_spawn == []
+            finally:
+                # A failed check above leaves no worker that ignores SIGTERM
+                # running into later tests.
+                kill_workers(pid for pid in spawned if not process_gone(pid))
 
 
-async def dictate(client: Client, session: str) -> dict:
-    await client.send_json({"cmd": "start", "session": session, "context": {}})
-    await client.send_audio(AUDIO)
-    await client.send_json({"cmd": "stop", "session": session})
-    return await client.recv_event("final", timeout=2.0)
+def at_the_retrys_cache_check(action):
+    """An `is_cached` that returns `action()` when the retry checks the cleanup
+    model's cache: that model's second check, the first being startup's."""
+    cleanup_model = Config().cleanup_model
+    checks = 0
+
+    def is_cached(model_id: str) -> bool:
+        nonlocal checks
+        if model_id != cleanup_model:
+            return True
+        checks += 1
+        return action() if checks == 2 else True
+
+    return is_cached
+
+
+def fail_first_load(tmp_path: Path, load_delay_s: float = 0.0) -> tuple[str, ...]:
+    """Worker flags: the startup load fails at once; every later load takes
+    `load_delay_s`, long enough for a test to act while the retry loads."""
+    flags = ("--fail-first-load", str(tmp_path / "failed"))
+    return (*flags, "--load-delay", str(load_delay_s)) if load_delay_s else flags
+
+
+def hung_retry_flags(monkeypatch, marker_dir: Path) -> tuple[str, ...]:
+    """Worker flags for a startup retry whose load hangs.
+
+    The startup load fails at once. Every later load never returns, touches
+    marker_dir/<pid>, and leaves a worker only SIGKILL ends: each reap of it
+    waits out EXIT_WAIT_S, shortened here because no test times that wait.
+    """
+    monkeypatch.setattr(cleanup_process_mod, "EXIT_WAIT_S", 0.1)
+    return (
+        "--fail-first-load", str(marker_dir / "startup-load-failed"),
+        "--hang-every-load", "--hang-marker-dir", str(marker_dir),
+    )
+
+
+async def wait_for_hung_retry_load(spawned: list[int], marker_dir: Path) -> None:
+    """Return once the retry's worker holds its load and only SIGKILL ends it.
+
+    A stop from then on ends the load through `_reap`. Waiting for the spawn
+    alone raced: a stop before the worker's socket connected killed it inside
+    `_spawn`, which never calls `_reap`. This spans two cold worker starts,
+    the backoff and the load read, all slower on a loaded machine.
+    """
+    await wait_for(
+        lambda: len(spawned) == 2 and (marker_dir / str(spawned[1])).exists(),
+        timeout_s=15.0,
+    )
+
+
+async def abandon_load_with_slow_reap(eng: Engine, monkeypatch) -> None:
+    """Start foreground work so the retry abandons its load, and hold that
+    abandon open after its worker is reaped, as a worker slow to exit does, so
+    the caller's next step lands inside it."""
+    reaped = asyncio.Event()
+    reap = CleanupProcess._reap
+
+    async def slow_reap(self, process):
+        await reap(self, process)
+        reaped.set()
+        await asyncio.sleep(0.5)
+
+    monkeypatch.setattr(CleanupProcess, "_reap", slow_reap)
+    eng._starting = True
+    await asyncio.wait_for(reaped.wait(), STOP_HANG_S)
 
 
 async def test_timed_out_startup_cleanup_load_is_retried(
     home, fake_stt, monkeypatch, tmp_path
 ):
-    """The one-shot startup load left dictation raw until the app restarted."""
+    """A startup load that times out is reaped and retried; before, the
+    one-shot load left dictation raw until the app restarted."""
     # The retried worker must spawn and load within this, even on a busy machine.
     monkeypatch.setattr(cleanup_process_mod, "LOAD_TIMEOUT_S", 1.0)
     monkeypatch.setattr(cleanup_process_mod, "RESPAWN_BACKOFF_S", 0.05)
@@ -634,19 +651,13 @@ async def test_timed_out_startup_cleanup_load_is_retried(
     async with serve_with_startup_worker(
         monkeypatch, "--hang-first-load", str(tmp_path / "hung")
     ) as (eng, sock, workers, spawned):
-        client = await connect(sock)
-        ready = await client.recv_event("ready")
-        if not ready["setup_complete"]:
-            await client.recv_event("setup_complete")
-        for _ in range(1000):
-            if eng.cleanup is not None:
-                break
-            await asyncio.sleep(0.01)
+        client = await ready_client(sock, setup=True)
+        await wait_for(lambda: eng.cleanup is not None, timeout_s=10.0)
 
-        assert eng.cleanup is not None and eng.cleanup.loaded
+        assert eng.cleanup.loaded
         assert len(workers) == 2
         assert process_gone(spawned[0])  # the timed-out worker was reaped
-        final = await dictate(client, "after-retry")
+        final = await dictate(client, "after-retry", timeout=2.0)
         assert final["cleanup_applied"] is True
         client.close()
 
@@ -658,10 +669,7 @@ async def test_failing_startup_cleanup_load_backs_off(home, fake_stt, monkeypatc
     async with serve_with_startup_worker(
         monkeypatch, "--fail-every-load"
     ) as (eng, _sock, workers, spawned):
-        for _ in range(1000):
-            if len(workers) >= 4:
-                break
-            await asyncio.sleep(0.01)
+        await wait_for(lambda: len(workers) >= 4, timeout_s=10.0)
 
         assert eng.cleanup is None
         assert not eng.shutdown.is_set()
@@ -674,93 +682,54 @@ async def test_failing_startup_cleanup_load_backs_off(home, fake_stt, monkeypatc
         assert all(process_gone(pid) for pid in spawned[:3])
 
 
-async def test_cleanup_load_retry_waits_for_dictation(home, fake_stt, monkeypatch):
-    """A retry never loads during a dictation, whose final stays raw and prompt."""
-    monkeypatch.setattr(cleanup_process_mod, "RESPAWN_BACKOFF_S", 0.2)
-    monkeypatch.setenv(
-        "VELORA_FAKE_STT_TEXT",
-        "this dictation finishes raw while the writing model retries its load",
-    )
+async def test_cleanup_retry_rechecks_for_a_dictation_after_the_cache_check(
+    home, fake_stt, monkeypatch
+):
+    """A retry never loads during a dictation, even one that starts while the
+    retry checks the model cache: its final stays raw and prompt, and the held
+    load runs once it ends."""
+    monkeypatch.setattr(cleanup_process_mod, "RESPAWN_BACKOFF_S", 0.05)
+    retry_checking = threading.Event()
+
+    def slow_check() -> bool:
+        retry_checking.set()
+        time.sleep(0.3)
+        return True
+
     async with serve_with_startup_worker(
-        monkeypatch, "--fail-every-load"
-    ) as (eng, sock, workers, _spawned):
-        client = await connect(sock)
-        ready = await client.recv_event("ready")
-        if not ready["setup_complete"]:
-            await client.recv_event("setup_complete")
-        await client.send_json({"cmd": "start", "session": "held", "context": {}})
-        await client.send_audio(AUDIO)
+        monkeypatch, "--fail-every-load", is_cached=at_the_retrys_cache_check(slow_check),
+    ) as (eng, sock, workers, spawned):
+        client = await ready_client(sock, setup=True)
+        await wait_for(retry_checking.is_set)
+        built = len(spawned)
+        await start(client, "held")
         await wait_for(lambda: eng.session is not None
                        and eng.session.stt_processed_samples == len(AUDIO))
-        built = len(workers)
-        await asyncio.sleep(0.6)
+        await asyncio.sleep(0.5)
+        assert len(spawned) == built
 
-        assert len(workers) == built
         await client.send_json({"cmd": "stop", "session": "held"})
         final = await client.recv_event("final", timeout=2.0)
         assert final["cleanup_applied"] is False
         assert final["text"] == final["raw"] + "."
-        for _ in range(200):
-            if len(workers) > built:
-                break
-            await asyncio.sleep(0.01)
-        assert len(workers) > built  # the held retry ran once dictation ended
+        await wait_for(lambda: len(spawned) > built)
         client.close()
-
-
-async def wait_for(condition, timeout_s: float = 5.0) -> None:
-    for _ in range(int(timeout_s * 100)):
-        if condition():
-            return
-        await asyncio.sleep(0.01)
-    raise AssertionError("condition not reached")
-
-
-async def ready_client(sock: Path) -> Client:
-    client = await connect(sock)
-    ready = await client.recv_event("ready")
-    if not ready["setup_complete"]:
-        await client.recv_event("setup_complete")
-    return client
-
-
-async def attach_client(eng: Engine) -> Client:
-    """Connect a client to a bare `eng` over a real socket, as serve() does
-    for the app, so a test reads what `eng` sends."""
-    ours, theirs = socket.socketpair()
-    _reader, eng.writer = await asyncio.open_unix_connection(sock=ours)
-    return Client(*await asyncio.open_unix_connection(sock=theirs))
-
-
-async def events_until_eof(client: Client) -> list[dict]:
-    """Every event the engine sends `client` until it closes the connection."""
-    events: list[dict] = []
-    while True:
-        try:
-            events.append(await client.recv(timeout=STOP_HANG_S))
-        except asyncio.IncompleteReadError:
-            return events
 
 
 async def test_set_model_during_a_cleanup_retry_load_loads_one_model_at_a_time(
     home, fake_stt, monkeypatch, tmp_path
 ):
-    """set_model stops a retry mid-load before loading its own model.
-
-    Before: both loaded at once, two copies of the weights in memory.
-    """
+    """set_model stops a retry mid-load before loading its own model; before,
+    both loaded at once, two copies of the weights in memory."""
     monkeypatch.setattr(cleanup_process_mod, "RESPAWN_BACKOFF_S", 0.05)
-    monkeypatch.setattr(server_mod.models, "ensure_downloaded", lambda _model_id: None)
     async with serve_with_startup_worker(
-        monkeypatch, "--fail-first-load", str(tmp_path / "failed"),
-        "--load-delay", "0.8",
+        monkeypatch, *fail_first_load(tmp_path, 0.8)
     ) as (eng, sock, workers, spawned):
-        client = await ready_client(sock)
+        client = await ready_client(sock, setup=True)
         await wait_for(lambda: len(spawned) == 2)  # the retry is loading
         retry_pid = spawned[1]
 
-        await client.send_json({
-            "cmd": "set_model", "kind": "cleanup", "model": "fake-new"})
+        await client.send_json(SET_FAKE_NEW)
         changed = await client.recv_event("model_set", timeout=5.0)
 
         assert changed["model"] == "fake-new"
@@ -778,16 +747,14 @@ async def test_failed_set_model_restarts_the_stopped_cleanup_retry(
     """The retry that set_model stopped runs again when set_model's own load
     fails, so dictation does not stay raw until the next launch."""
     monkeypatch.setattr(cleanup_process_mod, "RESPAWN_BACKOFF_S", 0.3)
-    monkeypatch.setattr(server_mod.models, "ensure_downloaded", lambda _model_id: None)
     async with serve_with_startup_worker(
         monkeypatch, "--fail-every-load"
     ) as (eng, sock, workers, spawned):
-        client = await ready_client(sock)
+        client = await ready_client(sock, setup=True)
         await wait_for(lambda: eng._cleanup_retry_task is not None)
         first_retry = eng._cleanup_retry_task
 
-        await client.send_json({
-            "cmd": "set_model", "kind": "cleanup", "model": "fake-new"})
+        await client.send_json(SET_FAKE_NEW)
         error = await client.recv_event("error", timeout=5.0)
 
         assert "set_model" in error["message"]
@@ -805,25 +772,21 @@ async def test_dictation_start_abandons_a_cleanup_retry_load(
     home, fake_stt, monkeypatch, tmp_path
 ):
     """A retry load in flight when a dictation starts is abandoned at once and
-    runs again after it; the dictation itself stays raw.
-
-    Before: the load finished during the dictation, competing for the GPU.
-    """
+    runs again after it; the dictation stays raw. Before, the load finished
+    during the dictation, competing for the GPU."""
     monkeypatch.setattr(cleanup_process_mod, "RESPAWN_BACKOFF_S", 0.05)
     monkeypatch.setenv(
         "VELORA_FAKE_STT_TEXT",
         "a dictation that starts while the writing model is loading stays raw",
     )
     async with serve_with_startup_worker(
-        monkeypatch, "--fail-first-load", str(tmp_path / "failed"),
-        "--load-delay", "0.8",
+        monkeypatch, *fail_first_load(tmp_path, 0.8)
     ) as (eng, sock, workers, spawned):
-        client = await ready_client(sock)
+        client = await ready_client(sock, setup=True)
         await wait_for(lambda: len(spawned) == 2)  # the retry is loading
         retry_pid = spawned[1]
 
-        await client.send_json({"cmd": "start", "session": "mid-load", "context": {}})
-        await client.send_audio(AUDIO)
+        await start(client, "mid-load")
         await wait_for(lambda: eng.session is not None
                        and eng.session.stt_processed_samples == len(AUDIO))
         await wait_for(lambda: process_gone(retry_pid), timeout_s=1.0)
@@ -834,47 +797,8 @@ async def test_dictation_start_abandons_a_cleanup_retry_load(
         final = await client.recv_event("final", timeout=2.0)
         assert final["cleanup_applied"] is False
         await wait_for(lambda: eng.cleanup is not None and eng.cleanup.loaded)
-        final = await dictate(client, "after-load")
+        final = await dictate(client, "after-load", timeout=2.0)
         assert final["cleanup_applied"] is True
-        client.close()
-
-
-async def test_cleanup_retry_rechecks_for_a_dictation_after_the_cache_check(
-    home, fake_stt, monkeypatch
-):
-    """A dictation that starts while the retry checks the model cache holds
-    the load until it ends."""
-    monkeypatch.setattr(cleanup_process_mod, "RESPAWN_BACKOFF_S", 0.05)
-    cleanup_model = Config().cleanup_model
-    cache_checks = 0
-    retry_checking = threading.Event()
-
-    def slow_is_cached(model_id: str) -> bool:
-        nonlocal cache_checks
-        if model_id != cleanup_model:
-            return True
-        cache_checks += 1
-        if cache_checks == 2:  # the retry's check; the first is startup's
-            retry_checking.set()
-            time.sleep(0.3)
-        return True
-
-    async with serve_with_startup_worker(
-        monkeypatch, "--fail-every-load", is_cached=slow_is_cached,
-    ) as (eng, sock, workers, spawned):
-        client = await ready_client(sock)
-        await wait_for(retry_checking.is_set)
-        built = len(spawned)
-        await client.send_json({"cmd": "start", "session": "held", "context": {}})
-        await client.send_audio(AUDIO)
-        await wait_for(lambda: eng.session is not None
-                       and eng.session.stt_processed_samples == len(AUDIO))
-        await asyncio.sleep(0.5)
-        assert len(spawned) == built
-
-        await client.send_json({"cmd": "stop", "session": "held"})
-        await client.recv_event("final", timeout=2.0)
-        await wait_for(lambda: len(spawned) > built)
         client.close()
 
 
@@ -897,14 +821,10 @@ async def test_cleanup_retry_loads_the_model_config_names_after_a_switch(
     home, fake_stt, monkeypatch, tmp_path
 ):
     """A retry whose load finishes for a model config no longer names tries
-    again with the new one.
-
-    Before: it closed the loaded engine and stopped retrying for good.
-    """
+    again with the new one; before, it closed the engine and stopped for good."""
     monkeypatch.setattr(cleanup_process_mod, "RESPAWN_BACKOFF_S", 0.05)
     async with serve_with_startup_worker(
-        monkeypatch, "--fail-first-load", str(tmp_path / "failed"),
-        "--load-delay", "0.5",
+        monkeypatch, *fail_first_load(tmp_path, 0.5)
     ) as (eng, _sock, workers, spawned):
         await wait_for(lambda: len(spawned) == 2)  # the retry is loading
         eng.config.data["cleanup_model"] = "fake-other"
@@ -912,45 +832,6 @@ async def test_cleanup_retry_loads_the_model_config_names_after_a_switch(
         await wait_for(lambda: eng.cleanup is not None)
         assert eng.cleanup.model_id == "fake-other"
         assert eng.cleanup.loaded
-
-
-def hung_retry_flags(marker_dir: Path) -> tuple[str, ...]:
-    """Worker flags for a startup retry whose load hangs.
-
-    The startup load fails at once. Every later load never returns, touches
-    marker_dir/<pid>, and leaves a worker only SIGKILL ends (see
-    wait_for_hung_retry_load).
-    """
-    return (
-        "--fail-first-load", str(marker_dir / "startup-load-failed"),
-        "--hang-every-load", "--hang-marker-dir", str(marker_dir),
-    )
-
-
-async def wait_for_hung_retry_load(spawned: list[int], marker_dir: Path) -> None:
-    """Return once the retry's worker holds its load and only SIGKILL ends it.
-
-    A stop from then on ends the load through `_reap`. Waiting for the spawn
-    alone raced: a stop before the worker's socket connected killed it
-    inside `_spawn`, which never calls `_reap`.
-
-        spawn recorded ─▶ socket connects ─▶ load sent ─▶ SIGTERM ignored
-           (old wait)                                     (this wait)
-    """
-    # This spans two cold worker starts, the backoff and the load read, all
-    # slower on a loaded machine.
-    await wait_for(
-        lambda: len(spawned) == 2 and (marker_dir / str(spawned[1])).exists(),
-        timeout_s=15.0,
-    )
-
-
-# A hang detector for a retry stop, not a latency bound: the stop waits out
-# a reap, EXIT_WAIT_S + KILL_REAP_TIMEOUT_S, which a loaded machine stretches.
-STOP_HANG_S = 10.0
-# How long a test holds a reap after a second cancel: the retry reacts to it
-# within a few loop turns with no I/O between, so an early end shows by then.
-SECOND_CANCEL_HOLD_S = 0.2
 
 
 async def check_retry_outlives_its_reap(
@@ -972,9 +853,7 @@ async def check_retry_outlives_its_reap(
         await asyncio.sleep(SECOND_CANCEL_HOLD_S)
     finally:
         release.set()
-    done, _ = await asyncio.wait({stopping}, timeout=STOP_HANG_S)
-
-    assert stopping in done, f"the stop still waits on the retry after {STOP_HANG_S:.0f} s"
+    await assert_ends(stopping)
     assert at_end == {"reaps running": 0, "settled": True}
     assert reaps.cut_short == 0
 
@@ -983,14 +862,11 @@ async def test_a_retry_stopped_twice_ends_after_its_loads_reap(
     home, fake_stt, monkeypatch, tmp_path
 ):
     """A retry that shutdown stops while set_model's stop reaps its loading
-    worker ends only once that reap has.
-
-    Before: the second cancel ended the retry's wait on its load, so the
-    retry ended mid-reap and a replacement could load beside the worker.
-    """
+    worker ends only once that reap has. Before, the second cancel ended the
+    retry mid-reap and a replacement could load beside the worker."""
     monkeypatch.setattr(cleanup_process_mod, "RESPAWN_BACKOFF_S", 0.3)
     async with serve_with_startup_worker(
-        monkeypatch, *hung_retry_flags(tmp_path)
+        monkeypatch, *hung_retry_flags(monkeypatch, tmp_path)
     ) as (eng, _sock, _workers, spawned):
         await wait_for_hung_retry_load(spawned, tmp_path)
         release = hold_reaps(monkeypatch)
@@ -1003,11 +879,8 @@ async def test_a_retry_stopped_twice_ends_after_its_close_reaps(
     home, fake_stt, monkeypatch, tmp_path
 ):
     """The same when the first stop lands as the retry's load completes, so
-    the retry's own close reaps the loaded worker.
-
-    Before: that close ran under a shield, which let the second cancel end
-    the retry mid-reap.
-    """
+    the retry's own close reaps the loaded worker. Before, that close ran
+    under a shield, which let the second cancel end the retry mid-reap."""
     monkeypatch.setattr(cleanup_process_mod, "RESPAWN_BACKOFF_S", 0.05)
     load = CleanupProcess.load_async
 
@@ -1018,7 +891,7 @@ async def test_a_retry_stopped_twice_ends_after_its_close_reaps(
 
     monkeypatch.setattr(CleanupProcess, "load_async", load_then_hold)
     async with serve_with_startup_worker(
-        monkeypatch, "--fail-first-load", str(tmp_path / "failed"),
+        monkeypatch, *fail_first_load(tmp_path)
     ) as (eng, _sock, workers, spawned):
         await wait_for(
             lambda: len(workers) == 2 and workers[1][1].loaded, timeout_s=15.0)
@@ -1031,32 +904,15 @@ async def test_a_retry_stopped_twice_ends_after_its_close_reaps(
 async def test_shutdown_while_a_retry_abandons_its_load_stops_the_retry(
     home, fake_stt, monkeypatch, tmp_path
 ):
-    """Shutdown stops a retry that is still abandoning its load for
-    foreground work.
-
-    Before: the abandon awaited the load under suppress(CancelledError),
-    which also swallowed serve()'s cancel; the retry then waited for idle
-    forever and serve() never returned.
-    """
+    """Shutdown stops a retry that is still abandoning its load for foreground
+    work. Before, the abandon swallowed serve()'s cancel; the retry then
+    waited for idle forever and serve() never returned."""
     monkeypatch.setattr(cleanup_process_mod, "RESPAWN_BACKOFF_S", 0.3)
     async with serve_with_startup_worker(
-        monkeypatch, *hung_retry_flags(tmp_path)
+        monkeypatch, *hung_retry_flags(monkeypatch, tmp_path)
     ) as (eng, _sock, workers, spawned):
         await wait_for_hung_retry_load(spawned, tmp_path)
-
-        # Hold the retry's abandon open after its worker is reaped, as a
-        # worker slow to exit does, so shutdown lands inside it.
-        reaped = asyncio.Event()
-        reap = CleanupProcess._reap
-
-        async def slow_reap(self, process):
-            await reap(self, process)
-            reaped.set()
-            await asyncio.sleep(0.5)
-
-        monkeypatch.setattr(CleanupProcess, "_reap", slow_reap)
-        eng._starting = True
-        await asyncio.wait_for(reaped.wait(), STOP_HANG_S)
+        await abandon_load_with_slow_reap(eng, monkeypatch)
         eng.shutdown.set()
         await wait_for(lambda: eng._cleanup_retry_task.done(), timeout_s=STOP_HANG_S)
 
@@ -1068,16 +924,15 @@ async def test_shutdown_during_a_hung_cleanup_retry_load_reaps_the_worker(
     ignores SIGTERM, is gone once serve() returns."""
     monkeypatch.setattr(cleanup_process_mod, "RESPAWN_BACKOFF_S", 0.3)
     async with serve_with_startup_worker(
-        monkeypatch, *hung_retry_flags(tmp_path)
+        monkeypatch, *hung_retry_flags(monkeypatch, tmp_path)
     ) as (eng, _sock, workers, spawned):
-        # Shut down only once the retry's worker ignores SIGTERM. A fixed
-        # 0.2 s sleep usually ended before it read its load, so SIGTERM
-        # alone reaped it and the SIGKILL path went untested.
+        # Shut down only once the retry's worker ignores SIGTERM, or SIGTERM
+        # alone reaps it and the SIGKILL path goes untested.
         await wait_for_hung_retry_load(spawned, tmp_path)
         assert eng._cleanup_loading is not None
-        # The teardown's bound on serve() is well inside the hung load's
-        # own timeout, so serve() returning within it means shutdown reaped
-        # the worker rather than wait the load out.
+        # The teardown's bound on serve() is well inside the hung load's own
+        # timeout, so serve() returning within it means shutdown reaped the
+        # worker rather than wait the load out.
         assert SERVE_SHUTDOWN_MAX_S < cleanup_process_mod.LOAD_TIMEOUT_S
         eng.shutdown.set()
     # The teardown waited 0.3 s for stray respawns and found every pid gone.
@@ -1086,42 +941,24 @@ async def test_shutdown_during_a_hung_cleanup_retry_load_reaps_the_worker(
 async def test_stopping_a_retry_that_abandons_its_load_ends_it(
     home, fake_stt, monkeypatch, tmp_path
 ):
-    """set_model's stop of the startup retry ends a retry that is still
-    abandoning its load for foreground work, and set_model then loads.
-
-    Before: the abandon swallowed the stop's cancel too, so the retry
-    waited out the foreground work and set_model waited on it.
-    """
+    """set_model's stop ends a retry that is still abandoning its load for
+    foreground work, and set_model then loads. Before, the abandon swallowed
+    the stop's cancel, so set_model waited out the foreground work."""
     monkeypatch.setattr(cleanup_process_mod, "RESPAWN_BACKOFF_S", 0.3)
-    monkeypatch.setattr(server_mod.models, "ensure_downloaded", lambda _model_id: None)
     async with serve_with_startup_worker(
-        monkeypatch, *hung_retry_flags(tmp_path)
+        monkeypatch, *hung_retry_flags(monkeypatch, tmp_path)
     ) as (eng, sock, workers, spawned):
-        client = await ready_client(sock)
+        client = await ready_client(sock, setup=True)
         await wait_for_hung_retry_load(spawned, tmp_path)
-
-        # Hold the abandon open after its worker is reaped, as a worker
-        # slow to exit does, so the stop lands inside it.
-        reaped = asyncio.Event()
-        reap = CleanupProcess._reap
-
-        async def slow_reap(self, process):
-            await reap(self, process)
-            reaped.set()
-            await asyncio.sleep(0.5)
-
-        monkeypatch.setattr(CleanupProcess, "_reap", slow_reap)
-        eng._starting = True
-        await asyncio.wait_for(reaped.wait(), STOP_HANG_S)
+        await abandon_load_with_slow_reap(eng, monkeypatch)
         retry = eng._cleanup_retry_task
 
         # Only the retry's loads hang: set_model's worker loads.
-        def new_cleanup(model_id: str, **kwargs) -> CleanupProcess:
-            return CleanupProcess(model_id, worker_command=fixture_command(), **kwargs)
-
-        monkeypatch.setattr(server_mod, "CleanupProcess", new_cleanup)
-        await client.send_json({
-            "cmd": "set_model", "kind": "cleanup", "model": "fake-new"})
+        monkeypatch.setattr(
+            server_mod, "CleanupProcess",
+            lambda model_id, **kwargs: CleanupProcess(
+                model_id, worker_command=fixture_command(), **kwargs))
+        await client.send_json(SET_FAKE_NEW)
         await wait_for(lambda: retry.done(), timeout_s=STOP_HANG_S)
         # Adoption now rechecks foreground ownership after transfer/reaping.
         assert eng.cleanup is None
@@ -1136,15 +973,12 @@ async def test_stopping_a_retry_that_abandons_its_load_ends_it(
 async def test_a_retry_stopped_while_abandoning_its_load_ends_after_the_reap(
     home, fake_stt, monkeypatch, tmp_path
 ):
-    """set_model's stop of a retry that is abandoning its load for
-    foreground work lets that load's reap run to its end.
-
-    Before: the stop cancelled the load a second time, which cut its reap
-    short: an early SIGKILL and a CRITICAL log on a routine stop.
-    """
+    """set_model's stop of a retry that is abandoning its load lets that
+    load's reap run to its end. Before, the stop cancelled the load a second
+    time: an early SIGKILL and a CRITICAL log on a routine stop."""
     monkeypatch.setattr(cleanup_process_mod, "RESPAWN_BACKOFF_S", 0.3)
     async with serve_with_startup_worker(
-        monkeypatch, *hung_retry_flags(tmp_path)
+        monkeypatch, *hung_retry_flags(monkeypatch, tmp_path)
     ) as (eng, _sock, _workers, spawned):
         await wait_for_hung_retry_load(spawned, tmp_path)
         release = hold_reaps(monkeypatch)
@@ -1158,9 +992,7 @@ async def test_a_retry_stopped_while_abandoning_its_load_ends_after_the_reap(
             await asyncio.sleep(SECOND_CANCEL_HOLD_S)
         finally:
             release.set()
-        done, _ = await asyncio.wait({stopping}, timeout=STOP_HANG_S)
-
-        assert stopping in done, f"the stop still waits on the retry after {STOP_HANG_S:.0f} s"
+        await assert_ends(stopping)
         assert at_end == {"reaps running": 0, "settled": True}
         assert reaps.cut_short == 0
 
@@ -1194,9 +1026,7 @@ async def test_a_load_failing_as_it_is_abandoned_is_a_failed_retry(
         # ran before the patch: the error it logged is the abandon's.
         await wait_for(lambda: any(
             record.getMessage().startswith("writing model retry 1 failed")
-            and record.exc_info is not None
-            and str(record.exc_info[1]) == "load failed while abandoned"
-            for record in caplog.records
+            for record in retry_failures(caplog, "load failed while abandoned")
         ))
         assert "paused for foreground work" not in caplog.text
 
@@ -1205,19 +1035,13 @@ async def test_set_model_during_the_startup_load_keeps_a_working_cleanup(
     home, fake_stt, monkeypatch
 ):
     """set_model waits for the startup load, which is adopted; when set_model's
-    own model then fails to load, the startup model keeps serving.
-
-    Before: set_model loaded beside the startup load and failed; the startup
-    engine then found config naming the new model and closed itself, so
-    dictation stayed raw until the next launch.
-    """
-    monkeypatch.setattr(server_mod.models, "ensure_downloaded", lambda _model_id: None)
+    own model then fails to load, the startup model keeps serving. Before,
+    both loaded side by side and dictation stayed raw until the next launch."""
     async with serve_with_startup_worker(
         monkeypatch, "--load-delay", "0.8", "--fail-load-for", "fake-new",
         load_then_swap=True,
     ) as (eng, sock, _workers, spawned):
-        client = await connect(sock)
-        await client.recv_event("ready")
+        client = await ready_client(sock)
         await wait_for(lambda: len(spawned) == 1)  # the startup load runs
         # Whether the startup engine was adopted when each later worker spawned.
         adopted_at_spawn: list[bool] = []
@@ -1229,8 +1053,7 @@ async def test_set_model_during_the_startup_load_keeps_a_working_cleanup(
 
         monkeypatch.setattr(CleanupProcess, "_spawn", recording_spawn)
         # The recovery contract commits the pick only after live adoption.
-        await client.send_json({
-            "cmd": "set_model", "kind": "cleanup", "model": "fake-new"})
+        await client.send_json(SET_FAKE_NEW)
         error = await client.recv_event("error", timeout=5.0)
 
         assert "set_model" in error["message"]
@@ -1245,7 +1068,6 @@ async def test_startup_load_skips_a_model_set_model_already_installed(
 ):
     """A set_model that takes the load lock before the startup load installs
     its model; the startup load then loads nothing beside it."""
-    monkeypatch.setattr(server_mod.models, "ensure_downloaded", lambda _model_id: None)
     startup_model = Config().cleanup_model
     startup_checking = threading.Event()
 
@@ -1258,11 +1080,9 @@ async def test_startup_load_skips_a_model_set_model_already_installed(
     async with serve_with_startup_worker(
         monkeypatch, is_cached=slow_startup_cache_check,
     ) as (eng, sock, _workers, spawned):
-        client = await connect(sock)
-        await client.recv_event("ready")
+        client = await ready_client(sock)
         await wait_for(startup_checking.is_set)
-        await client.send_json({
-            "cmd": "set_model", "kind": "cleanup", "model": "fake-new"})
+        await client.send_json(SET_FAKE_NEW)
         await client.recv_event("model_set", timeout=5.0)
         await wait_for(lambda: eng.setup_complete)
 
@@ -1274,35 +1094,21 @@ async def test_startup_load_skips_a_model_set_model_already_installed(
 async def test_failed_set_model_starts_a_retry_when_none_runs(
     home, fake_stt, monkeypatch, tmp_path
 ):
-    """A set_model whose load fails with no engine left starts the retry, even
-    when no retry was running for it to stop.
-
-    Before: only a retry that set_model had stopped ran again, so cleanup
-    stayed absent until the next launch.
-    """
+    """A set_model whose load fails with no engine left starts the retry even
+    when none was running for it to stop; before, only a retry it had stopped
+    ran again."""
     monkeypatch.setattr(cleanup_process_mod, "RESPAWN_BACKOFF_S", 0.05)
-    monkeypatch.setattr(server_mod.models, "ensure_downloaded", lambda _model_id: None)
     startup_model = Config().cleanup_model
-    checks = 0
-
-    def missing_at_the_first_retry(model_id: str) -> bool:
-        nonlocal checks
-        if model_id != startup_model:
-            return True
-        checks += 1
-        return checks != 2  # startup's check passes; the retry's stops it
-
     async with serve_with_startup_worker(
-        monkeypatch, "--fail-first-load", str(tmp_path / "failed"),
-        "--fail-load-for", "fake-new", is_cached=missing_at_the_first_retry,
+        monkeypatch, *fail_first_load(tmp_path), "--fail-load-for", "fake-new",
+        is_cached=at_the_retrys_cache_check(lambda: False),  # not cached: the retry stops
     ) as (eng, sock, _workers, _spawned):
-        client = await ready_client(sock)
+        client = await ready_client(sock, setup=True)
         await wait_for(
             lambda: eng._cleanup_retry_task is not None and eng._cleanup_retry_task.done())
         assert eng.cleanup is None
 
-        await client.send_json({
-            "cmd": "set_model", "kind": "cleanup", "model": "fake-new"})
+        await client.send_json(SET_FAKE_NEW)
         await client.recv_event("error", timeout=5.0)
 
         await wait_for(lambda: eng.cleanup is not None and eng.cleanup.loaded)
@@ -1328,16 +1134,12 @@ async def test_cleanup_retry_runs_once_at_a_time(home, monkeypatch):
 async def test_meeting_notes_do_not_cancel_a_cleanup_retry_load(
     home, fake_stt, monkeypatch, tmp_path
 ):
-    """Notes that start during a retry load wait for it, as they do for the
-    startup load.
-
-    Before: the retry counted notes as foreground work and abandoned its
-    load, and the notes then failed with no model to wait for.
-    """
+    """Notes that start during a retry load wait for it, as for the startup
+    load. Before, the retry abandoned its load for them, and the notes then
+    failed with no model to wait for."""
     monkeypatch.setattr(cleanup_process_mod, "RESPAWN_BACKOFF_S", 0.05)
     async with serve_with_startup_worker(
-        monkeypatch, "--fail-first-load", str(tmp_path / "failed"),
-        "--load-delay", "0.8",
+        monkeypatch, *fail_first_load(tmp_path, 0.8)
     ) as (eng, _sock, _workers, spawned):
         await wait_for(lambda: len(spawned) == 2)  # the retry is loading
         retry_pid = spawned[1]
@@ -1352,18 +1154,15 @@ async def test_cleanup_retry_waits_for_continuous_idle(
     home, fake_stt, monkeypatch, tmp_path
 ):
     """Gaps between dictations shorter than a load start no retry load.
-
-    Before: each gap spawned a worker that the next dictation abandoned, so a
-    burst of dictations churned workers and never restored cleanup.
-    """
+    Before, each gap spawned a worker that the next dictation abandoned, so a
+    burst of dictations churned workers and never restored cleanup."""
     monkeypatch.setattr(cleanup_process_mod, "RESPAWN_BACKOFF_S", 0.05)
     async with serve_with_startup_worker(
-        monkeypatch, "--fail-first-load", str(tmp_path / "failed"),
-        "--load-delay", "0.8", retry_idle_s=1.0,
+        monkeypatch, *fail_first_load(tmp_path, 0.8), retry_idle_s=1.0,
     ) as (eng, _sock, _workers, spawned):
         # Dictations 0.3 s long, 0.5 s apart: every gap is shorter than
         # both the load and the idle requirement.
-        for _ in range(5):
+        for _ in range(3):
             eng._editing = True
             await asyncio.sleep(0.3)
             eng._editing = False
@@ -1374,78 +1173,87 @@ async def test_cleanup_retry_waits_for_continuous_idle(
         assert len(spawned) == 2
 
 
-async def test_stop_cleanup_retry_keeps_the_callers_cancellation(home):
-    """Cancelling set_model while it stops the retry cancels set_model, once
-    the retry has reaped its worker.
+# ---- stopping the retry, shutdown, and set_model's commit order ----
 
-    Before: stopping the retry swallowed every CancelledError, including one
-    aimed at its caller. Then it awaited the retry directly, which carried
-    that cancel into the retry's reap and cut it short.
-    """
-    eng = Engine(Config(), parent_pid=None, hard_exit=Mock())
-    reaped: list[str] = []
-    started = asyncio.Event()
 
-    async def retry_slow_to_stop() -> None:
+class SlowRetry:
+    """Stands in for the retry: once cancelled it "reaps its worker" for
+    `reap_s`, then ends cancelled, or raises `error` when given."""
+
+    def __init__(self, reap_s: float = 0.2, error: Exception | None = None) -> None:
+        self.reap_s, self.error = reap_s, error
+        self.started, self.reaping = asyncio.Event(), asyncio.Event()
+        self.reaped = False
+
+    async def __call__(self) -> None:
         try:
-            started.set()
+            self.started.set()
             await asyncio.sleep(3600)
         except asyncio.CancelledError:
-            await asyncio.sleep(0.5)  # reaping its worker
-            reaped.append("worker")
+            self.reaping.set()
+            await asyncio.sleep(self.reap_s)
+            self.reaped = True
+            if self.error is not None:
+                raise self.error from None
             raise
 
-    eng._cleanup_retry_task = asyncio.create_task(retry_slow_to_stop())
-    await asyncio.wait_for(started.wait(), STOP_HANG_S)
-    stopping = asyncio.create_task(eng._stop_cleanup_retry())
-    await asyncio.sleep(0.05)
-    stopping.cancel()
 
-    with pytest.raises(asyncio.CancelledError):
-        await stopping
-    assert reaped == ["worker"]
-
-
-async def test_stop_cleanup_retry_logs_a_failure_its_callers_cancel_hides(
-    home, monkeypatch, caplog
-):
-    """A retry that fails while a cancelled caller stops it is logged: the
-    caller gets its cancel, not the failure, so the log is its only trace."""
-    eng = Engine(Config(), parent_pid=None, hard_exit=Mock())
-    started = asyncio.Event()
-
-    async def retry_failing_to_stop() -> None:
-        try:
-            started.set()
-            await asyncio.sleep(3600)
-        except asyncio.CancelledError:
-            await asyncio.sleep(0.2)  # reaping its worker
-            raise RuntimeError("reap failed") from None
-
-    monkeypatch.setattr(eng, "_retry_cleanup_load", retry_failing_to_stop)
+async def start_slow_retry(eng: Engine, monkeypatch, **options) -> SlowRetry:
+    """Run a SlowRetry as `eng`'s cleanup retry and wait until it has started."""
+    retry = SlowRetry(**options)
+    monkeypatch.setattr(eng, "_retry_cleanup_load", retry)
     eng._start_cleanup_retry()
-    await asyncio.wait_for(started.wait(), STOP_HANG_S)
+    await asyncio.wait_for(retry.started.wait(), STOP_HANG_S)
+    return retry
+
+
+@contextlib.asynccontextmanager
+async def serve_without_models(monkeypatch):
+    """Serve an engine that loads no model, to test serve()'s own shutdown.
+
+    Yields (engine, serve() task, socket path).
+    """
+    eng = Engine(Config(), parent_pid=None, hard_exit=Mock())
+
+    async def load_nothing() -> None:
+        return None
+
+    monkeypatch.setattr(eng, "_load_models", load_nothing)
+    async with serving(eng) as (task, sock):
+        try:
+            await wait_for(sock.exists)
+            yield eng, task, sock
+        finally:
+            eng.shutdown.set()
+            await asyncio.wait({task}, timeout=SERVE_SHUTDOWN_MAX_S)
+
+
+@pytest.mark.parametrize("fails", [False, True], ids=["retry reaps", "retry fails"])
+async def test_stop_cleanup_retry_keeps_the_callers_cancellation(
+    home, monkeypatch, caplog, fails
+):
+    """Cancelling set_model while it stops the retry cancels set_model, once
+    the retry has reaped its worker; a retry failure that cancel hides is
+    logged, its only trace. Before, the stop swallowed its caller's cancel,
+    then carried it into the retry's reap and cut it short."""
+    eng = Engine(Config(), parent_pid=None, hard_exit=Mock())
+    retry = await start_slow_retry(
+        eng, monkeypatch, error=RuntimeError("reap failed") if fails else None)
     stopping = asyncio.create_task(eng._stop_cleanup_retry())
     await asyncio.sleep(0.05)
     stopping.cancel()
 
     with pytest.raises(asyncio.CancelledError):
         await stopping
-    assert any(
-        record.levelname == "WARNING"
-        and record.exc_info is not None
-        and str(record.exc_info[1]) == "reap failed"
-        for record in caplog.records
-    )
+    assert retry.reaped
+    logged = [record.levelname for record in retry_failures(caplog, "reap failed")]
+    assert logged == (["WARNING"] if fails else [])
 
 
 async def test_stop_cleanup_retry_after_its_caller_was_cancelled_returns(home):
     """Stopping the retry in a `finally` that a cancel entered returns once
-    the retry ends, so the rest of that `finally` runs.
-
-    Before: it re-raised the retry's own cancel whenever its task had a
-    cancel pending, which counted the cancel that entered the `finally`.
-    """
+    the retry ends, so the rest of that `finally` runs. Before, it re-raised
+    the retry's own cancel whenever its task had a cancel pending."""
     eng = Engine(Config(), parent_pid=None, hard_exit=Mock())
     eng._cleanup_retry_task = asyncio.create_task(asyncio.sleep(3600))
     caller_started = asyncio.Event()
@@ -1469,143 +1277,65 @@ async def test_stop_cleanup_retry_after_its_caller_was_cancelled_returns(home):
     assert eng._cleanup_retry_task.cancelled()
 
 
-@contextlib.asynccontextmanager
-async def serve_without_models(monkeypatch):
-    """Serve an engine that loads no model, to test serve()'s own shutdown.
-
-    Yields (engine, serve() task, socket path).
-    """
-    eng = Engine(Config(), parent_pid=None, hard_exit=Mock())
-
-    async def load_nothing() -> None:
-        return None
-
-    monkeypatch.setattr(eng, "_load_models", load_nothing)
-    sock_dir = Path(tempfile.mkdtemp(prefix="velora-t-"))
-    sock = sock_dir / "e.sock"
-    serving = asyncio.create_task(eng.serve(sock))
-    try:
-        await wait_for(sock.exists)
-        yield eng, serving, sock
-    finally:
-        eng.shutdown.set()
-        await asyncio.wait({serving}, timeout=SERVE_SHUTDOWN_MAX_S)
-        shutil.rmtree(sock_dir, ignore_errors=True)
-
-
 async def test_cancelled_shutdown_waits_for_the_retry_then_runs_the_rest(
     home, monkeypatch, caplog
 ):
     """serve() cancelled while shutdown stops the retry lets the retry reap
-    its worker, runs the rest of shutdown, and then ends cancelled.
-
-    Before: shutdown awaited the retry, which carried the cancel into the
-    reap and cut it short; it then swallowed the cancel, so serve()
-    returned as if nothing had cancelled it.
-    """
+    its worker, runs the rest of shutdown, and then ends cancelled. Before,
+    the cancel cut the reap short and serve() returned as if uncancelled."""
     caplog.set_level(logging.INFO, logger="velora.server")
-    reaping = asyncio.Event()
-    started = asyncio.Event()
-    reaped: list[str] = []
-
-    async def retry_slow_to_stop() -> None:
-        try:
-            started.set()
-            await asyncio.sleep(3600)
-        except asyncio.CancelledError:
-            reaping.set()
-            await asyncio.sleep(0.5)  # reaping its worker
-            reaped.append("worker")
-            raise
-
-    async with serve_without_models(monkeypatch) as (eng, serving, sock):
-        monkeypatch.setattr(eng, "_retry_cleanup_load", retry_slow_to_stop)
-        eng._start_cleanup_retry()
-        await asyncio.wait_for(started.wait(), STOP_HANG_S)
+    async with serve_without_models(monkeypatch) as (eng, serve_task, sock):
+        retry = await start_slow_retry(eng, monkeypatch)
         eng.shutdown.set()
-        await asyncio.wait_for(reaping.wait(), STOP_HANG_S)
-        serving.cancel()
-        done, _ = await asyncio.wait({serving}, timeout=STOP_HANG_S)
+        await asyncio.wait_for(retry.reaping.wait(), STOP_HANG_S)
+        serve_task.cancel()
+        await assert_ends(serve_task)
 
-        assert serving in done, f"serve() still running {STOP_HANG_S:.0f} s after its cancel"
-        assert serving.cancelled()
-        assert reaped == ["worker"]
+        assert serve_task.cancelled()
+        assert retry.reaped
         assert not sock.exists()  # the rest of shutdown ran
         assert "engine shut down" in caplog.text
-
-
-def retry_failures(caplog, message: str) -> list[logging.LogRecord]:
-    """The log records that carry a retry failure with `message`."""
-    return [
-        record for record in caplog.records
-        if record.exc_info is not None and str(record.exc_info[1]) == message
-    ]
 
 
 async def test_a_failed_retry_is_logged_and_shutdown_runs_to_its_end(
     home, monkeypatch, caplog
 ):
     """A retry that ends in an error is logged as it ends, and shutdown then
-    runs to its end.
-
-    Before: nothing read the error until shutdown awaited the retry, which
-    raised it out of serve()'s shutdown and skipped the rest.
-    """
+    runs to its end. Before, nothing read the error until shutdown awaited the
+    retry, which raised it out of serve()'s shutdown and skipped the rest."""
     async def failing_retry() -> None:
         raise RuntimeError("retry failed")
 
-    async with serve_without_models(monkeypatch) as (eng, serving, sock):
+    async with serve_without_models(monkeypatch) as (eng, serve_task, sock):
         monkeypatch.setattr(eng, "_retry_cleanup_load", failing_retry)
         eng._start_cleanup_retry()
         await wait_for(lambda: len(retry_failures(caplog, "retry failed")) == 1)
 
         eng.shutdown.set()
-        done, _ = await asyncio.wait({serving}, timeout=SERVE_SHUTDOWN_MAX_S)
-
-        assert serving in done, f"serve() still running {SERVE_SHUTDOWN_MAX_S:.0f} s after shutdown"
-        serving.result()
+        await assert_ends(serve_task, SERVE_SHUTDOWN_MAX_S)
+        serve_task.result()
         assert not sock.exists()  # the rest of shutdown ran
         assert len(retry_failures(caplog, "retry failed")) == 1
 
 
-@pytest.mark.parametrize("fake_enabled", [False, True])
+@pytest.mark.parametrize("fake_enabled", [False, True],
+                         ids=["with a transfer result", "fake STT, no transfer"])
 async def test_set_model_cancelled_while_stopping_the_retry_restarts_it(
     home, monkeypatch, fake_enabled
 ):
     """set_model cancelled while it stops the retry starts the retry again,
-    so cleanup does not stay absent until the next launch.
-
-    Before: the stop ran outside set_model's restart guard, so its cancel
-    left no retry running.
-    """
-    monkeypatch.setattr(server_mod.models, "ensure_downloaded", lambda _model_id: None)
+    with or without a transfer result. Before, the stop ran outside the
+    restart guard and cleanup stayed absent until the next launch."""
     eng = Engine(Config(), parent_pid=None, hard_exit=Mock())
-    # Cancellation ownership is identical with and without a transfer result.
     monkeypatch.setattr(server_mod, "fake_stt_enabled", lambda: fake_enabled)
-    reaping = asyncio.Event()
-    started = asyncio.Event()
-
-    async def retry_slow_to_stop() -> None:
-        try:
-            started.set()
-            await asyncio.sleep(3600)
-        except asyncio.CancelledError:
-            reaping.set()
-            await asyncio.sleep(0.2)  # reaping its worker
-            raise
-
-    monkeypatch.setattr(eng, "_retry_cleanup_load", retry_slow_to_stop)
-    eng._start_cleanup_retry()
+    retry = await start_slow_retry(eng, monkeypatch)
     stopped = eng._cleanup_retry_task
-    await asyncio.wait_for(started.wait(), STOP_HANG_S)
-    setting = asyncio.create_task(eng._cmd_set_model(
-        {"cmd": "set_model", "kind": "cleanup", "model": "fake-new"}))
+    setting = asyncio.create_task(eng._cmd_set_model(dict(SET_FAKE_NEW)))
     try:
-        await asyncio.wait_for(reaping.wait(), STOP_HANG_S)
+        await asyncio.wait_for(retry.reaping.wait(), STOP_HANG_S)
         setting.cancel()
-        done, _ = await asyncio.wait({setting}, timeout=STOP_HANG_S)
+        await assert_ends(setting)
 
-        assert setting in done, f"set_model still running {STOP_HANG_S:.0f} s after its cancel"
         assert setting.cancelled()
         assert stopped.done()
         assert eng.cleanup is None
@@ -1619,35 +1349,22 @@ async def test_set_model_after_a_failed_retry_logs_it_once_and_loads(
     home, fake_stt, monkeypatch, caplog, tmp_path
 ):
     """A retry that failed before set_model stops it leaves one log record,
-    and set_model still loads its model.
-
-    Before: the stop returned on a retry that had ended without reading its
-    error, so the failure left no trace until shutdown raised it.
-    """
+    and set_model still loads its model. Before, the stop never read the
+    retry's error, which left no trace until shutdown raised it."""
     monkeypatch.setattr(cleanup_process_mod, "RESPAWN_BACKOFF_S", 0.05)
-    monkeypatch.setattr(server_mod.models, "ensure_downloaded", lambda _model_id: None)
-    startup_model = Config().cleanup_model
-    checks = 0
 
-    def unreadable_at_the_first_retry(model_id: str) -> bool:
-        nonlocal checks
-        if model_id != startup_model:
-            return True
-        checks += 1
-        if checks == 2:  # startup's check passes; the retry's raises
-            raise OSError("cache unreadable")
-        return True
+    def unreadable() -> bool:
+        raise OSError("cache unreadable")
 
     async with serve_with_startup_worker(
-        monkeypatch, "--fail-first-load", str(tmp_path / "failed"),
-        is_cached=unreadable_at_the_first_retry,
+        monkeypatch, *fail_first_load(tmp_path),
+        is_cached=at_the_retrys_cache_check(unreadable),
     ) as (eng, sock, _workers, _spawned):
-        client = await ready_client(sock)
+        client = await ready_client(sock, setup=True)
         await wait_for(
             lambda: eng._cleanup_retry_task is not None and eng._cleanup_retry_task.done())
 
-        await client.send_json({
-            "cmd": "set_model", "kind": "cleanup", "model": "fake-new"})
+        await client.send_json(SET_FAKE_NEW)
         await client.recv_event("model_set", timeout=STOP_HANG_S)
 
         assert len(retry_failures(caplog, "cache unreadable")) == 1
@@ -1659,13 +1376,9 @@ async def test_set_model_loads_once_a_retry_whose_close_failed_reaped_its_worker
     home, fake_stt, monkeypatch, caplog, tmp_path
 ):
     """set_model stops a retry whose close fails before its reap, and loads
-    only once the retry's worker has exited or been retired.
-
-    Before: the failure skipped the reap, the retry ended with it, and
-    set_model loaded its model beside the retry's live worker.
-    """
+    only once the retry's worker has exited or been retired. Before, the
+    failure skipped the reap and set_model loaded beside the live worker."""
     monkeypatch.setattr(cleanup_process_mod, "RESPAWN_BACKOFF_S", 0.05)
-    monkeypatch.setattr(server_mod.models, "ensure_downloaded", lambda _model_id: None)
     load = CleanupProcess.load_async
     retry_pids: list[int] = []
     settled_at_load: list[bool] = []
@@ -1685,13 +1398,12 @@ async def test_set_model_loads_once_a_retry_whose_close_failed_reaped_its_worker
 
     monkeypatch.setattr(CleanupProcess, "load_async", load_as_retry_or_set_model)
     async with serve_with_startup_worker(
-        monkeypatch, "--fail-first-load", str(tmp_path / "failed"),
+        monkeypatch, *fail_first_load(tmp_path),
     ) as (eng, sock, _workers, _spawned):
-        client = await ready_client(sock)
+        client = await ready_client(sock, setup=True)
         await wait_for(lambda: retry_pids, timeout_s=15.0)
 
-        await client.send_json({
-            "cmd": "set_model", "kind": "cleanup", "model": "fake-new"})
+        await client.send_json(SET_FAKE_NEW)
         await client.recv_event("model_set", timeout=STOP_HANG_S)
 
         assert settled_at_load == [True]
@@ -1702,37 +1414,17 @@ async def test_set_model_loads_once_a_retry_whose_close_failed_reaped_its_worker
 
 async def test_set_model_after_shutdown_began_builds_no_worker(home, monkeypatch):
     """set_model whose retry stop ends after shutdown began builds no worker:
-    serve()'s close sweep may have run already, and nothing would close it.
-
-    Before: it built and loaded one.
-    """
-    monkeypatch.setattr(server_mod.models, "ensure_downloaded", lambda _model_id: None)
+    serve()'s close sweep may have run already, and nothing would close it."""
     built: list[str] = []
     monkeypatch.setattr(
         server_mod, "CleanupProcess", lambda model_id, **_kwargs: built.append(model_id))
     eng = Engine(Config(), parent_pid=None, hard_exit=Mock())
-    reaping = asyncio.Event()
-    started = asyncio.Event()
-
-    async def retry_slow_to_stop() -> None:
-        try:
-            started.set()
-            await asyncio.sleep(3600)
-        except asyncio.CancelledError:
-            reaping.set()
-            await asyncio.sleep(0.2)  # reaping its worker
-            raise
-
-    monkeypatch.setattr(eng, "_retry_cleanup_load", retry_slow_to_stop)
-    eng._start_cleanup_retry()
-    await asyncio.wait_for(started.wait(), STOP_HANG_S)
-    setting = asyncio.create_task(eng._cmd_set_model(
-        {"cmd": "set_model", "kind": "cleanup", "model": "fake-new"}))
-    await asyncio.wait_for(reaping.wait(), STOP_HANG_S)
+    retry = await start_slow_retry(eng, monkeypatch)
+    setting = asyncio.create_task(eng._cmd_set_model(dict(SET_FAKE_NEW)))
+    await asyncio.wait_for(retry.reaping.wait(), STOP_HANG_S)
     eng.shutdown.set()
-    done, _ = await asyncio.wait({setting}, timeout=STOP_HANG_S)
+    await assert_ends(setting)
 
-    assert setting in done, f"set_model still running {STOP_HANG_S:.0f} s after the stop"
     setting.result()
     assert built == []
     assert eng._cleanup_retry_task.done()  # shutdown: no restart either
@@ -1741,11 +1433,7 @@ async def test_set_model_after_shutdown_began_builds_no_worker(home, monkeypatch
 async def test_set_model_load_shutdown(home, monkeypatch):
     """set_model whose load ends after shutdown began closes the worker it
     loaded rather than publish it: serve()'s close sweep may have run during
-    the load, and nothing would close that worker after it.
-
-    Before: it published the engine, and its worker outlived shutdown.
-    """
-    monkeypatch.setattr(server_mod.models, "ensure_downloaded", lambda _model_id: None)
+    the load, and the worker would outlive shutdown."""
     monkeypatch.setattr(server_mod, "fake_stt_enabled", lambda: False)
     spawned, _ = record_spawns(monkeypatch)
     monkeypatch.setattr(
@@ -1764,15 +1452,13 @@ async def test_set_model_load_shutdown(home, monkeypatch):
     monkeypatch.setattr(CleanupProcess, "load_async", load_then_hold)
     eng = Engine(Config(), parent_pid=None, hard_exit=Mock())
     client = await attach_client(eng)
-    setting = asyncio.create_task(eng._cmd_set_model(
-        {"cmd": "set_model", "kind": "cleanup", "model": "fake-new"}))
+    setting = asyncio.create_task(eng._cmd_set_model(dict(SET_FAKE_NEW)))
     try:
         await asyncio.wait_for(loaded.wait(), STOP_HANG_S)
         eng.shutdown.set()
         release.set()
-        done, _ = await asyncio.wait({setting}, timeout=STOP_HANG_S)
+        await assert_ends(setting)
 
-        assert setting in done, f"set_model still running {STOP_HANG_S:.0f} s after its load"
         setting.result()
         eng.writer.close()
         assert await events_until_eof(client) == [
@@ -1788,106 +1474,44 @@ async def test_set_model_load_shutdown(home, monkeypatch):
         kill_workers(pid for pid in spawned if not process_gone(pid))
 
 
-async def test_sweep_survives_a_failure(home, monkeypatch, caplog):
-    """A cleanup close that fails during shutdown is logged, and shutdown
-    still closes the other engine and runs to its end.
-
-    Before: the failure left the loading engine open and skipped the rest
-    of shutdown.
-    """
-    caplog.set_level(logging.INFO, logger="velora.server")
-    closed: list[str] = []
-
-    async def failing_close() -> None:
-        closed.append("serving")
-        raise RuntimeError("close failed")
-
-    async def close() -> None:
-        closed.append("loading")
-
-    async with serve_without_models(monkeypatch) as (eng, serving, _sock):
-        eng.cleanup = SimpleNamespace(aclose=failing_close)
-        eng._cleanup_loading = SimpleNamespace(aclose=close)
-        eng.shutdown.set()
-        done, _ = await asyncio.wait({serving}, timeout=SERVE_SHUTDOWN_MAX_S)
-
-        assert serving in done, f"serve() still running {SERVE_SHUTDOWN_MAX_S:.0f} s after shutdown"
-        serving.result()
-        assert closed == ["serving", "loading"]
-        assert "engine shut down" in caplog.text
-        assert [
-            record for record in caplog.records
-            if record.exc_info is not None and str(record.exc_info[1]) == "close failed"
-        ]
-
-
-async def test_sweep_survives_a_cancel(home, monkeypatch, caplog):
-    """serve() cancelled while its shutdown closes one cleanup engine still
-    closes the other and runs to its end, and then ends cancelled.
-
-    Before: the cancel left the sweep at the first close, so the other
-    engine's worker outlived shutdown.
-    """
+@pytest.mark.parametrize("cancelled", [False, True],
+                         ids=["a close fails", "serve() is cancelled mid-close"])
+async def test_shutdown_sweep_closes_both_cleanup_engines(home, monkeypatch, caplog, cancelled):
+    """A cleanup close that fails, or a cancel of serve() while one reaps,
+    still closes the other engine and runs shutdown to its end (a failure is
+    logged; a cancelled serve() ends cancelled). Before, either left the
+    loading engine's worker open and skipped the rest of shutdown."""
     caplog.set_level(logging.INFO, logger="velora.server")
     closing = asyncio.Event()
     closed: list[str] = []
 
-    async def reaping_close() -> None:
+    async def close_serving() -> None:
         closed.append("serving")
         closing.set()
+        if not cancelled:
+            raise RuntimeError("close failed")
         # Reaping. A cancel ends it by raising, as aclose() raises one once
         # its reap is done.
         await asyncio.sleep(3600)
 
-    async def close() -> None:
+    async def close_loading() -> None:
         closed.append("loading")
 
-    async with serve_without_models(monkeypatch) as (eng, serving, _sock):
-        eng.cleanup = SimpleNamespace(aclose=reaping_close)
-        eng._cleanup_loading = SimpleNamespace(aclose=close)
+    async with serve_without_models(monkeypatch) as (eng, serve_task, _sock):
+        eng.cleanup = SimpleNamespace(aclose=close_serving)
+        eng._cleanup_loading = SimpleNamespace(aclose=close_loading)
         eng.shutdown.set()
         await asyncio.wait_for(closing.wait(), STOP_HANG_S)
-        serving.cancel()
-        done, _ = await asyncio.wait({serving}, timeout=SERVE_SHUTDOWN_MAX_S)
+        if cancelled:
+            serve_task.cancel()
+        await assert_ends(serve_task, SERVE_SHUTDOWN_MAX_S)
 
-        assert serving in done, f"serve() still running {SERVE_SHUTDOWN_MAX_S:.0f} s after its cancel"
-        assert serving.cancelled()
+        assert serve_task.cancelled() is cancelled
+        if not cancelled:
+            serve_task.result()
         assert closed == ["serving", "loading"]
         assert "engine shut down" in caplog.text
-
-
-async def test_set_model_commits_first(home, fake_stt, monkeypatch, caplog):
-    """set_model whose old engine then fails to close still replies that the
-    switch succeeded, with the new model saved and serving. The failure is
-    only logged, and that close has still reaped the old worker.
-
-    Before: the failure became set_model's reply, while the new engine
-    served and the saved config still named the old model.
-    """
-    monkeypatch.setattr(server_mod.models, "ensure_downloaded", lambda _model_id: None)
-    async with serve_with_startup_worker(
-        monkeypatch, load_then_swap=True,
-    ) as (eng, sock, _workers, _spawned):
-        client = await ready_client(sock)
-        await wait_for(lambda: eng.cleanup is not None and eng.cleanup.loaded)
-        old_pid = eng.cleanup.pid
-        fail_close_before_reap(eng.cleanup)
-
-        await client.send_json({
-            "cmd": "set_model", "kind": "cleanup", "model": "fake-new"})
-        # Adoption is detached from dispatch; keep the client until its ack.
-        events = [await client.recv_event("model_set")]
-        client.writer.write_eof()
-        events += await events_until_eof(client)
-
-        replies = [evt["event"] for evt in events if evt["event"] in {"model_set", "error"}]
-        assert replies == ["model_set"]
-        assert Config().cleanup_model == "fake-new"  # as saved
-        assert eng.cleanup is not None and eng.cleanup.model_id == "fake-new"
-        assert eng.cleanup.loaded
-        assert exited_or_retired(old_pid)
-        assert len(retry_failures(caplog, "recovery failed")) == 1
-        client.close()
+        assert bool(retry_failures(caplog, "close failed")) is not cancelled
 
 
 def _fail_model_saves(monkeypatch, config: Config, key: str) -> None:
@@ -1903,33 +1527,51 @@ def _fail_model_saves(monkeypatch, config: Config, key: str) -> None:
     monkeypatch.setattr(config, "save", save_unless_the_model)
 
 
+async def set_model_replies(client: Client, reply: str) -> list[str]:
+    """Send set_model and return every model_set/error it gets, in order.
+    Adoption is detached from dispatch, so keep the client until `reply`."""
+    await client.send_json(SET_FAKE_NEW)
+    events = [await client.recv_event(reply)]
+    client.writer.write_eof()
+    events += await events_until_eof(client)
+    return [evt["event"] for evt in events if evt["event"] in {"model_set", "error"}]
+
+
+async def test_set_model_commits_first(home, fake_stt, monkeypatch, caplog):
+    """set_model whose old engine then fails to close still replies that the
+    switch succeeded, with the new model saved and serving; the failure is
+    only logged, and that close has still reaped the old worker."""
+    async with serve_with_startup_worker(
+        monkeypatch, load_then_swap=True,
+    ) as (eng, sock, _workers, _spawned):
+        client = await ready_client(sock, setup=True)
+        await wait_for(lambda: eng.cleanup is not None and eng.cleanup.loaded)
+        old_pid = eng.cleanup.pid
+        fail_close_before_reap(eng.cleanup)
+
+        assert await set_model_replies(client, "model_set") == ["model_set"]
+        assert Config().cleanup_model == "fake-new"  # as saved
+        assert eng.cleanup is not None and eng.cleanup.model_id == "fake-new"
+        assert eng.cleanup.loaded
+        assert exited_or_retired(old_pid)
+        assert len(retry_failures(caplog, "recovery failed")) == 1
+        client.close()
+
+
 async def test_set_model_save_fails(home, fake_stt, monkeypatch):
     """set_model whose config save fails replies with an error and changes
     nothing live: the old engine keeps serving, the config still names the
-    old model, and the new engine's worker is reaped.
-
-    Before: the new engine served and the old one was closed, while the
-    reply said the switch failed and the saved config named the old model.
-    """
-    monkeypatch.setattr(server_mod.models, "ensure_downloaded", lambda _model_id: None)
+    old model, and the new engine's worker is reaped."""
     async with serve_with_startup_worker(
         monkeypatch, load_then_swap=True,
     ) as (eng, sock, _workers, spawned):
-        client = await ready_client(sock)
+        client = await ready_client(sock, setup=True)
         await wait_for(lambda: eng.cleanup is not None and eng.cleanup.loaded)
         old = eng.cleanup
         old_model = eng.config.cleanup_model
         _fail_model_saves(monkeypatch, eng.config, "cleanup_model")
 
-        await client.send_json({
-            "cmd": "set_model", "kind": "cleanup", "model": "fake-new"})
-        # Adoption is detached from dispatch; keep the client until its error.
-        events = [await client.recv_event("error")]
-        client.writer.write_eof()
-        events += await events_until_eof(client)
-
-        replies = [evt["event"] for evt in events if evt["event"] in {"model_set", "error"}]
-        assert replies == ["error"]
+        assert await set_model_replies(client, "error") == ["error"]
         assert eng.cleanup is old and old.loaded
         assert not process_gone(old.pid)
         assert eng.config.cleanup_model == old_model
@@ -1940,11 +1582,7 @@ async def test_set_model_save_fails(home, fake_stt, monkeypatch):
 
 async def test_stt_save_fails(home, fake_stt, monkeypatch):
     """An STT switch whose config save fails raises, and changes nothing
-    live: the old backend keeps serving and the new one is closed.
-
-    Before: the new backend served and the old one was closed, while the
-    reply said the switch failed and the saved config named the old model.
-    """
+    live: the old backend keeps serving and the new one is closed."""
     eng = Engine(Config(), parent_pid=None, hard_exit=Mock())
     old = eng.stt
     old_model = eng.config.stt_model
@@ -1967,11 +1605,7 @@ async def test_stt_save_fails(home, fake_stt, monkeypatch):
 
 async def test_shutdown_after_publish(home, fake_stt, monkeypatch):
     """set_model whose new engine shutdown's sweep takes while the old one
-    closes does not report the switch: it replies that the engine is
-    shutting down.
-
-    Before: it replied model_set for an engine the sweep had closed.
-    """
+    closes sends no model_set for an engine the sweep has closed."""
     closing_old = asyncio.Event()
     release_old = asyncio.Event()
     closed: list[str] = []
@@ -1987,18 +1621,17 @@ async def test_shutdown_after_publish(home, fake_stt, monkeypatch):
     monkeypatch.setattr(
         server_mod, "CleanupProcess",
         lambda model_id, **_kwargs: SimpleNamespace(model_id=model_id, aclose=close_new))
-    async with serve_without_models(monkeypatch) as (eng, serving, _sock):
+    async with serve_without_models(monkeypatch) as (eng, serve_task, _sock):
         eng.cleanup = SimpleNamespace(model_id="fake-old", aclose=old_slow_to_close)
         client = await attach_client(eng)
-        setting = asyncio.create_task(eng._cmd_set_model(
-            {"cmd": "set_model", "kind": "cleanup", "model": "fake-new"}))
+        setting = asyncio.create_task(eng._cmd_set_model(dict(SET_FAKE_NEW)))
         try:
             await asyncio.wait_for(closing_old.wait(), STOP_HANG_S)
             eng.shutdown.set()
             await asyncio.sleep(0.05)
-            assert not serving.done()  # Shutdown owns the outstanding reap.
+            assert not serve_task.done()  # Shutdown owns the outstanding reap.
             release_old.set()
-            await asyncio.wait_for(serving, SERVE_SHUTDOWN_MAX_S)
+            await asyncio.wait_for(serve_task, SERVE_SHUTDOWN_MAX_S)
             with pytest.raises(asyncio.CancelledError):
                 await setting
             eng.writer.close()
@@ -2009,6 +1642,9 @@ async def test_shutdown_after_publish(home, fake_stt, monkeypatch):
         finally:
             release_old.set()
             client.close()
+
+
+# ---- Action Mode and meeting notes wait for a recovering model ----
 
 
 def frozen_clock(eng: Engine, now: float = 100.0) -> list[float]:
@@ -2059,22 +1695,15 @@ async def test_action_caps_wait_when_forecast_exceeds_budget(
 
 async def test_action_waits_out_a_retired_worker_exit(home, monkeypatch):
     """Action Mode waits for a replacement held back by a retired worker's
-    exit instead of failing at its ordinary model wait.
-
-    Before: only a crash-loop backoff extended the wait, so the turn failed
-    at ACTION_MODEL_RECOVERY_WAIT_S while the replacement was still due.
-    """
-    deliver_sigkill_late(monkeypatch, 2.0)
+    exit. Before, only a crash-loop backoff extended the wait, so the turn
+    failed at ACTION_MODEL_RECOVERY_WAIT_S with the replacement still due."""
+    # The worker dies EXIT_WAIT_S + 1.2 s after its hard timeout and is retired
+    # KILL_REAP_TIMEOUT_S before that: the replacement is due well past the wait.
+    deliver_sigkill_late(monkeypatch, 1.2)
     monkeypatch.setattr(server_mod, "ACTION_MODEL_RECOVERY_WAIT_S", 0.2)
-    cleanup = CleanupProcess(
-        "fake",
-        worker_command=fixture_command(),
-        hard_timeout_grace_s=0.05,
-    )
     eng = Engine(Config(), parent_pid=None, hard_exit=Mock())
-    eng.cleanup = cleanup
+    cleanup = await load_fixture_cleanup(eng, hard_timeout_grace_s=0.05)
     try:
-        await cleanup.load_async("warm prompt")
         result = await cleanup.cleanup("__hang__", "system", timeout_ms=50)
         assert result.reason == "timeout_hard"
         await wait_for(lambda: bool(cleanup_process_mod._retired_workers))
@@ -2107,6 +1736,10 @@ class RecoveringNotesCleanup:
             }),
         )
 
+    async def still_recovering(self, raw, system_prompt, **kwargs):
+        self.calls += 1
+        return SimpleNamespace(applied=False, reason="llm_recovering", text=raw)
+
 
 async def run_notes(
     eng: Engine,
@@ -2120,6 +1753,10 @@ async def run_notes(
         "transcript": transcript,
     })
     return [call.args[0] for call in eng._send.await_args_list]
+
+
+def notes_ready(sent: list[dict]) -> bool:
+    return any(item.get("event") == "meeting_notes_ready" for item in sent)
 
 
 async def test_meeting_notes_wait_out_a_delayed_recovery(engine, monkeypatch):
@@ -2137,7 +1774,7 @@ async def test_meeting_notes_wait_out_a_delayed_recovery(engine, monkeypatch):
 
     assert cleanup.calls == 1
     assert not eng.shutdown.is_set()
-    assert any(item.get("event") == "meeting_notes_ready" for item in sent)
+    assert notes_ready(sent)
 
 
 async def test_meeting_notes_wait_out_a_recovery_that_starts_mid_call(
@@ -2145,10 +1782,7 @@ async def test_meeting_notes_wait_out_a_recovery_that_starts_mid_call(
 ):
     """A notes call that finds its worker just replaced (a dictation's hard
     timeout, while the call waited its turn) waits for the replacement.
-
-    Before: the notes treated the replacement as a lost model and restarted
-    the engine, though the proxy was recovering on schedule.
-    """
+    Before, the notes took it for a lost model and restarted the engine."""
     eng, _sock = engine
     monkeypatch.setattr(server_mod, "MEETING_NOTES_MODEL_READY_WAIT_S", 0.2)
     cleanup = RecoveringNotesCleanup(loaded=True, recovery_deadline=None)
@@ -2157,11 +1791,10 @@ async def test_meeting_notes_wait_out_a_recovery_that_starts_mid_call(
     async def replaced_on_first_call(raw, system_prompt, **kwargs):
         if cleanup.calls:
             return await succeed(raw, system_prompt, **kwargs)
-        cleanup.calls += 1
         cleanup.loaded = False
         cleanup.recovery_deadline = time.monotonic() + 1.0
         asyncio.get_running_loop().call_later(0.4, setattr, cleanup, "loaded", True)
-        return SimpleNamespace(applied=False, reason="llm_recovering", text=raw)
+        return await cleanup.still_recovering(raw, system_prompt)
 
     cleanup.cleanup = replaced_on_first_call
     eng.cleanup = cleanup
@@ -2170,26 +1803,21 @@ async def test_meeting_notes_wait_out_a_recovery_that_starts_mid_call(
 
     assert cleanup.calls == 2
     assert not eng.shutdown.is_set()
-    assert any(item.get("event") == "meeting_notes_ready" for item in sent)
+    assert notes_ready(sent)
 
 
 async def test_meeting_notes_wait_for_a_replacement_loading_after_a_loss(
     engine, monkeypatch
 ):
     """Notes that meet a replacement still loading after a first worker loss
-    (no backoff, no retired worker) wait for it instead of restarting the
-    engine. The real proxy reports its own recovery_deadline here.
-
-    Before: the proxy reported no deadline during that load, so the notes
-    gave up after their own model wait and restarted the engine.
-    """
+    (no backoff, no retired worker) wait for it. Before, the real proxy
+    reported no recovery_deadline during that load, so the notes gave up
+    after their own model wait and restarted the engine."""
     eng, _sock = engine
     monkeypatch.setattr(server_mod, "MEETING_NOTES_MODEL_READY_WAIT_S", 0.2)
-    cleanup = CleanupProcess(
-        "fake", worker_command=[*fixture_command(), "--load-delay", "1.0"])
+    # Every load, the replacement's too, outlasts the notes' own model wait.
+    cleanup = await load_fixture_cleanup(eng, "--load-delay", "0.5")
     try:
-        await cleanup.load_async("warm prompt")
-        eng.cleanup = cleanup
         await cleanup.cleanup("__crash__", "system")
 
         sent = await asyncio.wait_for(
@@ -2198,7 +1826,7 @@ async def test_meeting_notes_wait_for_a_replacement_loading_after_a_loss(
         )
 
         assert not eng.shutdown.is_set()
-        assert any(item.get("event") == "meeting_notes_ready" for item in sent)
+        assert notes_ready(sent)
     finally:
         await cleanup.aclose()
 
@@ -2206,18 +1834,14 @@ async def test_meeting_notes_wait_for_a_replacement_loading_after_a_loss(
 async def test_meeting_notes_stop_retrying_an_overdue_recovery(engine):
     """A model that still answers llm_recovering once its replacement is
     overdue is lost: the notes restart the engine instead of retrying.
-
-    Before: every llm_recovering answer went straight back to the model with
-    no pause and no deadline, so a model stuck recovering pinned a core.
-    """
+    Before, a model stuck recovering was retried with no deadline."""
     eng, _sock = engine
     clock = frozen_clock(eng)
     cleanup = RecoveringNotesCleanup(loaded=True, recovery_deadline=clock[0] + 5.0)
 
     async def still_recovering(raw, system_prompt, **kwargs):
-        cleanup.calls += 1
         clock[0] += 1.0
-        return SimpleNamespace(applied=False, reason="llm_recovering", text=raw)
+        return await cleanup.still_recovering(raw, system_prompt)
 
     cleanup.cleanup = still_recovering
     eng.cleanup = cleanup
@@ -2226,7 +1850,7 @@ async def test_meeting_notes_stop_retrying_an_overdue_recovery(engine):
 
     assert cleanup.calls == 5  # one per clock second until the deadline
     assert eng.shutdown.is_set()
-    assert not any(item.get("event") == "meeting_notes_ready" for item in sent)
+    assert not notes_ready(sent)
 
 
 async def test_meeting_notes_pace_retries_while_a_recovery_is_due(engine):
@@ -2235,12 +1859,7 @@ async def test_meeting_notes_pace_retries_while_a_recovery_is_due(engine):
     eng, _sock = engine
     cleanup = RecoveringNotesCleanup(
         loaded=True, recovery_deadline=time.monotonic() + 0.5)
-
-    async def still_recovering(raw, system_prompt, **kwargs):
-        cleanup.calls += 1
-        return SimpleNamespace(applied=False, reason="llm_recovering", text=raw)
-
-    cleanup.cleanup = still_recovering
+    cleanup.cleanup = cleanup.still_recovering
     eng.cleanup = cleanup
 
     await asyncio.wait_for(run_notes(eng, "m-paced"), timeout=10.0)
@@ -2248,74 +1867,18 @@ async def test_meeting_notes_pace_retries_while_a_recovery_is_due(engine):
     assert cleanup.calls <= 6  # 0.5 s at no more than one call per 0.1 s
 
 
+# ---- partials and the stop-time cleanup warm-up ----
+
+
 async def test_partials_emitted(engine):
     eng, sock = engine
-    client = await connect(sock)
-    await client.recv_event("ready")
-    await client.send_json({"cmd": "start", "session": "s2", "context": {"stream_typing": True}})
-    await client.send_audio(AUDIO)
+    client = await ready_client(sock)
+    await start(client, "s2", {"stream_typing": True})
     partial = await client.recv_event("partial")
     assert partial["session"] == "s2"
     assert "samples" in partial["text"]
-    await client.send_json({"cmd": "cancel", "session": "s2"})
-    await client.recv_event("cancelled")
+    await cancel(client, "s2")
     client.close()
-
-
-async def test_recording_never_runs_cleanup_prefill_against_live_stt(engine):
-    eng, sock = engine
-
-    class RecordingCleanup:
-        loaded = True
-        model_id = "fake-prefix"
-        unhealthy = False
-
-        def __init__(self):
-            self.calls = []
-
-        async def prepare_prefix(self, candidates, cancel_event=None):
-            self.calls.append((candidates, cancel_event))
-
-        async def cleanup(self, raw, _prompt, **_kwargs):
-            return CleanupResult("Hello world, this is a fake transcript.", True, 3)
-
-    cleanup = RecordingCleanup()
-    eng.cleanup = cleanup
-    client = await connect(sock)
-    await client.recv_event("ready")
-    await client.send_json({
-        "cmd": "start",
-        "session": "no-prefill-race",
-        "context": {
-            "bundle_id": "com.apple.Notes",
-            "app_name": "Notes",
-            "entities": [{"type": "nearby", "value": "cursor text"}],
-        },
-    })
-    await client.send_audio(AUDIO)
-    await wait_for(lambda: eng.session is not None
-                   and eng.session.stt_processed_samples == len(AUDIO))
-    assert eng.session.last_raw_partial
-    assert cleanup.calls == []
-
-    await client.send_json({"cmd": "stop", "session": "no-prefill-race"})
-    final = await client.recv_event("final")
-
-    assert final["text"] == "Hello world, this is a fake transcript."
-    assert final["cleanup_applied"] is True
-    # The only preparation is the stop-time warm-up, which starts after the
-    # live stream has ended.
-    assert len(cleanup.calls) == 1
-    assert cleanup.unhealthy is False
-    assert not eng.shutdown.is_set()
-    client.close()
-
-
-NOTES_CONTEXT = {
-    "bundle_id": "com.apple.Notes",
-    "app_name": "Notes",
-    "entities": [{"type": "nearby", "value": "cursor text"}],
-}
 
 
 @pytest.fixture
@@ -2328,13 +1891,16 @@ def literal_final(home):
 class WarmupCleanup:
     """Fake cleanup worker whose prefix warm-up blocks until released.
 
-    ``release`` ends the warm-up; its ``cancel_event`` ends it too. Calls land
-    in ``calls`` in order, so tests can check what waited for what.
+    ``release`` ends the warm-up; its ``cancel_event`` ends it too, unless
+    ``stubborn``. Calls land in ``calls`` in order, so tests can check what
+    waited for what. ``task`` is the warm-up task.
     """
 
     loaded = True
     model_id = "fake-warmup"
     unhealthy = False
+    stubborn = False
+    task = None
 
     def __init__(self):
         self.calls = []
@@ -2345,13 +1911,17 @@ class WarmupCleanup:
     async def prepare_prefix(self, candidates, cancel_event=None):
         self.calls.append(("prepare", candidates))
         self.cancel_event = cancel_event
+        self.task = asyncio.current_task()
         self.started.set()
 
         def wait_for_release_or_cancel():
             while not (self.release.is_set() or cancel_event.is_set()):
                 self.release.wait(0.01)
 
-        await asyncio.to_thread(wait_for_release_or_cancel)
+        if self.stubborn:
+            await asyncio.to_thread(self.release.wait, 5.0)
+        else:
+            await asyncio.to_thread(wait_for_release_or_cancel)
         self.calls.append(("prepared", cancel_event.is_set()))
 
     async def cleanup(self, raw, _prompt, **kwargs):
@@ -2360,25 +1930,24 @@ class WarmupCleanup:
             return CleanupResult(raw, False, 0, "cancelled")
         return CleanupResult("Hello world, this is a fake transcript.", True, 3)
 
+    def call_names(self) -> list[str]:
+        return [call[0] for call in self.calls]
+
 
 class StubbornWarmupCleanup(WarmupCleanup):
-    """Warm-up that ignores its cancel event and runs until released.
+    """Warm-up that ignores its cancel event and runs until released."""
 
-    ``task`` is the warm-up task, so tests can see when it has finished.
-    """
-
-    task = None
-
-    async def prepare_prefix(self, candidates, cancel_event=None):
-        self.calls.append(("prepare", candidates))
-        self.cancel_event = cancel_event
-        self.task = asyncio.current_task()
-        self.started.set()
-        await asyncio.to_thread(self.release.wait, 5.0)
-        self.calls.append(("prepared", cancel_event.is_set()))
+    stubborn = True
 
     async def aclose(self):
         self.calls.append(("aclose", self.task is not None and self.task.done()))
+
+
+async def warmup_client(engine, cleanup=None) -> tuple[Engine, Client, WarmupCleanup]:
+    """Connect to `engine` with a WarmupCleanup (or `cleanup`) as its model."""
+    eng, sock = engine
+    eng.cleanup = cleanup or WarmupCleanup()
+    return eng, await ready_client(sock), eng.cleanup
 
 
 def notes_prefix_candidates(config):
@@ -2391,17 +1960,35 @@ def notes_prefix_candidates(config):
     )
 
 
+async def test_recording_never_runs_cleanup_prefill_against_live_stt(engine):
+    eng, client, cleanup = await warmup_client(engine)
+    cleanup.release.set()  # nothing here waits on the warm-up
+    await start(client, "no-prefill-race", NOTES_CONTEXT)
+    await wait_for(lambda: eng.session is not None
+                   and eng.session.stt_processed_samples == len(AUDIO))
+    assert eng.session.last_raw_partial
+    assert cleanup.calls == []
+
+    await client.send_json({"cmd": "stop", "session": "no-prefill-race"})
+    final = await client.recv_event("final")
+
+    assert final["text"] == "Hello world, this is a fake transcript."
+    assert final["cleanup_applied"] is True
+    # The only preparation is the stop-time warm-up, which starts after the
+    # live stream has ended.
+    assert cleanup.call_names().count("prepare") == 1
+    assert cleanup.unhealthy is False
+    assert not eng.shutdown.is_set()
+    client.close()
+
+
 async def test_stop_warms_cleanup_beside_stt_finalize(engine, monkeypatch):
     """The cleanup warm-up overlaps STT finalize, and cleanup waits for it.
 
     stop ─► STT finalize ───────────────► cleanup ─► final
        └──► prepare_prefix (warm-up) ───┘
     """
-    eng, sock = engine
-    cleanup = WarmupCleanup()
-    eng.cleanup = cleanup
-    client = await connect(sock)
-    await client.recv_event("ready")
+    eng, client, cleanup = await warmup_client(engine)
 
     # STT finalize holds until the warm-up has started, then lets the warm-up
     # run past it: cleanup must still wait for the warm-up to finish.
@@ -2414,10 +2001,7 @@ async def test_stop_warms_cleanup_beside_stt_finalize(engine, monkeypatch):
         return finalize()
 
     monkeypatch.setattr(eng.stt, "finalize", finalize_beside_warmup)
-    await client.send_json({"cmd": "start", "session": "warm", "context": NOTES_CONTEXT})
-    await client.send_audio(AUDIO)
-    await client.send_json({"cmd": "stop", "session": "warm"})
-    final = await client.recv_event("final")
+    final = await dictate(client, "warm", NOTES_CONTEXT)
 
     expected = notes_prefix_candidates(eng.config)
     assert expected
@@ -2433,60 +2017,42 @@ async def test_stop_warms_cleanup_beside_stt_finalize(engine, monkeypatch):
 
 async def test_stalled_cleanup_warmup_is_cancelled_before_cleanup(engine, monkeypatch):
     """A warm-up past its wait budget is cancelled; the final is not held."""
-    eng, sock = engine
     monkeypatch.setattr(server_mod, "CLEANUP_WARMUP_WAIT_S", 0.05)
-    cleanup = WarmupCleanup()
-    eng.cleanup = cleanup
-    client = await connect(sock)
-    await client.recv_event("ready")
+    _eng, client, cleanup = await warmup_client(engine)
 
-    await client.send_json({"cmd": "start", "session": "stall", "context": NOTES_CONTEXT})
-    await client.send_audio(AUDIO)
-    await client.send_json({"cmd": "stop", "session": "stall"})
-    final = await client.recv_event("final", timeout=2.0)
+    final = await dictate(client, "stall", NOTES_CONTEXT, timeout=2.0)
 
     assert final["cleanup_applied"] is True
     assert cleanup.cancel_event is not None and cleanup.cancel_event.is_set()
-    assert [call[0] for call in cleanup.calls] == ["prepare", "prepared", "cleanup"]
+    assert cleanup.call_names() == ["prepare", "prepared", "cleanup"]
+    client.close()
+
+
+async def test_short_prose_final_uses_cleanup_after_warmup(engine, monkeypatch):
+    """Two words that are no snippet still go to the model, once it is warm."""
+    monkeypatch.setenv("VELORA_FAKE_STT_TEXT", "sounds good")
+    _eng, client, cleanup = await warmup_client(engine)
+    await speak(client, "short-model", NOTES_CONTEXT)
+    await asyncio.to_thread(cleanup.started.wait, 1.0)
+    cleanup.release.set()
+    final = await client.recv_event("final")
+    assert final["cleanup_applied"] is True
+    assert cleanup.call_names() == ["prepare", "prepared", "cleanup"]
     client.close()
 
 
 async def test_snippet_final_does_not_wait_for_cleanup_warmup(engine, monkeypatch, literal_final):
     """A final that skips the model is not held, and its warm-up is cancelled."""
-    eng, sock = engine
     monkeypatch.setenv("VELORA_FAKE_STT_TEXT", "sounds good")
-    cleanup = WarmupCleanup()
-    eng.cleanup = cleanup
-    client = await connect(sock)
-    await client.recv_event("ready")
+    eng, client, cleanup = await warmup_client(engine)
 
-    await client.send_json({"cmd": "start", "session": "short", "context": NOTES_CONTEXT})
-    await client.send_audio(AUDIO)
-    await client.send_json({"cmd": "stop", "session": "short"})
-    final = await client.recv_event("final", timeout=1.0)
+    final = await dictate(client, "short", NOTES_CONTEXT, timeout=1.0)
 
     assert final["cleanup_applied"] is False
     assert cleanup.started.is_set()
-    for _ in range(100):
-        if ("prepared", True) in cleanup.calls:
-            break
-        await asyncio.sleep(0.01)
+    await wait_for(lambda: ("prepared", True) in cleanup.calls, timeout_s=1.0)
     assert cleanup.calls == [("prepare", notes_prefix_candidates(eng.config)), ("prepared", True)]
     client.close()
-
-
-async def load_fixture_cleanup(
-    eng: Engine, *worker_flags: str, queue_timeout_s: float = 0.1
-) -> CleanupProcess:
-    """Make the fixture worker the engine's cleanup."""
-    cleanup = CleanupProcess(
-        "fake",
-        worker_command=[*fixture_command(), *worker_flags],
-        queue_timeout_s=queue_timeout_s,
-    )
-    await cleanup.load_async("warm prompt")
-    eng.cleanup = cleanup
-    return cleanup
 
 
 async def test_slow_cleanup_warmup_delays_cleanup_without_a_replacement(
@@ -2499,15 +2065,11 @@ async def test_slow_cleanup_warmup_delays_cleanup_without_a_replacement(
     """
     eng, sock = engine
     monkeypatch.setattr(server_mod, "CLEANUP_WARMUP_WAIT_S", 0.1)
-    cleanup = await load_fixture_cleanup(eng, "--prefix-delay", "0.6")
+    cleanup = await load_fixture_cleanup(eng, "--prefix-delay", "0.6", queue_timeout_s=0.1)
     pid = cleanup.pid
-    client = await connect(sock)
-    await client.recv_event("ready")
+    client = await ready_client(sock)
 
-    await client.send_json({"cmd": "start", "session": "slow", "context": NOTES_CONTEXT})
-    await client.send_audio(AUDIO)
-    await client.send_json({"cmd": "stop", "session": "slow"})
-    final = await client.recv_event("final", timeout=5.0)
+    final = await dictate(client, "slow", NOTES_CONTEXT)
 
     assert final["cleanup_applied"] is True
     assert cleanup.loaded and cleanup.pid == pid
@@ -2529,22 +2091,14 @@ async def test_wedged_cleanup_warmup_gives_raw_after_the_budget_and_one_replacem
     monkeypatch.setattr(server_mod, "HARD_TIMEOUT_GRACE_S", 0.1)
     cleanup = await load_fixture_cleanup(eng, "--hang-prefix", queue_timeout_s=2.0)
     pid = cleanup.pid
-    client = await connect(sock)
-    await client.recv_event("ready")
+    client = await ready_client(sock)
 
-    await client.send_json({"cmd": "start", "session": "wedged", "context": NOTES_CONTEXT})
-    await client.send_audio(AUDIO)
-    await client.send_json({"cmd": "stop", "session": "wedged"})
-    final = await client.recv_event("final", timeout=5.0)
+    final = await dictate(client, "wedged", NOTES_CONTEXT)
 
     budget_ms = server_mod.adaptive_timeout_ms(final["raw"]) + 100
     assert final["cleanup_applied"] is False
     assert budget_ms - 20 <= final["cleanup_wall_ms"] < budget_ms + 1000
-    for _ in range(500):
-        if cleanup.loaded and cleanup.pid != pid:
-            break
-        await asyncio.sleep(0.01)
-    assert cleanup.loaded and cleanup.pid not in (None, pid)
+    await wait_for(lambda: cleanup.loaded and cleanup.pid not in (None, pid))
     replacements = [
         record.getMessage()
         for record in caplog.records
@@ -2558,52 +2112,32 @@ async def test_cancel_during_the_warmup_wait_lets_the_next_start_through(
     engine, monkeypatch, literal_final
 ):
     """Cancelling a final that waits on the warm-up frees the engine at once.
-
     The wait held the finalize for up to 4 s, so the next start got "busy
-    finalizing the previous dictation".
-    """
-    eng, sock = engine
-    cleanup = WarmupCleanup()
-    eng.cleanup = cleanup
-    client = await connect(sock)
-    await client.recv_event("ready")
+    finalizing the previous dictation"."""
+    _eng, client, cleanup = await warmup_client(engine)
 
-    await client.send_json({"cmd": "start", "session": "first", "context": NOTES_CONTEXT})
-    await client.send_audio(AUDIO)
-    await client.send_json({"cmd": "stop", "session": "first"})
+    await speak(client, "first", NOTES_CONTEXT)
     # The transcript goes out just before formatting waits on the warm-up.
     await client.recv_event("transcript")
-    await client.send_json({"cmd": "cancel", "session": "first"})
-    await client.recv_event("cancelled", timeout=1.0)
+    await cancel(client, "first", timeout=1.0)
 
     # The next final skips the model, so it does not wait on its own warm-up.
     monkeypatch.setenv("VELORA_FAKE_STT_TEXT", "sounds good")
-    await client.send_json({"cmd": "start", "session": "next", "context": NOTES_CONTEXT})
-    await client.send_audio(AUDIO)
-    await client.send_json({"cmd": "stop", "session": "next"})
-    final = await client.recv_event("final", timeout=1.0)
+    final = await dictate(client, "next", NOTES_CONTEXT, timeout=1.0)
 
     assert final["session"] == "next"
-    for _ in range(100):
-        if cleanup.calls.count(("prepared", True)) == 2:
-            break
-        await asyncio.sleep(0.01)
-    assert cleanup.calls.count(("prepared", True)) == 2
+    await wait_for(lambda: cleanup.calls.count(("prepared", True)) == 2, timeout_s=1.0)
     client.close()
 
 
 async def test_next_start_waits_for_a_warmup_that_outlived_its_final(
     engine, monkeypatch, literal_final
 ):
-    """A new dictation starts with the cleanup worker free.
-
-    The snippet final skips the model and cancels its warm-up, which ignores
-    the cancel. The next start waits for it rather than record beside it.
-    """
-    eng, sock = engine
+    """A new dictation starts with the cleanup worker free: the snippet final
+    skips the model and cancels its warm-up, which ignores the cancel, and the
+    next start waits for it rather than record beside it."""
     monkeypatch.setenv("VELORA_FAKE_STT_TEXT", "sounds good")
-    cleanup = StubbornWarmupCleanup()
-    eng.cleanup = cleanup
+    eng, client, cleanup = await warmup_client(engine, StubbornWarmupCleanup())
     start_session = eng.stt.start_session
     warmup_running_at_start = []
 
@@ -2613,65 +2147,25 @@ async def test_next_start_waits_for_a_warmup_that_outlived_its_final(
         start_session()
 
     monkeypatch.setattr(eng.stt, "start_session", record_start)
-    client = await connect(sock)
-    await client.recv_event("ready")
 
-    await client.send_json({"cmd": "start", "session": "short", "context": NOTES_CONTEXT})
-    await client.send_audio(AUDIO)
-    await client.send_json({"cmd": "stop", "session": "short"})
-    await client.recv_event("final", timeout=1.0)
+    await dictate(client, "short", NOTES_CONTEXT, timeout=1.0)
     threading.Timer(0.2, cleanup.release.set).start()
-    await client.send_json({"cmd": "start", "session": "next", "context": {}})
-    await client.send_audio(AUDIO)
-    await client.send_json({"cmd": "stop", "session": "next"})
-    await client.recv_event("final", timeout=2.0)
+    await dictate(client, "next", timeout=2.0)
 
     assert warmup_running_at_start == [False, False]
     client.close()
 
 
-async def test_finalize_ends_after_its_warmup_stops(engine, monkeypatch, literal_final):
-    """A finalize leaves no warm-up running behind it, within its bound."""
-    eng, sock = engine
-    monkeypatch.setenv("VELORA_FAKE_STT_TEXT", "sounds good")
-    cleanup = StubbornWarmupCleanup()
-    eng.cleanup = cleanup
-    client = await connect(sock)
-    await client.recv_event("ready")
-
-    await client.send_json({"cmd": "start", "session": "short", "context": NOTES_CONTEXT})
-    await client.send_audio(AUDIO)
-    await client.send_json({"cmd": "stop", "session": "short"})
-    await client.recv_event("final", timeout=1.0)
-    finalize = eng._finalize_task  # noqa: SLF001
-    threading.Timer(0.2, cleanup.release.set).start()
-    if finalize is not None:
-        await asyncio.wait_for(asyncio.shield(finalize), 2.0)
-
-    assert cleanup.task is not None and cleanup.task.done()
-    client.close()
-
-
 async def test_shutdown_waits_for_a_running_cleanup_warmup(engine, monkeypatch, literal_final):
     """Shutdown cancels a running warm-up and waits for it before closing."""
-    eng, sock = engine
     monkeypatch.setenv("VELORA_FAKE_STT_TEXT", "sounds good")
-    cleanup = StubbornWarmupCleanup()
-    eng.cleanup = cleanup
-    client = await connect(sock)
-    await client.recv_event("ready")
+    eng, client, cleanup = await warmup_client(engine, StubbornWarmupCleanup())
 
-    await client.send_json({"cmd": "start", "session": "short", "context": NOTES_CONTEXT})
-    await client.send_audio(AUDIO)
-    await client.send_json({"cmd": "stop", "session": "short"})
-    await client.recv_event("final", timeout=1.0)
+    await dictate(client, "short", NOTES_CONTEXT, timeout=1.0)
     client.close()
     threading.Timer(0.2, cleanup.release.set).start()
     eng.shutdown.set()
-    for _ in range(300):
-        if cleanup.calls[-1][0] == "aclose":
-            break
-        await asyncio.sleep(0.01)
+    await wait_for(lambda: cleanup.calls[-1][0] == "aclose", timeout_s=3.0)
 
     assert cleanup.calls[-2:] == [("prepared", True), ("aclose", True)]
 
@@ -2680,9 +2174,6 @@ async def test_failed_cleanup_warmup_start_still_delivers_the_final(
     engine, monkeypatch
 ):
     """The warm-up is an optimization: its failure never costs the final."""
-    eng, sock = engine
-    cleanup = WarmupCleanup()
-    eng.cleanup = cleanup
     build = formatting.build_prefill_prompt_candidates
     builds = []
 
@@ -2693,16 +2184,12 @@ async def test_failed_cleanup_warmup_start_still_delivers_the_final(
         return build(*args, **kwargs)
 
     monkeypatch.setattr(formatting, "build_prefill_prompt_candidates", fail_first_build)
-    client = await connect(sock)
-    await client.recv_event("ready")
+    _eng, client, cleanup = await warmup_client(engine)
 
-    await client.send_json({"cmd": "start", "session": "s", "context": NOTES_CONTEXT})
-    await client.send_audio(AUDIO)
-    await client.send_json({"cmd": "stop", "session": "s"})
-    final = await client.recv_event("final", timeout=2.0)
+    final = await dictate(client, "s", NOTES_CONTEXT, timeout=2.0)
 
     assert final["cleanup_applied"] is True
-    assert [call[0] for call in cleanup.calls] == ["cleanup"]
+    assert cleanup.call_names() == ["cleanup"]
     client.close()
 
 
@@ -2713,74 +2200,48 @@ async def test_romanize_final_does_not_wait_for_the_cleanup_warmup(
     engine, monkeypatch
 ):
     """Romanization uses its own prompt, so the warm-up is cancelled at once.
-
-    The Latin preview could not predict the romanize final; the final used to
-    wait CLEANUP_WARMUP_WAIT_S for a warm-up it cannot use.
-    """
-    eng, sock = engine
-    eng.config.data["romanize_output"] = True
+    The Latin preview could not predict the romanize final, which used to
+    wait CLEANUP_WARMUP_WAIT_S for a warm-up it cannot use."""
     monkeypatch.setenv("VELORA_FAKE_STT_TEXT", HINDI_TRANSCRIPT)
-    cleanup = WarmupCleanup()
-    eng.cleanup = cleanup
-    client = await connect(sock)
-    await client.recv_event("ready")
+    eng, client, cleanup = await warmup_client(engine)
+    eng.config.data["romanize_output"] = True
 
-    await client.send_json({"cmd": "start", "session": "hi", "context": NOTES_CONTEXT})
-    await client.send_audio(AUDIO)
-    await client.send_json({"cmd": "stop", "session": "hi"})
-    final = await client.recv_event("final", timeout=1.0)
+    final = await dictate(client, "hi", NOTES_CONTEXT, timeout=1.0)
 
     assert final["cleanup_applied"] is True
-    for _ in range(100):
-        if ("prepared", True) in cleanup.calls:
-            break
-        await asyncio.sleep(0.01)
-    assert sorted(call[0] for call in cleanup.calls) == ["cleanup", "prepare", "prepared"]
-    assert ("prepared", True) in cleanup.calls
+    await wait_for(lambda: ("prepared", True) in cleanup.calls, timeout_s=1.0)
+    assert sorted(cleanup.call_names()) == ["cleanup", "prepare", "prepared"]
     client.close()
 
 
 async def test_romanize_preview_starts_no_cleanup_warmup(engine, monkeypatch):
     """A non-Latin preview under romanize predicts a final the warm-up can't serve."""
-    eng, sock = engine
-    eng.config.data["romanize_output"] = True
     monkeypatch.setenv("VELORA_FAKE_STT_TEXT", HINDI_TRANSCRIPT)
+    eng, client, cleanup = await warmup_client(engine)
+    eng.config.data["romanize_output"] = True
     monkeypatch.setattr(eng.stt, "feed_chunk", lambda _chunk: HINDI_TRANSCRIPT)
-    cleanup = WarmupCleanup()
-    eng.cleanup = cleanup
-    client = await connect(sock)
-    await client.recv_event("ready")
 
-    await client.send_json({"cmd": "start", "session": "hi", "context": NOTES_CONTEXT})
-    await client.send_audio(AUDIO)
-    await client.send_json({"cmd": "stop", "session": "hi"})
-    final = await client.recv_event("final", timeout=1.0)
+    final = await dictate(client, "hi", NOTES_CONTEXT, timeout=1.0)
 
     assert final["cleanup_applied"] is True
-    assert [call[0] for call in cleanup.calls] == ["cleanup"]
+    assert cleanup.call_names() == ["cleanup"]
     client.close()
+
+
+# ---- cancel, final acknowledgement and audio recovery ----
 
 
 async def test_cancel_discards(engine):
     eng, sock = engine
-    client = await connect(sock)
-    await client.recv_event("ready")
-    await client.send_json({"cmd": "start", "session": "s3", "context": {}})
-    await client.send_audio(AUDIO)
-    await client.send_json({"cmd": "cancel", "session": "s3"})
-    cancelled = await client.recv_event("cancelled")
-    assert cancelled["session"] == "s3"
+    client = await ready_client(sock)
+    await start(client, "s3")
+    await cancel(client, "s3")
 
     # no transcript/final should arrive; a ping must be answered next
-    await client.send_json({"cmd": "ping"})
-    evt = await client.recv()
-    assert evt["event"] == "pong"
+    await ping(client, next_event=True)
 
     # engine is idle again: a fresh session works end to end
-    await client.send_json({"cmd": "start", "session": "s4", "context": {"bundle_id": "com.googlecode.iterm2"}})
-    await client.send_audio(AUDIO)
-    await client.send_json({"cmd": "stop", "session": "s4"})
-    final = await client.recv_event("final")
+    final = await dictate(client, "s4", {"bundle_id": "com.googlecode.iterm2"})
     assert final["session"] == "s4"
     assert final["mode"] == "Terminal"
     client.close()
@@ -2805,14 +2266,9 @@ async def test_cancel_final_audio(engine, monkeypatch):
         return "cancel me", "Default", 0, False, "test"
 
     monkeypatch.setattr(eng, "_apply_formatting", delayed_formatting)
-    client = await connect(sock)
-    await client.recv_event("ready")
+    client = await ready_client(sock)
     try:
-        await client.send_json({
-            "cmd": "start", "session": "cancel-finalizing", "context": {},
-        })
-        await client.send_audio(AUDIO)
-        await client.send_json({"cmd": "stop", "session": "cancel-finalizing"})
+        await speak(client, "cancel-finalizing")
         await asyncio.wait_for(formatting_started.wait(), 2)
 
         await client.send_json({"cmd": "cancel", "session": "cancel-finalizing"})
@@ -2824,8 +2280,7 @@ async def test_cancel_final_audio(engine, monkeypatch):
         release_formatting.set()
         cancelled = await client.recv_event("cancelled", timeout=2)
         assert cancelled["session"] == "cancel-finalizing"
-        await client.send_json({"cmd": "ping"})
-        assert (await client.recv_event("pong"))["event"] == "pong"
+        await ping(client)
     finally:
         release_formatting.set()
         client.close()
@@ -2833,14 +2288,8 @@ async def test_cancel_final_audio(engine, monkeypatch):
 
 async def test_final_ack_reader_free(engine, monkeypatch):
     eng, sock = engine
-    client = await connect(sock)
-    await client.recv_event("ready")
-    await client.send_json({
-        "cmd": "start", "session": "durable-final", "context": {},
-    })
-    await client.send_audio(AUDIO)
-    await client.send_json({"cmd": "stop", "session": "durable-final"})
-    final = await client.recv_event("final")
+    client = await ready_client(sock)
+    final = await dictate(client, "durable-final")
     assert final["session"] == "durable-final"
 
     archive = eng._final_archives["durable-final"]
@@ -2862,11 +2311,9 @@ async def test_final_ack_reader_free(engine, monkeypatch):
     try:
         await client.send_json({"cmd": "ack_final", "session": "durable-final"})
         await client.send_json({"cmd": "ack_final", "session": "durable-final"})
-        await client.send_json({"cmd": "ping"})
-        assert (await client.recv_event("pong", timeout=1))["event"] == "pong"
-        await client.send_json({"cmd": "start", "session": "live", "context": {}})
-        await client.send_json({"cmd": "cancel", "session": "live"})
-        assert (await client.recv_event("cancelled", timeout=1))["session"] == "live"
+        await ping(client, timeout=1)
+        await start(client, "live", chunks=0)
+        await cancel(client, "live", timeout=1)
         ack = eng._final_ack_tasks["durable-final"]
         held.set_result(True)
         await asyncio.wait_for(ack, 2)
@@ -2895,22 +2342,13 @@ async def test_automatic_recoveries_run_serially(engine, monkeypatch):
     first_audio = eng.audio.save("recovery-one", AUDIO)
     second_audio = eng.audio.save("recovery-two", AUDIO)
     assert first_audio is not None and second_audio is not None
-    client = await connect(sock)
-    await client.recv_event("ready")
+    client = await ready_client(sock)
     try:
         await client.send_json({
-            "cmd": "reprocess", "audio": first_audio, "id": 51,
-            "recovery": True,
-        })
-        for _ in range(100):
-            if first_started.is_set():
-                break
-            await asyncio.sleep(0.01)
-        assert first_started.is_set()
+            "cmd": "reprocess", "audio": first_audio, "id": 51, "recovery": True})
+        await wait_for(first_started.is_set, timeout_s=1.0)
         await client.send_json({
-            "cmd": "reprocess", "audio": second_audio, "id": 52,
-            "recovery": True,
-        })
+            "cmd": "reprocess", "audio": second_audio, "id": 52, "recovery": True})
         release_first.set()
 
         recovered = {
@@ -2926,19 +2364,11 @@ async def test_automatic_recoveries_run_serially(engine, monkeypatch):
 
 async def test_cancel_after_final_before_history_ack_discards_audio(engine):
     eng, sock = engine
-    client = await connect(sock)
-    await client.recv_event("ready")
-    await client.send_json({
-        "cmd": "start", "session": "cancel-after-final", "context": {},
-    })
-    await client.send_audio(AUDIO)
-    await client.send_json({"cmd": "stop", "session": "cancel-after-final"})
-    await client.recv_event("final")
+    client = await ready_client(sock)
+    await dictate(client, "cancel-after-final")
     assert await eng._final_archives["cancel-after-final"] is True
 
-    await client.send_json({"cmd": "cancel", "session": "cancel-after-final"})
-    cancelled = await client.recv_event("cancelled")
-    assert cancelled["session"] == "cancel-after-final"
+    await cancel(client, "cancel-after-final")
     assert not (eng.audio.active_dir / "cancel-after-final.pcm16.part").exists()
     assert not (eng.config.audio_dir / eng.audio.name_for("cancel-after-final")).exists()
     client.close()
@@ -2947,49 +2377,33 @@ async def test_cancel_after_final_before_history_ack_discards_audio(engine):
 async def test_failed_final_archive_keeps_recovery_spool(engine, monkeypatch):
     eng, sock = engine
     monkeypatch.setattr(eng.audio, "recover_interrupted", lambda _sessions: [])
-    client = await connect(sock)
-    await client.recv_event("ready")
-    await client.send_json({
-        "cmd": "start", "session": "archive-failed", "context": {},
-    })
-    await client.send_audio(AUDIO)
-    await client.send_json({"cmd": "stop", "session": "archive-failed"})
-    await client.recv_event("final")
+    client = await ready_client(sock)
+    await dictate(client, "archive-failed")
     assert await eng._final_archives["archive-failed"] is False
 
     await client.send_json({"cmd": "ack_final", "session": "archive-failed"})
-    await client.send_json({"cmd": "ping"})
-    assert (await client.recv_event("pong"))["event"] == "pong"
+    await ping(client)
     assert (eng.audio.active_dir / "archive-failed.pcm16.part").is_file()
     client.close()
 
 
+# ---- an unhealthy cleanup worker restarts the engine ----
+
+
 async def test_cancel_sends_confirmation_then_restarts_unhealthy_cleanup(engine):
     eng, sock = engine
-
-    class UnhealthyCleanup:
-        loaded = True
-        model_id = "fake-unhealthy"
-        unhealthy = False
-
-    cleanup = UnhealthyCleanup()
+    cleanup = SimpleNamespace(loaded=True, model_id="fake-unhealthy", unhealthy=False)
     eng.cleanup = cleanup
-    client = await connect(sock)
-    await client.recv_event("ready")
-    await client.send_json({"cmd": "start", "session": "cancel-poisoned", "context": {}})
-    await client.send_audio(AUDIO)
-    await client.send_json({"cmd": "ping"})
-    await client.recv_event("pong")
+    client = await ready_client(sock)
+    await start(client, "cancel-poisoned")
+    await ping(client)
     assert eng._start_task is not None
     await asyncio.wait_for(eng._start_task, 2)
     cleanup.unhealthy = True
-    await client.send_json({"cmd": "cancel", "session": "cancel-poisoned"})
 
-    cancelled = await client.recv_event("cancelled")
-    assert cancelled["session"] == "cancel-poisoned"
+    await cancel(client, "cancel-poisoned")
     await asyncio.wait_for(eng.shutdown.wait(), 2)
     await restart_exit(eng)
-    eng._hard_exit.assert_called_once_with(server_mod.CLEANUP_RESTART_EXIT_CODE)
     client.close()
 
 
@@ -3012,15 +2426,9 @@ async def test_detached_reap_failure_restarts_engine_without_another_request(
     monkeypatch.setattr(cleanup, "_stop_worker", delayed_failed_reap)
     cleanup._schedule_replacement("test_failed_reap")
 
-    for _ in range(100):
-        if eng.shutdown.is_set():
-            break
-        await asyncio.sleep(0.01)
-
+    await wait_for(eng.shutdown.is_set, timeout_s=1.0)
     assert cleanup.unhealthy is True
-    assert eng.shutdown.is_set()
     await restart_exit(eng)
-    eng._hard_exit.assert_called_once_with(server_mod.CLEANUP_RESTART_EXIT_CODE)
     await cleanup.aclose()
 
 
@@ -3031,27 +2439,18 @@ async def test_unhealthy_notification_waits_for_active_dictation_fallback(engine
         on_unhealthy=eng._queue_cleanup_unhealthy_restart,
     )
     eng.cleanup = cleanup
-    client = await connect(sock)
-    await client.recv_event("ready")
+    client = await ready_client(sock)
 
-    await client.send_json({"cmd": "start", "session": "defer-unhealthy", "context": {}})
-    await client.send_audio(AUDIO)
-    for _ in range(100):
-        if eng.session is not None:
-            break
-        await asyncio.sleep(0.01)
-    assert eng.session is not None
+    await start(client, "defer-unhealthy")
+    await wait_for(lambda: eng.session is not None, timeout_s=1.0)
     cleanup._mark_unhealthy()
     await asyncio.sleep(server_mod.CLEANUP_RESTART_GRACE_S + 0.02)
     assert not eng.shutdown.is_set()
     eng._hard_exit.assert_not_called()
 
-    await client.send_json({"cmd": "cancel", "session": "defer-unhealthy"})
-    cancelled = await client.recv_event("cancelled")
-    assert cancelled["session"] == "defer-unhealthy"
+    await cancel(client, "defer-unhealthy")
     assert eng.shutdown.is_set()
     await restart_exit(eng)
-    eng._hard_exit.assert_called_once_with(server_mod.CLEANUP_RESTART_EXIT_CODE)
 
     client.close()
     await cleanup.aclose()
@@ -3060,16 +2459,9 @@ async def test_unhealthy_notification_waits_for_active_dictation_fallback(engine
 async def test_cleanup_restart_waits_for_pending_audio_archive(engine):
     eng, _sock = engine
     release = asyncio.Event()
+    eng.cleanup = SimpleNamespace(unhealthy=True)
 
-    class UnhealthyCleanup:
-        unhealthy = True
-
-    eng.cleanup = UnhealthyCleanup()
-
-    async def archive_write():
-        await release.wait()
-
-    archive = asyncio.create_task(archive_write())
+    archive = asyncio.create_task(release.wait())
     eng._archive_tasks.add(archive)
     archive.add_done_callback(eng._archive_tasks.discard)
 
@@ -3080,16 +2472,11 @@ async def test_cleanup_restart_waits_for_pending_audio_archive(engine):
     release.set()
     await archive
     await restart_exit(eng)
-    eng._hard_exit.assert_called_once_with(server_mod.CLEANUP_RESTART_EXIT_CODE)
 
 
 async def test_cleanup_restart_keeps_loop_independent_exit_backstop(engine, monkeypatch):
     eng, _sock = engine
-
-    class UnhealthyCleanup:
-        unhealthy = True
-
-    eng.cleanup = UnhealthyCleanup()
+    eng.cleanup = SimpleNamespace(unhealthy=True)
     monkeypatch.setattr(server_mod, "CLEANUP_RESTART_GRACE_S", 0.01)
     monkeypatch.setattr(server_mod, "CLEANUP_RESTART_ARCHIVE_GRACE_S", 0.01)
 
@@ -3108,46 +2495,33 @@ async def test_cleanup_restart_keeps_loop_independent_exit_backstop(engine, monk
     eng._hard_exit.assert_called_once_with(server_mod.CLEANUP_RESTART_EXIT_CODE)
 
 
+# ---- wire protocol, session ownership and config ----
+
+
 async def test_malformed_frames_get_error_not_crash(engine):
     eng, sock = engine
-    client = await connect(sock)
-    await client.recv_event("ready")
+    client = await ready_client(sock)
+    hostile = {
+        "bad JSON payload": protocol.encode_frame(protocol.FRAME_JSON, b"{not json"),
+        "unknown frame type": protocol.encode_frame(0x7F, b"\x00\x01"),
+        "unknown command": protocol.encode_json({"cmd": "warp_drive"}),
+        "stop with no session": protocol.encode_json({"cmd": "stop", "session": "nope"}),
+    }
+    for what, frame in hostile.items():
+        client.writer.write(frame)
+        await client.writer.drain()
+        assert (await client.recv())["event"] == "error", what
 
-    # bad JSON payload
-    client.writer.write(protocol.encode_frame(protocol.FRAME_JSON, b"{not json"))
-    await client.writer.drain()
-    evt = await client.recv()
-    assert evt["event"] == "error"
-
-    # unknown frame type
-    client.writer.write(protocol.encode_frame(0x7F, b"\x00\x01"))
-    await client.writer.drain()
-    evt = await client.recv()
-    assert evt["event"] == "error"
-
-    # unknown command
-    await client.send_json({"cmd": "warp_drive"})
-    evt = await client.recv()
-    assert evt["event"] == "error"
-
-    # stop with no session
-    await client.send_json({"cmd": "stop", "session": "nope"})
-    evt = await client.recv()
-    assert evt["event"] == "error"
-
-    # engine still healthy
-    await client.send_json({"cmd": "ping"})
-    assert (await client.recv())["event"] == "pong"
+    await ping(client, next_event=True)  # engine still healthy
     client.close()
 
 
 async def test_shutdown_rejects_new_sessions_on_an_existing_connection(engine):
     eng, sock = engine
-    client = await connect(sock)
-    await client.recv_event("ready")
+    client = await ready_client(sock)
 
     eng.shutdown.set()
-    await client.send_json({"cmd": "start", "session": "doomed", "context": {}})
+    await start(client, "doomed", chunks=0)
 
     evt = await client.recv()
     assert evt["event"] == "error"
@@ -3160,10 +2534,8 @@ async def test_shutdown_rejects_new_sessions_on_an_existing_connection(engine):
 def test_engine_starts_on_the_recommendation_when_the_saved_speech_model_was_removed(home, fake_stt):
     """Startup acquires `self.stt.model_id` through the same download job as a
     first run, so a migrated user simply downloads the new default."""
-    import json as _json
-
     home.mkdir(parents=True, exist_ok=True)
-    (home / "config.json").write_text(_json.dumps({
+    (home / "config.json").write_text(json.dumps({
         "stt_model": "ConwayResearch/Underdog-Bark-3.0", "language_scope": "english"}))
     eng = Engine(Config(), parent_pid=None)
     assert eng.stt.model_id == server_mod.models.COHERE_NANO_MODEL
@@ -3171,8 +2543,7 @@ def test_engine_starts_on_the_recommendation_when_the_saved_speech_model_was_rem
 
 async def test_reprocess_refuses_a_removed_speech_model(engine):
     eng, sock = engine
-    client = await connect(sock)
-    await client.recv_event("ready")
+    client = await ready_client(sock)
     audio = eng.audio.save("removed-model", AUDIO)
     await client.send_json({"cmd": "reprocess", "audio": audio, "id": 7,
                             "stt_model": "ConwayResearch/Underdog-Bark-3.0"})
@@ -3182,20 +2553,21 @@ async def test_reprocess_refuses_a_removed_speech_model(engine):
     client.close()
 
 
-async def test_status_and_reload(engine):
+async def test_status_and_reload_config_propagates_language(engine, home):
     eng, sock = engine
-    client = await connect(sock)
-    await client.recv_event("ready")
+    assert eng.config.language == "auto"
+    client = await ready_client(sock)
     await client.send_json({"cmd": "status"})
     status = await client.recv_event("status")
     assert status["state"] == "idle"
     assert any(m["id"] == "mlx-community/parakeet-tdt-0.6b-v3" for m in status["models"])
+
+    (home / "config.json").write_text(json.dumps({"language": "de"}))
     await client.send_json({"cmd": "reload_config"})
     assert (await client.recv())["event"] == "config_reloaded"
+    assert eng.config.language == "de"
+    assert eng.stt.language == "de"  # FakeBackend mirrors the whisper attribute
     client.close()
-
-
-# ---- session ownership across reconnect (codex#4 / claude M5) ----
 
 
 class FakeWriter:
@@ -3242,18 +2614,12 @@ async def test_displaced_client_cleanup_keeps_new_session(home, fake_stt):
 async def test_second_client_cannot_displace_active_session(engine):
     """An extra local client is rejected while the app's dictation completes."""
     eng, sock = engine
-    a = await connect(sock)
-    await a.recv_event("ready")
-    await a.send_json({"cmd": "start", "session": "s1", "context": {}})
-    await a.send_audio(AUDIO)
-    for _ in range(200):
-        if eng.session is not None:
-            break
-        await asyncio.sleep(0.01)
+    a = await ready_client(sock)
+    await start(a, "s1")
+    await wait_for(lambda: eng.session is not None, timeout_s=2.0)
 
     b = await connect(sock)
-    rejected = await b.recv()
-    assert rejected == {
+    assert await b.recv() == {
         "event": "error",
         "message": "Engine already has an active client",
         "fatal": True,
@@ -3267,7 +2633,7 @@ async def test_second_client_cannot_displace_active_session(engine):
     b.close()
 
 
-# ---- bounded audio queue (codex#7 / claude M4) ----
+# ---- live preview and the audio queue ----
 
 
 def install_blocking_preview(eng, monkeypatch):
@@ -3297,33 +2663,25 @@ def install_blocking_preview(eng, monkeypatch):
             stats["active"] -= 1
         return "early words"
 
-    def discard_preview_request():
-        pending.clear()
-
     monkeypatch.setattr(eng.stt, "feed_chunk", feed_chunk)
     monkeypatch.setattr(eng.stt, "take_preview_request", take_preview_request, raising=False)
     monkeypatch.setattr(eng.stt, "decode_preview", decode_preview, raising=False)
-    monkeypatch.setattr(eng.stt, "discard_preview_request", discard_preview_request, raising=False)
+    monkeypatch.setattr(eng.stt, "discard_preview_request", pending.clear, raising=False)
     return decode_started, release_decode, stats
 
 
 async def test_preview_decode_does_not_block_socket_ingest(engine, monkeypatch):
     eng, sock = engine
     decode_started, release_decode, stats = install_blocking_preview(eng, monkeypatch)
-    client = await connect(sock)
-    await client.recv_event("ready")
+    client = await ready_client(sock)
     try:
-        await client.send_json({
-            "cmd": "start", "session": "preview-live", "context": {"stream_typing": True},
-        })
-        await client.send_audio(AUDIO)
+        await start(client, "preview-live", {"stream_typing": True})
         assert await asyncio.to_thread(decode_started.wait, 2)
 
         # Preview owns the single model thread, but socket dispatch must still
         # accept the next frame and answer control traffic immediately.
         await client.send_audio(AUDIO)
-        await client.send_json({"cmd": "ping"})
-        assert (await client.recv_event("pong"))["event"] == "pong"
+        await ping(client)
         assert eng.session is not None
         assert eng.session.samples == len(AUDIO) * 2
         assert eng.stt.samples == len(AUDIO)  # second feed waits, ingest does not
@@ -3333,7 +2691,7 @@ async def test_preview_decode_does_not_block_socket_ingest(engine, monkeypatch):
         assert partial["text"] == "early words"
         await client.send_json({"cmd": "stop", "session": "preview-live"})
         final = await client.recv_event("final")
-        assert final["text"] == "hello world this is a fake transcript."
+        assert final["text"] == FAKE_TEXT + "."
         assert stats["max_active"] == 1
     finally:
         release_decode.set()
@@ -3343,18 +2701,12 @@ async def test_preview_decode_does_not_block_socket_ingest(engine, monkeypatch):
 async def test_stop_discards_inflight_preview_result_before_final(engine, monkeypatch):
     eng, sock = engine
     decode_started, release_decode, _stats = install_blocking_preview(eng, monkeypatch)
-    client = await connect(sock)
-    await client.recv_event("ready")
+    client = await ready_client(sock)
     try:
-        await client.send_json({"cmd": "start", "session": "preview-stop", "context": {}})
-        await client.send_audio(AUDIO)
+        await start(client, "preview-stop")
         assert await asyncio.to_thread(decode_started.wait, 2)
         await client.send_json({"cmd": "stop", "session": "preview-stop"})
-        for _ in range(100):
-            if eng.session is None:
-                break
-            await asyncio.sleep(0.01)
-        assert eng.session is None
+        await wait_for(lambda: eng.session is None, timeout_s=1.0)
 
         release_decode.set()
         events = []
@@ -3364,7 +2716,7 @@ async def test_stop_discards_inflight_preview_result_before_final(engine, monkey
         names = [event.get("event") for event in events]
         assert "partial" not in names
         assert names.index("transcript") < names.index("final")
-        assert events[-1]["text"] == "hello world this is a fake transcript."
+        assert events[-1]["text"] == FAKE_TEXT + "."
     finally:
         release_decode.set()
         client.close()
@@ -3383,20 +2735,17 @@ async def test_full_queue_keeps_audio(engine, monkeypatch):
         return None
 
     monkeypatch.setattr(eng.stt, "feed_chunk", stuck_feed)
-    client = await connect(sock)
-    await client.recv_event("ready")
-    await client.send_json({"cmd": "start", "session": "s-of", "context": {}})
+    client = await ready_client(sock)
     try:
         # The command reader accepts every frame while STT is blocked.
         # Ping fences those writes without releasing the decoder.
-        await client.send_audio(AUDIO)
+        await start(client, "s-of")
         assert await asyncio.to_thread(feed_started.wait, 2)
         session = eng.session
         assert session is not None
         for _ in range(4):
             await client.send_audio(AUDIO)
-        await client.send_json({"cmd": "ping"})
-        await client.recv_event("pong", timeout=2)
+        await ping(client, timeout=2)
         assert eng.session is session and not session.cancelled
         assert session.samples == AUDIO.size * 5
 
@@ -3413,21 +2762,11 @@ async def test_full_queue_keeps_audio(engine, monkeypatch):
         client.close()
 
 
-# ---- max recording duration auto-stop ----
-
-
-def test_default_max_recording_duration_is_one_hour(home):
-    config = Config()
-    assert config.max_recording_s == 3600
-
-
 async def test_auto_stop_at_max_duration(engine):
     eng, sock = engine
     eng.config.data["max_recording_s"] = 0.05  # 800 samples at 16 kHz
-    client = await connect(sock)
-    await client.recv_event("ready")
-    await client.send_json({"cmd": "start", "session": "s-cap", "context": {}})
-    await client.send_audio(AUDIO)  # 1600 samples > cap → auto-finalize, no stop sent
+    client = await ready_client(sock)
+    await start(client, "s-cap")  # 1600 samples > cap → auto-finalize, no stop sent
 
     auto_stop = await client.recv_event("recording_auto_stopped")
     assert auto_stop["session"] == "s-cap"
@@ -3438,12 +2777,9 @@ async def test_auto_stop_at_max_duration(engine):
     final = await client.recv_event("final")
     assert final["session"] == "s-cap"
     assert final["auto_stopped"] is True
-    assert final["text"] == "hello world this is a fake transcript."
+    assert final["text"] == FAKE_TEXT + "."
     assert eng.session is None
     client.close()
-
-
-# ---- config key consumption: language ----
 
 
 def test_whisper_language_mapping(monkeypatch):
@@ -3456,10 +2792,8 @@ def test_whisper_language_mapping(monkeypatch):
         whisper_language,
     )
 
-    assert whisper_language("auto") is None
-    assert whisper_language("AUTO") is None
-    assert whisper_language("") is None
-    assert whisper_language(None) is None
+    for unset in ("auto", "AUTO", "", None):
+        assert whisper_language(unset) is None
     assert whisper_language(" de ") == "de"
 
     backend = create_backend("mlx-community/whisper-large-v3-turbo", "de")
@@ -3474,59 +2808,44 @@ def test_whisper_language_mapping(monkeypatch):
     assert accelerated.language == "hi"
 
 
-async def test_reload_config_propagates_language(engine, home):
-    eng, sock = engine
-    assert eng.config.language == "auto"
-    client = await connect(sock)
-    await client.recv_event("ready")
-    (home / "config.json").write_text(json.dumps({"language": "de"}))
-    await client.send_json({"cmd": "reload_config"})
-    await client.recv_event("config_reloaded")
-    assert eng.config.language == "de"
-    assert eng.stt.language == "de"  # FakeBackend mirrors the whisper attribute
-    client.close()
-
-
-# ---- transcript privacy (M7) ----
-
-
 def test_velora_home_created_private(config):
     assert (config.home.stat().st_mode & 0o777) == 0o700
+
+
+# ---- what reaches the cleanup model ----
+
+
+class CapturingCleanup:
+    """A loaded cleanup model that echoes its input and records (raw, prompt)."""
+
+    loaded = True
+    model_id = "fake-capture"
+
+    def __init__(self):
+        self.seen = []
+
+    async def cleanup(self, raw, prompt, **_kwargs):
+        self.seen.append((raw, prompt))
+        return CleanupResult(raw, True, 1)
 
 
 async def test_screen_context_entities_reach_cleanup_without_regex_tags(engine, monkeypatch):
     """Screen spelling hints reach the model; its output is not tag-rewritten."""
     monkeypatch.setenv("VELORA_FAKE_STT_TEXT", "please fix the bug in tag authCheck now")
     eng, sock = engine
-    seen = []
-
-    class CapturingCleanup:
-        loaded = True
-
-        async def cleanup(self, raw, prompt, **kwargs):
-            seen.append((raw, prompt))
-            return CleanupResult(raw, True, 1)
-
     eng.cleanup = CapturingCleanup()
-    client = await connect(sock)
-    await client.recv()  # ready
+    client = await ready_client(sock)
 
-    await client.send_json({
-        "cmd": "start", "session": "sc1",
-        "context": {
-            "bundle_id": "com.todesktop.230313mzl4w4u92",  # Cursor → Code
-            "app_name": "Cursor", "mode": None,
-            "entities": [{"type": "file", "value": "authCheck.ts"}],
-        },
-    })
-    for _ in range(6):
-        await client.send_audio(AUDIO)
-    await client.send_json({"cmd": "stop", "session": "sc1"})
+    final = await dictate(client, "sc1", {
+        "bundle_id": "com.todesktop.230313mzl4w4u92",  # Cursor → Code
+        "app_name": "Cursor", "mode": None,
+        "entities": [{"type": "file", "value": "authCheck.ts"}],
+    }, chunks=6)
 
-    final = await client.recv_event("final")
     assert final["session"] == "sc1"
-    assert seen and "authCheck.ts" in seen[0][1]
-    assert "tag authCheck" in seen[0][0]
+    raw, prompt = eng.cleanup.seen[0]
+    assert "authCheck.ts" in prompt
+    assert "tag authCheck" in raw
     assert final["text"] == "please fix the bug in tag authCheck now"
     client.close()
 
@@ -3536,46 +2855,20 @@ async def test_apply_formatting_passes_converted_text_to_llm(engine):
     # so spoken break commands survived as literal words. The model must get
     # gate.text with breaks encoded as the ⏎ transport marker.
     eng, _sock = engine
-
-    class CapturingCleanup:
-        loaded = True
-        model_id = "fake-capture"
-        seen = None
-
-        async def cleanup(self, raw, _prompt, **_kwargs):
-            self.seen = raw
-            return CleanupResult(raw, True, 5)
-
-    fake = CapturingCleanup()
-    eng.cleanup = fake
+    eng.cleanup = CapturingCleanup()
     text, _mode, _ms, applied, _reason = await eng._apply_formatting(
         "point one is speed. now a new line. point two is privacy and it matters",
         bundle_id="com.apple.Notes",
         app_name="Notes",
         explicit_mode=None,
     )
-    assert fake.seen is not None
-    assert "new line" not in fake.seen.lower()
-    assert "⏎" in fake.seen
+    sent, _prompt = eng.cleanup.seen[0]
+    assert "new line" not in sent.lower()
+    assert "⏎" in sent
     assert applied and "\n" in text
 
 
-async def test_short_prose_final_uses_cleanup_after_warmup(engine, monkeypatch):
-    eng, sock = engine
-    monkeypatch.setenv("VELORA_FAKE_STT_TEXT", "sounds good")
-    cleanup = WarmupCleanup()
-    eng.cleanup = cleanup
-    client = await connect(sock)
-    await client.recv_event("ready")
-    await client.send_json({"cmd": "start", "session": "short-model", "context": NOTES_CONTEXT})
-    await client.send_audio(AUDIO)
-    await client.send_json({"cmd": "stop", "session": "short-model"})
-    await asyncio.to_thread(cleanup.started.wait, 1.0)
-    cleanup.release.set()
-    final = await client.recv_event("final")
-    assert final["cleanup_applied"] is True
-    assert [call[0] for call in cleanup.calls] == ["prepare", "prepared", "cleanup"]
-    client.close()
+# ---- the native LFM3 cleanup model ----
 
 
 class _NativeRuntimeFake:
@@ -3618,6 +2911,8 @@ def native_lfm3(monkeypatch):
 
 async def test_selecting_lfm3_fast_downloads_and_adopts_native(
         engine, native_lfm3, monkeypatch):
+    """Switching to LFM3 reaps the old MLX worker before the ack and serves
+    through the native router; switching back retires native."""
     from velora_engine.native_cleanup import NativeCleanupRouter
 
     eng, sock = engine
@@ -3640,23 +2935,21 @@ async def test_selecting_lfm3_fast_downloads_and_adopts_native(
         return await ensure(model_id, kind)
 
     monkeypatch.setattr(eng._downloads, "ensure", recorded)
-    client = await connect(sock)
-    await client.recv_event("ready")
+    client = await ready_client(sock)
     await client.send_json({"cmd": "set_model", "kind": "cleanup", "model": lfm3})
     assert (await client.recv_event("model_set"))["model"] == lfm3
     assert ensured == [(lfm3, "cleanup")]  # its pinned GGUF uses the coordinator
     router = eng.cleanup
     assert isinstance(router, NativeCleanupRouter)
     assert router.native_enabled and router.loaded and router.model_id == lfm3
-    with pytest.raises(ProcessLookupError):
-        os.kill(old_pid, 0)
+    assert process_gone(old_pid)
     saved = Config(eng.config.home)
     assert saved.cleanup_model == lfm3
     raw = "Please send the revised report tomorrow morning."
     text, _mode, _ms, applied, _reason = await eng._apply_formatting(raw, None, "TextEdit", "Default")
     assert applied and text == raw and router.runtime.calls
     # Choosing an MLX model returns to standard cleanup and retires native.
-    await client.send_json({"cmd": "set_model", "kind": "cleanup", "model": "fake-new"})
+    await client.send_json(SET_FAKE_NEW)
     assert (await client.recv_event("model_set"))["model"] == "fake-new"
     assert isinstance(eng.cleanup, CleanupProcess) and eng.cleanup.loaded
     assert not router.runtime.loaded

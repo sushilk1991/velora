@@ -6,26 +6,47 @@ exact legacy behavior when streaming_cleanup is off."""
 # ruff: noqa: F811
 
 import asyncio
+import contextlib
 from unittest.mock import Mock
 
 import pytest
 
-from test_cleanup_process import fixture_command
-from test_server import AUDIO, connect, engine  # noqa: F401 — fixture reuse
+from test_server import (  # noqa: F401 — `engine` is fixture reuse
+    AUDIO,
+    cancel,
+    dictate,
+    engine,
+    load_fixture_cleanup,
+    ready_client,
+    start,
+    wait_for,
+)
 
 import velora_engine.cleanup_process as cleanup_process_mod
 import velora_engine.server as server_mod
 from velora_engine.cleanup import CleanupResult
-from velora_engine.cleanup_process import CleanupProcess
 from velora_engine.server import _join_chunks, _numbering_restarts, _project_partial
 
 SEG1 = "alpha one two three four five six"
 SEG2 = "beta seven eight nine ten eleven twelve"
 TAIL = "tail words arrive at the very end"
+HANG = "__cancel__"  # the fixture worker holds this request until it is cancelled
+RETRACTION = "no wait make that six pm on monday"
+TERMINAL = {"bundle_id": "com.apple.Terminal", "app_name": "Terminal"}
+NUMBERED_LIST = "1. Saving is slow.\n2. Search misses files.\n3. Errors give no recovery step."
+
+
+def cleaned(raw: str) -> CleanupResult:
+    return CleanupResult(text=f"<{raw}>", applied=True, ms=7)
+
+
+def not_applied(raw: str) -> CleanupResult:
+    return CleanupResult(text=raw, applied=False, ms=7, reason="test")
 
 
 class FakeCleanup:
-    """Stands in for CleanupEngine: deterministic, capturable, optionally slow."""
+    """Stands in for CleanupEngine: records each call; `reply` is its result,
+    optionally slow."""
 
     def __init__(self, delay: float = 0.0):
         self.loaded = True
@@ -52,89 +73,79 @@ class FakeCleanup:
         self.cancel_events.append(cancel_event)
         self.allowed_terms_calls.append(allowed_terms)
         self.copy_draft_calls.append(copy_draft)
+        return await self.reply(raw)
+
+    async def reply(self, raw: str) -> CleanupResult:
         if self.delay:
             await asyncio.sleep(self.delay)
-        return CleanupResult(text=f"<{raw}>", applied=True, ms=7)
+        return cleaned(raw)
+
+    def raws(self) -> list[str]:
+        return [raw for raw, _prompt in self.calls]
 
 
 class RestartingListCleanup(FakeCleanup):
     """Simulate independently cleaned chunks that each start numbering at 1."""
 
-    async def cleanup(
-        self, raw, system_prompt, timeout_ms=None, check_ratio=True,
-        cancel_event=None, allowed_terms=None, prefix_candidates=None,
-        copy_draft=False, queue_timeout_s=None, examples=None,
-    ):
-        self.calls.append((raw, system_prompt))
-        self.cancel_events.append(cancel_event)
-        self.allowed_terms_calls.append(allowed_terms)
-        self.copy_draft_calls.append(copy_draft)
-        if raw == SEG1:
-            text = "1. Saving is slow.\n2. Search misses files."
-        elif raw == SEG2:
-            text = "1. Errors give no recovery step."
-        else:
-            text = (
-                "1. Saving is slow.\n"
-                "2. Search misses files.\n"
-                "3. Errors give no recovery step."
-            )
+    async def reply(self, raw):
+        lines = NUMBERED_LIST.split("\n")
+        text = {
+            SEG1: "\n".join(lines[:2]),
+            SEG2: "1. Errors give no recovery step.",
+        }.get(raw, NUMBERED_LIST)
         return CleanupResult(text=text, applied=True, ms=7)
 
 
 class PendingLastCleanup(FakeCleanup):
     """Keep the last live chunk pending until finalization replaces it."""
 
-    def __init__(
-        self,
-        fail_merged: bool = False,
-        merged_delay: float = 0.0,
-    ):
+    def __init__(self, fail_merged: bool = False, merged_delay: float = 0.0):
         super().__init__()
-        self.last_started = asyncio.Event()
+        self.started = asyncio.Event()
         self.fail_merged = fail_merged
         self.merged_delay = merged_delay
 
-    async def cleanup(
-        self, raw, system_prompt, timeout_ms=None, check_ratio=True,
-        cancel_event=None, allowed_terms=None, prefix_candidates=None,
-        copy_draft=False, queue_timeout_s=None, examples=None,
-    ):
-        self.calls.append((raw, system_prompt))
-        self.cancel_events.append(cancel_event)
-        self.allowed_terms_calls.append(allowed_terms)
-        self.copy_draft_calls.append(copy_draft)
+    async def reply(self, raw):
         if raw == SEG2:
-            self.last_started.set()
+            self.started.set()
             await asyncio.Event().wait()
-        merged = f"{SEG2} {TAIL}"
-        if raw == merged and self.merged_delay:
-            await asyncio.sleep(self.merged_delay)
-        if self.fail_merged and raw == merged:
-            return CleanupResult(text=raw, applied=False, ms=7, reason="test")
-        return CleanupResult(text=f"<{raw}>", applied=True, ms=7)
+        if raw == f"{SEG2} {TAIL}":
+            if self.merged_delay:
+                await asyncio.sleep(self.merged_delay)
+            if self.fail_merged:
+                return not_applied(raw)
+        return cleaned(raw)
 
 
 class FirstCallHangsCleanup(FakeCleanup):
     def __init__(self):
         super().__init__()
         self.started = asyncio.Event()
-        self.call_count = 0
 
-    async def cleanup(
-        self, raw, system_prompt, timeout_ms=None, check_ratio=True,
-        cancel_event=None, allowed_terms=None, prefix_candidates=None,
-        copy_draft=False, queue_timeout_s=None, examples=None,
-    ):
-        self.calls.append((raw, system_prompt))
-        self.cancel_events.append(cancel_event)
-        self.allowed_terms_calls.append(allowed_terms)
-        self.copy_draft_calls.append(copy_draft)
-        self.call_count += 1
-        if self.call_count == 1:
+    async def reply(self, raw):
+        if len(self.calls) == 1:
             self.started.set()
             await asyncio.Event().wait()
-        return CleanupResult(text=f"<{raw}>", applied=True, ms=7)
+        return cleaned(raw)
+
+
+class SlowLastCleanup(FakeCleanup):
+    """The last segment's cleanup is still running at stop and finishes a
+    little later: after the gather limit, within its own budget."""
+
+    def __init__(self, last_delay: float, last_applied: bool = True):
+        super().__init__()
+        self.started = asyncio.Event()
+        self.last_delay = last_delay
+        self.last_applied = last_applied
+
+    async def reply(self, raw):
+        if raw == SEG2:
+            self.started.set()
+            await asyncio.sleep(self.last_delay)
+            if not self.last_applied:
+                return not_applied(raw)
+        return cleaned(raw)
 
 
 class HardTimeoutThenRecoveringCleanup(FakeCleanup):
@@ -146,64 +157,77 @@ class HardTimeoutThenRecoveringCleanup(FakeCleanup):
         self.is_finalizing = lambda: None
         self.resume_finalizing_states: list[bool | None] = []
 
-    async def cleanup(
-        self, raw, system_prompt, timeout_ms=None, check_ratio=True,
-        cancel_event=None, allowed_terms=None, prefix_candidates=None,
-        copy_draft=False, queue_timeout_s=None, examples=None,
-    ):
-        self.calls.append((raw, system_prompt))
-        self.cancel_events.append(cancel_event)
-        self.allowed_terms_calls.append(allowed_terms)
-        self.copy_draft_calls.append(copy_draft)
+    async def reply(self, raw):
         if not self.timed_out.is_set():
             self.loaded = False
             self.timed_out.set()
-            return CleanupResult(
-                text=raw, applied=False, ms=1_500, reason="timeout_hard"
-            )
-        return CleanupResult(
-            text=raw, applied=False, ms=0, reason="llm_recovering"
-        )
+            return CleanupResult(text=raw, applied=False, ms=1_500, reason="timeout_hard")
+        return CleanupResult(text=raw, applied=False, ms=0, reason="llm_recovering")
 
     def resume_recovery(self):
         super().resume_recovery()
         self.resume_finalizing_states.append(self.is_finalizing())
 
 
+def fake_speech(monkeypatch, *segments: str, tail: str | None = None) -> None:
+    """FakeBackend closes one of `segments` per 2 AUDIO chunks; finalize adds
+    `tail` (None: the variable is unset, which adds nothing after a segment)."""
+    monkeypatch.setenv("VELORA_FAKE_STT_SEGMENTS", "|".join(segments))
+    if tail is None:
+        monkeypatch.delenv("VELORA_FAKE_STT_TEXT", raising=False)
+    else:
+        monkeypatch.setenv("VELORA_FAKE_STT_TEXT", tail)
+
+
 @pytest.fixture
 def segments(monkeypatch):
-    monkeypatch.setenv("VELORA_FAKE_STT_SEGMENTS", f"{SEG1}|{SEG2}")
-    monkeypatch.setenv("VELORA_FAKE_STT_TEXT", TAIL)
+    fake_speech(monkeypatch, SEG1, SEG2, tail=TAIL)
 
 
-async def run_dictation(client, session_id: str, chunks: int = 6, context: dict | None = None):
-    await client.send_json({"cmd": "start", "session": session_id, "context": context or {}})
-    for _ in range(chunks):  # FakeBackend closes one segment per 2 AUDIO chunks
-        await client.send_audio(AUDIO)
-    await client.send_json({"cmd": "stop", "session": session_id})
+async def connect_with(engine, cleanup=None):
+    """Make `cleanup` the engine's model and return (engine, ready client)."""
+    eng, sock = engine
+    if cleanup is not None:
+        eng.cleanup = cleanup
+    return eng, await ready_client(sock)
+
+
+async def stop_once(client, session: str, started: asyncio.Event, *, chunks: int = 4) -> dict:
+    """Record `chunks` frames, stop once `started` says a cleanup call is in
+    flight, and return the final."""
+    await start(client, session, chunks=chunks)
+    await asyncio.wait_for(started.wait(), 1)
+    await client.send_json({"cmd": "stop", "session": session})
+    return await client.recv_event("final")
+
+
+@contextlib.asynccontextmanager
+async def real_cleanup(eng, *, queue_timeout_s=0.2, cancel_grace_s=0.2, **options):
+    """The fixture worker as `eng`'s cleanup model, closed again on exit."""
+    cleanup = await load_fixture_cleanup(
+        eng, queue_timeout_s=queue_timeout_s, cancel_grace_s=cancel_grace_s, **options)
+    try:
+        yield cleanup
+    finally:
+        await cleanup.aclose()
+        eng.cleanup = None
 
 
 async def test_ordinary_chunk_cleanup(engine, segments, monkeypatch):
     # Ordinary dictation still decodes and cleans stable segments while
     # recording, but sends only its final transcript to the client.
-    eng, sock = engine
     cleanup = FakeCleanup()
-    eng.cleanup = cleanup
+    eng, client = await connect_with(engine, cleanup)
     project = Mock(wraps=server_mod._project_partial)
     monkeypatch.setattr(server_mod, "_project_partial", project)
-    client = await connect(sock)
-    await client.recv_event("ready")
-    await client.send_json({"cmd": "start", "session": "ordinary-chunks", "context": {}})
-    for _ in range(4):
-        await client.send_audio(AUDIO)
-    async with asyncio.timeout(5):
-        while (eng.session is None or eng.session.stt_processed_samples < 4 * len(AUDIO)
-               or len(cleanup.calls) != 2
-               or not all(task.done() for task in eng.session.chunk_tasks)):
-            await asyncio.sleep(.01)
+    await start(client, "ordinary-chunks", chunks=4)
+    await wait_for(lambda: eng.session is not None
+                   and eng.session.stt_processed_samples >= 4 * len(AUDIO)
+                   and len(cleanup.calls) == 2
+                   and all(task.done() for task in eng.session.chunk_tasks))
     session = eng.session
     assert session.last_raw_partial == f"{SEG1} {SEG2}"
-    assert [call[0] for call in cleanup.calls] == [SEG1, SEG2]
+    assert cleanup.raws() == [SEG1, SEG2]
 
     await client.send_json({"cmd": "stop", "session": session.id})
     events = []
@@ -215,11 +239,12 @@ async def test_ordinary_chunk_cleanup(engine, segments, monkeypatch):
     client.close()
 
 
-@pytest.mark.parametrize("repeated", [None, "Stable raw partial"])
+@pytest.mark.parametrize("repeated", [None, "Stable raw partial"],
+                         ids=["no hypothesis", "the same hypothesis"])
 async def test_unchanged_partial_scan(engine, monkeypatch, repeated):
     # After one stream draft, feed frames with no changed hypothesis. Their
     # audio still reaches STT without re-projecting all committed chunks.
-    eng, sock = engine
+    eng, client = await connect_with(engine)
     feed = eng.stt.feed_chunk
     calls = 0
 
@@ -232,36 +257,23 @@ async def test_unchanged_partial_scan(engine, monkeypatch, repeated):
     project = Mock(wraps=server_mod._project_partial)
     monkeypatch.setattr(eng.stt, "feed_chunk", steady_feed)
     monkeypatch.setattr(server_mod, "_project_partial", project)
-    client = await connect(sock)
-    await client.recv_event("ready")
-    await client.send_json({
-        "cmd": "start", "session": "stable-draft", "context": {"stream_typing": True},
-    })
-    for _ in range(10):
-        await client.send_audio(AUDIO)
-    async with asyncio.timeout(5):
-        while eng.session is None or eng.session.stt_processed_samples < 10 * len(AUDIO):
-            await asyncio.sleep(.01)
+    await start(client, "stable-draft", {"stream_typing": True}, chunks=10)
+    await wait_for(lambda: eng.session is not None
+                   and eng.session.stt_processed_samples >= 10 * len(AUDIO))
     assert (await client.recv_event("partial"))["text"] == "Stable raw partial"
     assert project.call_count == 1
-    await client.send_json({"cmd": "cancel", "session": "stable-draft"})
-    await client.recv_event("cancelled")
+    await cancel(client, "stable-draft")
     client.close()
 
 
 async def test_streaming_pipeline_end_to_end(engine, segments):
-    eng, sock = engine
     cleanup = FakeCleanup()
-    eng.cleanup = cleanup
-    client = await connect(sock)
-    await client.recv_event("ready")
+    eng, client = await connect_with(engine, cleanup)
 
-    await client.send_json({"cmd": "start", "session": "st1", "context": {"stream_typing": True}})
-    partials = []
-    for _ in range(4):
-        await client.send_audio(AUDIO)
+    await start(client, "st1", {"stream_typing": True}, chunks=4)
     # Raw words appear immediately; each completed cleanup then replaces only
     # the stable prefix while the unconfirmed tail remains visible.
+    partials = []
     while not partials or partials[-1] != f"<{SEG1}> <{SEG2}>":
         evt = await client.recv(timeout=5)
         if evt.get("event") == "partial":
@@ -288,7 +300,7 @@ async def test_streaming_pipeline_end_to_end(engine, segments):
     assert final["raw"] == f"{SEG1} {SEG2} {TAIL}"
 
     # three chunk cleanups: seg1, seg2, tail — seg2 and tail carry seam context
-    assert [c[0] for c in cleanup.calls] == [SEG1, SEG2, TAIL]
+    assert cleanup.raws() == [SEG1, SEG2, TAIL]
     assert "Previous text (context only" not in cleanup.calls[0][1]
     assert f"<{SEG1}>" in cleanup.calls[1][1]
     assert "Previous text (context only, do NOT repeat it)" in cleanup.calls[1][1]
@@ -297,20 +309,12 @@ async def test_streaming_pipeline_end_to_end(engine, segments):
     client.close()
 
 
-async def test_mid_session_cleanup_timeout_falls_back_before_recovery(
-    engine,
-    segments,
-):
-    eng, sock = engine
+async def test_mid_session_cleanup_timeout_falls_back_before_recovery(engine, segments):
     cleanup = HardTimeoutThenRecoveringCleanup()
+    eng, client = await connect_with(engine, cleanup)
     cleanup.is_finalizing = lambda: eng._finalizing
-    eng.cleanup = cleanup
-    client = await connect(sock)
-    await client.recv_event("ready")
 
-    await client.send_json({"cmd": "start", "session": "recover-final", "context": {}})
-    for _ in range(2):  # close the first fake streaming segment
-        await client.send_audio(AUDIO)
+    await start(client, "recover-final", chunks=2)  # close the first fake segment
     await asyncio.wait_for(cleanup.timed_out.wait(), 1)
     await client.send_json({"cmd": "stop", "session": "recover-final"})
 
@@ -332,32 +336,15 @@ async def test_real_cleanup_timeout_finalizes_then_recovers_for_next_session(
     engine,
     monkeypatch,
 ):
-    hanging = "__hang__ alpha one two three four five six"
-    monkeypatch.setenv("VELORA_FAKE_STT_SEGMENTS", hanging)
-    monkeypatch.setenv("VELORA_FAKE_STT_TEXT", TAIL)
+    fake_speech(monkeypatch, "__hang__ alpha one two three four five six", tail=TAIL)
     monkeypatch.setattr(cleanup_process_mod, "adaptive_timeout_ms", lambda _raw: 50)
-    eng, sock = engine
-    cleanup = CleanupProcess(
-        "fake",
-        worker_command=fixture_command(),
-        hard_timeout_grace_s=0.05,
-        queue_timeout_s=0.2,
-        cancel_grace_s=0.1,
+    eng, client = await connect_with(engine)
+    async with real_cleanup(
+        eng, hard_timeout_grace_s=0.05, cancel_grace_s=0.1,
         on_unhealthy=eng._queue_cleanup_unhealthy_restart,
-    )
-    await cleanup.load_async("warm prompt")
-    eng.cleanup = cleanup
-    client = await connect(sock)
-    await client.recv_event("ready")
-    try:
-        await client.send_json({"cmd": "start", "session": "real-timeout", "context": {}})
-        for _ in range(2):
-            await client.send_audio(AUDIO)
-        for _ in range(200):
-            if not cleanup.loaded:
-                break
-            await asyncio.sleep(0.005)
-        assert cleanup.loaded is False
+    ) as cleanup:
+        await start(client, "real-timeout", chunks=2)
+        await wait_for(lambda: not cleanup.loaded, timeout_s=1.0)
 
         await client.send_json({"cmd": "stop", "session": "real-timeout"})
         transcript = await client.recv_event("transcript")
@@ -368,42 +355,31 @@ async def test_real_cleanup_timeout_finalizes_then_recovers_for_next_session(
         assert final["cleanup_recovery_wait_ms"] == 0
         assert final["total_ms"] < 1_000
 
-        for _ in range(400):
-            if cleanup.loaded:
-                break
-            await asyncio.sleep(0.005)
-        assert cleanup.loaded is True
+        await wait_for(lambda: cleanup.loaded, timeout_s=2.0)
 
         monkeypatch.setenv("VELORA_FAKE_STT_SEGMENTS", SEG1)
-        await client.send_json({"cmd": "start", "session": "after-recovery", "context": {}})
-        for _ in range(2):
-            await client.send_audio(AUDIO)
-        await client.send_json({"cmd": "stop", "session": "after-recovery"})
-        recovered = await client.recv_event("final")
+        recovered = await dictate(client, "after-recovery", chunks=2)
         assert recovered["cleanup_applied"] is True
         assert SEG1.upper() in recovered["text"]
-    finally:
         client.close()
-        await cleanup.aclose()
-        eng.cleanup = None
 
 
-async def test_final_tail_replaces_only_unfinished_last_chunk(engine, segments):
-    eng, sock = engine
-    cleanup = PendingLastCleanup()
-    eng.cleanup = cleanup
-    client = await connect(sock)
-    await client.recv_event("ready")
+@pytest.mark.parametrize("merged_delay", [0.0, 0.08],
+                         ids=["at once", "outlasting the gather timeout"])
+async def test_final_tail_replaces_only_unfinished_last_chunk(
+    engine, segments, monkeypatch, merged_delay
+):
+    """Stop cancels a last chunk still in cleanup and cleans it again merged
+    with the tail, under that call's own budget, not the gather timeout."""
+    if merged_delay:
+        monkeypatch.setattr(server_mod, "STREAM_GATHER_TIMEOUT_S", 0.02)
+    cleanup = PendingLastCleanup(merged_delay=merged_delay)
+    _eng, client = await connect_with(engine, cleanup)
 
-    await client.send_json({"cmd": "start", "session": "tail-priority", "context": {}})
-    for _ in range(4):
-        await client.send_audio(AUDIO)
-    await asyncio.wait_for(cleanup.last_started.wait(), 1)
-    await client.send_json({"cmd": "stop", "session": "tail-priority"})
-    final = await client.recv_event("final")
+    final = await stop_once(client, "tail-priority", cleanup.started)
 
     merged = f"{SEG2} {TAIL}"
-    assert [raw for raw, _prompt in cleanup.calls] == [SEG1, SEG2, merged]
+    assert cleanup.raws() == [SEG1, SEG2, merged]
     assert final["text"] == f"<{SEG1}> <{merged}>."
     assert final["cleanup_applied"] is True
     assert cleanup.cancel_events[1] is not None
@@ -412,76 +388,25 @@ async def test_final_tail_replaces_only_unfinished_last_chunk(engine, segments):
     client.close()
 
 
-async def test_priority_tail_uses_its_own_generation_budget(
-    engine,
-    segments,
-    monkeypatch,
-):
-    monkeypatch.setattr(server_mod, "STREAM_GATHER_TIMEOUT_S", 0.02)
-    eng, sock = engine
-    cleanup = PendingLastCleanup(merged_delay=0.08)
-    eng.cleanup = cleanup
-    client = await connect(sock)
-    await client.recv_event("ready")
-
-    await client.send_json({"cmd": "start", "session": "tail-budget", "context": {}})
-    for _ in range(4):
-        await client.send_audio(AUDIO)
-    await asyncio.wait_for(cleanup.last_started.wait(), 1)
-    await client.send_json({"cmd": "stop", "session": "tail-budget"})
-    final = await client.recv_event("final")
-
-    merged = f"{SEG2} {TAIL}"
-    assert [raw for raw, _prompt in cleanup.calls] == [SEG1, SEG2, merged]
-    assert final["text"] == f"<{SEG1}> <{merged}>."
-    assert final["cleanup_applied"] is True
-    client.close()
-
-
 async def test_unapplied_priority_tail_uses_whole_text_fallback(engine, segments):
-    eng, sock = engine
     cleanup = PendingLastCleanup(fail_merged=True)
-    eng.cleanup = cleanup
-    client = await connect(sock)
-    await client.recv_event("ready")
+    _eng, client = await connect_with(engine, cleanup)
 
-    await client.send_json({"cmd": "start", "session": "tail-fallback", "context": {}})
-    for _ in range(4):
-        await client.send_audio(AUDIO)
-    await asyncio.wait_for(cleanup.last_started.wait(), 1)
-    await client.send_json({"cmd": "stop", "session": "tail-fallback"})
-    final = await client.recv_event("final")
+    final = await stop_once(client, "tail-fallback", cleanup.started)
 
     raw = f"{SEG1} {SEG2} {TAIL}"
-    assert [call[0] for call in cleanup.calls][-1] == raw
+    assert cleanup.raws()[-1] == raw
     assert final["text"] == f"<{raw}>."
     assert final["cleanup_applied"] is True
     client.close()
 
 
-async def test_final_tail_cancel_then_merge_keeps_real_worker_warm(
-    engine,
-    monkeypatch,
-):
-    hanging = "__cancel__"
-    monkeypatch.setenv("VELORA_FAKE_STT_SEGMENTS", f"{SEG1}|{hanging}")
-    monkeypatch.setenv("VELORA_FAKE_STT_TEXT", TAIL)
-    eng, sock = engine
-    cleanup = CleanupProcess(
-        "fake",
-        worker_command=fixture_command(),
-        queue_timeout_s=0.2,
-        cancel_grace_s=0.2,
-    )
-    await cleanup.load_async("warm prompt")
-    original_pid = cleanup.pid
-    eng.cleanup = cleanup
-    client = await connect(sock)
-    await client.recv_event("ready")
-    try:
-        await client.send_json({"cmd": "start", "session": "real-tail-priority", "context": {}})
-        for _ in range(4):
-            await client.send_audio(AUDIO)
+async def test_final_tail_cancel_then_merge_keeps_real_worker_warm(engine, monkeypatch):
+    fake_speech(monkeypatch, SEG1, HANG, tail=TAIL)
+    eng, client = await connect_with(engine)
+    async with real_cleanup(eng) as cleanup:
+        original_pid = cleanup.pid
+        await start(client, "real-tail-priority", chunks=4)
         # First chunk completes immediately; the fixture holds the second until
         # it receives the production protocol's cooperative cancel.
         for _ in range(100):
@@ -496,113 +421,44 @@ async def test_final_tail_cancel_then_merge_keeps_real_worker_warm(
 
         assert final["cleanup_applied"] is True
         assert SEG1.upper() in final["text"]
-        assert f"{hanging} {TAIL}".upper() in final["text"]
+        assert f"{HANG} {TAIL}".upper() in final["text"]
         assert cleanup.pid == original_pid
         assert cleanup.loaded is True
-    finally:
         client.close()
-        await cleanup.aclose()
-        eng.cleanup = None
 
 
-async def test_romanize_fallback_waits_for_real_chunk_cancellation(
-    engine,
-    monkeypatch,
+@pytest.mark.parametrize("fallback", ["romanize", "stitch mismatch"])
+async def test_whole_text_fallback_waits_for_real_chunk_cancellation(
+    engine, monkeypatch, fallback
 ):
-    hanging = "__cancel__"
+    """A whole-text fallback at stop (a non-Latin tail to romanize, or chunks
+    that no longer stitch to the transcript) first lets the real worker cancel
+    its running chunk, so the worker stays warm rather than being replaced."""
+    romanize = fallback == "romanize"
     tail = (
         "यह अंतिम लंबा हिस्सा है और इसे रोमन में आना चाहिए क्योंकि पूरी "
         "बात को एक साथ समझना जरूरी है"
     )
-    monkeypatch.setenv("VELORA_FAKE_STT_SEGMENTS", f"{SEG1}|{hanging}")
-    monkeypatch.setenv("VELORA_FAKE_STT_TEXT", tail)
-    eng, sock = engine
-    eng.config.data["romanize_output"] = True
-    cleanup = CleanupProcess(
-        "fake",
-        worker_command=fixture_command(),
-        queue_timeout_s=0.2,
-        cancel_grace_s=0.2,
-    )
-    await cleanup.load_async("warm prompt")
-    original_pid = cleanup.pid
-    eng.cleanup = cleanup
-    client = await connect(sock)
-    await client.recv_event("ready")
-    try:
-        await client.send_json({"cmd": "start", "session": "romanize-cancel", "context": {}})
-        for _ in range(4):
-            await client.send_audio(AUDIO)
-        for _ in range(100):
-            if (
-                cleanup._pending
-                and eng.session is not None
-                and len(eng.session.chunk_raws) == 2
-            ):
-                break
-            await asyncio.sleep(0.01)
-        assert eng.session is not None and len(eng.session.chunk_raws) == 2
+    fake_speech(monkeypatch, SEG1, HANG, tail=tail if romanize else None)
+    eng, client = await connect_with(engine)
+    eng.config.data["romanize_output"] = romanize
+    async with real_cleanup(eng) as cleanup:
+        original_pid = cleanup.pid
+        await start(client, "fallback-cancel", chunks=4)
+        await wait_for(lambda: cleanup._pending and eng.session is not None
+                       and len(eng.session.chunk_raws) == 2, timeout_s=1.0)
+        if not romanize:
+            eng.session.chunk_raws[0] = "tampered integrity probe"
 
-        await client.send_json({"cmd": "stop", "session": "romanize-cancel"})
+        await client.send_json({"cmd": "stop", "session": "fallback-cancel"})
         final = await client.recv_event("final")
 
         assert final["cleanup_applied"] is True
         assert SEG1.upper() in final["text"]
-        assert hanging.upper() in final["text"]
+        assert HANG.upper() in final["text"]
         assert cleanup.pid == original_pid
         assert cleanup.loaded is True
-    finally:
         client.close()
-        await cleanup.aclose()
-        eng.cleanup = None
-
-
-async def test_stitch_mismatch_waits_for_real_chunk_cancellation(
-    engine,
-    monkeypatch,
-):
-    hanging = "__cancel__"
-    monkeypatch.setenv("VELORA_FAKE_STT_SEGMENTS", f"{SEG1}|{hanging}")
-    monkeypatch.delenv("VELORA_FAKE_STT_TEXT", raising=False)
-    eng, sock = engine
-    cleanup = CleanupProcess(
-        "fake",
-        worker_command=fixture_command(),
-        queue_timeout_s=0.2,
-        cancel_grace_s=0.2,
-    )
-    await cleanup.load_async("warm prompt")
-    original_pid = cleanup.pid
-    eng.cleanup = cleanup
-    client = await connect(sock)
-    await client.recv_event("ready")
-    try:
-        await client.send_json({"cmd": "start", "session": "stitch-cancel", "context": {}})
-        for _ in range(4):
-            await client.send_audio(AUDIO)
-        for _ in range(100):
-            if (
-                cleanup._pending
-                and eng.session is not None
-                and len(eng.session.chunk_raws) == 2
-            ):
-                break
-            await asyncio.sleep(0.01)
-        assert eng.session is not None and len(eng.session.chunk_raws) == 2
-        eng.session.chunk_raws[0] = "tampered integrity probe"
-
-        await client.send_json({"cmd": "stop", "session": "stitch-cancel"})
-        final = await client.recv_event("final")
-
-        assert final["cleanup_applied"] is True
-        assert SEG1.upper() in final["text"]
-        assert hanging.upper() in final["text"]
-        assert cleanup.pid == original_pid
-        assert cleanup.loaded is True
-    finally:
-        client.close()
-        await cleanup.aclose()
-        eng.cleanup = None
 
 
 async def test_stream_gather_timeout_cooperatively_cancels_before_fallback(
@@ -611,28 +467,19 @@ async def test_stream_gather_timeout_cooperatively_cancels_before_fallback(
 ):
     # An earlier chunk is still running at stop, so the bounded gather
     # applies (a lone last chunk with an empty tail gets its own budget).
-    monkeypatch.setenv("VELORA_FAKE_STT_SEGMENTS", f"{SEG1}|{SEG2}")
-    monkeypatch.delenv("VELORA_FAKE_STT_TEXT", raising=False)
+    fake_speech(monkeypatch, SEG1, SEG2)
     monkeypatch.setattr(server_mod, "STREAM_GATHER_TIMEOUT_S", 0.02)
-    eng, sock = engine
     cleanup = FirstCallHangsCleanup()
-    eng.cleanup = cleanup
-    client = await connect(sock)
-    await client.recv_event("ready")
+    _eng, client = await connect_with(engine, cleanup)
 
-    await client.send_json({"cmd": "start", "session": "gather-timeout", "context": {}})
-    for _ in range(4):
-        await client.send_audio(AUDIO)
-    await asyncio.wait_for(cleanup.started.wait(), 1)
-    await client.send_json({"cmd": "stop", "session": "gather-timeout"})
-    final = await client.recv_event("final")
+    final = await stop_once(client, "gather-timeout", cleanup.started)
 
     raw = f"{SEG1} {SEG2}"
     assert final["text"] == f"<{raw}>."
     assert final["cleanup_applied"] is True
     assert cleanup.cancel_events[0] is not None
     assert cleanup.cancel_events[0].is_set()
-    assert [call[0] for call in cleanup.calls] == [SEG1, raw]
+    assert cleanup.raws() == [SEG1, raw]
     client.close()
 
 
@@ -641,12 +488,7 @@ def test_join_chunks_keeps_generated_list_items_on_separate_lines():
         "I found three issues:",
         "1. Saving is slow.\n2. Search misses files.",
         "3. Errors give no recovery step.",
-    ]) == (
-        "I found three issues:\n"
-        "1. Saving is slow.\n"
-        "2. Search misses files.\n"
-        "3. Errors give no recovery step."
-    )
+    ]) == f"I found three issues:\n{NUMBERED_LIST}"
 
 
 def test_numbering_restart_detection_checks_model_output_without_rewriting_it():
@@ -656,116 +498,57 @@ def test_numbering_restart_detection_checks_model_output_without_rewriting_it():
     assert _numbering_restarts(["2. Second.", "3. Third."])
 
 
-def test_smart_partial_replaces_stable_raw_prefix_with_cleaned_text():
-    assert _project_partial(
+@pytest.mark.parametrize("raw,chunk_raws,chunk_texts,expected", [
+    pytest.param(
         "let's meet at 3 pm no wait make that 6 pm next topic",
-        ["let's meet at 3 pm no wait make that 6 pm"],
-        ["Let's meet at 6 p.m."],
-    ) == "Let's meet at 6 p.m. next topic"
-
-
-def test_smart_partial_keeps_raw_when_chunk_mapping_is_not_exact():
-    raw = "a newly decoded hypothesis"
-    assert _project_partial(raw, ["different segment"], ["Clean."]) == raw
-
-
-def test_smart_partial_uses_only_contiguous_completed_chunks():
-    assert _project_partial(
-        f"{SEG1} {SEG2} {TAIL}",
-        [SEG1, SEG2],
-        ["Clean alpha."],
-    ) == f"Clean alpha. {SEG2} {TAIL}"
+        ["let's meet at 3 pm no wait make that 6 pm"], ["Let's meet at 6 p.m."],
+        "Let's meet at 6 p.m. next topic",
+        id="the stable raw prefix becomes its cleaned text"),
+    pytest.param(
+        "a newly decoded hypothesis", ["different segment"], ["Clean."],
+        "a newly decoded hypothesis",
+        id="raw is kept when the chunk mapping is not exact"),
+    pytest.param(
+        f"{SEG1} {SEG2} {TAIL}", [SEG1, SEG2], ["Clean alpha."],
+        f"Clean alpha. {SEG2} {TAIL}",
+        id="only contiguous completed chunks are replaced"),
+])
+def test_smart_partial_projection(raw, chunk_raws, chunk_texts, expected):
+    assert _project_partial(raw, chunk_raws, chunk_texts) == expected
 
 
 async def test_streaming_numbering_restart_falls_back_to_whole_text(engine, monkeypatch):
-    monkeypatch.setenv("VELORA_FAKE_STT_SEGMENTS", f"{SEG1}|{SEG2}")
-    monkeypatch.delenv("VELORA_FAKE_STT_TEXT", raising=False)
-    eng, sock = engine
+    fake_speech(monkeypatch, SEG1, SEG2)
     cleanup = RestartingListCleanup()
-    eng.cleanup = cleanup
-    client = await connect(sock)
-    await client.recv_event("ready")
+    _eng, client = await connect_with(engine, cleanup)
 
-    await run_dictation(
-        client,
-        "streaming-list-restart",
-        chunks=4,
-        context={"bundle_id": "com.apple.Terminal", "app_name": "Terminal"},
-    )
-    final = await client.recv_event("final")
-    raw = f"{SEG1} {SEG2}"
+    final = await dictate(client, "streaming-list-restart", TERMINAL, chunks=4)
 
-    assert [call[0] for call in cleanup.calls] == [SEG1, SEG2, raw]
+    assert cleanup.raws() == [SEG1, SEG2, f"{SEG1} {SEG2}"]
     assert "continue with the next number; never restart at 1" in cleanup.calls[1][1]
-    assert final["text"] == (
-        "1. Saving is slow.\n"
-        "2. Search misses files.\n"
-        "3. Errors give no recovery step."
-    )
+    assert final["text"] == NUMBERED_LIST
     client.close()
 
 
-async def test_short_first_segment_does_not_disable_long_session_streaming(engine, monkeypatch):
-    eng, sock = engine
-    short_first = "alpha beta"
-    monkeypatch.setenv("VELORA_FAKE_STT_SEGMENTS", f"{short_first}|{SEG2}")
-    monkeypatch.setenv("VELORA_FAKE_STT_TEXT", TAIL)
+@pytest.mark.parametrize("first,context,romanize", [
+    pytest.param("alpha beta", {}, False, id="short first segment"),
+    pytest.param("alpha beta", TERMINAL, False, id="short first segment in Terminal"),
+    # The Romanize preference applies only to non-Latin speech: English keeps
+    # during-recording cleanup instead of one whole-text generation after stop.
+    pytest.param(SEG1, {}, True, id="Latin speech with Romanize on"),
+])
+async def test_long_session_keeps_chunk_streaming(engine, monkeypatch, first, context, romanize):
+    fake_speech(monkeypatch, first, SEG2, tail=TAIL)
     cleanup = FakeCleanup()
-    eng.cleanup = cleanup
-    client = await connect(sock)
-    await client.recv_event("ready")
+    eng, client = await connect_with(engine, cleanup)
+    eng.config.data["romanize_output"] = romanize
 
-    await run_dictation(client, "short-first", chunks=4)
-    final = await client.recv_event("final")
+    final = await dictate(client, "keeps-streaming", context, chunks=4)
 
-    assert [call[0] for call in cleanup.calls] == [short_first, SEG2, TAIL]
-    assert final["text"] == f"<{short_first}> <{SEG2}> <{TAIL}>."
-    assert final["cleanup_applied"] is True
-    client.close()
-
-
-async def test_short_first_terminal_segment_keeps_long_session_streaming(engine, monkeypatch):
-    eng, sock = engine
-    short_first = "alpha beta"
-    monkeypatch.setenv("VELORA_FAKE_STT_SEGMENTS", f"{short_first}|{SEG2}")
-    monkeypatch.setenv("VELORA_FAKE_STT_TEXT", TAIL)
-    cleanup = FakeCleanup()
-    eng.cleanup = cleanup
-    client = await connect(sock)
-    await client.recv_event("ready")
-
-    await run_dictation(
-        client,
-        "short-first-terminal",
-        chunks=4,
-        context={"bundle_id": "com.apple.Terminal", "app_name": "Terminal"},
-    )
-    final = await client.recv_event("final")
-
-    assert [call[0] for call in cleanup.calls] == [short_first, SEG2, TAIL]
-    assert final["text"] == f"<{short_first}> <{SEG2}> <{TAIL}>."
-    assert final["cleanup_applied"] is True
-    client.close()
-
-
-async def test_romanize_enabled_keeps_latin_long_session_streaming(engine, segments):
-    """The Romanize preference applies only to non-Latin speech. English must
-    keep the during-recording cleanup path instead of paying one whole-text
-    generation after stop."""
-    eng, sock = engine
-    eng.config.data["romanize_output"] = True
-    cleanup = FakeCleanup()
-    eng.cleanup = cleanup
-    client = await connect(sock)
-    await client.recv_event("ready")
-
-    await run_dictation(client, "romanize-latin", chunks=4)
-    final = await client.recv_event("final")
-
-    assert [call[0] for call in cleanup.calls] == [SEG1, SEG2, TAIL]
+    assert cleanup.raws() == [first, SEG2, TAIL]
     # Chunk cleanups copy their segment, so they decode with copied drafts.
     assert cleanup.copy_draft_calls == [True, True, True]
-    assert final["text"] == f"<{SEG1}> <{SEG2}> <{TAIL}>."
+    assert final["text"] == f"<{first}> <{SEG2}> <{TAIL}>."
     assert final["cleanup_applied"] is True
     client.close()
 
@@ -773,20 +556,15 @@ async def test_romanize_enabled_keeps_latin_long_session_streaming(engine, segme
 async def test_romanize_enabled_non_latin_uses_whole_text_path(engine, monkeypatch):
     segment = "यह पहली समस्या है और इसे पूरा रखना है"
     tail = "यह दूसरा वाक्य है"
-    monkeypatch.setenv("VELORA_FAKE_STT_SEGMENTS", segment)
-    monkeypatch.setenv("VELORA_FAKE_STT_TEXT", tail)
-    eng, sock = engine
-    eng.config.data["romanize_output"] = True
+    fake_speech(monkeypatch, segment, tail=tail)
     cleanup = FakeCleanup()
-    eng.cleanup = cleanup
-    client = await connect(sock)
-    await client.recv_event("ready")
+    eng, client = await connect_with(engine, cleanup)
+    eng.config.data["romanize_output"] = True
 
-    await run_dictation(client, "romanize-non-latin", chunks=2)
-    final = await client.recv_event("final")
+    final = await dictate(client, "romanize-non-latin", chunks=2)
     raw = f"{segment} {tail}"
 
-    assert [call[0] for call in cleanup.calls] == [raw]
+    assert cleanup.raws() == [raw]
     # Transliteration does not copy its input.
     assert cleanup.copy_draft_calls == [False]
     assert final["text"] == f"<{raw}>"
@@ -794,51 +572,24 @@ async def test_romanize_enabled_non_latin_uses_whole_text_path(engine, monkeypat
     client.close()
 
 
-async def test_romanize_latin_segment_with_non_latin_tail_uses_whole_text(engine, monkeypatch):
-    tail = (
-        "यह दूसरी समस्या है और इसे पूरा रखना है क्योंकि यह अंतिम लंबा हिस्सा है "
-        "और इसे रोमन में आना चाहिए"
-    )
-    monkeypatch.setenv("VELORA_FAKE_STT_SEGMENTS", SEG1)
-    monkeypatch.setenv("VELORA_FAKE_STT_TEXT", tail)
-    eng, sock = engine
-    eng.config.data["romanize_output"] = True
-    cleanup = FakeCleanup()
-    eng.cleanup = cleanup
-    client = await connect(sock)
-    await client.recv_event("ready")
-
-    await run_dictation(client, "romanize-mixed-tail", chunks=2)
-    final = await client.recv_event("final")
-    raw = f"{SEG1} {tail}"
-
-    # The Latin segment may be pre-cleaned during speech, but the unseen Hindi
-    # tail must make finalize discard that assembly and romanize the FULL raw.
-    assert [call[0] for call in cleanup.calls] == [SEG1, raw]
-    assert final["text"] == f"<{raw}>"
-    assert final["cleanup_applied"] is True
-    client.close()
-
-
-async def test_native_script_tail_uses_whole_text_multilingual_cleanup(engine, monkeypatch):
+@pytest.mark.parametrize("romanize", [True, False],
+                         ids=["romanized", "kept in its own script"])
+async def test_non_latin_tail_after_a_latin_segment_uses_whole_text(engine, monkeypatch, romanize):
+    """The Latin segment may be pre-cleaned during speech, but an unseen Hindi
+    tail makes finalize discard that assembly and clean the FULL raw text."""
     tail = (
         "यह दूसरी समस्या है और इसे पूरा रखना है क्योंकि यह अंतिम लंबा हिस्सा है "
         "और इसकी भाषा तथा सूची की संरचना नहीं बदलनी चाहिए"
     )
-    monkeypatch.setenv("VELORA_FAKE_STT_SEGMENTS", SEG1)
-    monkeypatch.setenv("VELORA_FAKE_STT_TEXT", tail)
-    eng, sock = engine
-    eng.config.data["romanize_output"] = False
+    fake_speech(monkeypatch, SEG1, tail=tail)
     cleanup = FakeCleanup()
-    eng.cleanup = cleanup
-    client = await connect(sock)
-    await client.recv_event("ready")
+    eng, client = await connect_with(engine, cleanup)
+    eng.config.data["romanize_output"] = romanize
 
-    await run_dictation(client, "native-script-tail", chunks=2)
-    final = await client.recv_event("final")
+    final = await dictate(client, "non-latin-tail", chunks=2)
     raw = f"{SEG1} {tail}"
 
-    assert [call[0] for call in cleanup.calls] == [SEG1, raw]
+    assert cleanup.raws() == [SEG1, raw]
     assert final["text"] == f"<{raw}>"
     assert final["cleanup_applied"] is True
     client.close()
@@ -859,17 +610,10 @@ async def test_cleanup_allows_only_global_and_active_mode_vocabulary(engine, seg
     await eng._apply_formatting(
         "one two three four five six seven", None, None, None, [])
     assert cleanup.allowed_terms_calls[-1] == ["GlobalTerm"]
-    assert "InactiveTerm" not in cleanup.allowed_terms_calls[-1]
 
-    client = await connect(sock)
-    await client.recv_event("ready")
-    await run_dictation(client, "active-mode-vocab", chunks=4, context={"mode": "Code"})
-    await client.recv_event("final")
-    assert cleanup.allowed_terms_calls
-    assert all(
-        terms == ["GlobalTerm", "ModeOnlyTerm"]
-        for terms in cleanup.allowed_terms_calls[-2:]
-    )
+    client = await ready_client(sock)
+    await dictate(client, "active-mode-vocab", {"mode": "Code"}, chunks=4)
+    assert cleanup.allowed_terms_calls[-2:] == [["GlobalTerm", "ModeOnlyTerm"]] * 2
     client.close()
 
 
@@ -888,31 +632,23 @@ async def test_cleanup_allows_sanitized_screen_terms(engine, segments):
         "one two three four five six seven", None, None, None, entities)
     assert cleanup.allowed_terms_calls[-1] == ["GlobalTerm", "Codex", "Vishant"]
 
-    client = await connect(sock)
-    await client.recv_event("ready")
-    await run_dictation(client, "screen-vocab", chunks=4, context={"entities": entities})
-    await client.recv_event("final")
+    client = await ready_client(sock)
+    await dictate(client, "screen-vocab", {"entities": entities}, chunks=4)
     assert cleanup.allowed_terms_calls[-2:] == [["GlobalTerm", "Codex", "Vishant"]] * 2
     client.close()
 
 
 async def test_retraction_segment_merges_with_previous(engine, monkeypatch):
-    eng, sock = engine
-    seg2 = "no wait make that six pm on monday"
-    monkeypatch.setenv("VELORA_FAKE_STT_SEGMENTS", f"{SEG1}|{seg2}")
-    monkeypatch.delenv("VELORA_FAKE_STT_TEXT", raising=False)  # no tail
+    fake_speech(monkeypatch, SEG1, RETRACTION)
     cleanup = FakeCleanup(delay=0.2)  # slow: first task still pending at merge
-    eng.cleanup = cleanup
-    client = await connect(sock)
-    await client.recv_event("ready")
+    _eng, client = await connect_with(engine, cleanup)
 
-    await run_dictation(client, "st2", chunks=4)
-    final = await client.recv_event("final")
-    merged = f"{SEG1} {seg2}"
+    final = await dictate(client, "st2", chunks=4)
+    merged = f"{SEG1} {RETRACTION}"
     # the retraction segment was NOT cleaned alone: one merged chunk
     assert final["text"] == f"<{merged}>."
-    assert merged in [c[0] for c in cleanup.calls]
-    assert seg2 not in [c[0] for c in cleanup.calls]  # never cleaned in isolation
+    assert merged in cleanup.raws()
+    assert RETRACTION not in cleanup.raws()  # never cleaned in isolation
     assert cleanup.cancel_events[0] is not None
     assert cleanup.cancel_events[0].is_set()  # replaced worker was cooperatively stopped
     assert cleanup.cancel_events[-1] is not None
@@ -920,100 +656,55 @@ async def test_retraction_segment_merges_with_previous(engine, monkeypatch):
     client.close()
 
 
-async def test_retraction_merge_waits_for_real_worker_cancellation(
-    engine,
-    monkeypatch,
-):
-    hanging = "__cancel__"
-    correction = "no wait make that six pm on monday"
-    monkeypatch.setenv(
-        "VELORA_FAKE_STT_SEGMENTS",
-        f"{hanging}|{correction}",
-    )
-    monkeypatch.delenv("VELORA_FAKE_STT_TEXT", raising=False)
-    eng, sock = engine
-    cleanup = CleanupProcess(
-        "fake",
-        worker_command=fixture_command(),
-        queue_timeout_s=0.2,
-        cancel_grace_s=0.2,
-    )
-    await cleanup.load_async("warm prompt")
-    original_pid = cleanup.pid
-    eng.cleanup = cleanup
-    client = await connect(sock)
-    await client.recv_event("ready")
-    try:
-        await run_dictation(client, "real-retraction-cancel", chunks=4)
-        final = await client.recv_event("final")
+async def test_retraction_merge_waits_for_real_worker_cancellation(engine, monkeypatch):
+    fake_speech(monkeypatch, HANG, RETRACTION)
+    eng, client = await connect_with(engine)
+    async with real_cleanup(eng) as cleanup:
+        original_pid = cleanup.pid
+        final = await dictate(client, "real-retraction-cancel", chunks=4)
 
-        merged = f"{hanging} {correction}"
-        assert merged.upper() in final["text"]
+        assert f"{HANG} {RETRACTION}".upper() in final["text"]
         assert final["cleanup_applied"] is True
         assert cleanup.pid == original_pid
         assert cleanup.loaded is True
-    finally:
         client.close()
-        await cleanup.aclose()
-        eng.cleanup = None
 
 
 async def test_cancel_cancels_chunk_tasks(engine, segments):
-    eng, sock = engine
-    eng.cleanup = FakeCleanup(delay=5.0)  # tasks will still be pending
-    client = await connect(sock)
-    await client.recv_event("ready")
+    cleanup = FakeCleanup(delay=5.0)  # tasks will still be pending
+    eng, client = await connect_with(engine, cleanup)
 
-    await client.send_json({"cmd": "start", "session": "st3", "context": {}})
-    for _ in range(4):
-        await client.send_audio(AUDIO)
-    for _ in range(100):
-        if eng.session is not None and eng.session.chunk_tasks:
-            break
-        await asyncio.sleep(0.01)
+    await start(client, "st3", chunks=4)
+    await wait_for(lambda: eng.session is not None and eng.session.chunk_tasks, timeout_s=1.0)
     tasks = list(eng.session.chunk_tasks)
-    assert tasks
-    await client.send_json({"cmd": "cancel", "session": "st3"})
-    await client.recv_event("cancelled")
+    await cancel(client, "st3")
     await asyncio.sleep(0.05)  # let cancellation propagate
     assert all(t.cancelled() for t in tasks)
     assert eng.session is None
-    assert eng.cleanup.cancel_events
-    assert all(event is not None and event.is_set() for event in eng.cleanup.cancel_events)
+    assert cleanup.cancel_events
+    assert all(event is not None and event.is_set() for event in cleanup.cancel_events)
 
     # engine healthy: a fresh (non-streaming) dictation completes
-    eng.cleanup.delay = 0.0
-    await client.send_json({"cmd": "start", "session": "st3b", "context": {}})
-    await client.send_audio(AUDIO)
-    await client.send_json({"cmd": "stop", "session": "st3b"})
-    final = await client.recv_event("final")
+    cleanup.delay = 0.0
+    final = await dictate(client, "st3b")
     assert final["session"] == "st3b"
     client.close()
 
 
 async def test_streaming_cleanup_off_uses_whole_text_path(engine, segments):
-    eng, sock = engine
-    eng.config.data["streaming_cleanup"] = False
     cleanup = FakeCleanup()
-    eng.cleanup = cleanup
-    client = await connect(sock)
-    await client.recv_event("ready")
+    eng, client = await connect_with(engine, cleanup)
+    eng.config.data["streaming_cleanup"] = False
 
-    await client.send_json({"cmd": "start", "session": "st4", "context": {"stream_typing": True}})
-    partial_seen = False
-    for _ in range(4):
-        await client.send_audio(AUDIO)
+    await start(client, "st4", {"stream_typing": True}, chunks=4)
     # Stream Typing still receives raw segments when chunk cleanup is off.
-    evt = await client.recv(timeout=5)
-    if evt.get("event") == "partial":
-        partial_seen = True
-    assert partial_seen
+    assert (await client.recv(timeout=5)).get("event") == "partial"
     await client.send_json({"cmd": "stop", "session": "st4"})
 
     final = await client.recv_event("final")
     raw = f"{SEG1} {SEG2} {TAIL}"
     # exactly the legacy path: ONE cleanup over the whole raw text
-    assert [c[0] for c in cleanup.calls] == [raw]
+    assert cleanup.raws() == [raw]
     assert cleanup.copy_draft_calls == [True]
     assert final["text"] == f"<{raw}>."
     assert final["cleanup_applied"] is True
@@ -1023,13 +714,10 @@ async def test_streaming_cleanup_off_uses_whole_text_path(engine, segments):
 async def test_streaming_falls_back_when_cleanup_missing(engine, segments):
     """No cleanup LLM at all: segments are preview-only and the final result
     is the deterministic whole-text path (exactly as before this feature)."""
-    eng, sock = engine
+    eng, client = await connect_with(engine)
     assert eng.cleanup is None  # fake_stt never loads one
-    client = await connect(sock)
-    await client.recv_event("ready")
 
-    await run_dictation(client, "st5", chunks=4)
-    final = await client.recv_event("final")
+    final = await dictate(client, "st5", chunks=4)
     raw = f"{SEG1} {SEG2} {TAIL}"
     assert final["raw"] == raw
     assert final["cleanup_applied"] is False
@@ -1038,32 +726,20 @@ async def test_streaming_falls_back_when_cleanup_missing(engine, segments):
 
 
 async def test_glossary_initial_prompt_set_from_start_entities(engine, monkeypatch):
-    eng, sock = engine
+    eng, client = await connect_with(engine)
     eng.config.data["vocabulary"] = ["Velora"]
-    client = await connect(sock)
-    await client.recv_event("ready")
 
-    await client.send_json({
-        "cmd": "start", "session": "g1",
-        "context": {"entities": [
-            {"type": "person", "value": "Priya Sharma"},
-            {"type": "nearby", "value": "do not use this"},
-        ]},
-    })
-    for _ in range(50):
-        if eng.session is not None:
-            break
-        await asyncio.sleep(0.01)
+    await start(client, "g1", {"entities": [
+        {"type": "person", "value": "Priya Sharma"},
+        {"type": "nearby", "value": "do not use this"},
+    ]}, chunks=0)
+    await wait_for(lambda: eng.session is not None, timeout_s=0.5)
     assert eng.stt.initial_prompt == "Velora, Priya Sharma."
-    await client.send_json({"cmd": "cancel", "session": "g1"})
-    await client.recv_event("cancelled")
+    await cancel(client, "g1")
 
     # no vocab and no entities → prompt cleared
     eng.config.data["vocabulary"] = []
-    await client.send_json({"cmd": "start", "session": "g2", "context": {}})
-    await client.send_audio(AUDIO)
-    await client.send_json({"cmd": "stop", "session": "g2"})
-    await client.recv_event("final")
+    await dictate(client, "g2")
     assert eng.stt.initial_prompt is None
     client.close()
 
@@ -1072,75 +748,29 @@ async def test_chunk_llm_receives_converted_breaks(engine, monkeypatch):
     # The original regression: chunks reached the model RAW, literal "new
     # line" words included. They must arrive converted, with breaks as the
     # ⏎ transport marker, and decode back to a real newline in the final.
-    seg = "alpha item speed new line beta item privacy stays here"
-    monkeypatch.setenv("VELORA_FAKE_STT_SEGMENTS", seg)
-    monkeypatch.setenv("VELORA_FAKE_STT_TEXT", TAIL)
-    eng, sock = engine
+    fake_speech(monkeypatch, "alpha item speed new line beta item privacy stays here", tail=TAIL)
     cleanup = FakeCleanup()
-    eng.cleanup = cleanup
-    client = await connect(sock)
-    await client.recv_event("ready")
-    await run_dictation(client, "brk")
-    await client.recv_event("transcript")
-    final = await client.recv_event("final")
-    sent = cleanup.calls[0][0]
+    _eng, client = await connect_with(engine, cleanup)
+    final = await dictate(client, "brk", chunks=6)
+    sent = cleanup.raws()[0]
     assert "new line" not in sent.lower()
     assert "⏎" in sent
     assert "\n" in final["text"]
     client.close()
 
 
-class SlowLastCleanup(FakeCleanup):
-    """The last segment's cleanup is still running at stop and finishes a
-    little later: after the 1.5 s gather limit, within its own budget."""
-
-    def __init__(self, last_delay: float, last_applied: bool = True):
-        super().__init__()
-        self.last_started = asyncio.Event()
-        self.last_delay = last_delay
-        self.last_applied = last_applied
-
-    async def cleanup(
-        self, raw, system_prompt, timeout_ms=None, check_ratio=True,
-        cancel_event=None, allowed_terms=None, prefix_candidates=None,
-        copy_draft=False, queue_timeout_s=None, examples=None,
-    ):
-        self.calls.append((raw, system_prompt))
-        self.cancel_events.append(cancel_event)
-        self.allowed_terms_calls.append(allowed_terms)
-        self.copy_draft_calls.append(copy_draft)
-        if raw == SEG2:
-            self.last_started.set()
-            await asyncio.sleep(self.last_delay)
-            if not self.last_applied:
-                return CleanupResult(text=raw, applied=False, ms=7, reason="test")
-        return CleanupResult(text=f"<{raw}>", applied=True, ms=7)
-
-
-async def test_empty_tail_waits_for_the_last_chunk_with_its_own_budget(
-    engine,
-    monkeypatch,
-):
+async def test_empty_tail_waits_for_the_last_chunk_with_its_own_budget(engine, monkeypatch):
     # A pause before stop closes the last segment moments before stop: the
     # tail is empty and only that segment's cleanup is still running. Waiting
     # for it is cheaper than cleaning the whole text again.
-    monkeypatch.setenv("VELORA_FAKE_STT_SEGMENTS", f"{SEG1}|{SEG2}")
-    monkeypatch.setenv("VELORA_FAKE_STT_TEXT", "")
+    fake_speech(monkeypatch, SEG1, SEG2, tail="")
     monkeypatch.setattr(server_mod, "STREAM_GATHER_TIMEOUT_S", 0.02)
-    eng, sock = engine
     cleanup = SlowLastCleanup(last_delay=0.08)
-    eng.cleanup = cleanup
-    client = await connect(sock)
-    await client.recv_event("ready")
+    _eng, client = await connect_with(engine, cleanup)
 
-    await client.send_json({"cmd": "start", "session": "empty-tail", "context": {}})
-    for _ in range(4):
-        await client.send_audio(AUDIO)
-    await asyncio.wait_for(cleanup.last_started.wait(), 1)
-    await client.send_json({"cmd": "stop", "session": "empty-tail"})
-    final = await client.recv_event("final")
+    final = await stop_once(client, "empty-tail", cleanup.started)
 
-    assert [raw for raw, _prompt in cleanup.calls] == [SEG1, SEG2]
+    assert cleanup.raws() == [SEG1, SEG2]
     assert final["text"] == f"<{SEG1}> <{SEG2}>."
     assert final["cleanup_applied"] is True
     client.close()
@@ -1148,31 +778,22 @@ async def test_empty_tail_waits_for_the_last_chunk_with_its_own_budget(
 
 async def test_empty_tail_last_chunk_past_its_budget_falls_back(engine, monkeypatch):
     # The wait on a lone last chunk is bounded by its own budget (shrunk
-    # here to 0.3 s); past it, the chunk is cancelled before whole-text
+    # here to 0.05 s); past it, the chunk is cancelled before whole-text
     # cleanup, as on the gather path.
-    monkeypatch.setenv("VELORA_FAKE_STT_SEGMENTS", SEG1)
-    monkeypatch.delenv("VELORA_FAKE_STT_TEXT", raising=False)
+    fake_speech(monkeypatch, SEG1)
     monkeypatch.setattr(server_mod, "STREAM_GATHER_TIMEOUT_S", 0.02)
     monkeypatch.setattr(server_mod, "adaptive_timeout_ms", lambda _text: 50)
     monkeypatch.setattr(server_mod, "HARD_TIMEOUT_GRACE_S", 0.0)
     monkeypatch.setattr(server_mod, "QUEUE_TIMEOUT_S", 0.0)
-    eng, sock = engine
     cleanup = FirstCallHangsCleanup()
-    eng.cleanup = cleanup
-    client = await connect(sock)
-    await client.recv_event("ready")
+    _eng, client = await connect_with(engine, cleanup)
 
-    await client.send_json({"cmd": "start", "session": "empty-tail-budget", "context": {}})
-    for _ in range(2):
-        await client.send_audio(AUDIO)
-    await asyncio.wait_for(cleanup.started.wait(), 1)
-    await client.send_json({"cmd": "stop", "session": "empty-tail-budget"})
-    final = await client.recv_event("final")
+    final = await stop_once(client, "empty-tail-budget", cleanup.started, chunks=2)
 
     assert final["text"] == f"<{SEG1}>."
     assert cleanup.cancel_events[0] is not None
     assert cleanup.cancel_events[0].is_set()
-    assert [call[0] for call in cleanup.calls] == [SEG1, SEG1]
+    assert cleanup.raws() == [SEG1, SEG1]
     client.close()
 
 
@@ -1180,22 +801,13 @@ async def test_empty_tail_last_chunk_not_applied_falls_back(engine, monkeypatch)
     # The waited-for last chunk fell back to deterministic cleanup. Like the
     # merged-tail path, the final then cleans the whole text instead of
     # stitching an uncleaned segment in.
-    monkeypatch.setenv("VELORA_FAKE_STT_SEGMENTS", f"{SEG1}|{SEG2}")
-    monkeypatch.setenv("VELORA_FAKE_STT_TEXT", "")
+    fake_speech(monkeypatch, SEG1, SEG2, tail="")
     monkeypatch.setattr(server_mod, "STREAM_GATHER_TIMEOUT_S", 0.02)
-    eng, sock = engine
     cleanup = SlowLastCleanup(last_delay=0.08, last_applied=False)
-    eng.cleanup = cleanup
-    client = await connect(sock)
-    await client.recv_event("ready")
+    _eng, client = await connect_with(engine, cleanup)
 
-    await client.send_json({"cmd": "start", "session": "empty-tail-raw", "context": {}})
-    for _ in range(4):
-        await client.send_audio(AUDIO)
-    await asyncio.wait_for(cleanup.last_started.wait(), 1)
-    await client.send_json({"cmd": "stop", "session": "empty-tail-raw"})
-    final = await client.recv_event("final")
+    final = await stop_once(client, "empty-tail-raw", cleanup.started)
 
-    assert [raw for raw, _prompt in cleanup.calls] == [SEG1, SEG2, f"{SEG1} {SEG2}"]
+    assert cleanup.raws() == [SEG1, SEG2, f"{SEG1} {SEG2}"]
     assert final["text"] == f"<{SEG1} {SEG2}>."
     client.close()

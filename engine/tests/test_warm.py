@@ -1,19 +1,16 @@
 """Unit tests for V-02 non-blocking key-down prewarm (`cmd == 'warm'`)."""
 
-from __future__ import annotations
-
 import asyncio
-
-import pytest
+from unittest.mock import AsyncMock
 
 from velora_engine.config import Config
 from velora_engine.server import Engine
 
 
 class _FakeWarmCleanup:
-    def __init__(self, *, loaded: bool = True, hibernated: bool = False) -> None:
+    def __init__(self, *, loaded: bool) -> None:
         self.loaded = loaded
-        self._hibernated = hibernated
+        self._hibernated = not loaded
         self.unhealthy = False
         self.ensure_calls = 0
         self.prepare_calls: list[list[tuple[str, str]]] = []
@@ -30,50 +27,40 @@ class _FakeWarmCleanup:
         self.done.set()
 
 
-@pytest.mark.asyncio
-async def test_warm_wakes_hibernated_cleanup_and_prepares_prefix(home):
+async def warm(home, *, loaded: bool, context: dict | None = None):
+    """Send `warm` to an engine whose cleanup is hibernated unless `loaded`,
+    wait for the warm-up, and return (engine, cleanup, the reply)."""
     eng = Engine(Config(home))
-    fake = _FakeWarmCleanup(loaded=False, hibernated=True)
-    eng.cleanup = fake
-    sent: list[dict] = []
+    eng.cleanup = _FakeWarmCleanup(loaded=loaded)
+    eng._send = AsyncMock()
+    await eng._cmd_warm({"cmd": "warm", "context": context or {}})
+    reply = eng._send.await_args.args[0]
+    await asyncio.wait_for(eng.cleanup.done.wait(), timeout=2.0)
+    return eng, eng.cleanup, reply
 
-    async def capture(msg):
-        sent.append(msg)
 
-    eng._send = capture
-
-    await eng._cmd_warm({"cmd": "warm", "context": {"bundle_id": "com.tinyspeck.slackmacgap", "app_name": "Slack"}})
-    assert sent[-1] == {"event": "warmed", "started": True, "reason": "ok"}
-    await asyncio.wait_for(fake.done.wait(), timeout=2.0)
+async def test_warm_wakes_hibernated_cleanup_and_prepares_prefix(home):
+    _eng, fake, reply = await warm(home, loaded=False, context={
+        "bundle_id": "com.tinyspeck.slackmacgap", "app_name": "Slack"})
+    assert reply == {"event": "warmed", "started": True, "reason": "ok"}
     assert fake.ensure_calls == 1
     assert len(fake.prepare_calls) == 1
     assert len(fake.prepare_calls[0]) == 2
 
 
-@pytest.mark.asyncio
 async def test_warm_rate_limits_to_once_per_second_and_skips_when_busy(home):
-    eng = Engine(Config(home))
-    fake = _FakeWarmCleanup(loaded=True, hibernated=False)
-    eng.cleanup = fake
-    sent: list[dict] = []
-
-    async def capture(msg):
-        sent.append(msg)
-
-    eng._send = capture
-
-    await eng._cmd_warm({"cmd": "warm", "context": {}})
-    assert sent[-1]["started"] is True
-    await asyncio.wait_for(fake.done.wait(), timeout=2.0)
+    eng, _fake, reply = await warm(home, loaded=True)
+    assert reply["started"] is True
     if eng._prewarm_task is not None:
         await eng._prewarm_task
 
     # Immediate second warm within 1 s is rate-limited.
     await eng._cmd_warm({"cmd": "warm", "context": {}})
-    assert sent[-1] == {"event": "warmed", "started": False, "reason": "rate_limited"}
+    assert eng._send.await_args.args[0] == {
+        "event": "warmed", "started": False, "reason": "rate_limited"}
 
     # Reset rate-limit clock and verify busy session skips warm.
     eng._last_prewarm_at = 0.0
     eng._starting = True
     await eng._cmd_warm({"cmd": "warm", "context": {}})
-    assert sent[-1] == {"event": "warmed", "started": False, "reason": "busy"}
+    assert eng._send.await_args.args[0] == {"event": "warmed", "started": False, "reason": "busy"}
