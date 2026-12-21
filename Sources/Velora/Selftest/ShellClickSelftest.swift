@@ -28,23 +28,17 @@ extension Selftest {
 
     // MARK: - Harness
 
-    /// `root` in a window with the production shell chrome, ordered in at
-    /// alpha 0 so nothing shows.
-    private static func clickWindow<Root: View>(_ root: Root, size: NSSize) -> NSWindow {
+    /// `root` in a 1180 × 760 window with the production shell chrome,
+    /// ordered in at alpha 0 so nothing shows.
+    private static func clickWindow<Root: View>(_ root: Root) -> NSWindow {
         let hosting = NSHostingController(rootView: root)
         hosting.sizingOptions = []
         let window = KeyShellWindow(contentViewController: hosting)
         MainWindowController.applyShellChrome(to: window, title: "Selftest")
-        window.setContentSize(size)
+        window.setContentSize(NSSize(width: 1180, height: 760))
         window.alphaValue = 0
         window.orderFrontRegardless()
-        settle(window, 0.6)
         return window
-    }
-
-    private static func settle(_ window: NSWindow, _ seconds: TimeInterval = 0.3) {
-        window.contentView?.layoutSubtreeIfNeeded()
-        RunLoop.main.run(until: Date().addingTimeInterval(seconds))
     }
 
     /// A left click at `point` (window coordinates), queued and dequeued so
@@ -52,27 +46,41 @@ extension Selftest {
     private static func click(_ window: NSWindow, at point: NSPoint) {
         for type in [NSEvent.EventType.leftMouseDown, .leftMouseUp] {
             guard let event = NSEvent.mouseEvent(
-                with: type, location: point, modifierFlags: [],
-                timestamp: ProcessInfo.processInfo.systemUptime,
-                windowNumber: window.windowNumber, context: nil,
-                eventNumber: 0, clickCount: 1, pressure: type == .leftMouseDown ? 1 : 0)
+                with: type, location: point, modifierFlags: [], timestamp: ProcessInfo.processInfo.systemUptime,
+                windowNumber: window.windowNumber, context: nil, eventNumber: 0, clickCount: 1,
+                pressure: type == .leftMouseDown ? 1 : 0)
             else { continue }
             NSApplication.shared.postEvent(event, atStart: true)
             let mask: NSEvent.EventTypeMask = type == .leftMouseDown ? .leftMouseDown : .leftMouseUp
-            if let queued = NSApplication.shared.nextEvent(
-                matching: mask, until: Date(), inMode: .default, dequeue: true) {
+            if let queued = NSApplication.shared.nextEvent(matching: mask, until: Date(), inMode: .default, dequeue: true) {
                 window.sendEvent(queued)
             }
         }
-        settle(window)
     }
 
-    private static func triggers<Trigger: ShellTriggerView>(
-        _ type: Trigger.Type, in view: NSView?
-    ) -> [Trigger] {
+    private static func triggers<Trigger: ShellTriggerView>(_ type: Trigger.Type, in view: NSView?) -> [Trigger] {
         guard let view else { return [] }
-        let own = (view as? Trigger).map { [$0] } ?? []
-        return own + view.subviews.flatMap { triggers(type, in: $0) }
+        return ((view as? Trigger).map { [$0] } ?? []) + view.subviews.flatMap { triggers(type, in: $0) }
+    }
+
+    /// The first `type` trigger labelled `label` once SwiftUI has built it;
+    /// nil, with a failed check listing the labels found, if it never shows.
+    private static func shellTrigger<Trigger: ShellTriggerView>(
+        _ type: Trigger.Type, _ label: String?, in window: NSWindow, file: String = #fileID, line: Int = #line
+    ) -> Trigger? {
+        var found: [Trigger] = []
+        let matches = { (trigger: Trigger) in label.map { trigger.label == $0 } ?? true }
+        waitUntil {
+            window.contentView?.layoutSubtreeIfNeeded()
+            found = triggers(type, in: window.contentView)
+            return found.contains(where: matches)
+        }
+        guard let trigger = found.first(where: matches) else {
+            expect(false, "the window holds the \(label ?? "\(type)") trigger (found \(found.map(\.label)))",
+                   file: file, line: line)
+            return nil
+        }
+        return trigger
     }
 
     /// Clicks the middle of `trigger` after checking the click can reach
@@ -89,16 +97,50 @@ extension Selftest {
         }
         if trigger.visibleRect.height < trigger.bounds.height {
             trigger.scrollToVisible(trigger.bounds)
-            settle(window)
         }
-        let point = trigger.convert(NSPoint(x: trigger.bounds.midX, y: trigger.bounds.midY), to: nil)
-        let hit = frame.hitTest(frame.convert(point, from: nil))
+        var point = NSPoint.zero
+        var hit: NSView?
+        waitUntil(timeout: 1) {
+            window.contentView?.layoutSubtreeIfNeeded()
+            point = trigger.convert(NSPoint(x: trigger.bounds.midX, y: trigger.bounds.midY), to: nil)
+            hit = frame.hitTest(frame.convert(point, from: nil))
+            return hit === trigger
+        }
         expect(hit === trigger,
                "a click on \(name) lands on its trigger view (hit \(hit.map { String(describing: type(of: $0)) } ?? "nothing"))")
         expect(!trigger.mouseDownCanMoveWindow && trigger.acceptsFirstMouse(for: nil),
                "\(name) never starts a window drag and takes the first click on an inactive window")
         click(window, at: point)
         return window.frame.height - point.y
+    }
+
+    /// Clicks `trigger`, a ⋯ in the title band, and returns the menus it opened.
+    private static func clickMenuTrigger(_ trigger: ActionMenuTriggerView, _ name: String) -> [NSMenu] {
+        var menus: [NSMenu] = []
+        trigger.present = { _, menu in menus.append(menu) }
+        let fromTop = clickTrigger(trigger, name)
+        expect(fromTop < WindowShellMetrics.trafficLightClearance,
+               "\(name) sits in the title band (click \(Int(fromTop)) pt from the top)")
+        return menus
+    }
+
+    /// Clicks `trigger` and checks its popover opens with content, then
+    /// closes it as a click outside does.
+    private static func clickPopoverTrigger(_ trigger: VeloraPopoverTriggerView, _ name: String, minimum: NSSize) -> CGFloat {
+        var popovers: [NSPopover] = []
+        trigger.present = { _, popover in popovers.append(popover) }
+        let fromTop = clickTrigger(trigger, name)
+        waitUntil { !popovers.isEmpty }
+        let content = popovers.first?.contentViewController?.view
+        content?.layoutSubtreeIfNeeded()
+        let size = content?.fittingSize ?? .zero
+        expect(popovers.count == 1 && trigger.isPresented, "one click on \(name) opens its popover (opened \(popovers.count))")
+        expect(size.width > minimum.width && size.height > minimum.height, "the \(name) popover has its content (size \(size))")
+        if let popover = popovers.first {
+            trigger.popoverDidClose(Notification(name: NSPopover.didCloseNotification, object: popover))
+        }
+        expect(waitUntil { !trigger.isPresented && trigger.popover == nil }, "closing the \(name) popover clears its state")
+        return fromTop
     }
 
     // MARK: - Title band
@@ -127,9 +169,7 @@ extension Selftest {
                                     .accessibilityIdentifier("quiet")
                                 Button("Primary") { probe.fired += 10 }
                                     .buttonStyle(.primaryCapsule)
-                                VeloraSegmented(
-                                    "Range", selection: $probe.segment,
-                                    options: [(0, "One"), (1, "Two"), (2, "Three")])
+                                VeloraSegmented("Range", selection: $probe.segment, options: [(0, "One"), (1, "Two"), (2, "Three")])
                                 CapsuleOptionMenu(
                                     "Chooser", title: "All Apps",
                                     items: [CapsuleMenuItem(1, title: "Notes"), CapsuleMenuItem(2, title: "Mail")],
@@ -147,28 +187,18 @@ extension Selftest {
         }
 
         let probe = Probe()
-        let window = clickWindow(Header(probe: probe), size: NSSize(width: 1180, height: 760))
+        let window = clickWindow(Header(probe: probe))
         defer { window.close() }
-
-        // The ⋯ menu: the click builds the menu and hands it to AppKit.
-        var shown: [NSMenu] = []
-        guard let menu = triggers(ActionMenuTriggerView.self, in: window.contentView).first else {
-            expect(false, "the header holds a ⋯ trigger")
-            return
-        }
-        menu.present = { _, built in shown.append(built) }
-        let fromTop = clickTrigger(menu, "the header ⋯")
-        expect(fromTop < WindowShellMetrics.trafficLightClearance,
-               "the header ⋯ sits in the title band (click \(Int(fromTop)) pt from the top)")
+        guard let menu = shellTrigger(ActionMenuTriggerView.self, nil, in: window) else { return }
+        let shown = clickMenuTrigger(menu, "the header ⋯")
         expect(shown.count == 1 && shown.first?.items.map(\.title) == ["Run"],
                "one click on ⋯ in the title band opens its menu (opened \(shown.count))")
         shown.first?.performActionForItem(at: 0)
         expect(probe.fired == 1_000, "choosing the menu's entry runs it")
         probe.fired = 0
 
-        // The capsule chooser.
         var chooserMenus = 0
-        if let chooser = triggers(CapsuleMenuTriggerNSView<Int>.self, in: window.contentView).first {
+        if let chooser = shellTrigger(CapsuleMenuTriggerNSView<Int>.self, nil, in: window) {
             chooser.present = { _, _ in chooserMenus += 1 }
             clickTrigger(chooser, "the capsule chooser")
         }
@@ -184,27 +214,23 @@ extension Selftest {
             if (node.accessibilityLabel?() ?? nil) == label, node.accessibilityRole?() != .staticText {
                 return node
             }
-            for child in (node.accessibilityChildren?() ?? nil) ?? [] {
-                if let found = element(label, in: child as AnyObject) {
-                    return found
-                }
-            }
-            return nil
+            return ((node.accessibilityChildren?() ?? nil) ?? []).lazy.compactMap { element(label, in: $0 as AnyObject) }.first
         }
-        func clickElement(_ label: String) {
-            guard let node = element(label, in: content) else {
-                expect(false, "the header holds \(label)")
-                return
+        let controls: [(label: String, done: () -> Bool, what: String)] = [
+            ("Quiet", { probe.fired == 1 }, "a quiet capsule button in the title band fires on one click"),
+            ("Primary", { probe.fired == 11 }, "a primary capsule button in the title band fires on one click"),
+            ("Three", { probe.segment == 2 }, "a segment of the range picker in the title band selects on one click"),
+        ]
+        for control in controls {
+            var node: AnyObject?
+            guard waitUntil({ node = element(control.label, in: content); return node != nil }), let node else {
+                expect(false, "the header holds \(control.label)")
+                continue
             }
             let frame = window.convertFromScreen(node.accessibilityFrame?() ?? .zero)
             click(window, at: NSPoint(x: frame.midX, y: frame.midY))
+            expect(waitUntil(control.done), "\(control.what) (fired \(probe.fired), segment \(probe.segment))")
         }
-        clickElement("Quiet")
-        expect(probe.fired == 1, "a quiet capsule button in the title band fires on one click (got \(probe.fired))")
-        clickElement("Primary")
-        expect(probe.fired == 11, "a primary capsule button in the title band fires on one click (got \(probe.fired))")
-        clickElement("Three")
-        expect(probe.segment == 2, "a segment of the range picker in the title band selects on one click (got \(probe.segment))")
     }
 
     // MARK: - Menu entries
@@ -233,19 +259,16 @@ extension Selftest {
         }
 
         let menu = ActionMenu.menu(title: "Actions", items: entries(extra: false))
-        expect(menu.items.map { $0.isSeparatorItem ? "—" : $0.title }
-                == ["Duplicate", "Revert", "—", "Re-transcribe", "Delete…"],
+        expect(menu.items.map { $0.isSeparatorItem ? "—" : $0.title } == ["Duplicate", "Revert", "—", "Re-transcribe", "Delete…"],
                "dividers at the ends and next to a dropped entry collapse (got \(menu.items.map(\.title)))")
         expect(!menu.autoenablesItems && menu.items[0].isEnabled && !menu.items[1].isEnabled,
                "each entry carries its own enabled state")
         expect(menu.items[0].image != nil, "an entry's symbol is its image")
-        let delete = menu.items[4]
-        let colour = delete.attributedTitle?.attribute(.foregroundColor, at: 0, effectiveRange: nil) as? NSColor
+        let colour = menu.items[4].attributedTitle?.attribute(.foregroundColor, at: 0, effectiveRange: nil) as? NSColor
         expect(colour == NSColor.systemRed, "a destructive entry reads in red")
         let sub = menu.items[3].submenu
         expect(sub?.items.map(\.title) == ["Small", "Large"] && sub?.items.last?.state == .on,
                "a submenu lists its entries and checks the current one")
-
         menu.performActionForItem(at: 0)
         sub?.performActionForItem(at: 1)
         menu.performActionForItem(at: 4)
@@ -261,66 +284,29 @@ extension Selftest {
     /// template list, and `+ Add app or site` inside the canvas's scroll
     /// view opens the picker, each on one click.
     private static func testModesClicks() {
-        let directory = FileManager.default.temporaryDirectory
-            .appendingPathComponent("velora-modes-clicks-\(UUID().uuidString)")
-        try! FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
-        defer { try? FileManager.default.removeItem(at: directory) }
-
         let selection = MainWindowSelection()
-        let root = WindowShell {
+        let window = clickWindow(WindowShell {
             Color.clear
         } detail: {
-            ModesSettingsView(supervisor: nil, selection: selection, directory: directory)
-        }
-        let window = clickWindow(root, size: NSSize(width: 1180, height: 760))
+            ModesSettingsView(supervisor: nil, selection: selection, directory: scratchDirectory("modes-clicks"))
+        })
         defer { window.close() }
-
-        // ⋯: the open mode's actions.
-        var menus: [NSMenu] = []
-        let menuTriggers = triggers(ActionMenuTriggerView.self, in: window.contentView)
-        guard let actions = menuTriggers.first(where: { $0.label == L10n.text("Mode actions") }) else {
-            expect(false, "the Modes header holds the ⋯ trigger (found \(menuTriggers.map(\.label)))")
-            return
-        }
-        actions.present = { _, menu in menus.append(menu) }
-        let fromTop = clickTrigger(actions, "Modes ⋯")
-        expect(fromTop < WindowShellMetrics.trafficLightClearance,
-               "Modes ⋯ sits in the title band (click \(Int(fromTop)) pt from the top)")
+        guard let actions = shellTrigger(ActionMenuTriggerView.self, L10n.text("Mode actions"), in: window) else { return }
+        let menus = clickMenuTrigger(actions, "Modes ⋯")
         let titles = menus.first?.items.map { $0.isSeparatorItem ? "—" : $0.title } ?? []
-        expect(menus.count == 1 && titles == [
-                   L10n.text("Duplicate"), L10n.text("Export…"), L10n.text("Revert"), "—",
-                   L10n.text("Reset to default…"), "—", L10n.text("Set as default"),
-               ],
-               "one click on Modes ⋯ opens the mode's menu (opened \(menus.count): \(titles))")
+        let expected = ["Duplicate", "Export…", "Revert", "—", "Reset to default…", "—", "Set as default"]
+            .map { $0 == "—" ? $0 : L10n.text($0) }
+        expect(menus.count == 1 && titles == expected, "one click on Modes ⋯ opens the mode's menu (opened \(menus.count): \(titles))")
         let before = selection.openModes?.modes.count ?? 0
         menus.first?.performActionForItem(at: 0)
-        settle(window)
-        expect(before > 0 && selection.openModes?.modes.count == before + 1,
+        expect(before > 0 && waitUntil { selection.openModes?.modes.count == before + 1 },
                "Duplicate from the ⋯ menu adds a mode (\(before) → \(selection.openModes?.modes.count ?? 0))")
 
         // + New mode and + Add app or site: popovers from inside scroll views.
         for label in [L10n.text("New mode"), L10n.text("Add app or site")] {
-            let popoverTriggers = triggers(VeloraPopoverTriggerView.self, in: window.contentView)
-            guard let trigger = popoverTriggers.first(where: { $0.label == label }) else {
-                expect(false, "Modes holds the \(label) trigger (found \(popoverTriggers.map(\.label)))")
-                continue
-            }
-            var popovers: [NSPopover] = []
-            trigger.present = { _, popover in popovers.append(popover) }
+            guard let trigger = shellTrigger(VeloraPopoverTriggerView.self, label, in: window) else { continue }
             expect(trigger.enclosingScrollView != nil, "\(label) sits inside a scroll view")
-            clickTrigger(trigger, label)
-            let content = popovers.first?.contentViewController?.view
-            content?.layoutSubtreeIfNeeded()
-            expect(popovers.count == 1 && trigger.isPresented,
-                   "one click on \(label) opens its popover (opened \(popovers.count))")
-            expect((content?.fittingSize.width ?? 0) > 100 && (content?.fittingSize.height ?? 0) > 40,
-                   "the \(label) popover has its content (size \(String(describing: content?.fittingSize)))")
-            // Closing it, as a click outside does, lets the next click open it again.
-            if let popover = popovers.first {
-                trigger.popoverDidClose(Notification(name: NSPopover.didCloseNotification, object: popover))
-            }
-            settle(window)
-            expect(!trigger.isPresented && trigger.popover == nil, "closing the \(label) popover clears its state")
+            clickPopoverTrigger(trigger, label, minimum: NSSize(width: 100, height: 40))
         }
     }
 
@@ -338,64 +324,35 @@ extension Selftest {
         let meetings = MeetingStore(
             url: fixture.directory.appendingPathComponent("meetings.sqlite3"),
             filesRoot: fixture.directory.appendingPathComponent("meetings", isDirectory: true))
-        let supervisor = EngineSupervisor()  // never started
-        let processor = MeetingProcessor(supervisor: supervisor, store: meetings)
-        let coordinator = MeetingCoordinator(
-            store: meetings, processor: processor, sounds: SoundPlayer(), foregroundBusy: { true })
+        let processor = MeetingProcessor(supervisor: EngineSupervisor(), store: meetings)  // never started
+        let coordinator = MeetingCoordinator(store: meetings, processor: processor, sounds: SoundPlayer(), foregroundBusy: { true })
 
-        let meetingsWindow = clickWindow(
-            WindowShell {
-                Color.clear
-            } detail: {
-                MeetingsSettingsView(model: model, coordinator: coordinator, processor: processor, store: meetings)
-            },
-            size: NSSize(width: 1180, height: 760))
+        let meetingsWindow = clickWindow(WindowShell {
+            Color.clear
+        } detail: {
+            MeetingsSettingsView(model: model, coordinator: coordinator, processor: processor, store: meetings)
+        })
         defer { meetingsWindow.close() }
-
-        let gears = triggers(VeloraPopoverTriggerView.self, in: meetingsWindow.contentView)
-        if let gear = gears.first(where: { $0.label == "Meeting settings" }) {
-            var popovers: [NSPopover] = []
-            gear.present = { _, popover in popovers.append(popover) }
-            let fromTop = clickTrigger(gear, "the Meetings gear")
+        if let gear = shellTrigger(VeloraPopoverTriggerView.self, "Meeting settings", in: meetingsWindow) {
+            let fromTop = clickPopoverTrigger(gear, "the Meetings gear", minimum: NSSize(width: 0, height: 100))
             expect(fromTop < WindowShellMetrics.trafficLightClearance,
                    "the Meetings gear sits in the title band (click \(Int(fromTop)) pt from the top)")
-            let content = popovers.first?.contentViewController?.view
-            content?.layoutSubtreeIfNeeded()
-            expect(popovers.count == 1 && (content?.fittingSize.height ?? 0) > 100,
-                   "one click on the Meetings gear opens the meeting settings (opened \(popovers.count))")
-            if let popover = popovers.first {
-                gear.popoverDidClose(Notification(name: NSPopover.didCloseNotification, object: popover))
-            }
-        } else {
-            expect(false, "the Meetings header holds the gear trigger (found \(gears.map(\.label)))")
         }
         clickMenu(in: meetingsWindow, label: "Meeting actions", expecting: ["Import Recording…"])
 
-        let dictionaryWindow = clickWindow(
-            WindowShell {
-                Color.clear
-            } detail: {
-                DictionarySettingsView(model: model)
-            },
-            size: NSSize(width: 1180, height: 760))
+        let dictionaryWindow = clickWindow(WindowShell {
+            Color.clear
+        } detail: {
+            DictionarySettingsView(model: model)
+        })
         defer { dictionaryWindow.close() }
-        clickMenu(
-            in: dictionaryWindow, label: "Dictionary actions",
-            expecting: ["Import Dictionary…", "Export Dictionary…"])
+        clickMenu(in: dictionaryWindow, label: "Dictionary actions", expecting: ["Import Dictionary…", "Export Dictionary…"])
     }
 
     /// Clicks the ⋯ trigger named `label` and checks the menu it builds.
     private static func clickMenu(in window: NSWindow, label: String, expecting titles: [String]) {
-        let found = triggers(ActionMenuTriggerView.self, in: window.contentView)
-        guard let trigger = found.first(where: { $0.label == label }) else {
-            expect(false, "the header holds the \(label) trigger (found \(found.map(\.label)))")
-            return
-        }
-        var menus: [NSMenu] = []
-        trigger.present = { _, menu in menus.append(menu) }
-        let fromTop = clickTrigger(trigger, label)
-        expect(fromTop < WindowShellMetrics.trafficLightClearance,
-               "\(label) sits in the title band (click \(Int(fromTop)) pt from the top)")
+        guard let trigger = shellTrigger(ActionMenuTriggerView.self, label, in: window) else { return }
+        let menus = clickMenuTrigger(trigger, label)
         expect(menus.count == 1 && menus.first?.items.map(\.title) == titles,
                "one click on \(label) opens its menu (opened \(menus.count): \(menus.first?.items.map(\.title) ?? []))")
     }

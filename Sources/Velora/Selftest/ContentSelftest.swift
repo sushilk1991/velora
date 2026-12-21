@@ -11,8 +11,6 @@ import SwiftUI
 /// auto-learned words).
 extension Selftest {
 
-    // MARK: - Suite entry point
-
     static func testContentPanes() {
         testStatsWindowComparisons()
         testStatsMonthlySeries()
@@ -45,240 +43,203 @@ extension Selftest {
 
     // MARK: - Fixtures
 
-    /// A throwaway store in its own temp directory.
-    private static func withContentStore(_ body: (HistoryStore) -> Void) {
-        let dir = FileManager.default.temporaryDirectory
-            .appendingPathComponent("velora-content-\(UUID().uuidString)")
-        try! FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-        body(HistoryStore(url: dir.appendingPathComponent("history.sqlite3")))
-        try? FileManager.default.removeItem(at: dir)
+    private static func contentStore() -> HistoryStore {
+        HistoryStore(url: scratchFile("content", "history.sqlite3"))
     }
 
-    /// A temp directory removed after `body`.
-    private static func withTempDirectory(_ body: (URL) -> Void) {
-        let dir = FileManager.default.temporaryDirectory
-            .appendingPathComponent("velora-content-dir-\(UUID().uuidString)")
-        try! FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-        body(dir)
-        try? FileManager.default.removeItem(at: dir)
+    /// A Dictionary row; `writeAs` defaults to the id.
+    private static func contentRow(
+        _ id: String, _ writeAs: String? = nil, heardAs: String? = nil, source: DictionarySource = .added,
+        soft: Bool = false, mode: String? = nil
+    ) -> DictionaryRow {
+        DictionaryRow(
+            id: id, writeAs: writeAs ?? id, heardAs: heardAs, source: source, isSoftCorrection: soft,
+            modifiedAt: Date(), mode: mode)
     }
 
     /// Added words named by their ids, for the Dictionary list's logic.
     private static func dictionaryRows(_ ids: String...) -> [DictionaryRow] {
-        ids.map {
-            DictionaryRow(
-                id: $0, writeAs: $0, heardAs: nil,
-                source: .added, isSoftCorrection: false, modifiedAt: Date())
-        }
+        ids.map { contentRow($0) }
     }
 
-    /// Local wall-clock time `daysAgo` calendar days back, at `hour`:`minute`.
-    private static func localTime(daysAgo: Int, hour: Int, minute: Int = 0) -> Date {
+    /// A repository on a scratch folder; returns it with its auto_learned.json.
+    private static func contentRepository(now: @escaping () -> Date) -> (DictionaryRepository, URL) {
+        let dir = scratchDirectory("content")
+        let auto = dir.appendingPathComponent("auto_learned.json")
+        let repository = DictionaryRepository(
+            stateURL: dir.appendingPathComponent("dictionary_sync.json"),
+            configURL: dir.appendingPathComponent("config.json"),
+            learnedURL: dir.appendingPathComponent("learned.json"),
+            autoURL: auto, deviceID: "mac-a", now: now)
+        return (repository, auto)
+    }
+
+    /// Local wall-clock time `daysAgo` calendar days back, at `hour`:00.
+    private static func localTime(daysAgo: Int, hour: Int) -> Date {
         let calendar = Calendar.current
         let day = calendar.date(byAdding: .day, value: -daysAgo, to: calendar.startOfDay(for: Date()))!
-        return calendar.date(bySettingHour: hour, minute: minute, second: 0, of: day)!
+        return calendar.date(bySettingHour: hour, minute: 0, second: 0, of: day)!
     }
 
     /// A dictation of `words` tokens at `timestamp`.
     private static func contentRecord(
         at timestamp: Date, words: Int, durationMs: Int = 6_000,
-        app: String = "TestApp", mode: String = "Default", bundle: String = "com.test.app"
+        app: String = "TestApp", mode: String = "Default", bundle: String = "com.test.app", readyMs: Int? = nil
     ) -> DictationRecord {
         let text = Array(repeating: "word", count: words).joined(separator: " ")
-        return DictationRecord(
+        var record = DictationRecord(
             timestamp: timestamp, bundleID: bundle, appName: app,
             raw: text, final: text, mode: mode, durationMs: durationMs, cleanupMs: nil)
+        record.finalizationMs = readyMs
+        return record
     }
 
     private static func daysAgo(_ n: Int) -> Date {
         Calendar.current.date(byAdding: .day, value: -n, to: Date())!
     }
 
+    /// Tuesday 8 September 2026, 14:30 in London, weeks starting Monday.
+    private static let statsCalendar: Calendar = {
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = TimeZone(identifier: "Europe/London")!
+        calendar.firstWeekday = 2
+        return calendar
+    }()
+    private static let statsNow = statsCalendar.date(from: DateComponents(year: 2026, month: 9, day: 8, hour: 14, minute: 30))!
+
     // MARK: - Store queries
 
     /// Tiles compare each range with the equal-length window just before it:
     /// yesterday, days 7–13 back, days 30–59 back.
     private static func testStatsWindowComparisons() {
-        withContentStore { store in
-            store.insert(contentRecord(at: daysAgo(0), words: 1))
-            store.insert(contentRecord(at: daysAgo(1), words: 10, durationMs: 4_000))
-            store.insert(contentRecord(at: daysAgo(8), words: 100))
-            store.insert(contentRecord(at: daysAgo(13), words: 200))
-            store.insert(contentRecord(at: daysAgo(14), words: 400))
-            store.insert(contentRecord(at: daysAgo(35), words: 1_000))
-            store.insert(contentRecord(at: daysAgo(60), words: 2_000))
-
-            let insights = store.insights()
-            expect(insights.yesterday.words == 10 && insights.yesterday.count == 1,
-                   "yesterday window holds only yesterday, got \(insights.yesterday.words)")
-            expect(insights.previousWeek.words == 300,
-                   "previous 7 days are days 7–13 back, got \(insights.previousWeek.words)")
-            expect(insights.previousMonth.words == 1_000,
-                   "previous 30 days are days 30–59 back, got \(insights.previousMonth.words)")
-            expect(insights.activeDayCount == 7,
-                   "active days count every distinct day, got \(insights.activeDayCount)")
-            let key = DateFormatter()
-            key.locale = Locale(identifier: "en_US_POSIX")
-            key.dateFormat = "yyyy-MM-dd"
-            expect(insights.firstDay == key.string(from: daysAgo(60)),
-                   "first day is the oldest active day, got \(String(describing: insights.firstDay))")
-            expect(insights.daily.first { $0.words == 10 }?.spokenMs == 4_000,
-                   "daily samples carry speaking time for the time-saved sparkline")
+        let store = contentStore()
+        for (day, words) in [(0, 1), (8, 100), (13, 200), (14, 400), (35, 1_000), (60, 2_000)] {
+            store.insert(contentRecord(at: daysAgo(day), words: words))
         }
+        store.insert(contentRecord(at: daysAgo(1), words: 10, durationMs: 4_000))
+        let insights = store.insights()
+        expect(insights.yesterday.words == 10 && insights.yesterday.count == 1,
+               "yesterday window holds only yesterday, got \(insights.yesterday.words)")
+        expectEqual(insights.previousWeek.words, 300, "previous 7 days are days 7–13 back")
+        expectEqual(insights.previousMonth.words, 1_000, "previous 30 days are days 30–59 back")
+        expectEqual(insights.activeDayCount, 7, "active days count every distinct day")
+        let key = DateFormatter()
+        key.locale = Locale(identifier: "en_US_POSIX")
+        key.dateFormat = "yyyy-MM-dd"
+        expectEqual(insights.firstDay, key.string(from: daysAgo(60)), "first day is the oldest active day")
+        expect(insights.daily.first { $0.words == 10 }?.spokenMs == 4_000,
+               "daily samples carry speaking time for the time-saved sparkline")
     }
 
     /// All time charts one bar per month from the first dictation.
     private static func testStatsMonthlySeries() {
-        withContentStore { store in
-            let dates = [daysAgo(0), daysAgo(1), daysAgo(70), daysAgo(400)]
-            for (index, date) in dates.enumerated() {
-                store.insert(contentRecord(at: date, words: 10 * (index + 1), durationMs: 1_000))
-            }
-            let monthKey = DateFormatter()
-            monthKey.locale = Locale(identifier: "en_US_POSIX")
-            monthKey.dateFormat = "yyyy-MM"
-            var expected: [String: Int] = [:]
-            for (index, date) in dates.enumerated() {
-                expected[monthKey.string(from: date), default: 0] += 10 * (index + 1)
-            }
-
-            let monthly = store.insights().monthly
-            expect(Dictionary(uniqueKeysWithValues: monthly.map { ($0.month, $0.words) }) == expected,
-                   "monthly words group by local calendar month, got \(monthly)")
-            expect(monthly.map(\.month) == monthly.map(\.month).sorted(),
-                   "monthly samples ascend")
-            expect(monthly.reduce(0) { $0 + $1.spokenMs } == 4_000,
-                   "monthly samples carry speaking time")
+        let store = contentStore()
+        let monthKey = DateFormatter()
+        monthKey.locale = Locale(identifier: "en_US_POSIX")
+        monthKey.dateFormat = "yyyy-MM"
+        var expected: [String: Int] = [:]
+        for (index, date) in [daysAgo(0), daysAgo(1), daysAgo(70), daysAgo(400)].enumerated() {
+            store.insert(contentRecord(at: date, words: 10 * (index + 1), durationMs: 1_000))
+            expected[monthKey.string(from: date), default: 0] += 10 * (index + 1)
         }
+        let monthly = store.insights().monthly
+        expect(Dictionary(uniqueKeysWithValues: monthly.map { ($0.month, $0.words) }) == expected,
+               "monthly words group by local calendar month, got \(monthly)")
+        expect(monthly.map(\.month) == monthly.map(\.month).sorted(), "monthly samples ascend")
+        expect(monthly.reduce(0) { $0 + $1.spokenMs } == 4_000, "monthly samples carry speaking time")
     }
 
     /// History's stats strip reads only the 7-day window, and shows words,
     /// speaking pace and time saved from it.
     private static func testStatsWeekStrip() {
-        withContentStore { store in
-            store.insert(contentRecord(at: daysAgo(0), words: 4, durationMs: 2_000))
-            store.insert(contentRecord(at: daysAgo(3), words: 6, durationMs: 3_000))
-            store.insert(contentRecord(at: daysAgo(10), words: 50))
-
-            let week = store.weekStats()
-            expect(week.words == 10 && week.count == 2 && week.spokenMs == 5_000,
-                   "the strip's window covers the last 7 days, got \(week.words)")
-
-            let figures = StatsStripFigures.make(week: week, typingWPM: 40)
-            expect(figures.words == "10 words", "the strip counts words, got \(figures.words)")
-            expect(figures.pace == "—", "under a minute of speech has no pace, got \(figures.pace)")
-
-            let busy = HistoryStore.WindowStats(count: 5, words: 1_200, spokenMs: 10 * 60_000)
-            let busyFigures = StatsStripFigures.make(week: busy, typingWPM: 40)
-            expect(busyFigures.pace == "120 wpm", "pace is words per speaking minute, got \(busyFigures.pace)")
-            expect(busyFigures.saved == "20 m saved",
-                   "time saved is typing time minus speaking time, got \(busyFigures.saved)")
-            let empty = StatsStripFigures.make(week: HistoryStore.WindowStats(), typingWPM: 40)
-            expect(empty.words == "0 words" && empty.saved == "0 m saved",
-                   "an empty week reads zeros, got \(empty)")
-        }
+        let store = contentStore()
+        store.insert(contentRecord(at: daysAgo(0), words: 4, durationMs: 2_000))
+        store.insert(contentRecord(at: daysAgo(3), words: 6, durationMs: 3_000))
+        store.insert(contentRecord(at: daysAgo(10), words: 50))
+        let week = store.weekStats()
+        expect(week.words == 10 && week.count == 2 && week.spokenMs == 5_000,
+               "the strip's window covers the last 7 days, got \(week.words)")
+        let figures = StatsStripFigures.make(week: week, typingWPM: 40)
+        expectEqual(figures.words, "10 words", "the strip counts words")
+        expectEqual(figures.pace, "—", "under a minute of speech has no pace")
+        let busy = StatsStripFigures.make(
+            week: HistoryStore.WindowStats(count: 5, words: 1_200, spokenMs: 10 * 60_000), typingWPM: 40)
+        expectEqual(busy.pace, "120 wpm", "pace is words per speaking minute")
+        expectEqual(busy.saved, "20 m saved", "time saved is typing time minus speaking time")
+        let empty = StatsStripFigures.make(week: HistoryStore.WindowStats(), typingWPM: 40)
+        expect(empty.words == "0 words" && empty.saved == "0 m saved", "an empty week reads zeros, got \(empty)")
     }
 
     /// The heatmap buckets words by local weekday and hour, bounded by range.
     private static func testStatsWeekdayHourGrid() {
-        withContentStore { store in
-            let morning = localTime(daysAgo: 2, hour: 9)
-            store.insert(contentRecord(at: morning, words: 10))
-            store.insert(contentRecord(at: morning.addingTimeInterval(600), words: 5))
-            store.insert(contentRecord(at: localTime(daysAgo: 2, hour: 21), words: 7))
-            store.insert(contentRecord(at: localTime(daysAgo: 10, hour: 9), words: 100))
-
-            let weekday = Calendar.current.component(.weekday, from: morning)
-            let week = store.weekdayHourWords(daysBack: 6)
-            expect(week.first { $0.weekday == weekday && $0.hour == 9 }?.words == 15,
-                   "one weekday × hour cell sums its rows, got \(week)")
-            expect(week.first { $0.weekday == weekday && $0.hour == 21 }?.words == 7,
-                   "evening rows land in their own hour")
-            expect(week.reduce(0) { $0 + $1.words } == 22,
-                   "a 7-day grid leaves out older rows")
-            let all = store.weekdayHourWords(daysBack: nil)
-            expect(all.reduce(0) { $0 + $1.words } == 122, "all time covers every row")
-            expect(all.allSatisfy { (1...7).contains($0.weekday) && (0..<24).contains($0.hour) },
-                   "weekdays are 1–7 (Sunday first) and hours 0–23")
-        }
+        let store = contentStore()
+        let morning = localTime(daysAgo: 2, hour: 9)
+        store.insert(contentRecord(at: morning, words: 10))
+        store.insert(contentRecord(at: morning.addingTimeInterval(600), words: 5))
+        store.insert(contentRecord(at: localTime(daysAgo: 2, hour: 21), words: 7))
+        store.insert(contentRecord(at: localTime(daysAgo: 10, hour: 9), words: 100))
+        let weekday = Calendar.current.component(.weekday, from: morning)
+        let week = store.weekdayHourWords(daysBack: 6)
+        expect(week.first { $0.weekday == weekday && $0.hour == 9 }?.words == 15, "one weekday × hour cell sums its rows, got \(week)")
+        expect(week.first { $0.weekday == weekday && $0.hour == 21 }?.words == 7, "evening rows land in their own hour")
+        expect(week.reduce(0) { $0 + $1.words } == 22, "a 7-day grid leaves out older rows")
+        let all = store.weekdayHourWords(daysBack: nil)
+        expect(all.reduce(0) { $0 + $1.words } == 122, "all time covers every row")
+        expect(all.allSatisfy { (1...7).contains($0.weekday) && (0..<24).contains($0.hour) },
+               "weekdays are 1–7 (Sunday first) and hours 0–23")
     }
 
     /// A range's apps, modes, hours and ready times come from SQL over
     /// every row in the window. There is no scan cap, so all time reaches
     /// the oldest row, the same population as the headline.
     private static func testStatsRangeSummary() {
-        withContentStore { store in
-            var old = contentRecord(at: localTime(daysAgo: 400, hour: 9), words: 30, app: "Mail", mode: "email")
-            old.finalizationMs = 3_000
-            store.insert(old)
-            var morning = contentRecord(
-                at: localTime(daysAgo: 1, hour: 9), words: 10, durationMs: 2_000,
-                app: "Slack", mode: "", bundle: "com.old.slack")
-            morning.finalizationMs = 800
-            store.insert(morning)
-            var evening = contentRecord(
-                at: localTime(daysAgo: 0, hour: 21), words: 5, durationMs: 1_000,
-                app: "Slack", mode: "message", bundle: "com.new.slack")
-            evening.finalizationMs = 1_200
-            store.insert(evening)
-            store.insert(contentRecord(at: localTime(daysAgo: 0, hour: 22), words: 7, app: "", mode: "message", bundle: ""))
+        let store = contentStore()
+        store.insert(contentRecord(at: localTime(daysAgo: 400, hour: 9), words: 30, app: "Mail", mode: "email", readyMs: 3_000))
+        store.insert(contentRecord(
+            at: localTime(daysAgo: 1, hour: 9), words: 10, durationMs: 2_000, app: "Slack", mode: "",
+            bundle: "com.old.slack", readyMs: 800))
+        store.insert(contentRecord(
+            at: localTime(daysAgo: 0, hour: 21), words: 5, durationMs: 1_000, app: "Slack", mode: "message",
+            bundle: "com.new.slack", readyMs: 1_200))
+        store.insert(contentRecord(at: localTime(daysAgo: 0, hour: 22), words: 7, app: "", mode: "message", bundle: ""))
 
-            let month = store.rangeSummary(daysBack: 29)
-            expect(month.apps.map(\.name) == ["Slack", "Unknown app"] && month.apps.first?.words == 15,
-                   "30-day apps skip older rows and name blank apps, got \(month.apps)")
-            expect(month.appBundles["Slack"] == "com.new.slack",
-                   "an app's icon comes from its newest bundle id, got \(month.appBundles)")
-            expect(month.readyMs == [800, 1_200],
-                   "ready times ascend and skip rows without one, got \(month.readyMs)")
-            expect(month.hours.first { $0.hour == 21 }?.words == 5
-                    && month.hours.first { $0.hour == 9 }?.spokenMs == 2_000,
-                   "hours bucket by local wall-clock hour, got \(month.hours)")
-
-            let detail = StatsRangeDetail.make(summary: month)
-            expect(detail.modes.map(\.name) == ["Message", "Default"] && detail.modes.first?.words == 12,
-                   "modes fold to display names, most words first, got \(detail.modes)")
-            expect(detail.hourlyWords[21] == 5 && detail.hourlyCounts[22] == 1,
-                   "hour samples fill the 24 buckets")
-            expect(detail.readyMedianMs == 800 && detail.readySlowestMs == 1_200,
-                   "percentiles read the SQL ready times")
-
-            let all = store.rangeSummary(daysBack: nil)
-            expect(all.apps.contains { $0.name == "Mail" } && all.readyMs == [800, 1_200, 3_000],
-                   "all time covers the oldest row, got \(all.apps) / \(all.readyMs)")
-        }
+        let month = store.rangeSummary(daysBack: 29)
+        expect(month.apps.map(\.name) == ["Slack", "Unknown app"] && month.apps.first?.words == 15,
+               "30-day apps skip older rows and name blank apps, got \(month.apps)")
+        expectEqual(month.appBundles["Slack"], "com.new.slack", "an app's icon comes from its newest bundle id")
+        expectEqual(month.readyMs, [800, 1_200], "ready times ascend and skip rows without one")
+        expect(month.hours.first { $0.hour == 21 }?.words == 5 && month.hours.first { $0.hour == 9 }?.spokenMs == 2_000,
+               "hours bucket by local wall-clock hour, got \(month.hours)")
+        let detail = StatsRangeDetail.make(summary: month)
+        expect(detail.modes.map(\.name) == ["Message", "Default"] && detail.modes.first?.words == 12,
+               "modes fold to display names, most words first, got \(detail.modes)")
+        expect(detail.hourlyWords[21] == 5 && detail.hourlyCounts[22] == 1, "hour samples fill the 24 buckets")
+        expect(detail.readyMedianMs == 800 && detail.readySlowestMs == 1_200, "percentiles read the SQL ready times")
+        let all = store.rangeSummary(daysBack: nil)
+        expect(all.apps.contains { $0.name == "Mail" } && all.readyMs == [800, 1_200, 3_000],
+               "all time covers the oldest row, got \(all.apps) / \(all.readyMs)")
     }
 
     // MARK: - Stats presentation
 
     private static func testStatsPresentationMaths() {
-        var calendar = Calendar(identifier: .gregorian)
-        calendar.timeZone = TimeZone(identifier: "Europe/London")!
-        calendar.firstWeekday = 2
-        // Tuesday 8 September 2026, 14:30 local.
-        let now = calendar.date(from: DateComponents(
-            year: 2026, month: 9, day: 8, hour: 14, minute: 30))!
-
+        let calendar = statsCalendar
+        let now = statsNow
         // Pace headline: words per speaking minute against the typing speed.
-        expect(StatsHeadline.pace(words: 32_739, spokenMs: 262 * 60_000, typingWPM: 40)
-                == "You speak at 125 wpm, 3.1× your typing speed",
-               "pace headline, got \(String(describing: StatsHeadline.pace(words: 32_739, spokenMs: 262 * 60_000, typingWPM: 40)))")
-        expect(StatsHeadline.pace(words: 1_200, spokenMs: 10 * 60_000, typingWPM: 40)
-                == "You speak at 120 wpm, 3× your typing speed",
-               "a whole multiple drops the decimal")
-        expect(StatsHeadline.pace(words: 400, spokenMs: 10 * 60_000, typingWPM: 40)
-                == "You speak at 40 wpm",
-               "no multiple when speaking is no faster than typing")
-        expect(StatsHeadline.pace(words: 50, spokenMs: 20_000, typingWPM: 40) == nil,
-               "under a minute of speech is too little to quote a pace")
-
-        // Deltas against the previous window.
-        expect(StatsFormat.delta(32_739, 30_016, range: .thirtyDays) == "↑ 9% vs previous 30 days",
-               "rising delta")
-        expect(StatsFormat.delta(269, 331, range: .sevenDays) == "↓ 19% vs previous 7 days",
-               "falling delta")
-        expect(StatsFormat.delta(5, 5, range: .today) == "Same as yesterday", "flat delta")
-        expect(StatsFormat.delta(5, 0, range: .today) == nil, "no baseline, no delta")
-        expect(StatsFormat.delta(5, 4, range: .allTime) == nil, "all time has no previous window")
+        expectTable("pace headline", [
+            ((32_739, 262 * 60_000), "You speak at 125 wpm, 3.1× your typing speed"),
+            ((1_200, 10 * 60_000), "You speak at 120 wpm, 3× your typing speed"),  // a whole multiple drops the decimal
+            ((400, 10 * 60_000), "You speak at 40 wpm"),  // no multiple when speaking is no faster than typing
+            ((50, 20_000), nil),  // under a minute of speech is too little to quote a pace
+        ]) { StatsHeadline.pace(words: $0.0, spokenMs: $0.1, typingWPM: 40) }
+        // Deltas against the previous window; no baseline or all time, no delta.
+        expectTable("delta", [
+            ((32_739, 30_016, StatsRange.thirtyDays), "↑ 9% vs previous 30 days"),
+            ((269, 331, .sevenDays), "↓ 19% vs previous 7 days"),
+            ((5, 5, .today), "Same as yesterday"),
+            ((5, 0, .today), nil),
+            ((5, 4, .allTime), nil),
+        ]) { StatsFormat.delta($0.0, $0.1, range: $0.2) }
 
         // All time: a bar per month from the first month, zero-filled.
         var insights = HistoryStore.Insights()
@@ -286,114 +247,88 @@ extension Selftest {
             HistoryStore.MonthSample(month: "2026-06", count: 3, words: 100, spokenMs: 0),
             HistoryStore.MonthSample(month: "2026-09", count: 1, words: 50, spokenMs: 0),
         ]
-        let months = StatsSeries.bars(
-            range: .allTime, insights: insights, detail: StatsRangeDetail(), now: now, calendar: calendar)
-        expect(months.map(\.words) == [100, 0, 0, 50],
-               "all time charts every month since the first, got \(months.map(\.words))")
-        expect(StatsSeries.bars(range: .today, insights: insights, detail: StatsRangeDetail(),
-                                now: now, calendar: calendar).count == 24,
-               "today charts 24 hours")
-        expect(StatsSeries.bars(range: .thirtyDays, insights: insights, detail: StatsRangeDetail(),
-                                now: now, calendar: calendar).count == 30,
-               "30 days charts 30 days")
+        func bars(_ range: StatsRange) -> [StatsBar] {
+            StatsSeries.bars(range: range, insights: insights, detail: StatsRangeDetail(), now: now, calendar: calendar)
+        }
+        let months = bars(.allTime)
+        expectEqual(months.map(\.words), [100, 0, 0, 50], "all time charts every month since the first")
+        expectEqual(bars(.today).count, 24, "today charts 24 hours")
+        expectEqual(bars(.thirtyDays).count, 30, "30 days charts 30 days")
         expect(StatsSeries.bestCaption(bars: months, range: .allTime)?.hasPrefix("Best month") == true,
                "all time names its best month")
         expect(StatsSeries.average(months) == 37.5, "average spans every bar, empty ones included")
-
-        // The range picker's labels, and the file each range exports as.
-        expect(StatsRange.allCases.map(\.title) == ["Today", "7 Days", "30 Days", "All Time"],
-               "the Stats range picker reads Today, 7 Days, 30 Days, All Time")
-        expect(StatsRange.allCases.map(\.exportFileName)
-                == ["velora-stats-today.png", "velora-stats-7-days.png",
-                    "velora-stats-30-days.png", "velora-stats-all-time.png"],
-               "each range saves under its own name, got \(StatsRange.allCases.map(\.exportFileName))")
+        expectEqual(StatsRange.allCases.map(\.title), ["Today", "7 Days", "30 Days", "All Time"],
+                    "the Stats range picker reads Today, 7 Days, 30 Days, All Time")
+        expectEqual(StatsRange.allCases.map(\.exportFileName),
+                    ["velora-stats-today.png", "velora-stats-7-days.png", "velora-stats-30-days.png", "velora-stats-all-time.png"],
+                    "each range saves under its own name")
 
         // Ready-in histogram: 1 s bins with a 10 s+ overflow.
         let bins = StatsLatency.bins([400, 900, 1_500, 2_200, 12_000, 30_000])
-        expect(bins.count == StatsLatency.binCount && bins.map(\.count).reduce(0, +) == 6,
-               "every sample lands in one bin")
+        expect(bins.count == StatsLatency.binCount && bins.map(\.count).reduce(0, +) == 6, "every sample lands in one bin")
         expect(bins[0].count == 2 && bins[1].count == 1 && bins.last?.count == 2,
                "sub-second, 1–2 s and 10 s+ bins, got \(bins.map(\.count))")
 
         // Modes: the top three by words, the rest folded into Other.
-        let modeShares = StatsModes.shares([
-            HistoryStore.BreakdownSlice(name: "Default", count: 1, words: 600),
-            HistoryStore.BreakdownSlice(name: "Terminal", count: 1, words: 200),
-            HistoryStore.BreakdownSlice(name: "Message", count: 1, words: 100),
-            HistoryStore.BreakdownSlice(name: "Email", count: 1, words: 60),
-            HistoryStore.BreakdownSlice(name: "Note", count: 1, words: 40),
-        ])
-        expect(modeShares.map(\.name) == ["Default", "Terminal", "Message", "Other"],
-               "modes fold the tail into Other, got \(modeShares.map(\.name))")
-        expect(modeShares.map(\.percent) == [60, 20, 10, 10], "mode shares are of all words")
+        let modeShares = StatsModes.shares(zip(["Default", "Terminal", "Message", "Email", "Note"], [600, 200, 100, 60, 40]).map {
+            HistoryStore.BreakdownSlice(name: $0.0, count: 1, words: $0.1)
+        })
+        expectEqual(modeShares.map(\.name), ["Default", "Terminal", "Message", "Other"], "modes fold the tail into Other")
+        expectEqual(modeShares.map(\.percent), [60, 20, 10, 10], "mode shares are of all words")
 
         // Calendar: twelve weekday-aligned columns ending today.
-        let daily = [HistoryStore.DaySample(day: "2026-09-08", count: 1, words: 9)]
-        let cells = StatsCalendar.cells(daily: daily, now: now, calendar: calendar)
+        let cells = StatsCalendar.cells(daily: [HistoryStore.DaySample(day: "2026-09-08", count: 1, words: 9)], now: now, calendar: calendar)
         expect(cells.count == HistoryStore.heatmapDays, "one cell per day of the 12 weeks")
-        expect(cells.last?.words == 9 && cells.last?.row == 1,
-               "today is the last cell, on Tuesday's row when weeks start Monday")
-        expect(Set(cells.map(\.column)).count == 13 && cells.first?.row == 2,
-               "84 days starting on a Wednesday span 13 week columns")
-        expect(StatsWeekdays.order(calendar: calendar).first == 2,
-               "heatmap rows start on the locale's first weekday")
+        expect(cells.last?.words == 9 && cells.last?.row == 1, "today is the last cell, on Tuesday's row when weeks start Monday")
+        expect(Set(cells.map(\.column)).count == 13 && cells.first?.row == 2, "84 days starting on a Wednesday span 13 week columns")
+        expect(StatsWeekdays.order(calendar: calendar).first == 2, "heatmap rows start on the locale's first weekday")
 
         // Active days read against the range length (all time: since the first day).
         insights.activeDayCount = 63
         insights.firstDay = "2026-06-11"
         insights.daily = (0..<5).map { HistoryStore.DaySample(day: "2026-09-0\($0 + 1)", count: 1, words: 1) }
-        expect(StatsActivity.activeDays(range: .thirtyDays, insights: insights, now: now, calendar: calendar)
-                == StatsActivity.Days(active: 5, total: 30),
-               "30-day active days count the daily series")
-        expect(StatsActivity.activeDays(range: .allTime, insights: insights, now: now, calendar: calendar)
-                == StatsActivity.Days(active: 63, total: 90),
-               "all-time active days run from the first day, inclusive")
+        func activeDays(_ range: StatsRange) -> StatsActivity.Days {
+            StatsActivity.activeDays(range: range, insights: insights, now: now, calendar: calendar)
+        }
+        expectEqual(activeDays(.thirtyDays), StatsActivity.Days(active: 5, total: 30), "30-day active days count the daily series")
+        expectEqual(activeDays(.allTime), StatsActivity.Days(active: 63, total: 90),
+                    "all-time active days run from the first day, inclusive")
 
         // Shares use largest-remainder rounding, so they total exactly 100
         // (plain rounding gives 335/335/330 → 34 + 34 + 33 = 101).
-        let thirds = [335, 335, 330].enumerated().map {
-            HistoryStore.BreakdownSlice(name: "M\($0.offset)", count: 1, words: $0.element)
-        }
-        let modeThirds = StatsModes.shares(thirds).map(\.percent)
-        expect(modeThirds == [34, 33, 33], "mode shares total 100, got \(modeThirds)")
+        let thirds = [335, 335, 330].enumerated().map { HistoryStore.BreakdownSlice(name: "M\($0.offset)", count: 1, words: $0.element) }
+        expectEqual(StatsModes.shares(thirds).map(\.percent), [34, 33, 33], "mode shares total 100")
         let appThirds = StatsTopApps.shares(thirds).map(\.percent)
         expect(appThirds.reduce(0, +) == 100, "app shares total 100, got \(appThirds)")
-        let sevenths = (0..<7).map { HistoryStore.BreakdownSlice(name: "M\($0)", count: 1, words: 1) }
-        let modeSevenths = StatsModes.shares(sevenths).map(\.percent)
-        expect(modeSevenths.reduce(0, +) == 100 && modeSevenths.last == 57,
-               "top three plus Other total 100 with repeating sevenths, got \(modeSevenths)")
+        let sevenths = StatsModes.shares((0..<7).map { HistoryStore.BreakdownSlice(name: "M\($0)", count: 1, words: 1) }).map(\.percent)
+        expect(sevenths.reduce(0, +) == 100 && sevenths.last == 57,
+               "top three plus Other total 100 with repeating sevenths, got \(sevenths)")
 
         // All time draws at most 24 months; a longer history says so.
         var long = HistoryStore.Insights()
-        long.monthly = [HistoryStore.MonthSample(month: "2024-01", count: 1, words: 1, spokenMs: 0)]
-        expect(StatsSeries.title(range: .allTime, insights: long, now: now, calendar: calendar)
-                == "Words per month, last 24 months",
-               "a history past 24 months labels the cut")
-        long.monthly = [HistoryStore.MonthSample(month: "2025-12", count: 1, words: 1, spokenMs: 0)]
-        expect(StatsSeries.title(range: .allTime, insights: long, now: now, calendar: calendar) == "Words per month",
-               "a shorter history needs no label")
-        expect(StatsSeries.title(range: .sevenDays, insights: long, now: now, calendar: calendar) == "Words per day",
-               "day ranges chart words per day")
+        func title(_ range: StatsRange, since month: String) -> String {
+            long.monthly = [HistoryStore.MonthSample(month: month, count: 1, words: 1, spokenMs: 0)]
+            return StatsSeries.title(range: range, insights: long, now: now, calendar: calendar)
+        }
+        expectEqual(title(.allTime, since: "2024-01"), "Words per month, last 24 months", "a history past 24 months labels the cut")
+        expectEqual(title(.allTime, since: "2025-12"), "Words per month", "a shorter history needs no label")
+        expectEqual(title(.sevenDays, since: "2025-12"), "Words per day", "day ranges chart words per day")
 
         // The calendar's shades, month labels and live streak.
         expect((0...4).map { StatsCalendar.level(words: $0 * 25, peak: 100) } == [0, 1, 2, 3, 4]
-                && StatsCalendar.level(words: 1, peak: 100) == 1
-                && StatsCalendar.level(words: 5, peak: 0) == 0,
+                   && StatsCalendar.level(words: 1, peak: 100) == 1 && StatsCalendar.level(words: 5, peak: 0) == 0,
                "a day's shade is its quarter of the peak; any words at all shade it")
         let labels = StatsCalendar.monthLabels(cells, calendar: calendar)
         expect(labels.map(\.column) == [0, 3, 7, 12] && labels.allSatisfy { !$0.text.isEmpty },
                "June to September are named over their first week columns, got \(labels)")
-        let streakDaily = ["2026-09-04", "2026-09-06", "2026-09-07"].map {
-            HistoryStore.DaySample(day: $0, count: 1, words: 3)
-        }
+        let streakDaily = ["2026-09-04", "2026-09-06", "2026-09-07"].map { HistoryStore.DaySample(day: $0, count: 1, words: 3) }
         let streakCells = StatsCalendar.cells(daily: streakDaily, now: now, calendar: calendar)
         let streak = StatsCalendar.streakDates(streakCells, currentStreak: 2)
         expect(streak.count == 2 && streak == Set(streakCells.suffix(3).prefix(2).map(\.date)),
                "a streak that ends yesterday is still live and stops at the gap, got \(streak.count) days")
-        let staleCells = StatsCalendar.cells(
-            daily: Array(streakDaily.prefix(1)), now: now, calendar: calendar)
+        let staleCells = StatsCalendar.cells(daily: Array(streakDaily.prefix(1)), now: now, calendar: calendar)
         expect(StatsCalendar.streakDates(staleCells, currentStreak: 1).isEmpty
-                && StatsCalendar.streakDates(streakCells, currentStreak: 0).isEmpty,
+                   && StatsCalendar.streakDates(streakCells, currentStreak: 0).isEmpty,
                "a run that ended days ago highlights nothing")
 
         // Accuracy & learning: what cleanup and the user's own edits did.
@@ -403,79 +338,61 @@ extension Selftest {
         quality.cleanupChanged = 120
         quality.qualityUnchanged = 38
         quality.qualityEdited = 3
-        expect(StatsLearning.qualityNotes(quality)
-                == ["Cleanup rewrote 120 of 400 dictations", "You edited 3 of 41 afterwards"],
-               "quality notes, got \(StatsLearning.qualityNotes(quality))")
+        expectEqual(StatsLearning.qualityNotes(quality), ["Cleanup rewrote 120 of 400 dictations", "You edited 3 of 41 afterwards"],
+                    "quality notes")
 
         // The Active days tile's dot strip: one flag per day, oldest first,
         // today last. Today and 7 days draw a week; 30 days and all time
         // draw the last 30 days (the daily series holds 84 days, too many
         // dots for a tile).
-        let week = StatsActivity.strip(range: .sevenDays, insights: insights, now: now, calendar: calendar)
-        expect(week == [true, true, true, true, false, false, false],
-               "7-day strip runs Sep 2 through today, got \(week)")
-        expect(StatsActivity.strip(range: .today, insights: insights, now: now, calendar: calendar) == week,
-               "the Streak tile draws the same week")
-        let month = StatsActivity.strip(range: .thirtyDays, insights: insights, now: now, calendar: calendar)
+        func strip(_ range: StatsRange) -> [Bool] {
+            StatsActivity.strip(range: range, insights: insights, now: now, calendar: calendar)
+        }
+        let week = strip(.sevenDays)
+        expectEqual(week, [true, true, true, true, false, false, false], "7-day strip runs Sep 2 through today")
+        expect(strip(.today) == week, "the Streak tile draws the same week")
+        let month = strip(.thirtyDays)
         expect(month.count == 30 && month.filter { $0 }.count == 5 && month.suffix(3) == [false, false, false],
                "30-day strip holds 30 days with the 5 active ones, got \(month)")
-        expect(StatsActivity.strip(range: .allTime, insights: insights, now: now, calendar: calendar) == month,
-               "all time draws the last 30 days")
+        expect(strip(.allTime) == month, "all time draws the last 30 days")
 
         // A live dictation posts .veloraHistoryChanged so an open Stats pane
         // leaves its empty state, and switching ranges reloads headline totals
         // and share cards from the same snapshot as the charts.
-        withContentStore { store in
-            let wasInline = StatsViewModel.loadsInline
-            StatsViewModel.loadsInline = true
-            defer { StatsViewModel.loadsInline = wasInline }
-
-            let vm = StatsViewModel(history: store)
-            vm.range = .sevenDays
-            vm.reloadFull()
-            expect(vm.loaded && vm.insights.allTime.count == 0, "empty store starts at zero")
-
-            var notified = false
-            let token = NotificationCenter.default.addObserver(
-                forName: .veloraHistoryChanged, object: nil, queue: .main
-            ) { _ in
-                notified = true
-            }
-            defer { NotificationCenter.default.removeObserver(token) }
-
-            let done = DispatchSemaphore(value: 0)
-            store.insert(contentRecord(at: daysAgo(0), words: 6)) { _ in done.signal() }
-            expect(done.wait(timeout: .now() + 2) == .success, "live insert completes")
-            let deadline = Date().addingTimeInterval(1)
-            while !notified && Date() < deadline {
-                RunLoop.main.run(until: Date().addingTimeInterval(0.01))
-            }
-            expect(notified, "HistoryStore.insert posts .veloraHistoryChanged")
-
-            vm.range = .today
-            expect(vm.insights.allTime.count == 1 && vm.shareCard.words == 6,
-                   "range switch refreshes headline totals and share card together")
+        let store = contentStore()
+        let wasInline = StatsViewModel.loadsInline
+        StatsViewModel.loadsInline = true
+        defer { StatsViewModel.loadsInline = wasInline }
+        let vm = StatsViewModel(history: store)
+        vm.range = .sevenDays
+        vm.reloadFull()
+        expect(vm.loaded && vm.insights.allTime.count == 0, "empty store starts at zero")
+        var notified = false
+        let token = NotificationCenter.default.addObserver(forName: .veloraHistoryChanged, object: nil, queue: .main) { _ in
+            notified = true
         }
+        defer { NotificationCenter.default.removeObserver(token) }
+        let done = DispatchSemaphore(value: 0)
+        store.insert(contentRecord(at: daysAgo(0), words: 6)) { _ in done.signal() }
+        expect(done.wait(timeout: .now() + 2) == .success, "live insert completes")
+        expect(waitUntil(timeout: 1) { notified }, "HistoryStore.insert posts .veloraHistoryChanged")
+        vm.range = .today
+        expect(vm.insights.allTime.count == 1 && vm.shareCard.words == 6, "range switch refreshes headline totals and share card together")
     }
 
     /// Today's hour bars follow SQLite's wall-clock %H buckets. On the
     /// spring-forward day 01:00 doesn't exist, so the chart has 23 bars and
     /// each bar starts at its own wall-clock hour, not midnight + n hours.
     private static func testStatsHoursAcrossDST() {
-        var calendar = Calendar(identifier: .gregorian)
-        calendar.timeZone = TimeZone(identifier: "Europe/London")!
+        let calendar = statsCalendar
         // Sunday 29 March 2026: clocks go from 01:00 GMT to 02:00 BST.
         let now = calendar.date(from: DateComponents(year: 2026, month: 3, day: 29, hour: 12))!
         var detail = StatsRangeDetail()
         detail.hourlyWords[3] = 10
-
-        let bars = StatsSeries.bars(
-            range: .today, insights: HistoryStore.Insights(), detail: detail, now: now, calendar: calendar)
+        let bars = StatsSeries.bars(range: .today, insights: HistoryStore.Insights(), detail: detail, now: now, calendar: calendar)
         let hours = bars.map { calendar.component(.hour, from: $0.date) }
-        expect(bars.count == 23 && !hours.contains(1),
-               "spring-forward day skips the missing 01:00, got \(hours)")
-        expect(bars.first { $0.words == 10 }.map { calendar.component(.hour, from: $0.date) } == 3,
-               "03:00 words sit on the 03:00 bar")
+        expect(bars.count == 23 && !hours.contains(1), "spring-forward day skips the missing 01:00, got \(hours)")
+        expect(bars.first { $0.words == 10 }.map { calendar.component(.hour, from: $0.date) } == 3, "03:00 words sit on the 03:00 bar")
         expect(Set(bars.map(\.date)).count == bars.count, "hour bars never share a start")
     }
 
@@ -483,54 +400,43 @@ extension Selftest {
 
     /// The time gutter follows the locale's hour cycle.
     private static func testHistoryLocaleTimes() {
-        var calendar = Calendar(identifier: .gregorian)
-        let zone = TimeZone(identifier: "Europe/London")!
-        calendar.timeZone = zone
-        let date = calendar.date(from: DateComponents(year: 2026, month: 9, day: 8, hour: 13, minute: 21))!
+        let zone = statsCalendar.timeZone
+        let date = statsCalendar.date(from: DateComponents(year: 2026, month: 9, day: 8, hour: 13, minute: 21))!
         let us = HistoryJournal.time(date, locale: Locale(identifier: "en_US"), timeZone: zone)
-        let uk = HistoryJournal.time(date, locale: Locale(identifier: "en_GB"), timeZone: zone)
         expect(us.hasPrefix("1:21") && us.contains("PM"), "12-hour locale reads 1:21 PM, got \(us)")
-        expect(uk == "13:21", "24-hour locale reads 13:21, got \(uk)")
+        expectEqual(HistoryJournal.time(date, locale: Locale(identifier: "en_GB"), timeZone: zone), "13:21",
+                    "24-hour locale reads 13:21")
     }
 
     /// Reprocess offers every mode the Modes pane has, not a fixed six.
     private static func testHistoryReprocessModes() {
-        withTempDirectory { dir in
-            for (file, name) in [("terminal.json", "Terminal"), ("standup.json", "Standup Notes")] {
-                let data = try! JSONSerialization.data(withJSONObject: ["name": name, "prompt": "p"])
-                try! data.write(to: dir.appendingPathComponent(file))
-            }
-            withContentStore { store in
-                let vm = HistoryViewModel(history: store, supervisor: nil, modesDirectory: dir)
-                expect(vm.modeNames.contains("Terminal") && vm.modeNames.contains("Standup Notes"),
-                       "reprocess lists modes from the modes directory, got \(vm.modeNames)")
-                expect(vm.modeNames.contains("Default") && vm.modeNames.contains("Raw"),
-                       "built-in modes stay listed without files")
-                expect(vm.modeNames.first == "Default", "Default leads the reprocess list")
-            }
+        let dir = scratchDirectory("content")
+        for (file, name) in [("terminal.json", "Terminal"), ("standup.json", "Standup Notes")] {
+            try! JSONSerialization.data(withJSONObject: ["name": name, "prompt": "p"]).write(to: dir.appendingPathComponent(file))
         }
+        let names = HistoryViewModel(history: contentStore(), supervisor: nil, modesDirectory: dir).modeNames
+        expect(names.contains("Terminal") && names.contains("Standup Notes"), "reprocess lists modes from the modes directory, got \(names)")
+        expect(names.contains("Default") && names.contains("Raw"), "built-in modes stay listed without files")
+        expect(names.first == "Default", "Default leads the reprocess list")
     }
 
     /// A Home Recent row opens History with that entry expanded.
     private static func testHistoryRevealHandOff() {
-        withContentStore { store in
-            store.insert(contentRecord(at: daysAgo(0).addingTimeInterval(-120), words: 3))
-            store.insert(contentRecord(at: daysAgo(0), words: 4))
-            let drained = DispatchSemaphore(value: 0)
-            store.drain { drained.signal() }
-            drained.wait()
-            let target = store.recent(limit: 2).last!.id
-
-            HistoryViewModel.requestReveal(target)
-            let vm = HistoryViewModel(history: store, supervisor: nil)
-            vm.reload()
-            vm.revealPending()
-            expect(vm.expandedID == target, "the requested entry opens expanded")
-
-            vm.reload()
-            vm.revealPending()
-            expect(vm.expandedID == nil, "the reveal is one-shot")
-        }
+        let store = contentStore()
+        store.insert(contentRecord(at: daysAgo(0).addingTimeInterval(-120), words: 3))
+        store.insert(contentRecord(at: daysAgo(0), words: 4))
+        let drained = DispatchSemaphore(value: 0)
+        store.drain { drained.signal() }
+        drained.wait()
+        let target = store.recent(limit: 2).last!.id
+        HistoryViewModel.requestReveal(target)
+        let vm = HistoryViewModel(history: store, supervisor: nil)
+        vm.reload()
+        vm.revealPending()
+        expect(vm.expandedID == target, "the requested entry opens expanded")
+        vm.reload()
+        vm.revealPending()
+        expect(vm.expandedID == nil, "the reveal is one-shot")
     }
 
     // MARK: - Modes
@@ -538,44 +444,34 @@ extension Selftest {
     /// Switching modes or adding one saves the edit first: nothing is dropped
     /// silently, and nothing is asked.
     private static func testModesDraftGuard() {
-        withTempDirectory { dir in
-            let vm = ModesViewModel(supervisor: nil, directory: dir)
-            vm.select("email")
-            vm.draft.prompt = "Edited prompt"
-            expect(vm.isDirty, "an edited draft is dirty")
-
-            expect(vm.requestSelect("message") && vm.selectedID == "message",
-                   "switching with an edit saves it and moves on")
-            let reread = ModesViewModel(supervisor: nil, directory: dir)
-            expect(reread.modes.first { $0.name == "Email" }?.prompt == "Edited prompt",
-                   "the switch wrote the edit")
-
-            vm.create(from: ModeTemplate.all[0].mode)
-            expect(vm.selectedName == "New mode" && vm.isDirty, "a new mode opens as an unsaved row")
-            expect(vm.requestSelect("email") && vm.selectedID == "email",
-                   "leaving a new mode saves it")
-            expect(vm.modes.contains { $0.name == "New mode" }, "the new mode kept its row")
-
-            vm.draft.prompt = "Parked edit"
-            vm.park()
-            let returned = ModesViewModel(supervisor: nil, directory: dir)
-            expect(returned.selectedID == "email" && returned.draft.prompt == "Parked edit"
-                    && returned.isDirty,
-                   "leaving the pane parks the draft for the next visit")
-        }
+        let dir = scratchDirectory("content")
+        let vm = ModesViewModel(supervisor: nil, directory: dir)
+        vm.select("email")
+        vm.draft.prompt = "Edited prompt"
+        expect(vm.isDirty, "an edited draft is dirty")
+        expect(vm.requestSelect("message") && vm.selectedID == "message", "switching with an edit saves it and moves on")
+        expect(ModesViewModel(supervisor: nil, directory: dir).modes.first { $0.name == "Email" }?.prompt == "Edited prompt",
+               "the switch wrote the edit")
+        vm.create(from: ModeTemplate.all[0].mode)
+        expect(vm.selectedName == "New mode" && vm.isDirty, "a new mode opens as an unsaved row")
+        expect(vm.requestSelect("email") && vm.selectedID == "email", "leaving a new mode saves it")
+        expect(vm.modes.contains { $0.name == "New mode" }, "the new mode kept its row")
+        vm.draft.prompt = "Parked edit"
+        vm.park()
+        let returned = ModesViewModel(supervisor: nil, directory: dir)
+        expect(returned.selectedID == "email" && returned.draft.prompt == "Parked edit" && returned.isDirty,
+               "leaving the pane parks the draft for the next visit")
     }
 
     private static func testModesProtectionAndSymbols() {
-        withTempDirectory { dir in
-            let vm = ModesViewModel(supervisor: nil, directory: dir)
-            vm.select("default")
-            expect(!vm.canDelete, "a protected built-in can't be deleted")
-            vm.select("email")
-            expect(!vm.canDelete, "a mode Velora ships resets instead of deleting")
-            vm.create(from: ModeTemplate.all[0].mode)
-            vm.save()
-            expect(vm.canDelete, "a mode you made can be deleted")
-        }
+        let vm = ModesViewModel(supervisor: nil, directory: scratchDirectory("content"))
+        vm.select("default")
+        expect(!vm.canDelete, "a protected built-in can't be deleted")
+        vm.select("email")
+        expect(!vm.canDelete, "a mode Velora ships resets instead of deleting")
+        vm.create(from: ModeTemplate.all[0].mode)
+        vm.save()
+        expect(vm.canDelete, "a mode you made can be deleted")
     }
 
     // MARK: - Dictionary
@@ -583,23 +479,15 @@ extension Selftest {
     /// A row says where it came from in words, not "Auto" or "Learned",
     /// and search finds a row by the words it shows.
     private static func testDictionarySourceLabels() {
-        func row(_ id: String, _ source: DictionarySource, soft: Bool = false) -> DictionaryRow {
-            DictionaryRow(
-                id: id, writeAs: "Term \(id)", heardAs: nil,
-                source: source, isSoftCorrection: soft, modifiedAt: Date())
-        }
-        let found = row("1", .automatic)
-        let edit = row("2", .learned)
-        let softEdit = row("3", .learned, soft: true)
-        let added = row("4", .added)
-
-        let rows = [found, edit, softEdit, added]
-        expect(DictionarySettingsLogic.filtered(rows, query: DictionarySettingsLogic.sourceLabel(found)).map(\.id) == ["1"],
+        let found = contentRow("1", "Term 1", source: .automatic)
+        let edit = contentRow("2", "Term 2", source: .learned)
+        let rows = [found, edit, contentRow("3", "Term 3", source: .learned, soft: true), contentRow("4", "Term 4")]
+        typealias Logic = DictionarySettingsLogic
+        expect(Logic.filtered(rows, query: Logic.sourceLabel(found)).map(\.id) == ["1"],
                "searching the shown origin finds auto-learned words")
-        expect(DictionarySettingsLogic.filtered(rows, query: DictionarySettingsLogic.sourceLabel(edit)).map(\.id) == ["2", "3"],
+        expect(Logic.filtered(rows, query: Logic.sourceLabel(edit)).map(\.id) == ["2", "3"],
                "searching the shown origin finds learned corrections")
-        expect(DictionarySettingsLogic.filtered(rows, query: "auto").map(\.id) == ["1"],
-               "the old source name still finds auto-learned words")
+        expect(Logic.filtered(rows, query: "auto").map(\.id) == ["1"], "the old source name still finds auto-learned words")
     }
 
     /// "Forget learned…" offers the two kinds of learned word, named as the
@@ -608,8 +496,7 @@ extension Selftest {
         typealias Logic = DictionarySettingsLogic
         expect(Logic.BulkForget.allCases.map(\.source) == [.learned, .automatic],
                "only learned words are forgotten in bulk; added words go one at a time")
-        expect(Logic.BulkForget.allCases.map(Logic.bulkForgetTitle)
-               == ["Corrections from your edits", "Words found in your dictations"],
+        expect(Logic.BulkForget.allCases.map(Logic.bulkForgetTitle) == ["Corrections from your edits", "Words found in your dictations"],
                "the forget choices read as the rows' own origins")
     }
 
@@ -620,16 +507,12 @@ extension Selftest {
     /// but only in a focused list: without focus, nothing.
     private static func testDictionarySelectionAfterChange() {
         let rows = dictionaryRows("a", "b", "c", "d")
-        func keep(_ ids: String...) -> [DictionaryRow] {
-            rows.filter { ids.contains($0.id) }
-        }
+        func keep(_ ids: String...) -> [DictionaryRow] { rows.filter { ids.contains($0.id) } }
         func after(
-            _ selected: String?, _ new: [DictionaryRow],
-            _ focus: DictionarySettingsLogic.ListFocus = .focused
+            _ selected: String?, _ new: [DictionaryRow], _ focus: DictionarySettingsLogic.ListFocus = .focused
         ) -> String? {
             DictionarySettingsLogic.selectionAfterChange(selected, from: rows, to: new, focus: focus)
         }
-
         expect(after("b", keep("a", "c", "d")) == "c", "a removed row hands the selection to the next row")
         expect(after("d", keep("a", "b", "c")) == "c", "removing the last row moves the selection up")
         expect(after("b", keep("a", "d")) == "d", "a bulk remove skips rows that left too")
@@ -644,9 +527,8 @@ extension Selftest {
         // gives it a new id at the top of the list.
         expect(after("b2", dictionaryRows("b2") + keep("a", "c", "d")) == "b2",
                "an edited entry selected under its new id stays selected, not b's old neighbour")
-
-        // A search from "a" to "z" in a list without focus replaces every
-        // row; it must not select one the user never picked.
+        // A search in a list without focus replaces every row; it must not
+        // select one the user never picked.
         expect(after("b", dictionaryRows("x", "y"), .unfocused) == nil,
                "without focus, a list whose rows were all replaced selects nothing")
         expect(after("b", keep("a", "c", "d"), .unfocused) == "c",
@@ -658,20 +540,16 @@ extension Selftest {
     /// stop at the ends, and Return opens it as a double-click does. Focus
     /// lands on the selection while it is listed, unless a click brought it.
     private static func testDictionaryRowKeys() {
+        typealias Logic = DictionarySettingsLogic
         let rows = dictionaryRows("a", "b", "c")
-        func command(_ key: KeyEquivalent, _ id: String?) -> DictionarySettingsLogic.RowCommand? {
-            DictionarySettingsLogic.rowCommand(
-                for: key, on: id, in: rows, page: DictionarySettingsLogic.defaultPageRows)
+        func command(_ key: KeyEquivalent, _ id: String?) -> Logic.RowCommand? {
+            Logic.rowCommand(for: key, on: id, in: rows, page: Logic.defaultPageRows)
         }
-
-        expect(command(.delete, "b") == .confirmDelete(rows[1]),
-               "⌫ asks to remove the selected row")
-        expect(command(.deleteForward, "b") == .confirmDelete(rows[1]),
-               "⌦ asks to remove the selected row")
+        expect(command(.delete, "b") == .confirmDelete(rows[1]), "⌫ asks to remove the selected row")
+        expect(command(.deleteForward, "b") == .confirmDelete(rows[1]), "⌦ asks to remove the selected row")
         expect(command(.downArrow, "a") == .select("b") && command(.upArrow, "c") == .select("b"),
                "the arrows select the neighbouring row")
-        expect(command(.upArrow, "a") == nil && command(.downArrow, "c") == nil,
-               "the arrows stop at the first and last rows")
+        expect(command(.upArrow, "a") == nil && command(.downArrow, "c") == nil, "the arrows stop at the first and last rows")
         expect(command(.return, "b") == .open(rows[1]), "Return opens the selected row")
         expect(command(.space, "b") == nil, "Space passes through, as in a native table")
         expect(command(.downArrow, nil) == .select("a") && command(.upArrow, "gone") == .select("a"),
@@ -679,36 +557,27 @@ extension Selftest {
         expect(command(.delete, "gone") == nil && command(.return, nil) == nil && command(.tab, "b") == nil,
                "⌫ and Return need a listed selection, and other keys pass through")
 
-        expect(DictionarySettingsLogic.selectionOnFocus(nil, in: rows) == "a",
-               "focus with no selection selects the first row")
-        expect(DictionarySettingsLogic.selectionOnFocus("c", in: rows) == "c",
-               "focus keeps a listed selection")
-        expect(DictionarySettingsLogic.selectionOnFocus("gone", in: rows) == "a",
-               "a removed or filtered-out selection gives way to the first row")
-        expect(DictionarySettingsLogic.selectionOnFocus(nil, in: []) == nil,
-               "an empty list selects nothing")
+        expect(Logic.selectionOnFocus(nil, in: rows) == "a", "focus with no selection selects the first row")
+        expect(Logic.selectionOnFocus("c", in: rows) == "c", "focus keeps a listed selection")
+        expect(Logic.selectionOnFocus("gone", in: rows) == "a", "a removed or filtered-out selection gives way to the first row")
+        expect(Logic.selectionOnFocus(nil, in: []) == nil, "an empty list selects nothing")
 
         func pointer(_ event: NSEvent.EventType?, buttons: Int = 0) -> Bool {
-            DictionarySettingsLogic.isPointerFocus(event, buttons: buttons)
+            Logic.isPointerFocus(event, buttons: buttons)
         }
-        expect(pointer(.leftMouseDown) && pointer(.leftMouseUp),
-               "focus arriving during a click comes from the pointer")
+        expect(pointer(.leftMouseDown) && pointer(.leftMouseUp), "focus arriving during a click comes from the pointer")
         expect(pointer(.leftMouseDragged) && pointer(.pressure) && pointer(.otherMouseDown),
                "focus arriving during a drag, a Force Touch press or another button's click comes from the pointer")
         expect(pointer(.keyDown, buttons: 1) && pointer(nil, buttons: 1),
                "focus arriving while a mouse button is held comes from the pointer, whatever the event")
-        expect(!pointer(.keyDown) && !pointer(nil),
-               "focus from Tab, or with no event, is keyboard focus")
+        expect(!pointer(.keyDown) && !pointer(nil), "focus from Tab, or with no event, is keyboard focus")
 
         // As in the sidebar, a list shows focus only in the key window.
-        typealias Focus = DictionarySettingsLogic.ListFocus
-        expect(Focus(listFocused: true, window: .key) == .focused,
-               "a focused list in the key window shows focus")
-        expect(Focus(listFocused: true, window: .active) == .unfocused
-                   && Focus(listFocused: true, window: .inactive) == .unfocused
+        typealias Focus = Logic.ListFocus
+        expect(Focus(listFocused: true, window: .key) == .focused, "a focused list in the key window shows focus")
+        expect(Focus(listFocused: true, window: .active) == .unfocused && Focus(listFocused: true, window: .inactive) == .unfocused
                    && Focus(listFocused: false, window: .key) == .unfocused,
                "a list keeps no focus mark once its window resigns key, nor without focus")
-
     }
 
     /// The row a saved editor selects: the entry that is new in the rows
@@ -719,10 +588,8 @@ extension Selftest {
         func saved(_ editing: String?, _ after: [DictionaryRow]) -> String? {
             DictionarySettingsLogic.savedRowID(editing: editing, before: before, after: after)
         }
-
         expect(saved(nil, dictionaryRows("n", "a", "b")) == "n", "an added entry is selected")
-        expect(saved("b", dictionaryRows("b2", "a")) == "b2",
-               "an edit that changed the entry's key selects its new id")
+        expect(saved("b", dictionaryRows("b2", "a")) == "b2", "an edit that changed the entry's key selects its new id")
         expect(saved("b", dictionaryRows("b", "a")) == "b", "an edit that kept its key keeps its id")
         expect(saved(nil, before) == nil, "no new entry and no edited one selects nothing")
     }
@@ -738,6 +605,95 @@ extension Selftest {
         expect(memo.rows(rows, query: "al").map(\.id) == ["alpha"], "a new query filters again")
         expect(memo.rows(rows + dictionaryRows("alps"), query: "al").map(\.id) == ["alpha", "alps"],
                "changed rows filter again under the same query")
+    }
+
+    /// "Make Permanent" on an auto-learned word turns it into an added word
+    /// and stops the miner from re-adding it.
+    private static func testDictionaryPromoteAutomatic() {
+        let (repository, auto) = contentRepository(now: { Date(timeIntervalSince1970: 100) })
+        func mine() {
+            AutoVocabStore(url: auto).applyPortableSnapshot(.init(terms: ["Kubectl", "Grafana"], banned: []))
+            repository.captureAutoVocabulary()
+        }
+        mine()
+        guard let row = repository.rows.first(where: { $0.writeAs == "Kubectl" && $0.source == .automatic }),
+              let other = repository.rows.first(where: { $0.writeAs == "Grafana" && $0.source == .automatic }) else {
+            expect(false, "fixture seeds two auto-learned words")
+            return
+        }
+        func promote(_ row: DictionaryRow, as draft: DictionaryDraft) {
+            do {
+                try DictionarySettingsLogic.promoteAutomatic(
+                    row, as: draft, rows: repository.rows,
+                    add: { _ = try repository.add(writeAs: $0.writeAs, heardAs: $0.heardAs) },
+                    remove: { try repository.remove(id: $0.id) })
+            } catch {
+                expect(false, "promoting an auto-learned word succeeds: \(error)")
+            }
+        }
+        // The ⋯ menu's Make Permanent adds the word as found.
+        promote(row, as: DictionaryDraft(writeAs: row.writeAs, heardAs: nil))
+        expect(repository.rows.contains { $0.writeAs == "Kubectl" && $0.heardAs == nil && $0.source == .added },
+               "the word becomes an added word")
+        expect(!repository.rows.contains { $0.writeAs == "Kubectl" && $0.source == .automatic }, "the auto-learned copy is gone")
+        // Make Permanent confirmed in the editor adds what it confirmed.
+        promote(other, as: DictionaryDraft(writeAs: "Grafana Cloud", heardAs: "graph ana"))
+        expect(repository.rows.contains { $0.writeAs == "Grafana Cloud" && $0.heardAs == "graph ana" && $0.source == .added },
+               "a word confirmed in the editor is added as confirmed (\(repository.rows.map(\.writeAs)))")
+        expect(!repository.rows.contains { $0.source == .automatic }, "the confirmed word's auto-learned copy is gone")
+        mine()
+        expect(!repository.rows.contains { $0.source == .automatic }, "the miner can't add the promoted words back")
+    }
+
+    /// Make Permanent on an auto-learned word selects the added word it
+    /// leaves: the one it adds, or an identical one already there, which
+    /// it keeps. Never the auto row's old neighbour.
+    ///
+    ///     Kubectl  (auto, newest)  ──▶ removed
+    ///     Bravo                        its neighbour: not selected
+    ///     Kubectl  (added)         ◀── selected
+    private static func testDictionaryPromotedRow() {
+        let auto = contentRow("auto", "Kubectl", source: .automatic)
+        let rows = [auto, contentRow("rule", "Kubectl", heardAs: "cube control"), contentRow("word", "kubectl")]
+        let word = DictionaryDraft(writeAs: auto.writeAs, heardAs: nil)
+        typealias Logic = DictionarySettingsLogic
+        expect(Logic.promotedRowID(word, in: rows) == "word",
+               "the promoted word is the added one spelled the same, ignoring case and heard-as rules")
+        expect(Logic.promotedRowID(DictionaryDraft(writeAs: "Kubectl", heardAs: "Cube Control"), in: rows) == "rule",
+               "a word confirmed with a heard-as rule is the added rule, ignoring case")
+        expect(Logic.promotedRowID(word, in: [auto]) == nil, "none before it is added")
+
+        var clock: TimeInterval = 100
+        let (repository, autoURL) = contentRepository(now: {
+            clock += 1
+            return Date(timeIntervalSince1970: clock)
+        })
+        do {
+            for writeAs in ["Kubectl", "Alpha", "Bravo"] { _ = try repository.add(writeAs: writeAs) }
+        } catch {
+            expect(false, "fixture adds three words: \(error)")
+        }
+        AutoVocabStore(url: autoURL).applyPortableSnapshot(.init(terms: ["Kubectl"], banned: []))
+        repository.captureAutoVocabulary()
+        let before = repository.rows
+        guard let row = before.first(where: { $0.source == .automatic }),
+              let existing = before.first(where: { $0.writeAs == "Kubectl" && $0.source == .added }) else {
+            expect(false, "fixture holds an added and an auto-learned Kubectl")
+            return
+        }
+        var adds = 0
+        let draft = DictionaryDraft(writeAs: row.writeAs, heardAs: nil)
+        do {
+            try Logic.promoteAutomatic(
+                row, as: draft, rows: before, add: { _ in adds += 1 }, remove: { try repository.remove(id: $0.id) })
+        } catch {
+            expect(false, "promoting an auto-learned word succeeds: \(error)")
+        }
+        let after = repository.rows
+        let neighbour = Logic.selectionAfterChange(row.id, from: before, to: after, focus: .focused)
+        expect(adds == 0, "an identical added word is kept, not added again")
+        expect(Logic.promotedRowID(draft, in: after) == existing.id && neighbour != existing.id,
+               "Make Permanent selects the added word already there, not the auto row's neighbour \(neighbour ?? "nil")")
     }
 
     // MARK: - Dictionary list in a window
@@ -764,11 +720,7 @@ extension Selftest {
 
         /// Added words "Word 0"… with ids "row 0"….
         convenience init(words count: Int) {
-            self.init(rows: (0..<count).map {
-                DictionaryRow(
-                    id: "row \($0)", writeAs: "Word \($0)", heardAs: nil,
-                    source: .added, isSoftCorrection: false, modifiedAt: Date())
-            })
+            self.init(rows: (0..<count).map { contentRow("row \($0)", "Word \($0)") })
         }
     }
 
@@ -787,16 +739,10 @@ extension Selftest {
                         Text("No entries")
                     } else {
                         DictionaryEntryList(
-                            label: "Entries",
-                            rows: rows,
-                            scopes: probe.scopes,
-                            selection: $probe.selection,
-                            reveal: $probe.reveal,
-                            onOpen: { probe.opened.append($0.id) },
-                            onEdit: { _ in },
-                            onMove: { _, _ in },
-                            onDelete: { probe.pending = $0 },
-                            rowFrame: { id, frame in probe.frames[id] = frame })
+                            label: "Entries", rows: rows, scopes: probe.scopes,
+                            selection: $probe.selection, reveal: $probe.reveal,
+                            onOpen: { probe.opened.append($0.id) }, onEdit: { _ in }, onMove: { _, _ in },
+                            onDelete: { probe.pending = $0 }, rowFrame: { id, frame in probe.frames[id] = frame })
                     }
                 }
             }
@@ -818,9 +764,8 @@ extension Selftest {
     /// A key: its key code, the character it types and its modifiers.
     private typealias DictionaryListKey = (code: Int, character: Int, flags: NSEvent.ModifierFlags)
 
-    private static let dictionaryArrowFlags: NSEvent.ModifierFlags = [.numericPad, .function]
     private static let dictionaryTab: DictionaryListKey = (48, 9, [])
-    private static let dictionaryDown: DictionaryListKey = (125, NSDownArrowFunctionKey, dictionaryArrowFlags)
+    private static let dictionaryDown: DictionaryListKey = (125, NSDownArrowFunctionKey, [.numericPad, .function])
     private static let dictionaryReturn: DictionaryListKey = (36, 13, [])
     private static let dictionaryBackspace: DictionaryListKey = (51, 127, [])
     private static let dictionaryForwardDelete: DictionaryListKey = (117, NSDeleteFunctionKey, [.function])
@@ -829,24 +774,39 @@ extension Selftest {
     private static let dictionaryPageUp: DictionaryListKey = (116, NSPageUpFunctionKey, [.function])
     private static let dictionaryPageDown: DictionaryListKey = (121, NSPageDownFunctionKey, [.function])
 
-    /// The host in a 600 × 300 window, ordered in but transparent. Nothing
-    /// makes it key or activates the app.
+    /// The host in a 600 × 300 window, ordered in but transparent, once its
+    /// first rows are laid out. Nothing makes it key or activates the app.
     private static func dictionaryListWindow(_ probe: DictionaryListProbe) -> NSWindow {
         let window = MainWindowController.makeShellWindow(
             rootView: DictionaryListHost(probe: probe), title: "Selftest",
             size: NSSize(width: 600, height: 300), minimumSize: NSSize(width: 300, height: 150))
         window.alphaValue = 0
         window.orderFrontRegardless()
-        waitUntil(timeout: 0.4) { false }
+        dictionaryListSettle(probe) { probe.rows.isEmpty || probe.frames[probe.rows[0].id] != nil }
         return window
     }
 
-    private static func dictionaryListViews<T: NSView>(_ type: T.Type, in view: NSView?) -> [T] {
-        guard let view else {
-            return []
+    private static func dictionaryListClose(_ window: NSWindow) {
+        window.orderOut(nil)
+        window.close()
+    }
+
+    /// Pumps the run loop until `done` holds and the rows' frames held still
+    /// across a pump: SwiftUI has applied the change and any scroll it made.
+    @discardableResult
+    private static func dictionaryListSettle(
+        _ probe: DictionaryListProbe, timeout: TimeInterval = 1, until done: () -> Bool = { true }
+    ) -> Bool {
+        var last: [DictionaryRow.ID: CGRect]?
+        return waitUntil(timeout: timeout) {
+            defer { last = probe.frames }
+            return done() && probe.frames == last
         }
-        let own = (view as? T).map { [$0] } ?? []
-        return own + view.subviews.flatMap { dictionaryListViews(type, in: $0) }
+    }
+
+    private static func dictionaryListViews<T: NSView>(_ type: T.Type, in view: NSView?) -> [T] {
+        guard let view else { return [] }
+        return ((view as? T).map { [$0] } ?? []) + view.subviews.flatMap { dictionaryListViews(type, in: $0) }
     }
 
     /// Delivers `event` as a real one arrives: through the app's queue, so
@@ -855,47 +815,34 @@ extension Selftest {
         let app = NSApplication.shared
         app.postEvent(event, atStart: true)
         let mask = NSEvent.EventTypeMask(rawValue: 1 << UInt64(event.type.rawValue))
-        guard let queued = app.nextEvent(matching: mask, until: Date(), inMode: .default, dequeue: true) else {
-            return
+        if let queued = app.nextEvent(matching: mask, until: Date(), inMode: .default, dequeue: true) {
+            window.sendEvent(queued)
         }
-        window.sendEvent(queued)
     }
 
-    private static func dictionaryListPress(
-        _ window: NSWindow, _ key: DictionaryListKey, isARepeat: Bool = false, settle: TimeInterval = 0.2
-    ) {
+    private static func dictionaryListPress(_ window: NSWindow, _ key: DictionaryListKey, isARepeat: Bool = false) {
         let text = String(UnicodeScalar(UInt32(key.character)).map(Character.init) ?? " ")
         guard let event = NSEvent.keyEvent(
-            with: .keyDown, location: .zero, modifierFlags: key.flags,
-            timestamp: ProcessInfo.processInfo.systemUptime,
-            windowNumber: window.windowNumber, context: nil,
-            characters: text, charactersIgnoringModifiers: text,
-            isARepeat: isARepeat, keyCode: UInt16(key.code)) else {
-            return
-        }
+            with: .keyDown, location: .zero, modifierFlags: key.flags, timestamp: ProcessInfo.processInfo.systemUptime,
+            windowNumber: window.windowNumber, context: nil, characters: text, charactersIgnoringModifiers: text,
+            isARepeat: isARepeat, keyCode: UInt16(key.code)) else { return }
         dictionaryListSend(event, to: window)
-        waitUntil(timeout: settle) { false }
     }
 
     /// A left click at `point`, in the window's content view coordinates
-    /// (top-left origin, as the rows' frames are).
-    private static func dictionaryListClick(_ window: NSWindow, at point: CGPoint) {
-        guard let content = window.contentView else {
-            return
-        }
+    /// (top-left origin, as the rows' frames are). The list takes focus on
+    /// the mouse-down, so the run loop turns between down and up.
+    private static func dictionaryListClick(_ window: NSWindow, _ probe: DictionaryListProbe, at point: CGPoint) {
+        guard let content = window.contentView else { return }
         let location = content.convert(point, to: nil)
         for type in [NSEvent.EventType.leftMouseDown, .leftMouseUp] {
             guard let event = NSEvent.mouseEvent(
-                with: type, location: location, modifierFlags: [],
-                timestamp: ProcessInfo.processInfo.systemUptime,
-                windowNumber: window.windowNumber, context: nil,
-                eventNumber: 0, clickCount: 1, pressure: type == .leftMouseDown ? 1 : 0) else {
-                return
-            }
+                with: type, location: location, modifierFlags: [], timestamp: ProcessInfo.processInfo.systemUptime,
+                windowNumber: window.windowNumber, context: nil, eventNumber: 0, clickCount: 1,
+                pressure: type == .leftMouseDown ? 1 : 0) else { return }
             dictionaryListSend(event, to: window)
-            waitUntil(timeout: 0.1) { false }
+            dictionaryListSettle(probe)
         }
-        waitUntil(timeout: 0.3) { false }
     }
 
     /// Tab past the search box until the list takes focus, which selects
@@ -903,75 +850,76 @@ extension Selftest {
     /// so the first key view takes it directly.
     private static func dictionaryListTabIn(_ window: NSWindow, _ probe: DictionaryListProbe) {
         window.selectNextKeyView(nil)
-        waitUntil(timeout: 0.2) { false }
-        for _ in 0..<4 where probe.selection == nil {
+        for _ in 0..<4 where !waitUntil(timeout: 0.2, { probe.selection != nil }) {
             dictionaryListPress(window, dictionaryTab)
         }
+        dictionaryListSettle(probe) { probe.selection != nil }
     }
 
     /// The list's scroll view, and its visible rect in content coordinates.
     private static func dictionaryListScroller(_ window: NSWindow) -> (view: NSScrollView, visible: CGRect)? {
-        let scrollers = dictionaryListViews(NSScrollView.self, in: window.contentView)
-        guard let scroller = scrollers.max(by: { $0.frame.height < $1.frame.height }),
-              let content = window.contentView else {
-            return nil
-        }
+        guard let scroller = dictionaryListViews(NSScrollView.self, in: window.contentView).max(by: { $0.frame.height < $1.frame.height }),
+              let content = window.contentView else { return nil }
         return (scroller, content.convert(scroller.bounds, from: scroller))
     }
 
     /// Scrolls the document so `y` points down from its top sit above the
-    /// view, as a trackpad would, without touching focus or selection.
-    private static func dictionaryListScroll(_ scroller: NSScrollView, to y: CGFloat) {
-        guard let document = scroller.documentView else {
-            return
-        }
+    /// view, as a trackpad would, without touching focus or selection, then
+    /// waits for `built`: the rows the scroll brings in.
+    private static func dictionaryListScroll(
+        _ scroller: NSScrollView, _ probe: DictionaryListProbe, to y: CGFloat, until built: () -> Bool
+    ) {
+        guard let document = scroller.documentView else { return }
         let clip = scroller.contentView
         let bottom = document.frame.height - clip.bounds.height
         let target = min(max(y, 0), bottom)
         clip.scroll(to: NSPoint(x: 0, y: document.isFlipped ? target : bottom - target))
         scroller.reflectScrolledClipView(clip)
-        waitUntil(timeout: 0.4) { false }
+        dictionaryListSettle(probe, until: built)
     }
 
     /// Answers the confirmation the list opened with the button titled
     /// `button`, and returns the confirmation's texts (none if it never
     /// showed). The sheet is made transparent as it appears.
     private static func dictionaryListAnswer(_ window: NSWindow, _ button: String) -> [String] {
-        guard waitUntil(timeout: 1, { window.attachedSheet != nil }), let sheet = window.attachedSheet else {
-            return []
-        }
+        guard waitUntil(timeout: 1, { window.attachedSheet != nil }), let sheet = window.attachedSheet else { return [] }
         sheet.alphaValue = 0
         let texts = dictionaryListViews(NSTextField.self, in: sheet.contentView).map(\.stringValue)
         dictionaryListViews(NSButton.self, in: sheet.contentView).first { $0.title == button }?.performClick(nil)
         waitUntil(timeout: 1) { window.attachedSheet == nil }
-        waitUntil(timeout: 0.2) { false }
         return texts
     }
 
     /// The colours `view` draws at `points`, in its own top-left points.
     private static func dictionaryListColors(_ view: NSView, at points: [CGPoint]) -> [NSColor?] {
-        guard let rep = view.bitmapImageRepForCachingDisplay(in: view.bounds) else {
-            return points.map { _ in nil }
-        }
+        guard let rep = view.bitmapImageRepForCachingDisplay(in: view.bounds) else { return points.map { _ in nil } }
         view.cacheDisplay(in: view.bounds, to: rep)
         let scale = CGFloat(rep.pixelsWide) / view.bounds.width
-        return points.map {
-            rep.colorAt(x: Int($0.x * scale), y: Int($0.y * scale))?.usingColorSpace(.sRGB)
-        }
+        return points.map { rep.colorAt(x: Int($0.x * scale), y: Int($0.y * scale))?.usingColorSpace(.sRGB) }
     }
 
     /// The largest difference between two colours' channels, premultiplied
     /// by alpha, and alphas: the host draws no card, so a tint is a colour
     /// at low alpha over nothing. 1 when either is missing.
     private static func dictionaryListDistance(_ a: NSColor?, _ b: NSColor?) -> CGFloat {
-        guard let a, let b else {
-            return 1
-        }
+        guard let a, let b else { return 1 }
         func channels(_ color: NSColor) -> [CGFloat] {
             let alpha = color.alphaComponent
             return [color.redComponent * alpha, color.greenComponent * alpha, color.blueComponent * alpha, alpha]
         }
         return zip(channels(a), channels(b)).map { abs($0 - $1) }.max() ?? 1
+    }
+
+    /// The scroll view, its visible rect and the rows' pitch, once the
+    /// window lists its rows.
+    private static func dictionaryListLayout(_ window: NSWindow, _ probe: DictionaryListProbe)
+        -> (scroller: NSScrollView, visible: CGRect, pitch: CGFloat)? {
+        guard let (scroller, visible) = dictionaryListScroller(window),
+              let first = probe.frames["row 0"], let second = probe.frames["row 1"] else {
+            expect(false, "the host lists rows in a scroll view")
+            return nil
+        }
+        return (scroller, visible, second.minY - first.minY)
     }
 
     /// The Entries list in a real window keeps its selection as a native
@@ -986,67 +934,59 @@ extension Selftest {
     private static func testDictionaryListWindowKeys() {
         let probe = DictionaryListProbe(words: DictionaryDocument.maximumEntries)
         let window = dictionaryListWindow(probe)
-        defer {
-            window.orderOut(nil)
-            window.close()
-        }
-        expect(probe.frames.count < 100,
-               "the lazy list builds only rows near the visible ones (\(probe.frames.count) of 2,000)")
+        defer { dictionaryListClose(window) }
+        expect(probe.frames.count < 100, "the lazy list builds only rows near the visible ones (\(probe.frames.count) of 2,000)")
         guard let (scroller, visible) = dictionaryListScroller(window) else {
             expect(false, "the host has a scroll view")
             return
         }
         func inView(_ id: String) -> Bool {
-            guard let frame = probe.frames[id] else {
-                return false
-            }
-            return frame.minY >= visible.minY - 1 && frame.maxY <= visible.maxY + 1
+            probe.frames[id].map { $0.minY >= visible.minY - 1 && $0.maxY <= visible.maxY + 1 } ?? false
         }
+        /// Presses `key`, then waits for the selection to land on `id` and come into view.
+        func press(_ key: DictionaryListKey, selects id: String? = nil) {
+            dictionaryListPress(window, key)
+            dictionaryListSettle(probe) { id.map { probe.selection == $0 && inView($0) } ?? true }
+        }
+        let selected = { probe.selection ?? "nil" }
 
         dictionaryListTabIn(window, probe)
-        expect(probe.selection == "row 0", "Tab into the list selects the first row (got \(probe.selection ?? "nil"))")
-        for _ in 1...29 {
-            dictionaryListPress(window, dictionaryDown, settle: 0.03)
+        expect(probe.selection == "row 0", "Tab into the list selects the first row (got \(selected()))")
+        for row in 1...29 {  // each press lands and scrolls before the next, as a person's would
+            dictionaryListPress(window, dictionaryDown)
+            waitUntil(timeout: 0.5) { probe.selection == "row \(row)" && inView("row \(row)") }
         }
-        waitUntil(timeout: 0.4) { false }
-        expect(probe.selection == "row 29", "↓ × 29 walks the selection past the fold (got \(probe.selection ?? "nil"))")
-        expect(inView("row 29"),
-               "the selected row is built and scrolled into view (\(probe.frames["row 29"] ?? .zero) in \(visible))")
+        expect(probe.selection == "row 29", "↓ × 29 walks the selection past the fold (got \(selected()))")
+        expect(inView("row 29"), "the selected row is built and scrolled into view (\(probe.frames["row 29"] ?? .zero) in \(visible))")
 
         // Scroll the selection far out of the built range, as a trackpad
         // would; ↓ still moves on from it and brings the next row back.
-        dictionaryListScroll(scroller, to: .greatestFiniteMagnitude)
+        dictionaryListScroll(scroller, probe, to: .greatestFiniteMagnitude) { probe.frames["row 1999"] != nil }
         expect(probe.frames["row 29"] == nil, "scrolling to the end drops the selected row from the lazy stack")
-        dictionaryListPress(window, dictionaryDown)
-        waitUntil(timeout: 0.4) { false }
-        expect(probe.selection == "row 30",
-               "↓ after scrolling the selection away selects the next row (got \(probe.selection ?? "nil"))")
+        press(dictionaryDown, selects: "row 30")
+        expect(probe.selection == "row 30", "↓ after scrolling the selection away selects the next row (got \(selected()))")
         expect(inView("row 30"), "the newly selected row scrolls back into view")
-
         dictionaryListPress(window, dictionaryReturn)
-        expect(probe.opened == ["row 30"], "Return opens the selected row (opened \(probe.opened))")
+        expect(waitUntil(timeout: 0.5) { probe.opened == ["row 30"] }, "Return opens the selected row (opened \(probe.opened))")
         dictionaryListPress(window, dictionaryReturn, isARepeat: true)
+        dictionaryListSettle(probe)
         expect(probe.opened == ["row 30"], "a held Return's autorepeat doesn't open it again (opened \(probe.opened))")
 
         // End and Home go to the ends of the list; Page Down and Up move a
         // page, the rows that fit in view. Each brings its row into view.
-        dictionaryListPress(window, dictionaryEnd)
-        waitUntil(timeout: 0.4) { false }
+        press(dictionaryEnd, selects: "row 1999")
         expect(probe.selection == "row 1999" && inView("row 1999"),
-               "End selects the last row and scrolls it into view (got \(probe.selection ?? "nil"))")
-        dictionaryListPress(window, dictionaryHome)
-        waitUntil(timeout: 0.4) { false }
-        expect(probe.selection == "row 0" && inView("row 0"),
-               "Home selects the first row and scrolls it into view (got \(probe.selection ?? "nil"))")
+               "End selects the last row and scrolls it into view (got \(selected()))")
+        press(dictionaryHome, selects: "row 0")
+        expect(probe.selection == "row 0" && inView("row 0"), "Home selects the first row and scrolls it into view (got \(selected()))")
         let fits = probe.frames.filter { inView($0.key) }.count
         dictionaryListPress(window, dictionaryPageDown)
-        waitUntil(timeout: 0.4) { false }
+        dictionaryListSettle(probe) { probe.selection != "row 0" && probe.selection.map(inView) == true }
         let paged = probe.selection.flatMap { Int($0.dropFirst("row ".count)) } ?? 0
         expect(paged > 1 && abs(paged - fits) <= 1 && probe.selection.map(inView) == true,
                "Page Down moves a page of rows (\(paged), \(fits) fit) and keeps the row in view")
-        dictionaryListPress(window, dictionaryPageUp)
-        waitUntil(timeout: 0.4) { false }
-        expect(probe.selection == "row 0", "Page Up moves back a page (got \(probe.selection ?? "nil"))")
+        press(dictionaryPageUp, selects: "row 0")
+        expect(probe.selection == "row 0", "Page Up moves back a page (got \(selected()))")
 
         // Under Full Keyboard Access every control that accepts first
         // responder is a Tab stop, the hidden ⋯ buttons included. None
@@ -1054,11 +994,10 @@ extension Selftest {
         let popups = dictionaryListViews(NSPopUpButton.self, in: window.contentView)
         expect(!popups.isEmpty && popups.allSatisfy { !$0.acceptsFirstResponder },
                "no row's ⋯ button can take keyboard focus (\(popups.count) buttons)")
-        var stops: [String] = []
-        for _ in 0..<6 {
+        let stops = (0..<6).map { _ -> String in
             window.selectNextKeyView(nil)
-            waitUntil(timeout: 0.05) { false }
-            stops.append(window.firstResponder.map { String(describing: type(of: $0)) } ?? "nil")
+            dictionaryListSettle(probe)
+            return window.firstResponder.map { String(describing: type(of: $0)) } ?? "nil"
         }
         expect(!stops.contains { $0.contains("PopUpButton") }, "Tab never stops on a ⋯ button (stops \(stops))")
     }
@@ -1074,27 +1013,18 @@ extension Selftest {
         }
         let probe = DictionaryListProbe(words: 200)
         let window = dictionaryListWindow(probe)
-        defer {
-            window.orderOut(nil)
-            window.close()
-        }
-        guard let (scroller, visible) = dictionaryListScroller(window),
-              let first = probe.frames["row 0"], let second = probe.frames["row 1"] else {
-            expect(false, "the host lists rows in a scroll view")
-            return
-        }
-        let pitch = second.minY - first.minY
-
+        defer { dictionaryListClose(window) }
+        guard let (scroller, visible, pitch) = dictionaryListLayout(window, probe) else { return }
         // Nothing selected, no focus: scroll row 60 into view.
-        dictionaryListScroll(scroller, to: 58 * pitch)
+        dictionaryListScroll(scroller, probe, to: 58 * pitch) { probe.frames["row 60"].map(visible.contains) == true }
         guard let target = probe.frames["row 60"], visible.contains(target) else {
             expect(false, "row 60 scrolls into view (\(probe.frames["row 60"] ?? .zero) in \(visible))")
             return
         }
         let origin = scroller.contentView.bounds.origin
-        dictionaryListClick(window, at: CGPoint(x: target.minX + 120, y: target.midY))
-        expect(probe.selection == "row 60",
-               "a click after scrolling selects the clicked row (got \(probe.selection ?? "nil"))")
+        dictionaryListClick(window, probe, at: CGPoint(x: target.minX + 120, y: target.midY))
+        dictionaryListSettle(probe) { probe.selection != nil }
+        expect(probe.selection == "row 60", "a click after scrolling selects the clicked row (got \(probe.selection ?? "nil"))")
         expect(scroller.contentView.bounds.origin == origin,
                "the click leaves the view where it was scrolled (\(origin) → \(scroller.contentView.bounds.origin))")
     }
@@ -1104,41 +1034,40 @@ extension Selftest {
     /// box never pulls focus into the list.
     private static func testDictionaryListRemove() {
         let probe = DictionaryListProbe(rows: ["Alpha", "Bravo", "Charlie", "Delta", "Echo"].enumerated().map {
-            DictionaryRow(
-                id: "row \($0.offset)", writeAs: $0.element, heardAs: nil,
-                source: .added, isSoftCorrection: false, modifiedAt: Date())
+            contentRow("row \($0.offset)", $0.element)
         })
         let window = dictionaryListWindow(probe)
-        defer {
-            window.orderOut(nil)
-            window.close()
-        }
+        defer { dictionaryListClose(window) }
+        let selected = { probe.selection ?? "nil" }
         dictionaryListTabIn(window, probe)
         dictionaryListPress(window, dictionaryDown)
-        expect(probe.selection == "row 1", "↓ selects the second row (got \(probe.selection ?? "nil"))")
+        dictionaryListSettle(probe) { probe.selection == "row 1" }
+        expect(probe.selection == "row 1", "↓ selects the second row (got \(selected()))")
 
         dictionaryListPress(window, dictionaryBackspace)
         let asked = dictionaryListAnswer(window, "Cancel")
+        dictionaryListSettle(probe)
         expect(asked.contains("Remove “Bravo”?"), "⌫ asks to remove the selected row (asked \(asked))")
         expect(probe.rows.count == 5 && probe.selection == "row 1",
-               "Cancel keeps the row and its selection (\(probe.rows.count) rows, \(probe.selection ?? "nil"))")
+               "Cancel keeps the row and its selection (\(probe.rows.count) rows, \(selected()))")
 
         dictionaryListPress(window, dictionaryBackspace)
         _ = dictionaryListAnswer(window, "Remove")
+        dictionaryListSettle(probe) { probe.selection == "row 2" }
         expect(probe.rows.map(\.writeAs) == ["Alpha", "Charlie", "Delta", "Echo"],
                "Remove drops the selected row (rows \(probe.rows.map(\.writeAs)))")
-        expect(probe.selection == "row 2", "the selection lands on the next row (got \(probe.selection ?? "nil"))")
+        expect(probe.selection == "row 2", "the selection lands on the next row (got \(selected()))")
 
         dictionaryListPress(window, dictionaryForwardDelete)
         let forward = dictionaryListAnswer(window, "Remove")
+        dictionaryListSettle(probe) { probe.selection == "row 3" }
         expect(forward.contains("Remove “Charlie”?") && probe.selection == "row 3" && probe.rows.count == 3,
-               "⌦ asks too, and Remove selects the next row (asked \(forward), got \(probe.selection ?? "nil"))")
+               "⌦ asks too, and Remove selects the next row (asked \(forward), got \(selected()))")
 
         // A row's ⋯ menu asks about its own row, whichever row is selected.
         let echoActions = dictionaryListViews(NSPopUpButton.self, in: window.contentView)
             .first { $0.accessibilityLabel() == "Actions for Echo" }
-        let removeItem = echoActions?.menu?.items.firstIndex { $0.title == "Remove" }
-        if let echoActions, let removeItem {
+        if let echoActions, let removeItem = echoActions.menu?.items.firstIndex(where: { $0.title == "Remove" }) {
             echoActions.menu?.performActionForItem(at: removeItem)
         }
         let fromMenu = dictionaryListAnswer(window, "Cancel")
@@ -1152,10 +1081,10 @@ extension Selftest {
             return
         }
         window.makeFirstResponder(field)
-        waitUntil(timeout: 0.2) { false }
-        let letters: [DictionaryListKey] = [(14, 101, []), (8, 99, []), (4, 104, [])]
-        for letter in letters {
+        dictionaryListSettle(probe) { (window.firstResponder as? NSTextView)?.isFieldEditor == true }
+        for (letter, query) in [((14, 101, []), "e"), ((8, 99, []), "ec"), ((4, 104, []), "ech")] as [(DictionaryListKey, String)] {
             dictionaryListPress(window, letter)
+            dictionaryListSettle(probe) { probe.query == query }
         }
         let editor = window.firstResponder as? NSTextView
         expect(editor?.isFieldEditor == true && editor?.delegate === field,
@@ -1169,25 +1098,17 @@ extension Selftest {
     private static func testDictionaryListScrolling() {
         let probe = DictionaryListProbe(words: 200)
         let window = dictionaryListWindow(probe)
-        defer {
-            window.orderOut(nil)
-            window.close()
-        }
-        guard let (scroller, visible) = dictionaryListScroller(window),
-              let first = probe.frames["row 0"], let second = probe.frames["row 1"] else {
-            expect(false, "the host lists rows in a scroll view")
-            return
-        }
-        let pitch = second.minY - first.minY
+        defer { dictionaryListClose(window) }
+        guard let (scroller, visible, pitch) = dictionaryListLayout(window, probe) else { return }
         probe.selection = "row 5"
-        waitUntil(timeout: 0.2) { false }
-        dictionaryListScroll(scroller, to: 58 * pitch)
+        dictionaryListSettle(probe)
+        dictionaryListScroll(scroller, probe, to: 58 * pitch) { probe.frames["row 60"].map(visible.contains) == true }
         let shown = probe.frames["row 60"]
 
         // The scroll view keeps the rows in view where they were as a row
         // above them leaves; a scroll to the new selection would drop them.
         probe.rows.removeAll { $0.id == "row 5" }
-        waitUntil(timeout: 0.4) { false }
+        dictionaryListSettle(probe) { probe.selection == "row 6" }
         expect(probe.selection == "row 6", "a sync hands the selection to the next row (got \(probe.selection ?? "nil"))")
         let still = probe.frames["row 60"]
         expect(shown != nil && still.map { abs($0.minY - shown!.minY) <= 1 } == true,
@@ -1195,7 +1116,7 @@ extension Selftest {
 
         probe.selection = "row 150"
         probe.reveal = true
-        waitUntil(timeout: 0.4) { false }
+        dictionaryListSettle(probe) { !probe.reveal && probe.frames["row 150"].map(visible.insetBy(dx: 0, dy: -1).contains) == true }
         let saved = probe.frames["row 150"]
         expect(saved.map { visible.insetBy(dx: 0, dy: -1).contains($0) } == true && !probe.reveal,
                "a save scrolls its entry into view once (\(saved ?? .zero) in \(visible))")
@@ -1204,9 +1125,9 @@ extension Selftest {
         // and 150–159, then 7 and 70–79) selects nothing in a list without
         // focus; no row the user never picked turns grey.
         probe.query = "Word 15"
-        waitUntil(timeout: 0.3) { false }
+        dictionaryListSettle(probe) { probe.frames["row 15"] != nil }
         probe.query = "Word 7"
-        waitUntil(timeout: 0.4) { false }
+        dictionaryListSettle(probe) { probe.frames["row 7"] != nil }
         expect(probe.selection == nil,
                "a search without focus doesn't select a row in place of the one it hid (got \(probe.selection ?? "nil"))")
     }
@@ -1222,47 +1143,41 @@ extension Selftest {
     private static func testDictionaryListInactiveWindow() {
         let probe = DictionaryListProbe(words: 200)
         let window = dictionaryListWindow(probe)
-        defer {
-            window.orderOut(nil)
-            window.close()
-        }
-        guard let content = window.contentView, let (scroller, _) = dictionaryListScroller(window),
-              let first = probe.frames["row 0"], let second = probe.frames["row 1"] else {
-            expect(false, "the host lists rows in a scroll view")
-            return
-        }
-        let pitch = second.minY - first.minY
+        defer { dictionaryListClose(window) }
+        guard let content = window.contentView, let (scroller, visible, pitch) = dictionaryListLayout(window, probe) else { return }
         /// The selected row's mark at its edge (5 pt in: the focus mark's
         /// 2 pt edge, 4 pt inside the card), inside it, and a plain row
         /// at the same place.
         func marks() -> (edge: NSColor?, fill: NSColor?, plain: NSColor?) {
-            guard let selected = probe.frames["row 0"], let plain = probe.frames["row 2"] else {
-                return (nil, nil, nil)
-            }
+            guard let selected = probe.frames["row 0"], let plain = probe.frames["row 2"] else { return (nil, nil, nil) }
             let colors = dictionaryListColors(content, at: [
-                CGPoint(x: selected.minX + 5, y: selected.midY),
-                CGPoint(x: selected.minX + 9, y: selected.midY),
+                CGPoint(x: selected.minX + 5, y: selected.midY), CGPoint(x: selected.minX + 9, y: selected.midY),
                 CGPoint(x: plain.minX + 9, y: plain.midY),
             ])
             return (colors[0], colors[1], colors[2])
+        }
+        func describe(_ m: (edge: NSColor?, fill: NSColor?, plain: NSColor?)) -> String {
+            "edge \(String(describing: m.edge)), fill \(String(describing: m.fill))"
         }
 
         dictionaryListTabIn(window, probe)
         let focused = marks()
         expect(probe.selection == "row 0" && dictionaryListDistance(focused.edge, focused.fill) > 0.1,
-               "a focused list in the key window marks its selection with an accent edge (edge \(String(describing: focused.edge)), fill \(String(describing: focused.fill)))")
-
+               "a focused list in the key window marks its selection with an accent edge (\(describe(focused)))")
         probe.windowState = .inactive
-        waitUntil(timeout: 0.3) { false }
-        let resigned = marks()
+        var resigned = marks()
+        waitUntil(timeout: 1) {
+            resigned = marks()
+            return dictionaryListDistance(resigned.edge, resigned.fill) < 0.02
+        }
         expect(dictionaryListDistance(resigned.edge, resigned.fill) < 0.02
                    && dictionaryListDistance(resigned.fill, resigned.plain) > 0.02,
-               "once the window resigns key, the selection is one grey fill (edge \(String(describing: resigned.edge)), fill \(String(describing: resigned.fill)))")
+               "once the window resigns key, the selection is one grey fill (\(describe(resigned)))")
 
-        dictionaryListScroll(scroller, to: 58 * pitch)
+        dictionaryListScroll(scroller, probe, to: 58 * pitch) { probe.frames["row 60"].map(visible.contains) == true }
         let shown = probe.frames["row 60"]
         probe.rows.removeAll { $0.id == "row 0" }
-        waitUntil(timeout: 0.4) { false }
+        dictionaryListSettle(probe) { probe.selection == "row 1" }
         let still = probe.frames["row 60"]
         expect(probe.selection == "row 1", "a sync hands the selection to the next row (got \(probe.selection ?? "nil"))")
         expect(shown != nil && still.map { abs($0.minY - shown!.minY) <= 1 } == true,
@@ -1276,58 +1191,53 @@ extension Selftest {
     private static func testDictionaryListRevealFromEmpty() {
         let probe = DictionaryListProbe(rows: [])
         let window = dictionaryListWindow(probe)
-        defer {
-            window.orderOut(nil)
-            window.close()
-        }
-        func word(_ id: String) -> DictionaryRow {
-            DictionaryRow(
-                id: id, writeAs: id.capitalized, heardAs: nil,
-                source: .added, isSoftCorrection: false, modifiedAt: Date())
+        defer { dictionaryListClose(window) }
+        func word(_ id: String) -> DictionaryRow { contentRow(id, id.capitalized) }
+        /// Adds `id` at `index` as a save does: selected, with a reveal asked for.
+        func save(_ id: String, at index: Int) {
+            probe.rows.insert(word(id), at: index)
+            probe.selection = id
+            probe.reveal = true
         }
 
-        probe.rows = [word("new 0")]
-        probe.selection = "new 0"
-        probe.reveal = true
-        waitUntil(timeout: 0.4) { false }
+        save("new 0", at: 0)
+        dictionaryListSettle(probe) { !probe.reveal && probe.frames["new 0"] != nil }
         expect(!probe.reveal, "the first add clears its reveal as the list appears")
 
         // A sync fills the list, the user scrolls to its end, and the next
         // add lands at the top.
         probe.rows += (0..<200).map { word("row \($0)") }
-        waitUntil(timeout: 0.3) { false }
+        dictionaryListSettle(probe) { probe.frames["row 0"] != nil }
         guard let (scroller, visible) = dictionaryListScroller(window) else {
             expect(false, "the host has a scroll view")
             return
         }
-        dictionaryListScroll(scroller, to: .greatestFiniteMagnitude)
-        probe.rows.insert(word("new 1"), at: 0)
-        probe.selection = "new 1"
-        probe.reveal = true
-        waitUntil(timeout: 0.4) { false }
-        let saved = probe.frames["new 1"]
-        expect(saved.map { visible.insetBy(dx: 0, dy: -1).contains($0) } == true,
-               "the next add, made while scrolled down, scrolls its entry into view (\(saved ?? .zero) in \(visible))")
+        func shows(_ id: String) -> Bool { probe.frames[id].map(visible.insetBy(dx: 0, dy: -1).contains) == true }
+        func scrollToEnd() {
+            dictionaryListScroll(scroller, probe, to: .greatestFiniteMagnitude) { shows(probe.rows.last!.id) }
+        }
+        scrollToEnd()
+        save("new 1", at: 0)
+        dictionaryListSettle(probe) { !probe.reveal && shows("new 1") }
+        expect(shows("new 1"),
+               "the next add, made while scrolled down, scrolls its entry into view (\(probe.frames["new 1"] ?? .zero) in \(visible))")
         expect(!probe.reveal, "the inserted row consumes its reveal exactly once")
 
         // A newly inserted ID in the middle must be registered too; this
         // cannot be satisfied by merely scrolling the document to its top.
-        dictionaryListScroll(scroller, to: .greatestFiniteMagnitude)
-        probe.rows.insert(word("new 2"), at: 100)
-        probe.selection = "new 2"
-        probe.reveal = true
-        waitUntil(timeout: 0.4) { false }
-        let middle = probe.frames["new 2"]
-        expect(middle.map { visible.insetBy(dx: 0, dy: -1).contains($0) } == true && !probe.reveal,
-               "a save also reveals a newly inserted middle row once (\(middle ?? .zero) in \(visible))")
+        scrollToEnd()
+        save("new 2", at: 100)
+        dictionaryListSettle(probe) { !probe.reveal && shows("new 2") }
+        expect(shows("new 2") && !probe.reveal,
+               "a save also reveals a newly inserted middle row once (\(probe.frames["new 2"] ?? .zero) in \(visible))")
 
         // Once the save is handled, manual scrolling and an unrelated sync
         // must not reveal the selection again.
-        dictionaryListScroll(scroller, to: .greatestFiniteMagnitude)
+        scrollToEnd()
+        let height = scroller.documentView?.frame.height ?? 0
         probe.rows.append(word("synced"))
-        waitUntil(timeout: 0.4) { false }
-        let afterSync = probe.frames["new 2"]
-        expect(!probe.reveal && (afterSync.map { !visible.intersects($0) } ?? true),
+        dictionaryListSettle(probe) { (scroller.documentView?.frame.height ?? 0) > height }
+        expect(!probe.reveal && (probe.frames["new 2"].map { !visible.intersects($0) } ?? true),
                "a later sync respects the user's scroll after a saved row was revealed")
     }
 
@@ -1340,15 +1250,9 @@ extension Selftest {
     /// Without focus, the selected row keeps a grey tint.
     private static func testDictionaryListAccessibility() {
         let rows = [
-            DictionaryRow(
-                id: "a", writeAs: "Kubectl", heardAs: "cube control",
-                source: .added, isSoftCorrection: false, modifiedAt: Date()),
-            DictionaryRow(
-                id: "b", writeAs: "Sushil Kumar", heardAs: "social kumar",
-                source: .added, isSoftCorrection: false, modifiedAt: Date(), mode: "Agent"),
-            DictionaryRow(
-                id: "c", writeAs: "Velora", heardAs: nil,
-                source: .added, isSoftCorrection: false, modifiedAt: Date()),
+            contentRow("a", "Kubectl", heardAs: "cube control"),
+            contentRow("b", "Sushil Kumar", heardAs: "social kumar", mode: "Agent"),
+            contentRow("c", "Velora"),
         ]
         let probe = DictionaryListProbe(rows: rows)
         probe.scopes = DictionaryScopes(modes: [
@@ -1358,26 +1262,17 @@ extension Selftest {
         // Never ordered on screen, so it can't take a click from anyone.
         let hosting = NSHostingView(rootView: DictionaryListHost(probe: probe))
         let window = NSWindow(
-            contentRect: NSRect(x: 0, y: 0, width: 600, height: 400),
-            styleMask: [.borderless], backing: .buffered, defer: false)
+            contentRect: NSRect(x: 0, y: 0, width: 600, height: 400), styleMask: [.borderless], backing: .buffered, defer: false)
         window.contentView = hosting
+        defer { window.contentView = nil }
         hosting.layoutSubtreeIfNeeded()
-        RunLoop.main.run(until: Date().addingTimeInterval(0.3))
-        defer {
-            window.contentView = nil
-        }
+        dictionaryListSettle(probe) { probe.frames["b"] != nil && probe.frames["c"] != nil }
 
         // The selected row's grey sits in the gap before its symbol, where
         // an unselected row shows the card.
-        if let rep = hosting.bitmapImageRepForCachingDisplay(in: hosting.bounds),
-           let selected = probe.frames["b"], let plain = probe.frames["c"] {
-            hosting.cacheDisplay(in: hosting.bounds, to: rep)
-            let scale = CGFloat(rep.pixelsWide) / hosting.bounds.width
-            func tint(_ frame: CGRect) -> NSColor? {
-                rep.colorAt(x: Int((frame.minX + 9) * scale), y: Int(frame.midY * scale))?.usingColorSpace(.sRGB)
-            }
-            let grey = tint(selected)
-            let card = tint(plain)
+        if let selected = probe.frames["b"], let plain = probe.frames["c"] {
+            let tints = dictionaryListColors(hosting, at: [selected, plain].map { CGPoint(x: $0.minX + 9, y: $0.midY) })
+            let (grey, card) = (tints[0], tints[1])
             let difference = zip(
                 [grey?.redComponent, grey?.greenComponent, grey?.blueComponent],
                 [card?.redComponent, card?.greenComponent, card?.blueComponent]
@@ -1392,8 +1287,6 @@ extension Selftest {
             print("  skip: Dictionary list accessibility needs an Accessibility-trusted process")
             return
         }
-        RunLoop.main.run(until: Date().addingTimeInterval(0.3))
-
         func children(_ element: AnyObject) -> [AnyObject] {
             ((element.accessibilityChildren?() ?? nil) ?? []).map { $0 as AnyObject }
         }
@@ -1411,165 +1304,34 @@ extension Selftest {
         func reading(_ element: AnyObject) -> String {
             let role = element.accessibilityRole?() ?? .unknown
             let name = (element.accessibilityLabel?() ?? nil) ?? ""
-            guard role == .button else {
-                return "\(role.rawValue) \(name)"
-            }
+            guard role == .button else { return "\(role.rawValue) \(name)" }
             let value = (element.accessibilityValue?() ?? nil).map { "\($0)" } ?? ""
             let selected = (element.isAccessibilitySelected?() ?? false) ? " selected" : ""
             let actions = ((element.accessibilityCustomActions?() ?? nil) ?? []).map(\.name).sorted()
             return "\(role.rawValue) \(name) = \(value)\(selected) \(actions)"
         }
-
-        guard let list = find("Entries", in: hosting) else {
+        let expected = rows.flatMap { row -> [String] in
+            let caption = [row.heardAs.map { "When Velora hears “\($0)”" }, row.mode.map { "Only in \($0)" }]
+                .compactMap { $0 }.joined(separator: " · ")
+            let actions = ["Edit", row.mode == nil ? "Move to Agent" : "Move to Everywhere", "Remove"].sorted()
+            let selected = row.id == probe.selection ? " selected" : ""
+            return ["AXButton \(row.writeAs) = \(caption)\(selected) \(actions)", "AXMenuButton Actions for \(row.writeAs)"]
+        }
+        var list: AnyObject?
+        var read: [String] = []
+        waitUntil(timeout: 1) {
+            list = find("Entries", in: hosting)
+            read = list.map { children($0).map(reading) } ?? []
+            return read == expected
+        }
+        guard let list else {
             expect(false, "VoiceOver finds the list as one group named Entries")
             return
         }
-        func caption(_ row: DictionaryRow) -> String {
-            [row.heardAs.map { "When Velora hears “\($0)”" }, row.mode.map { "Only in \($0)" }]
-                .compactMap { $0 }.joined(separator: " · ")
-        }
-        let expected = rows.flatMap { row -> [String] in
-            let move = row.mode == nil ? "Move to Agent" : "Move to Everywhere"
-            let actions = ["Edit", move, "Remove"].sorted()
-            let selected = row.id == probe.selection ? " selected" : ""
-            return [
-                "AXButton \(row.writeAs) = \(caption(row))\(selected) \(actions)",
-                "AXMenuButton Actions for \(row.writeAs)",
-            ]
-        }
-        let read = children(list).map(reading)
         expect(read == expected, "each row reads as its button, then its ⋯ button, nothing else (read \(read))")
-
-        let rowButton = children(list).first { ($0.accessibilityLabel?() ?? nil) == "Kubectl" }
-        _ = rowButton?.accessibilityPerformPress?()
-        RunLoop.main.run(until: Date().addingTimeInterval(0.2))
-        expect(probe.opened == ["a"], "pressing a row with VoiceOver opens it, as Return does (opened \(probe.opened))")
-    }
-
-    /// "Make Permanent" on an auto-learned word turns it into an added word
-    /// and stops the miner from re-adding it.
-    private static func testDictionaryPromoteAutomatic() {
-        withTempDirectory { dir in
-            let auto = dir.appendingPathComponent("auto_learned.json")
-            let repository = DictionaryRepository(
-                stateURL: dir.appendingPathComponent("dictionary_sync.json"),
-                configURL: dir.appendingPathComponent("config.json"),
-                learnedURL: dir.appendingPathComponent("learned.json"),
-                autoURL: auto,
-                deviceID: "mac-a",
-                now: { Date(timeIntervalSince1970: 100) })
-            AutoVocabStore(url: auto).applyPortableSnapshot(.init(terms: ["Kubectl", "Grafana"], banned: []))
-            repository.captureAutoVocabulary()
-            guard let row = repository.rows.first(where: { $0.writeAs == "Kubectl" && $0.source == .automatic }),
-                  let other = repository.rows.first(where: { $0.writeAs == "Grafana" && $0.source == .automatic }) else {
-                expect(false, "fixture seeds two auto-learned words")
-                return
-            }
-            func promote(_ row: DictionaryRow, as draft: DictionaryDraft) {
-                do {
-                    try DictionarySettingsLogic.promoteAutomatic(
-                        row, as: draft, rows: repository.rows,
-                        add: { _ = try repository.add(writeAs: $0.writeAs, heardAs: $0.heardAs) },
-                        remove: { try repository.remove(id: $0.id) })
-                } catch {
-                    expect(false, "promoting an auto-learned word succeeds: \(error)")
-                }
-            }
-
-            // The ⋯ menu's Make Permanent adds the word as found.
-            promote(row, as: DictionaryDraft(writeAs: row.writeAs, heardAs: nil))
-            expect(repository.rows.contains { $0.writeAs == "Kubectl" && $0.heardAs == nil && $0.source == .added },
-                   "the word becomes an added word")
-            expect(!repository.rows.contains { $0.writeAs == "Kubectl" && $0.source == .automatic },
-                   "the auto-learned copy is gone")
-
-            // Make Permanent confirmed in the editor adds what it confirmed.
-            promote(other, as: DictionaryDraft(writeAs: "Grafana Cloud", heardAs: "graph ana"))
-            expect(repository.rows.contains {
-                       $0.writeAs == "Grafana Cloud" && $0.heardAs == "graph ana" && $0.source == .added
-                   },
-                   "a word confirmed in the editor is added as confirmed (\(repository.rows.map(\.writeAs)))")
-            expect(!repository.rows.contains { $0.source == .automatic },
-                   "the confirmed word's auto-learned copy is gone")
-
-            AutoVocabStore(url: auto).applyPortableSnapshot(.init(terms: ["Kubectl", "Grafana"], banned: []))
-            repository.captureAutoVocabulary()
-            expect(!repository.rows.contains { $0.source == .automatic },
-                   "the miner can't add the promoted words back")
-        }
-    }
-
-    /// Make Permanent on an auto-learned word selects the added word it
-    /// leaves: the one it adds, or an identical one already there, which
-    /// it keeps. Never the auto row's old neighbour.
-    ///
-    ///     Kubectl  (auto, newest)  ──▶ removed
-    ///     Bravo                        its neighbour: not selected
-    ///     Kubectl  (added)         ◀── selected
-    private static func testDictionaryPromotedRow() {
-        let auto = DictionaryRow(
-            id: "auto", writeAs: "Kubectl", heardAs: nil,
-            source: .automatic, isSoftCorrection: false, modifiedAt: Date())
-        func added(_ id: String, _ writeAs: String, heardAs: String? = nil) -> DictionaryRow {
-            DictionaryRow(
-                id: id, writeAs: writeAs, heardAs: heardAs,
-                source: .added, isSoftCorrection: false, modifiedAt: Date())
-        }
-        let rows = [auto, added("rule", "Kubectl", heardAs: "cube control"), added("word", "kubectl")]
-        let word = DictionaryDraft(writeAs: auto.writeAs, heardAs: nil)
-        expect(DictionarySettingsLogic.promotedRowID(word, in: rows) == "word",
-               "the promoted word is the added one spelled the same, ignoring case and heard-as rules")
-        expect(DictionarySettingsLogic.promotedRowID(
-                   DictionaryDraft(writeAs: "Kubectl", heardAs: "Cube Control"), in: rows) == "rule",
-               "a word confirmed with a heard-as rule is the added rule, ignoring case")
-        expect(DictionarySettingsLogic.promotedRowID(word, in: [auto]) == nil, "none before it is added")
-
-        withTempDirectory { dir in
-            let autoURL = dir.appendingPathComponent("auto_learned.json")
-            var clock: TimeInterval = 100
-            let repository = DictionaryRepository(
-                stateURL: dir.appendingPathComponent("dictionary_sync.json"),
-                configURL: dir.appendingPathComponent("config.json"),
-                learnedURL: dir.appendingPathComponent("learned.json"),
-                autoURL: autoURL,
-                deviceID: "mac-a",
-                now: {
-                    clock += 1
-                    return Date(timeIntervalSince1970: clock)
-                })
-            var adds = 0
-            do {
-                _ = try repository.add(writeAs: "Kubectl")
-                _ = try repository.add(writeAs: "Alpha")
-                _ = try repository.add(writeAs: "Bravo")
-            } catch {
-                expect(false, "fixture adds three words: \(error)")
-            }
-            AutoVocabStore(url: autoURL).applyPortableSnapshot(.init(terms: ["Kubectl"], banned: []))
-            repository.captureAutoVocabulary()
-            let before = repository.rows
-            guard let row = before.first(where: { $0.source == .automatic }),
-                  let existing = before.first(where: { $0.writeAs == "Kubectl" && $0.source == .added }) else {
-                expect(false, "fixture holds an added and an auto-learned Kubectl")
-                return
-            }
-
-            let draft = DictionaryDraft(writeAs: row.writeAs, heardAs: nil)
-            do {
-                try DictionarySettingsLogic.promoteAutomatic(
-                    row, as: draft, rows: before,
-                    add: { _ in adds += 1 },
-                    remove: { try repository.remove(id: $0.id) })
-            } catch {
-                expect(false, "promoting an auto-learned word succeeds: \(error)")
-            }
-            let after = repository.rows
-            let neighbour = DictionarySettingsLogic.selectionAfterChange(
-                row.id, from: before, to: after, focus: .focused)
-            expect(adds == 0, "an identical added word is kept, not added again")
-            expect(DictionarySettingsLogic.promotedRowID(draft, in: after) == existing.id && neighbour != existing.id,
-                   "Make Permanent selects the added word already there, not the auto row's neighbour \(neighbour ?? "nil")")
-        }
+        _ = children(list).first { ($0.accessibilityLabel?() ?? nil) == "Kubectl" }?.accessibilityPerformPress?()
+        expect(waitUntil(timeout: 1) { probe.opened == ["a"] },
+               "pressing a row with VoiceOver opens it, as Return does (opened \(probe.opened))")
     }
 }
 #endif

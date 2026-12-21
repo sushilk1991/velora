@@ -22,28 +22,24 @@ extension Selftest {
     // MARK: - Fixtures
 
     private struct ScopeFixture {
-        let directory: URL
+        let directory = Selftest.scratchDirectory("scopes")
         var state: URL { directory.appendingPathComponent("dictionary_sync.json") }
         var config: URL { directory.appendingPathComponent("config.json") }
-        var learned: URL { directory.appendingPathComponent("learned.json") }
-        var auto: URL { directory.appendingPathComponent("auto_learned.json") }
         var modes: URL { directory.appendingPathComponent("modes", isDirectory: true) }
         var marker: URL { directory.appendingPathComponent("dictionary_modes_migrated") }
 
         init() {
-            directory = FileManager.default.temporaryDirectory
-                .appendingPathComponent("velora-scopes-\(UUID().uuidString)")
-            try! FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
             try! FileManager.default.createDirectory(at: modes, withIntermediateDirectories: true)
         }
 
         func repository(
-            stateURL: URL? = nil,
-            now: @escaping () -> Date = { Date(timeIntervalSince1970: 100) },
+            stateURL: URL? = nil, now: @escaping () -> Date = { Date(timeIntervalSince1970: 100) },
             reload: @escaping () -> Void = {}
         ) -> DictionaryRepository {
             DictionaryRepository(
-                stateURL: stateURL ?? state, configURL: config, learnedURL: learned, autoURL: auto,
+                stateURL: stateURL ?? state, configURL: config,
+                learnedURL: directory.appendingPathComponent("learned.json"),
+                autoURL: directory.appendingPathComponent("auto_learned.json"),
                 deviceID: "mac-a", now: now, reload: reload, modesDirectory: modes)
         }
 
@@ -51,27 +47,26 @@ extension Selftest {
             (try? JSONSerialization.jsonObject(with: Data(contentsOf: config))) as? [String: Any] ?? [:]
         }
 
+        /// config.json's per-mode table `key` (mode_vocabulary or mode_replacements).
+        func modeTable<Value>(_ key: String, _ mode: String) -> Value? {
+            (configRoot()[key] as? [String: Value])?[mode]
+        }
+
+        func modeFile(_ stem: String) -> URL { modes.appendingPathComponent("\(stem).json") }
+
         func writeMode(_ stem: String, _ fields: [String: Any]) {
-            try! JSONSerialization.data(
-                withJSONObject: fields, options: [.prettyPrinted, .sortedKeys])
-                .write(to: modes.appendingPathComponent("\(stem).json"))
+            try! JSONSerialization.data(withJSONObject: fields, options: [.prettyPrinted, .sortedKeys]).write(to: modeFile(stem))
         }
 
         func readMode(_ stem: String) -> [String: Any] {
-            (try? JSONSerialization.jsonObject(
-                with: Data(contentsOf: modes.appendingPathComponent("\(stem).json")))) as? [String: Any] ?? [:]
+            (try? JSONSerialization.jsonObject(with: Data(contentsOf: modeFile(stem)))) as? [String: Any] ?? [:]
         }
-
-        func remove() { try? FileManager.default.removeItem(at: directory) }
     }
 
-    private static func scopedEntry(
-        _ writeAs: String, heard: String? = nil, mode: String?, device: String = "mac-a",
-        revision: Int = 1, at seconds: TimeInterval = 100
-    ) -> DictionaryEntry {
+    private static func scopedEntry(_ writeAs: String, heard: String? = nil, mode: String?) -> DictionaryEntry {
         try! DictionaryEntry.manual(
-            writeAs: writeAs, heardAs: heard, mode: mode, deviceID: device,
-            at: Date(timeIntervalSince1970: seconds), revision: revision)
+            writeAs: writeAs, heardAs: heard, mode: mode, deviceID: "mac-a",
+            at: Date(timeIntervalSince1970: 100), revision: 1)
     }
 
     // MARK: - Identity and merge
@@ -81,13 +76,11 @@ extension Selftest {
         let inAgent = scopedEntry("Velora Agent", heard: "valora", mode: "Agent")
         let inAgentLowercase = scopedEntry("Velora Agent", heard: "valora", mode: "agent")
         let inMessage = scopedEntry("Velora", heard: "valora", mode: "Message")
-        expect(everywhere.logicalKey == "manual_replacement:valora",
-               "a global entry keeps the original logical key")
+        expect(everywhere.logicalKey == "manual_replacement:valora", "a global entry keeps the original logical key")
         expect(Set([everywhere.logicalKey, inAgent.logicalKey, inMessage.logicalKey]).count == 3,
                "the same heard phrase can exist once everywhere and once per mode")
         expect(inAgent.logicalKey == inAgentLowercase.logicalKey,
                "a mode scope is its lowercased name, so its casing never splits an entry")
-
         let document = DictionaryDocument(entries: [everywhere, inAgent, inMessage])
         expect(document.activeEntries.count == 3, "scoped and global entries are all active together")
         expect(DictionaryDocument(entries: [inAgent, inAgentLowercase]).entries.count == 1,
@@ -97,23 +90,22 @@ extension Selftest {
         // newer edit on another Mac beats nothing it did not see.
         let deleted = inAgent.deleting(deviceID: "mac-b", at: Date(timeIntervalSince1970: 200))
         let merged = document.merged(with: DictionaryDocument(entries: [deleted]))
-        expect(merged.entry(id: inAgent.logicalKey)?.deleted == true
-               && merged.activeEntries.count == 2,
+        expect(merged.entry(id: inAgent.logicalKey)?.deleted == true && merged.activeEntries.count == 2,
                "a scoped tombstone merges like any other: the entry is gone, its neighbours stay")
         let revived = try! deleted.readding(writeAs: "Velora Agent", deviceID: "mac-a", at: Date(timeIntervalSince1970: 300))
-        let again = merged.merged(with: DictionaryDocument(entries: [revived]))
-        expect(again.entry(id: inAgent.logicalKey)?.deleted == false && again.entry(id: inAgent.logicalKey)?.mode == "Agent",
+        let again = merged.merged(with: DictionaryDocument(entries: [revived])).entry(id: inAgent.logicalKey)
+        expect(again?.deleted == false && again?.mode == "Agent",
                "re-adding a scoped entry (a newer epoch) revives it in its scope")
-        expect(merged.merged(with: document) == document.merged(with: merged),
-               "scoped merges are commutative")
+        expect(merged.merged(with: document) == document.merged(with: merged), "scoped merges are commutative")
 
-        // The 60-character limit and validation apply to scoped entries too.
-        expect((try? DictionaryEntry.manual(
-            writeAs: String(repeating: "x", count: 61), mode: "Agent", deviceID: "d",
-            at: Date())) == nil, "a scoped word obeys the 60 character limit")
-        expect((try? DictionaryEntry.manual(
-            writeAs: "ok", heardAs: "bad\nphrase", mode: "Agent", deviceID: "d",
-            at: Date())) == nil, "a scoped rule rejects control characters")
+        let invalid: [(String, String?, String)] = [
+            (String(repeating: "x", count: 61), nil, "a scoped word obeys the 60 character limit"),
+            ("ok", "bad\nphrase", "a scoped rule rejects control characters"),
+        ]
+        for (writeAs, heard, label) in invalid {
+            expect((try? DictionaryEntry.manual(writeAs: writeAs, heardAs: heard, mode: "Agent", deviceID: "d", at: Date())) == nil,
+                   label)
+        }
         expect((try? DictionaryEntry.manual(writeAs: "ok", mode: "  ", deviceID: "d", at: Date())) == nil,
                "a scope needs a mode name")
 
@@ -124,8 +116,7 @@ extension Selftest {
         var scoped = object["scoped_entries"] as! [[String: Any]]
         scoped[0]["kind"] = "learned_hard"
         object["scoped_entries"] = scoped
-        let forged = try! JSONSerialization.data(withJSONObject: object)
-        expect((try? DictionaryDocument.decode(forged)) == nil,
+        expect((try? DictionaryDocument.decode(try! JSONSerialization.data(withJSONObject: object))) == nil,
                "a scoped learned entry is rejected")
         expect(try! DictionaryDocument.decode(data) == document, "a scoped document round-trips")
     }
@@ -133,15 +124,12 @@ extension Selftest {
     // MARK: - Older clients
 
     /// What the Velora before scopes does with a dictionary document: decode
-    /// `schema_version` and `entries` (and the clear tables), validate each
-    /// entry's logical key against its kind and phrase, reject the whole
-    /// document on a single bad entry, and ignore any other top-level key.
+    /// `schema_version` and `entries`, validate each entry's logical key
+    /// against its kind and phrase, reject the whole document on a single bad
+    /// entry, and ignore any other top-level key.
     private struct PreScopeClient: Decodable {
         struct Entry: Decodable {
-            let logicalKey: String
-            let kind: String
             let writeAs: String
-            let heardAs: String?
 
             enum CodingKeys: String, CodingKey {
                 case logicalKey = "logical_key", kind, writeAs = "write_as", heardAs = "heard_as"
@@ -149,10 +137,10 @@ extension Selftest {
 
             init(from decoder: Decoder) throws {
                 let values = try decoder.container(keyedBy: CodingKeys.self)
-                logicalKey = try values.decode(String.self, forKey: .logicalKey)
-                kind = try values.decode(String.self, forKey: .kind)
+                let logicalKey = try values.decode(String.self, forKey: .logicalKey)
+                let kind = try values.decode(String.self, forKey: .kind)
                 writeAs = try values.decode(String.self, forKey: .writeAs)
-                heardAs = try values.decodeIfPresent(String.self, forKey: .heardAs)
+                let heardAs = try values.decodeIfPresent(String.self, forKey: .heardAs)
                 let replacementKinds: Set<String> = ["manual_replacement", "learned_hard", "learned_soft"]
                 let match = replacementKinds.contains(kind) ? (heardAs ?? "") : writeAs
                 guard logicalKey == "\(kind):\(match.lowercased(with: Locale(identifier: "en_US_POSIX")))" else {
@@ -170,11 +158,9 @@ extension Selftest {
     private static func testScopedEncodingForOlderClients() {
         let global = scopedEntry("Velora", heard: "valora", mode: nil)
         let term = scopedEntry("Rex", mode: nil)
-        let inAgent = scopedEntry("Claude Code", heard: "cloud code", mode: "Agent")
-        let document = DictionaryDocument(entries: [global, term, inAgent])
+        let document = DictionaryDocument(entries: [global, term, scopedEntry("Claude Code", heard: "cloud code", mode: "Agent")])
         let data = try! document.encoded()
         let root = try! JSONSerialization.jsonObject(with: data) as! [String: Any]
-
         expect(root["schema_version"] as? Int == 1, "scopes keep schema version 1")
         let wireEntries = root["entries"] as! [[String: Any]]
         expect(wireEntries.count == 2 && wireEntries.allSatisfy { $0["mode"] == nil },
@@ -183,30 +169,25 @@ extension Selftest {
             "logical_key", "kind", "write_as", "heard_as", "epoch", "revision", "generation",
             "modified_at", "device_id", "deleted",
         ]), "a global entry carries no new field")
-        expect((root["scoped_entries"] as? [[String: Any]])?.count == 1,
-               "scoped entries sit under their own key")
-
-        let decoder = JSONDecoder()
-        let old = try? decoder.decode(PreScopeClient.self, from: data)
+        expect((root["scoped_entries"] as? [[String: Any]])?.count == 1, "scoped entries sit under their own key")
+        let old = try? JSONDecoder().decode(PreScopeClient.self, from: data)
         expect(old?.schemaVersion == 1 && Set(old?.entries.map(\.writeAs) ?? []) == ["Velora", "Rex"],
                "a Velora from before scopes loads the document and sees the global entries")
 
         let plain = try! DictionaryDocument(entries: [global, term]).encoded()
         let plainRoot = try! JSONSerialization.jsonObject(with: plain) as! [String: Any]
         expect(plainRoot["scoped_entries"] == nil
-               && Set(plainRoot.keys) == ["schema_version", "entries", "clear_generations", "clear_modified_at"],
+                   && Set(plainRoot.keys) == ["schema_version", "entries", "clear_generations", "clear_modified_at"],
                "a document with no scoped entries is shaped exactly as before")
-        expect(try! DictionaryDocument.decode(plain).activeEntries.count == 2,
-               "a document written before scopes loads here")
+        expect(try! DictionaryDocument.decode(plain).activeEntries.count == 2, "a document written before scopes loads here")
     }
 
     // MARK: - Projection, and the path from the Add field to the engine
 
     private static func testScopedProjectionAndAudit() {
         let fixture = ScopeFixture()
-        try! JSONSerialization.data(withJSONObject: [
-            "stt_model": "keep-me", "future_engine_key": ["nested": true],
-        ]).write(to: fixture.config)
+        try! JSONSerialization.data(withJSONObject: ["stt_model": "keep-me", "future_engine_key": ["nested": true]])
+            .write(to: fixture.config)
         var reloads = 0
         var stateExistedAtReload = false
         let repository = fixture.repository(
@@ -216,43 +197,39 @@ extension Selftest {
                 stateExistedAtReload = FileManager.default.fileExists(atPath: fixture.state.path)
             })
         reloads = 0
+        func global<Value>(_ key: String) -> Value? { fixture.configRoot()[key] as? Value }
 
         // One word and one replacement, from the Add path to config.json.
         let word = try! repository.add(writeAs: "Rex")
-        var root = fixture.configRoot()
-        expect((root["vocabulary"] as? [String]) == ["Rex"] && reloads == 1 && stateExistedAtReload,
+        expect(global("vocabulary") == ["Rex"] && reloads == 1 && stateExistedAtReload,
                "an added word is saved, projected into config.json, then the engine is told to reload")
         let rule = try! repository.add(writeAs: "Claude Code", heardAs: "cloud code")
-        root = fixture.configRoot()
-        expect((root["replacements"] as? [String: String]) == ["cloud code": "Claude Code"]
-               && (root["vocabulary"] as? [String])?.contains("Claude Code") == true && reloads == 2,
+        expect(global("replacements") == ["cloud code": "Claude Code"]
+                   && (global("vocabulary") as [String]?)?.contains("Claude Code") == true && reloads == 2,
                "an added rule projects its replacement and its spelling")
         try! repository.update(id: rule.id, writeAs: "Claude Code CLI", heardAs: "cloud code")
-        expect((fixture.configRoot()["replacements"] as? [String: String]) == ["cloud code": "Claude Code CLI"]
-               && reloads == 3, "an edited rule reaches config.json and reloads the engine")
+        expect(global("replacements") == ["cloud code": "Claude Code CLI"] && reloads == 3,
+               "an edited rule reaches config.json and reloads the engine")
         try! repository.remove(id: word.id)
-        expect((fixture.configRoot()["vocabulary"] as? [String]) == ["Claude Code CLI"] && reloads == 4,
+        expect(global("vocabulary") == ["Claude Code CLI"] && reloads == 4,
                "a removed word leaves config.json and reloads the engine")
 
         // Scoped entries go to the per-mode tables, keyed by the lowercased mode name.
         let scopedWord = try! repository.add(writeAs: "Orca", mode: "Agent")
         let scopedRule = try! repository.add(writeAs: "Claude Code", heardAs: "cloud code", mode: "Agent")
         _ = try! repository.add(writeAs: "Slack", heardAs: "slack app", mode: "Message")
-        root = fixture.configRoot()
-        expect((root["mode_vocabulary"] as? [String: [String]])?["agent"]?.sorted() == ["Claude Code", "Orca"]
-               && (root["mode_vocabulary"] as? [String: [String]])?["message"] == ["Slack"],
+        let agentWords: [String]? = fixture.modeTable("mode_vocabulary", "agent")
+        expect(agentWords?.sorted() == ["Claude Code", "Orca"] && fixture.modeTable("mode_vocabulary", "message") == ["Slack"],
                "scoped words project into mode_vocabulary under the lowercased mode name")
-        expect((root["mode_replacements"] as? [String: [String: String]])?["agent"] == ["cloud code": "Claude Code"]
-               && (root["mode_replacements"] as? [String: [String: String]])?["message"] == ["slack app": "Slack"],
+        expect(fixture.modeTable("mode_replacements", "agent") == ["cloud code": "Claude Code"]
+                   && fixture.modeTable("mode_replacements", "message") == ["slack app": "Slack"],
                "scoped rules project into mode_replacements")
-        expect((root["replacements"] as? [String: String]) == ["cloud code": "Claude Code CLI"]
-               && !((root["vocabulary"] as? [String]) ?? []).contains("Orca"),
+        expect(global("replacements") == ["cloud code": "Claude Code CLI"]
+                   && !((global("vocabulary") as [String]?) ?? []).contains("Orca"),
                "a scoped entry never leaks into the global tables, and the global rule is untouched")
-        expect((root["stt_model"] as? String) == "keep-me"
-               && (root["future_engine_key"] as? [String: Bool])?["nested"] == true,
+        expect(global("stt_model") == "keep-me" && (global("future_engine_key") as [String: Bool]?)?["nested"] == true,
                "projection preserves every other config key")
 
-        // The same heard phrase everywhere and in a mode are two rules.
         expect(repository.rows.filter { $0.heardAs == "cloud code" }.count == 2,
                "the same heard phrase lives once everywhere and once in a mode")
         do {
@@ -264,25 +241,20 @@ extension Selftest {
 
         // Moving to another scope: the id changes, the old scope is cleared.
         try! repository.update(id: scopedWord.id, writeAs: "Orca", heardAs: nil, mode: nil)
-        root = fixture.configRoot()
-        expect((root["vocabulary"] as? [String])?.contains("Orca") == true
-               && ((root["mode_vocabulary"] as? [String: [String]])?["agent"] ?? []) == ["Claude Code"],
+        expect((global("vocabulary") as [String]?)?.contains("Orca") == true
+                   && (fixture.modeTable("mode_vocabulary", "agent") ?? []) == ["Claude Code"],
                "moving a word to Everywhere takes it out of the mode's table")
         try! repository.remove(id: scopedRule.id)
-        root = fixture.configRoot()
-        expect((root["mode_replacements"] as? [String: [String: String]])?["agent"] == nil
-               && (root["mode_vocabulary"] as? [String: [String]])?["agent"] == nil,
+        expect((fixture.modeTable("mode_replacements", "agent") as [String: String]?) == nil
+                   && (fixture.modeTable("mode_vocabulary", "agent") as [String]?) == nil,
                "a scope that becomes empty loses its key")
 
-        // A restart reads the same state back, scoped entries included.
         let reopened = fixture.repository()
         expect(reopened.rows.filter { $0.mode == "Message" }.count == 1
-               && (fixture.configRoot()["mode_vocabulary"] as? [String: [String]])?["message"] == ["Slack"],
+                   && fixture.modeTable("mode_vocabulary", "message") == ["Slack"],
                "scoped entries survive a restart")
-        let exported = try! reopened.exportData()
-        expect(try! DictionaryDocument.decode(exported).activeEntries.contains { $0.mode == "Message" },
+        expect(try! DictionaryDocument.decode(reopened.exportData()).activeEntries.contains { $0.mode == "Message" },
                "an export carries scoped entries")
-        fixture.remove()
     }
 
     // MARK: - Words and rules from mode files
@@ -298,18 +270,13 @@ extension Selftest {
             "vocabulary": ["Rex", "Orca", "bad\nterm", String(repeating: "x", count: 61)],
             "replacements": ["cloud code": "Claude Code", "boiler": long],
         ])
-        fixture.writeMode("Quiet", ["name": "Quiet", "prompt": "", "formatting": "light",
-                                    "vocabulary": [], "replacements": [:]])
+        fixture.writeMode("Quiet", ["name": "Quiet", "prompt": "", "formatting": "light", "vocabulary": [], "replacements": [:]])
         fixture.writeMode("Recipe", ["format": "velora-mode", "version": 1,
-                                     "mode": ["name": "Recipe", "prompt": "", "formatting": "full",
-                                              "vocabulary": ["Wrapped"]]])
-        fixture.writeMode("Odd", ["name": "Odd", "prompt": "", "formatting": "full",
-                                  "mystery_field": 1, "vocabulary": ["Mystery"]])
-        let quietBefore = try! Data(contentsOf: fixture.modes.appendingPathComponent("Quiet.json"))
-        let oddBefore = try! Data(contentsOf: fixture.modes.appendingPathComponent("Odd.json"))
-        let recipeBefore = try! Data(contentsOf: fixture.modes.appendingPathComponent("Recipe.json"))
+                                     "mode": ["name": "Recipe", "prompt": "", "formatting": "full", "vocabulary": ["Wrapped"]]])
+        fixture.writeMode("Odd", ["name": "Odd", "prompt": "", "formatting": "full", "mystery_field": 1, "vocabulary": ["Mystery"]])
+        let leftAlone = ["Quiet", "Odd", "Recipe"]
+        let leftAloneBefore = leftAlone.map { try? Data(contentsOf: fixture.modeFile($0)) }
         let agentBefore = fixture.readMode("Agent")
-
         var modesChanged = 0
         let observer = NotificationCenter.default.addObserver(
             forName: .veloraModesChanged, object: nil, queue: nil) { _ in modesChanged += 1 }
@@ -323,86 +290,65 @@ extension Selftest {
                "a mode-file replacement keeps its heard phrase")
         let agent = fixture.readMode("Agent")
         expect((agent["vocabulary"] as? [String]) == ["bad\nterm", String(repeating: "x", count: 61)]
-               && (agent["replacements"] as? [String: String]) == ["boiler": long],
+                   && (agent["replacements"] as? [String: String]) == ["boiler": long],
                "entries the Dictionary cannot hold stay in the mode file")
         var untouched = agent
         untouched["vocabulary"] = agentBefore["vocabulary"]
         untouched["replacements"] = agentBefore["replacements"]
-        expect(NSDictionary(dictionary: untouched).isEqual(to: agentBefore),
-               "rewriting a mode file preserves every other field")
-        expect((try? Data(contentsOf: fixture.modes.appendingPathComponent("Quiet.json"))) == quietBefore
-               && (try? Data(contentsOf: fixture.modes.appendingPathComponent("Odd.json"))) == oddBefore
-               && (try? Data(contentsOf: fixture.modes.appendingPathComponent("Recipe.json"))) == recipeBefore,
+        expect(NSDictionary(dictionary: untouched).isEqual(to: agentBefore), "rewriting a mode file preserves every other field")
+        expect(leftAlone.map { try? Data(contentsOf: fixture.modeFile($0)) } == leftAloneBefore,
                "files with nothing to move, wrapped recipes and files with unknown fields are left alone")
         expect(modesChanged == 1, "rewriting mode files posts modes-changed once (\(modesChanged))")
-        expect(FileManager.default.fileExists(atPath: fixture.marker.path),
-               "a marker records that the move ran")
-        let root = fixture.configRoot()
-        expect(((root["mode_vocabulary"] as? [String: [String]])?["agent"] ?? []).contains("Orca")
-               && (root["mode_replacements"] as? [String: [String: String]])?["agent"] == ["cloud code": "Claude Code"],
+        expect(FileManager.default.fileExists(atPath: fixture.marker.path), "a marker records that the move ran")
+        expect((fixture.modeTable("mode_vocabulary", "agent") as [String]?)?.contains("Orca") == true
+                   && fixture.modeTable("mode_replacements", "agent") == ["cloud code": "Claude Code"],
                "moved entries are already in the engine's per-mode tables")
 
         // Idempotent: another launch, with and without the marker, changes nothing.
         let countBefore = repository.document.entries.count
-        let second = fixture.repository()
-        expect(second.document.entries.count == countBefore && modesChanged == 1,
+        expect(fixture.repository().document.entries.count == countBefore && modesChanged == 1,
                "a second launch with the marker moves nothing")
         try? FileManager.default.removeItem(at: fixture.marker)
-        let third = fixture.repository()
-        expect(third.document.entries.count == countBefore && modesChanged == 1
-               && FileManager.default.fileExists(atPath: fixture.marker.path),
+        expect(fixture.repository().document.entries.count == countBefore && modesChanged == 1
+                   && FileManager.default.fileExists(atPath: fixture.marker.path),
                "running again without the marker changes nothing and records it")
 
         // Quitting halfway: the Dictionary holds the entries, the file still
         // lists them. The next run removes them from the file, without duplicates.
         fixture.writeMode("Agent", agentBefore)
         try? FileManager.default.removeItem(at: fixture.marker)
-        let resumed = fixture.repository()
-        expect(resumed.document.entries.count == countBefore
-               && (fixture.readMode("Agent")["vocabulary"] as? [String])?.count == 2,
+        expect(fixture.repository().document.entries.count == countBefore
+                   && (fixture.readMode("Agent")["vocabulary"] as? [String])?.count == 2,
                "a run that was cut short finishes without duplicating entries")
-        fixture.remove()
 
         // A failed Dictionary save leaves the mode file untouched and retries later.
         let failing = ScopeFixture()
         failing.writeMode("Agent", agentBefore)
-        let agentFile = try! Data(contentsOf: failing.modes.appendingPathComponent("Agent.json"))
+        let agentFile = try? Data(contentsOf: failing.modeFile("Agent"))
         let blocker = failing.directory.appendingPathComponent("blocked")
         try! Data("not a directory".utf8).write(to: blocker)
-        let blocked = DictionaryRepository(
-            stateURL: blocker.appendingPathComponent("dictionary_sync.json"),
-            configURL: failing.config, learnedURL: failing.learned, autoURL: failing.auto,
-            deviceID: "mac-a", modesDirectory: failing.modes)
-        expect((try? Data(contentsOf: failing.modes.appendingPathComponent("Agent.json"))) == agentFile
-               && !blocked.rows.contains { $0.mode == "Agent" }
-               && !FileManager.default.fileExists(atPath: failing.marker.path),
+        let blocked = failing.repository(stateURL: blocker.appendingPathComponent("dictionary_sync.json"))
+        expect((try? Data(contentsOf: failing.modeFile("Agent"))) == agentFile && !blocked.rows.contains { $0.mode == "Agent" }
+                   && !FileManager.default.fileExists(atPath: failing.marker.path),
                "when the Dictionary cannot save, the mode file keeps its words and the move retries")
-        failing.remove()
 
         // A mode file saved by someone else while the Dictionary was saving is left alone.
         let racing = ScopeFixture()
         racing.writeMode("Agent", agentBefore)
         var edited: Data?
-        var armed = true
-        _ = DictionaryRepository(
-            stateURL: racing.state, configURL: racing.config, learnedURL: racing.learned,
-            autoURL: racing.auto, deviceID: "mac-a",
-            reload: {
-                guard armed else { return }
-                armed = false
-                var changed = agentBefore
-                changed["prompt"] = "Edited elsewhere."
-                edited = try! JSONSerialization.data(withJSONObject: changed)
-                try! edited!.write(to: racing.modes.appendingPathComponent("Agent.json"))
-            },
-            modesDirectory: racing.modes)
-        expect((try? Data(contentsOf: racing.modes.appendingPathComponent("Agent.json"))) == edited
-               && !FileManager.default.fileExists(atPath: racing.marker.path),
+        _ = racing.repository(reload: {
+            guard edited == nil else { return }
+            var changed = agentBefore
+            changed["prompt"] = "Edited elsewhere."
+            edited = try! JSONSerialization.data(withJSONObject: changed)
+            try! edited!.write(to: racing.modeFile("Agent"))
+        })
+        expect((try? Data(contentsOf: racing.modeFile("Agent"))) == edited
+                   && !FileManager.default.fileExists(atPath: racing.marker.path),
                "a mode file that changed underneath is left alone, and the move retries later")
-        racing.remove()
     }
 
-    // MARK: - Rename and delete
+    // MARK: - Rename
 
     private static func testModeRenameMovesScope() {
         let fixture = ScopeFixture()
@@ -411,48 +357,41 @@ extension Selftest {
         _ = try! repository.add(writeAs: "Claude Code", heardAs: "cloud code", mode: "Agent")
         _ = try! repository.add(writeAs: "Slack", mode: "Message")
         _ = try! repository.add(writeAs: "Rex", mode: "Assistant")
-
         NotificationCenter.default.post(
             name: .veloraModeRenamed, object: nil, userInfo: ["from": "Agent", "to": "Assistant"])
         waitUntil(timeout: 1) { !repository.rows.contains { $0.mode == "Agent" } }
         let moved = repository.rows.filter { $0.mode == "Assistant" }
         expect(Set(moved.map(\.writeAs)) == ["Rex", "Claude Code"] && moved.count == 2,
                "renaming a mode moves its entries, dropping one the new name already has (got \(moved.map(\.writeAs)))")
-        expect(repository.rows.contains { $0.mode == "Message" },
-               "renaming one mode leaves the others' entries alone")
-        let root = fixture.configRoot()
-        expect((root["mode_vocabulary"] as? [String: [String]])?["agent"] == nil
-               && ((root["mode_vocabulary"] as? [String: [String]])?["assistant"] ?? []).contains("Rex")
-               && (root["mode_replacements"] as? [String: [String: String]])?["assistant"] == ["cloud code": "Claude Code"],
+        expect(repository.rows.contains { $0.mode == "Message" }, "renaming one mode leaves the others' entries alone")
+        expect((fixture.modeTable("mode_vocabulary", "agent") as [String]?) == nil
+                   && (fixture.modeTable("mode_vocabulary", "assistant") as [String]?)?.contains("Rex") == true
+                   && fixture.modeTable("mode_replacements", "assistant") == ["cloud code": "Claude Code"],
                "the engine's tables follow the rename")
         expect((try? repository.renameMode(from: "Assistant", to: "assistant")) == 0,
                "a rename that only changes case moves nothing")
-        fixture.remove()
     }
 
     // MARK: - The pane's scope logic
 
     private static func testScopeDisplayAndFilter() {
         func row(_ id: String, mode: String?, source: DictionarySource = .added) -> DictionaryRow {
-            DictionaryRow(
-                id: id, writeAs: id, heardAs: nil, source: source, isSoftCorrection: false,
-                modifiedAt: Date(), mode: mode)
+            DictionaryRow(id: id, writeAs: id, heardAs: nil, source: source, isSoftCorrection: false, modifiedAt: Date(), mode: mode)
+        }
+        func mode(_ name: String) -> Mode {
+            Mode(name: name, prompt: "", formatting: "full", apps: [], vocabulary: [], replacements: [])
         }
         let rows = [row("a", mode: nil), row("b", mode: "Agent"), row("c", mode: "agent"),
                     row("d", mode: "Gone"), row("e", mode: nil, source: .automatic)]
         typealias Logic = DictionarySettingsLogic
         expect(Logic.scoped(rows, to: .everywhere).map(\.id) == ["a", "e"], "Everywhere lists unscoped entries")
-        expect(Logic.scoped(rows, to: .mode("agent")).map(\.id) == ["b", "c"],
-               "a mode filter matches its lowercased name")
+        expect(Logic.scoped(rows, to: .mode("agent")).map(\.id) == ["b", "c"], "a mode filter matches its lowercased name")
         expect(Logic.scoped(rows, to: .all).count == 5, "All lists everything")
         expect(Logic.filtered(rows, query: "gone").map(\.id) == ["d"], "search finds entries by mode name")
         expect(Logic.FilterMemo().rows(rows, query: "", filter: .mode("agent")).map(\.id) == ["b", "c"],
                "the pane lists added entries only, in the chosen scope")
 
-        let scopes = DictionaryScopes(modes: [
-            Mode(name: "Agent", prompt: "", formatting: "full", apps: [], vocabulary: [], replacements: []),
-            Mode(name: "Message", prompt: "", formatting: "light", apps: [], vocabulary: [], replacements: []),
-        ])
+        let scopes = DictionaryScopes(modes: [mode("Agent"), mode("Message")])
         expect(scopes.items.map(\.key) == ["agent", "message"], "scopes list one item per mode")
         expect(scopes.display(for: rows[1])?.removed == false && scopes.display(for: rows[0]) == nil,
                "a live mode's entries show its name, an unscoped one shows nothing")
@@ -460,51 +399,42 @@ extension Selftest {
         expect(gone?.removed == true && gone?.name == "Gone",
                "an entry of a deleted mode keeps the mode's name and reads as removed")
         expect(scopes.moveTargets(for: rows[0]).map(\.title) == ["Agent", "Message"]
-               && scopes.moveTargets(for: rows[1]).map(\.title) == ["Everywhere", "Message"],
+                   && scopes.moveTargets(for: rows[1]).map(\.title) == ["Everywhere", "Message"],
                "an entry can move to every other scope")
 
         // The scope bar: All, Everywhere, then only modes holding an entry.
-        func titles(_ chips: (visible: [DictionaryScopes.Chip], overflow: [DictionaryScopes.Chip])) -> [String] {
-            chips.visible.map(\.title)
-        }
-        expect(titles(scopes.chips(rows: rows, selected: .all)) == ["All", "Everywhere", "Agent"],
+        expect(scopes.chips(rows: rows, selected: .all).visible.map(\.title) == ["All", "Everywhere", "Agent"],
                "the bar lists All, Everywhere, then the modes that hold an entry")
-        expect(titles(scopes.chips(rows: rows, selected: .mode("message"))) == ["All", "Everywhere", "Agent", "Message"],
+        expect(scopes.chips(rows: rows, selected: .mode("message")).visible.map(\.title)
+                   == ["All", "Everywhere", "Agent", "Message"],
                "a mode selected from elsewhere shows as a chip with no entries")
-        let many = DictionaryScopes(modes: (1...8).map {
-            Mode(name: "M\($0)", prompt: "", formatting: "full", apps: [], vocabulary: [], replacements: [])
-        })
+        let many = DictionaryScopes(modes: (1...8).map { mode("M\($0)") })
         let manyRows = (1...8).map { row("w\($0)", mode: "M\($0)") }
         let capped = many.chips(rows: manyRows, selected: .all)
         expect(capped.visible.count == 6 && capped.overflow.count == 4,
                "more than six chips keep six and move the rest to a More menu")
         let pinned = many.chips(rows: manyRows, selected: .mode("m8"))
         expect(pinned.visible.last?.filter == .mode("m8") && pinned.overflow.count == 4
-               && !pinned.overflow.contains { $0.filter == .mode("m8") },
+                   && !pinned.overflow.contains { $0.filter == .mode("m8") },
                "a selected mode in the overflow takes the last visible chip")
     }
 
     // MARK: - Test Dictionary
 
-    private final class FakeEngine {
+    private final class ScopeFakeEngine {
         var asked: [[String: Any]] = []
         var completions: [String: ([String: Any]?) -> Void] = [:]
         var cancelled: [String?] = []
         var ready = true
-        private var next = 0
 
-        func ask(
-            _ command: [String: Any], _ timeout: TimeInterval,
-            _ completion: @escaping ([String: Any]?) -> Void
-        ) -> String? {
+        func ask(_ command: [String: Any], _ timeout: TimeInterval, _ completion: @escaping ([String: Any]?) -> Void) -> String? {
             guard ready else {
                 completion(nil)
                 return nil
             }
-            next += 1
             asked.append(command)
-            completions["q\(next)"] = completion
-            return "q\(next)"
+            completions["q\(asked.count)"] = completion
+            return "q\(asked.count)"
         }
 
         func reply(_ id: String, _ payload: [String: Any]?) {
@@ -513,23 +443,19 @@ extension Selftest {
     }
 
     private static func testDictionaryTester() {
-        let engine = FakeEngine()
-        let tester = DictionaryTester(
-            debounce: 0.05, ask: engine.ask, cancel: { engine.cancelled.append($0) })
+        let engine = ScopeFakeEngine()
+        let tester = DictionaryTester(debounce: 0.05, ask: engine.ask, cancel: { engine.cancelled.append($0) })
         expect(tester.state == .idle, "the tester starts empty")
-
         tester.text = "open"
         tester.text = "open cloud"
         tester.text = "open cloud code in valora"
         waitUntil(timeout: 1) { !engine.asked.isEmpty }
-        RunLoop.main.run(until: Date().addingTimeInterval(0.15))
-        expect(engine.asked.count == 1
-               && engine.asked[0]["cmd"] as? String == "test_dictionary"
-               && engine.asked[0]["text"] as? String == "open cloud code in valora"
-               && engine.asked[0]["mode"] == nil,
+        settle(0.15)  // three debounce windows: a second question would have gone out
+        expect(engine.asked.count == 1 && engine.asked[0]["cmd"] as? String == "test_dictionary"
+                   && engine.asked[0]["text"] as? String == "open cloud code in valora" && engine.asked[0]["mode"] == nil,
                "typing is debounced into one test_dictionary question with the latest text (\(engine.asked.count))")
 
-        let reply: [String: Any] = [
+        engine.reply("q1", [
             "event": "dictionary_tested", "before": "open cloud code in valora",
             "after": "open Claude Code in Velora", "mode": "Agent",
             "rules": [
@@ -537,20 +463,18 @@ extension Selftest {
                 ["heard": "valora", "written": "Velora", "scope": "global"],
             ],
             "vocabulary": ["Rex"],
-        ]
-        engine.reply("q1", reply)
+        ])
         guard case .report(let report) = tester.state else {
             expect(false, "an answer becomes a report (state \(tester.state))")
             return
         }
         expect(report.after == "open Claude Code in Velora" && report.rules.count == 2
-               && report.rules[0] == .init(heard: "cloud code", written: "Claude Code", scope: "agent")
-               && report.rules[1].scope == "global",
+                   && report.rules[0] == .init(heard: "cloud code", written: "Claude Code", scope: "agent")
+                   && report.rules[1].scope == "global",
                "the report carries the rules that fired with their scope")
         let highlighted = DictionarySettingsLogic.highlighted(report)
         let marked = highlighted.runs.filter { $0.backgroundColor != nil }.map { String(highlighted[$0.range].characters) }
-        expect(marked.joined().contains("Claude") && marked.joined().contains("Velora")
-               && !marked.joined().contains("open"),
+        expect(marked.joined().contains("Claude") && marked.joined().contains("Velora") && !marked.joined().contains("open"),
                "the changed words are highlighted and the rest is not (\(marked))")
 
         // A newer question makes an older answer irrelevant.
@@ -568,7 +492,6 @@ extension Selftest {
         } else {
             expect(false, "the newest answer becomes the report")
         }
-
         tester.text = "   "
         expect(tester.state == .idle, "clearing the text clears the result")
 
@@ -584,8 +507,7 @@ extension Selftest {
         tester.send()
         engine.reply("q5", ["event": "dictionary_tested", "error": "Enter some text to test."])
         expect(tester.state == .refused("Enter some text to test."), "the engine's refusal is shown as is")
-        expect(DictionaryTester.state(from: ["unexpected": 1]) == .unavailable,
-               "a reply without a report is unavailable")
+        expect(DictionaryTester.state(from: ["unexpected": 1]) == .unavailable, "a reply without a report is unavailable")
     }
 }
 #endif
