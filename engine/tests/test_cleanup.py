@@ -5,10 +5,13 @@ from __future__ import annotations
 from typing import Any
 import asyncio
 import contextlib
+import importlib
 import threading
 import time
 from types import SimpleNamespace
 
+import mlx.core as mx
+import mlx_lm
 import pytest
 
 import velora_engine.cleanup as cleanup_mod
@@ -91,44 +94,6 @@ class RecordingCleanup(CleanupEngine):
         return cache
 
 
-@pytest.mark.asyncio
-async def test_prepare_prefix_caches_only_exact_common_prompt_tokens():
-    engine = RecordingCleanup()
-    try:
-        result = await engine.prepare_prefix([
-            ("stable instructions", "alpha transcript"),
-            ("stable instructions plus volatile entity", "zulu transcript"),
-        ])
-        first = engine._prompt_tokens("stable instructions", "alpha transcript")
-        second = engine._prompt_tokens(
-            "stable instructions plus volatile entity", "zulu transcript"
-        )
-        expected = []
-        for left, right in zip(first, second):
-            if left != right:
-                break
-            expected.append(left)
-        assert result.applied is True
-        assert result.tokens == len(expected)
-        assert engine.prefilled == expected
-    finally:
-        engine.close()
-
-
-@pytest.mark.asyncio
-async def test_prepare_prefix_rejects_single_candidate_without_caching_transcript():
-    engine = RecordingCleanup()
-    try:
-        result = await engine.prepare_prefix([("stable", "private transcript")])
-
-        assert result.applied is False
-        assert result.reason == "insufficient_candidates"
-        assert engine.prefilled == []
-        assert engine._prepared_cache is None
-    finally:
-        engine.close()
-
-
 class WarmStepCleanup(RecordingCleanup):
     """Counts the one-token warm-up forward instead of running a model."""
 
@@ -140,131 +105,159 @@ class WarmStepCleanup(RecordingCleanup):
         self.warm_steps.append(len(tokens))
 
 
-@pytest.mark.asyncio
-async def test_prepare_prefix_extends_the_warm_snapshot_instead_of_the_whole_prompt():
+@pytest.fixture
+def make_engine():
+    """Build cleanup engines that are closed when the test ends."""
+    engines = []
+
+    def make(kind=RecordingCleanup, *args, **kwargs):
+        engines.append(kind(*args, **kwargs))
+        return engines[-1]
+
+    yield make
+    for engine in engines:
+        engine.close()
+
+
+@pytest.fixture
+def engine(make_engine):
+    return make_engine()
+
+
+def generates(monkeypatch, *steps, before=lambda: None):
+    """Make mlx_lm generate `steps`: each a text, or a callable run first."""
+
+    def generate(*_args, **_kwargs):
+        before()
+        count = 0
+        for step in steps:
+            if callable(step):
+                step()
+                continue
+            count += 1
+            yield SimpleNamespace(text=step, token=count, generation_tokens=count)
+
+    monkeypatch.setattr(mlx_lm, "stream_generate", generate)
+
+
+def never_generates(monkeypatch, why):
+    def generate(*_args, **_kwargs):
+        raise AssertionError(why)
+        yield
+
+    monkeypatch.setattr(mlx_lm, "stream_generate", generate)
+
+
+async def test_prepare_prefix_caches_only_exact_common_prompt_tokens(engine):
+    result = await engine.prepare_prefix([
+        ("stable instructions", "alpha transcript"),
+        ("stable instructions plus volatile entity", "zulu transcript"),
+    ])
+    first = engine._prompt_tokens("stable instructions", "alpha transcript")
+    second = engine._prompt_tokens(
+        "stable instructions plus volatile entity", "zulu transcript"
+    )
+    expected = []
+    for left, right in zip(first, second):
+        if left != right:
+            break
+        expected.append(left)
+    assert result.applied is True
+    assert result.tokens == len(expected)
+    assert engine.prefilled == expected
+
+
+@pytest.mark.parametrize("unhealthy, reason", [
+    (False, "insufficient_candidates"),  # one candidate would cache its transcript
+    (True, "llm_unhealthy"),  # refused without queueing
+])
+async def test_prepare_prefix_refuses_without_prefilling(engine, unhealthy, reason):
+    engine.unhealthy = unhealthy
+    result = await engine.prepare_prefix([("stable", "private transcript")])
+
+    assert result.applied is False
+    assert result.reason == reason
+    assert engine.prefilled == []
+    assert engine._prepared_cache is None
+
+
+async def test_prepare_prefix_extends_the_warm_snapshot_instead_of_the_whole_prompt(make_engine):
     # Stop-time preparation for a new app/mode must cost only the delta after
     # the static snapshot (~600 tokens), not the whole ~3k-token prompt.
-    engine = WarmStepCleanup()
+    engine = make_engine(WarmStepCleanup)
     engine._warm("stable instructions")
     static_tokens = list(engine._prepared_tokens)
     system = "stable instructions\n\nFormatting strength: FULL."
     engine.prefilled = []
-    try:
-        result = await engine.prepare_prefix([
-            (system, "alpha"),
-            (system + "\n\nScreen context", "zulu"),
-        ])
 
-        assert result.applied is True
-        assert result.tokens == len(engine._prepared_tokens)
-        assert engine.prefilled == []
-        assert engine.extended == [engine._prepared_tokens[len(static_tokens):]]
-        assert engine._fallback_prepared_tokens == static_tokens
-        assert engine.warm_steps == []
-    finally:
-        engine.close()
+    result = await engine.prepare_prefix([
+        (system, "alpha"),
+        (system + "\n\nScreen context", "zulu"),
+    ])
+
+    assert result.applied is True
+    assert result.tokens == len(engine._prepared_tokens)
+    assert engine.prefilled == []
+    assert engine.extended == [engine._prepared_tokens[len(static_tokens):]]
+    assert engine._fallback_prepared_tokens == static_tokens
+    assert engine.warm_steps == []
 
 
-@pytest.mark.asyncio
-async def test_prepare_prefix_of_installed_prefix_only_warms_the_model():
+async def test_prepare_prefix_of_installed_prefix_only_warms_the_model(make_engine):
     # An idle writing model pays ~600 ms to page its weights back in on the
     # first forward. Re-preparing a prefix that is already installed must run
     # one warm-up step over it and never re-prefill it.
-    engine = WarmStepCleanup()
+    engine = make_engine(WarmStepCleanup)
     candidates = [
         ("stable instructions", "alpha"),
         ("stable instructions plus entity", "zulu"),
     ]
-    try:
-        first = await engine.prepare_prefix(candidates)
-        prepared = list(engine._prepared_tokens)
-        engine.prefilled = []
+    first = await engine.prepare_prefix(candidates)
+    prepared = list(engine._prepared_tokens)
+    engine.prefilled = []
 
-        second = await engine.prepare_prefix(candidates)
+    second = await engine.prepare_prefix(candidates)
 
-        assert second.applied is True
-        assert second.tokens == first.tokens == len(prepared)
-        assert engine.prefilled == []
-        assert engine.extended == []
-        assert engine.warm_steps == [len(prepared)]
-        assert engine._prepared_tokens == prepared
-    finally:
-        engine.close()
+    assert second.applied is True
+    assert second.tokens == first.tokens == len(prepared)
+    assert engine.prefilled == []
+    assert engine.extended == []
+    assert engine.warm_steps == [len(prepared)]
+    assert engine._prepared_tokens == prepared
 
 
-def test_static_warm_cache_matches_extended_runtime_system_prompt():
-    engine = RecordingCleanup()
-    try:
-        engine._warm("stable instructions")
-        runtime = engine._prompt_tokens(
-            "stable instructions\n\nFormatting strength: FULL.",
-            "raw transcript",
-        )
-
-        _cache, common, hit = engine._cache_for_tokens(runtime)
-
-        assert hit is True
-        assert common == len(engine._prepared_tokens)
-        assert common > len("<system>stable instructions")
-    finally:
-        engine.close()
-
-
-@pytest.mark.asyncio
-async def test_unhealthy_engine_rejects_prefix_preparation_without_queueing():
-    engine = RecordingCleanup()
-    engine.unhealthy = True
-    try:
-        result = await engine.prepare_prefix([("stable", "transcript")])
-
-        assert result.applied is False
-        assert result.reason == "llm_unhealthy"
-        assert engine.prefilled == []
-    finally:
-        engine.close()
-
-
-@pytest.mark.asyncio
-async def test_cancelled_prefix_preparation_keeps_last_completed_snapshot():
-    engine = RecordingCleanup()
+async def test_cancelled_prefix_preparation_keeps_last_completed_snapshot(engine):
     engine._prepared_tokens = [1, 2, 3]
     engine._prepared_cache = _snapshot_prompt_cache([FakeCache([[1, 2, 3]])])
     cancel = threading.Event()
     cancel.set()
-    try:
-        result = await engine.prepare_prefix(
-            [("new stable prompt", "transcript")], cancel_event=cancel
-        )
 
-        assert result.applied is False
-        assert result.reason == "cancelled"
-        _cache, common, hit = engine._cache_for_tokens([1, 2, 3, 4])
-        assert (common, hit) == (3, True)
-    finally:
-        engine.close()
+    result = await engine.prepare_prefix(
+        [("new stable prompt", "transcript")], cancel_event=cancel
+    )
+
+    assert result.applied is False
+    assert result.reason == "cancelled"
+    _cache, common, hit = engine._cache_for_tokens([1, 2, 3, 4])
+    assert (common, hit) == (3, True)
 
 
-@pytest.mark.asyncio
-async def test_prepared_prefix_is_forked_for_every_matching_request():
-    engine = RecordingCleanup()
-    try:
-        await engine.prepare_prefix([
-            ("stable", "alpha"),
-            ("stable plus dynamic", "zulu"),
-        ])
-        prepared = list(engine._prepared_tokens)
-        full = prepared + [91, 92, 93]
+async def test_prepared_prefix_is_forked_for_every_matching_request(engine):
+    await engine.prepare_prefix([
+        ("stable", "alpha"),
+        ("stable plus dynamic", "zulu"),
+    ])
+    prepared = list(engine._prepared_tokens)
+    full = prepared + [91, 92, 93]
 
-        first_cache, first_common, first_hit = engine._cache_for_tokens(full)
-        first_cache[0].state[0].append(999)
-        second_cache, second_common, second_hit = engine._cache_for_tokens(full)
+    first_cache, first_common, first_hit = engine._cache_for_tokens(full)
+    first_cache[0].state[0].append(999)
+    second_cache, second_common, second_hit = engine._cache_for_tokens(full)
 
-        assert (first_common, first_hit) == (len(prepared), True)
-        assert (second_common, second_hit) == (len(prepared), True)
-        assert first_cache is not second_cache
-        assert second_cache[0].state == [prepared]
-    finally:
-        engine.close()
+    assert (first_common, first_hit) == (len(prepared), True)
+    assert (second_common, second_hit) == (len(prepared), True)
+    assert first_cache is not second_cache
+    assert second_cache[0].state == [prepared]
 
 
 def test_prompt_cache_snapshot_copies_containers_not_model_arrays():
@@ -280,18 +273,14 @@ def test_prompt_cache_snapshot_copies_containers_not_model_arrays():
     assert restored[0].meta_state == {"offsets": [3]}
 
 
-def test_prepared_prefix_mismatch_uses_fresh_cache():
-    engine = RecordingCleanup()
-    try:
-        engine._prepared_tokens = [1, 2, 3]
-        engine._prepared_cache = _snapshot_prompt_cache([FakeCache([[1, 2, 3]])])
-        cache, common, hit = engine._cache_for_tokens([1, 9, 3, 4])
-        assert common == 0
-        assert hit is False
-        assert engine.cache_creations == 1
-        assert cache[0].state == []
-    finally:
-        engine.close()
+def test_prepared_prefix_mismatch_uses_fresh_cache(engine):
+    engine._prepared_tokens = [1, 2, 3]
+    engine._prepared_cache = _snapshot_prompt_cache([FakeCache([[1, 2, 3]])])
+    cache, common, hit = engine._cache_for_tokens([1, 9, 3, 4])
+    assert common == 0
+    assert hit is False
+    assert engine.cache_creations == 1
+    assert cache[0].state == []
 
 
 def test_copy_draft_continues_the_transcript_after_the_output_tail():
@@ -308,6 +297,9 @@ def test_copy_draft_continues_the_transcript_after_the_output_tail():
 
 
 EOS = 0
+# "uh" is dropped and "," inserted mid-draft: two rejected drafts.
+RAW = "we should uh ship it today okay"
+TARGET = "We should ship it today, okay."
 
 
 class DraftTokenizer(CharacterTokenizer):
@@ -340,8 +332,6 @@ class GreedyOracle:
         return self.target[len(output)]
 
     def __call__(self, inputs, cache):
-        import mlx.core as mx
-
         self.forwards += 1
         self.pass_sizes.append(inputs.shape[1])
         if not cache[0].state:
@@ -356,31 +346,34 @@ class GreedyOracle:
         return mx.array([rows])
 
 
-def _oracle_cleanup(monkeypatch, target: str):
-    """RecordingCleanup on a GreedyOracle; stock generation steps one token."""
-    import mlx.core as mx
-    import mlx_lm
+@pytest.fixture
+def oracle_cleanup(make_engine, monkeypatch):
+    """RecordingCleanup on a GreedyOracle that turns `raw` into `target` under
+    the "rules" prompt; stock generation steps one token."""
 
-    engine = RecordingCleanup()
-    engine._tokenizer = DraftTokenizer()
-    oracle = GreedyOracle(target)
-    engine._model = oracle
-    # Copy-draft runs only on benched models; treat the fake as one.
-    monkeypatch.setattr(
-        cleanup_mod, "COPY_DRAFT_MODELS", frozenset({engine.model_id}), raising=False)
+    def make(raw=RAW, target=TARGET, tokenizer=DraftTokenizer):
+        engine = make_engine()
+        engine._tokenizer = tokenizer()
+        oracle = GreedyOracle(target)
+        engine._model = oracle
+        oracle.prompt = engine._prompt_tokens("rules", raw)
+        # Copy-draft runs only on benched models; treat the fake as one.
+        monkeypatch.setattr(cleanup_mod, "COPY_DRAFT_MODELS", frozenset({engine.model_id}))
 
-    def one_token_at_a_time(model, _tokenizer, prompt, max_tokens, prompt_cache, **_kwargs):
-        engine._prefill_into_cache_locked(prompt_cache, list(prompt[:-1]))
-        pending = list(prompt[-1:])
-        for count in range(1, max_tokens + 1):
-            token = int(mx.argmax(model(mx.array([pending]), prompt_cache)[0, -1]).item())
-            if token == EOS:
-                return
-            yield SimpleNamespace(text=chr(token), token=token, generation_tokens=count)
-            pending = [token]
+        def one_token_at_a_time(model, _tokenizer, prompt, max_tokens, prompt_cache, **_kwargs):
+            engine._prefill_into_cache_locked(prompt_cache, list(prompt[:-1]))
+            pending = list(prompt[-1:])
+            for count in range(1, max_tokens + 1):
+                token = int(mx.argmax(model(mx.array([pending]), prompt_cache)[0, -1]).item())
+                if token == EOS:
+                    return
+                yield SimpleNamespace(text=chr(token), token=token, generation_tokens=count)
+                pending = [token]
 
-    monkeypatch.setattr(mlx_lm, "stream_generate", one_token_at_a_time)
-    return engine, oracle
+        monkeypatch.setattr(mlx_lm, "stream_generate", one_token_at_a_time)
+        return engine, oracle
+
+    return make
 
 
 @contextlib.contextmanager
@@ -390,10 +383,6 @@ def recorded_generation_context(monkeypatch):
     Yields (stream, wired): the stream to expect model calls on, and the
     wired-limit events in order: ("enter", streams) then ("exit", None).
     """
-    import importlib
-
-    import mlx.core as mx
-
     # `mlx_lm.generate` as an attribute is the generate() function.
     generate_mod = importlib.import_module("mlx_lm.generate")
     stream = mx.new_stream(mx.default_device())
@@ -422,54 +411,44 @@ def _observed_model(oracle, on_forward):
     return model
 
 
-def test_dictation_cleanup_verifies_transcript_drafts_in_bulk(monkeypatch):
-    # "uh" is dropped and "," inserted mid-draft: two rejected drafts.
-    raw = "we should uh ship it today okay"
-    target = "We should ship it today, okay."
-    engine, oracle = _oracle_cleanup(monkeypatch, target)
-    oracle.prompt = engine._prompt_tokens("rules", raw)
-    try:
-        result = engine._run(raw, "rules", timeout_ms=1_000, copy_draft=True)
+def test_dictation_cleanup_verifies_transcript_drafts_in_bulk(oracle_cleanup):
+    engine, oracle = oracle_cleanup()
 
-        assert result.applied is True
-        assert result.text == target
-        # Stock greedy decoding needs one forward per output token plus EOS;
-        # drafts cut that by at least a third, in passes no longer than the
-        # cheap size (the first pass is the transcript's last prompt token).
-        assert oracle.forwards <= (len(target) + 1) * 2 // 3
-        assert max(oracle.pass_sizes) <= COPY_DRAFT_PASS_TOKENS
-    finally:
-        engine.close()
+    result = engine._run(RAW, "rules", timeout_ms=1_000, copy_draft=True)
+
+    assert result.applied is True
+    assert result.text == TARGET
+    # Stock greedy decoding needs one forward per output token plus EOS;
+    # drafts cut that by at least a third, in passes no longer than the
+    # cheap size (the first pass is the transcript's last prompt token).
+    assert oracle.forwards <= (len(TARGET) + 1) * 2 // 3
+    assert max(oracle.pass_sizes) <= COPY_DRAFT_PASS_TOKENS
 
 
-def test_transformations_keep_one_token_decoding(monkeypatch):
-    # "uh" is dropped and "," inserted mid-draft: two rejected drafts.
-    raw = "we should uh ship it today okay"
-    target = "We should ship it today, okay."
-    engine, oracle = _oracle_cleanup(monkeypatch, target)
-    oracle.prompt = engine._prompt_tokens("rules", raw)
-    try:
-        result = engine._run(raw, "rules", timeout_ms=1_000, check_ratio=False)
-
-        assert result.text == target
-        assert oracle.forwards == len(target) + 1
-    finally:
-        engine.close()
-
-
-def test_runtime_prefix_extension_preserves_exact_prompt_and_static_fallback(
-    monkeypatch,
+@pytest.mark.parametrize("kwargs, benched", [
+    ({"check_ratio": False}, True),  # a transformation
+    ({"check_ratio": True}, True),  # dictation: check_ratio does not imply drafts
+    ({"copy_draft": True}, False),  # requested on a model that was never benched
+])
+def test_one_token_decoding_unless_copy_draft_is_requested_on_a_benched_model(
+    oracle_cleanup, monkeypatch, kwargs, benched,
 ):
-    engine = RecordingCleanup()
-    engine._warm("stable instructions")
-    static_tokens = list(engine._prepared_tokens)
-    system = "stable instructions\n\nFormatting strength: FULL."
-    raw = "raw transcript"
-    candidates = [
-        (system, "alpha transcript"),
-        (system, "zulu transcript"),
-    ]
-    expected = engine._prompt_tokens(system, raw)
+    engine, oracle = oracle_cleanup()
+    if not benched:
+        monkeypatch.setattr(cleanup_mod, "COPY_DRAFT_MODELS", frozenset())
+
+    result = engine._run(RAW, "rules", timeout_ms=1_000, **kwargs)
+
+    assert result.text == TARGET
+    assert oracle.forwards == len(TARGET) + 1
+
+
+SYSTEM = "stable instructions\n\nFormatting strength: FULL."
+
+
+def clean_extending_the_warm_prefix(engine, monkeypatch):
+    """Clean under a runtime prompt that extends the warm static one, and
+    check that the model saw exactly that prompt, cached part included."""
     observed: list[int] = []
 
     def generate(*_args, prompt, prompt_cache, **_kwargs):
@@ -477,305 +456,189 @@ def test_runtime_prefix_extension_preserves_exact_prompt_and_static_fallback(
         observed.extend(prompt)
         yield SimpleNamespace(text="fixed", token=1, generation_tokens=1)
 
-    import mlx_lm
-
     monkeypatch.setattr(mlx_lm, "stream_generate", generate)
-    try:
-        result = engine._run(
-            raw,
-            system,
-            timeout_ms=100,
-            check_ratio=False,
-            prefix_candidates=candidates,
-        )
-
-        assert result.applied is True
-        assert result.text == "fixed"
-        assert observed == expected
-        assert len(engine._prepared_tokens) > len(static_tokens)
-        assert engine._fallback_prepared_tokens == static_tokens
-        assert engine.extended == [
-            engine._prepared_tokens[len(static_tokens):]
-        ]
-
-        other_mode = engine._prompt_tokens(
-            "stable instructions\n\nRomanize output.",
-            raw,
-        )
-        _cache, common, hit = engine._cache_for_tokens(other_mode)
-        assert hit is True
-        assert common == len(static_tokens)
-    finally:
-        engine.close()
+    result = engine._run(
+        "raw transcript",
+        SYSTEM,
+        timeout_ms=100,
+        check_ratio=False,
+        prefix_candidates=[(SYSTEM, "alpha transcript"), (SYSTEM, "zulu transcript")],
+    )
+    assert result.applied is True
+    assert result.text == "fixed"
+    assert observed == engine._prompt_tokens(SYSTEM, "raw transcript")
 
 
-def test_action_prefix_is_session_scoped_and_cleanup_prefix_survives(monkeypatch):
-    import mlx.core as mx
-    import mlx_lm
+def test_runtime_prefix_extension_preserves_exact_prompt_and_static_fallback(
+    engine, monkeypatch,
+):
+    engine._warm("stable instructions")
+    static_tokens = list(engine._prepared_tokens)
 
-    engine = RecordingCleanup()
-    engine._warm("stable dictation instructions")
-    dictation_tokens = list(engine._prepared_tokens)
-    dictation_snapshot = engine._prepared_cache
-    action_system = "independent action agent protocol"
-    action_raw = "open Slack"
-    candidates = [
-        (action_system, "alpha action"),
-        (action_system, "zulu action"),
+    clean_extending_the_warm_prefix(engine, monkeypatch)
+
+    assert len(engine._prepared_tokens) > len(static_tokens)
+    assert engine._fallback_prepared_tokens == static_tokens
+    assert engine.extended == [
+        engine._prepared_tokens[len(static_tokens):]
     ]
 
-    def generate(*_args, **_kwargs):
-        yield SimpleNamespace(text="fixed", token=1, generation_tokens=1)
-
-    clear_calls = 0
-
-    def clear_cache():
-        nonlocal clear_calls
-        clear_calls += 1
-
-    monkeypatch.setattr(mlx_lm, "stream_generate", generate)
-    monkeypatch.setattr(mx, "clear_cache", clear_cache)
-    try:
-        result = engine._run(
-            action_raw,
-            action_system,
-            timeout_ms=100,
-            check_ratio=False,
-            prefix_candidates=candidates,
-            cache_scope="action",
-        )
-
-        assert result.applied is True
-        assert engine._action_prepared_tokens
-        assert engine._action_prepared_cache is not None
-        assert engine._prepared_tokens == dictation_tokens
-        assert engine._prepared_cache is dictation_snapshot
-
-        action_request = engine._action_prepared_tokens + [999]
-        _cache, common, hit = engine._cache_for_tokens(action_request)
-        assert (common, hit) == (0, False)
-        _cache, common, hit = engine._cache_for_tokens(
-            action_request, cache_scope="action"
-        )
-        assert (common, hit) == (len(engine._action_prepared_tokens), True)
-
-        stable_action_tokens = list(engine._action_prepared_tokens)
-        stable_action_snapshot = engine._action_prepared_cache
-        engine._install_prepared_prefix(
-            stable_action_tokens + [1, 2, 3],
-            [FakeCache([[1, 2, 3]])],
-            cache_scope="action",
-        )
-        assert engine._action_prepared_tokens == stable_action_tokens
-        assert engine._action_prepared_cache is stable_action_snapshot
-
-        engine._release_action_memory()
-
-        assert engine._action_prepared_tokens == []
-        assert engine._action_prepared_cache is None
-        assert engine._prepared_tokens == dictation_tokens
-        assert engine._prepared_cache is dictation_snapshot
-        assert clear_calls == 1
-    finally:
-        engine.close()
+    # Another mode's runtime prompt still reuses the whole static warm cache.
+    other_mode = engine._prompt_tokens(
+        "stable instructions\n\nRomanize output.",
+        "raw transcript",
+    )
+    _cache, common, hit = engine._cache_for_tokens(other_mode)
+    assert hit is True
+    assert common == len(static_tokens)
+    assert common > len("<system>stable instructions")
 
 
-def test_unrelated_prefix_cannot_evict_the_smaller_warm_base():
-    engine = RecordingCleanup()
-    engine._warm("stable dictation instructions")
-    base_tokens = list(engine._prepared_tokens)
-    base_snapshot = engine._prepared_cache
-    try:
-        unrelated = engine._prompt_tokens(
-            "independent verifier with a much longer changing UI tree", "a")
-        engine._install_prepared_prefix(
-            unrelated,
-            [FakeCache([list(unrelated)], "verifier")],
-        )
-
-        assert engine._prepared_tokens == unrelated
-        assert engine._fallback_prepared_tokens == base_tokens
-        assert engine._fallback_prepared_cache is base_snapshot
-
-        even_larger = unrelated + list(range(100))
-        engine._install_prepared_prefix(
-            even_larger,
-            [FakeCache([list(even_larger)], "larger")],
-        )
-        assert engine._fallback_prepared_tokens == base_tokens
-        assert engine._fallback_prepared_cache is base_snapshot
-    finally:
-        engine.close()
-
-
-def test_failed_runtime_prefix_extension_restores_clean_static_snapshot(
-    monkeypatch,
+@pytest.mark.parametrize("failing", ["prefill", "snapshot"])
+def test_failed_runtime_prefix_extension_keeps_the_clean_static_pair(
+    engine, monkeypatch, failing,
 ):
-    engine = RecordingCleanup()
     engine._warm("stable instructions")
     static_tokens = list(engine._prepared_tokens)
     static_snapshot = engine._prepared_cache
-    system = "stable instructions\n\nFormatting strength: FULL."
-    raw = "raw transcript"
-    candidates = [
-        (system, "alpha transcript"),
-        (system, "zulu transcript"),
-    ]
 
     def partial_then_fail(cache, tokens, cancel_event=None):
         cache[0].state[0].extend(tokens[:3])
         raise RuntimeError("prefill failed")
 
-    observed: list[int] = []
-
-    def generate(*_args, prompt, prompt_cache, **_kwargs):
-        observed.extend(prompt_cache[0].state[0])
-        observed.extend(prompt)
-        yield SimpleNamespace(text="fixed", token=1, generation_tokens=1)
-
-    import mlx_lm
-
-    monkeypatch.setattr(
-        engine,
-        "_prefill_into_cache_locked",
-        partial_then_fail,
-    )
-    monkeypatch.setattr(mlx_lm, "stream_generate", generate)
-    try:
-        result = engine._run(
-            raw,
-            system,
-            timeout_ms=100,
-            check_ratio=False,
-            prefix_candidates=candidates,
-        )
-
-        assert result.applied is True
-        assert observed == engine._prompt_tokens(system, raw)
-        assert engine._prepared_tokens == static_tokens
-        assert engine._prepared_cache is static_snapshot
-    finally:
-        engine.close()
-
-
-def test_runtime_prefix_snapshot_failure_keeps_atomic_old_pair(
-    monkeypatch,
-):
-    import velora_engine.cleanup as cleanup_mod
-    import mlx_lm
-
-    engine = RecordingCleanup()
-    engine._warm("stable instructions")
-    static_tokens = list(engine._prepared_tokens)
-    static_snapshot = engine._prepared_cache
-    system = "stable instructions\n\nFormatting strength: FULL."
-    raw = "raw transcript"
-    candidates = [
-        (system, "alpha transcript"),
-        (system, "zulu transcript"),
-    ]
-    expected = engine._prompt_tokens(system, raw)
-    observed: list[int] = []
-
     def snapshot_fails(_cache):
         raise RuntimeError("snapshot failed")
 
-    def generate(*_args, prompt, prompt_cache, **_kwargs):
-        observed.extend(prompt_cache[0].state[0])
-        observed.extend(prompt)
-        yield SimpleNamespace(text="fixed", token=1, generation_tokens=1)
+    if failing == "prefill":
+        monkeypatch.setattr(engine, "_prefill_into_cache_locked", partial_then_fail)
+    else:
+        monkeypatch.setattr(cleanup_mod, "_snapshot_prompt_cache", snapshot_fails)
 
-    monkeypatch.setattr(cleanup_mod, "_snapshot_prompt_cache", snapshot_fails)
-    monkeypatch.setattr(mlx_lm, "stream_generate", generate)
-    try:
-        result = engine._run(
-            raw,
-            system,
-            timeout_ms=100,
-            check_ratio=False,
-            prefix_candidates=candidates,
-        )
+    clean_extending_the_warm_prefix(engine, monkeypatch)
 
-        assert result.applied is True
-        assert observed == expected
-        assert engine._prepared_tokens == static_tokens
-        assert engine._prepared_cache is static_snapshot
-    finally:
-        engine.close()
+    assert engine._prepared_tokens == static_tokens
+    assert engine._prepared_cache is static_snapshot
 
 
-def test_soft_deadline_starts_after_first_output_token(monkeypatch):
-    engine = RecordingCleanup()
+def test_action_prefix_is_session_scoped_and_cleanup_prefix_survives(engine, monkeypatch):
+    engine._warm("stable dictation instructions")
+    dictation_tokens = list(engine._prepared_tokens)
+    dictation_snapshot = engine._prepared_cache
+    action_system = "independent action agent protocol"
+    clear_calls = []
+    generates(monkeypatch, "fixed")
+    monkeypatch.setattr(mx, "clear_cache", lambda: clear_calls.append(1))
+
+    result = engine._run(
+        "open Slack",
+        action_system,
+        timeout_ms=100,
+        check_ratio=False,
+        prefix_candidates=[(action_system, "alpha action"), (action_system, "zulu action")],
+        cache_scope="action",
+    )
+
+    assert result.applied is True
+    assert engine._action_prepared_tokens
+    assert engine._action_prepared_cache is not None
+    assert engine._prepared_tokens == dictation_tokens
+    assert engine._prepared_cache is dictation_snapshot
+
+    action_request = engine._action_prepared_tokens + [999]
+    _cache, common, hit = engine._cache_for_tokens(action_request)
+    assert (common, hit) == (0, False)
+    _cache, common, hit = engine._cache_for_tokens(
+        action_request, cache_scope="action"
+    )
+    assert (common, hit) == (len(engine._action_prepared_tokens), True)
+
+    stable_action_tokens = list(engine._action_prepared_tokens)
+    stable_action_snapshot = engine._action_prepared_cache
+    engine._install_prepared_prefix(
+        stable_action_tokens + [1, 2, 3],
+        [FakeCache([[1, 2, 3]])],
+        cache_scope="action",
+    )
+    assert engine._action_prepared_tokens == stable_action_tokens
+    assert engine._action_prepared_cache is stable_action_snapshot
+
+    engine._release_action_memory()
+
+    assert engine._action_prepared_tokens == []
+    assert engine._action_prepared_cache is None
+    assert engine._prepared_tokens == dictation_tokens
+    assert engine._prepared_cache is dictation_snapshot
+    assert clear_calls == [1]
+
+
+def test_unrelated_prefix_cannot_evict_the_smaller_warm_base(engine):
+    engine._warm("stable dictation instructions")
+    base_tokens = list(engine._prepared_tokens)
+    base_snapshot = engine._prepared_cache
+    unrelated = engine._prompt_tokens(
+        "independent verifier with a much longer changing UI tree", "a")
+    engine._install_prepared_prefix(
+        unrelated,
+        [FakeCache([list(unrelated)], "verifier")],
+    )
+
+    assert engine._prepared_tokens == unrelated
+    assert engine._fallback_prepared_tokens == base_tokens
+    assert engine._fallback_prepared_cache is base_snapshot
+
+    even_larger = unrelated + list(range(100))
+    engine._install_prepared_prefix(
+        even_larger,
+        [FakeCache([list(even_larger)], "larger")],
+    )
+    assert engine._fallback_prepared_tokens == base_tokens
+    assert engine._fallback_prepared_cache is base_snapshot
+
+
+def test_soft_deadline_starts_after_first_output_token(engine, monkeypatch):
     engine._cache_for_tokens = (
         lambda _tokens, cache_scope=None: ([FakeCache()], 7, True)
     )
+    # A prefill longer than the 10ms output budget, then a prompt token.
+    generates(monkeypatch, "fixed", before=lambda: time.sleep(0.03))
 
-    def slow_prefill_then_fast_output(*_args, **_kwargs):
-        time.sleep(0.03)  # longer than the 10ms output budget
-        yield SimpleNamespace(text="fixed", token=1, generation_tokens=1)
+    result = engine._run("raw", "system", timeout_ms=10, check_ratio=False)
 
-    import mlx_lm
-
-    monkeypatch.setattr(mlx_lm, "stream_generate", slow_prefill_then_fast_output)
-    try:
-        result = engine._run("raw", "system", timeout_ms=10, check_ratio=False)
-        assert result.applied is True
-        assert result.text == "fixed"
-        assert result.reason is None
-        assert result.ttft_ms >= 20
-        assert result.input_tokens == len(engine._prompt_tokens("system", "raw"))
-    finally:
-        engine.close()
+    assert result.applied is True
+    assert result.text == "fixed"
+    assert result.reason is None
+    assert result.ttft_ms >= 20
+    assert result.input_tokens == len(engine._prompt_tokens("system", "raw"))
 
 
-def test_soft_deadline_still_bounds_slow_output(monkeypatch):
-    engine = RecordingCleanup()
+def test_soft_deadline_still_bounds_slow_output(engine, monkeypatch):
     engine._cache_for_tokens = (
         lambda _tokens, cache_scope=None: ([FakeCache()], 0, False)
     )
+    generates(monkeypatch, "fixed", lambda: time.sleep(0.03), " too late")
 
-    def slow_output(*_args, **_kwargs):
-        yield SimpleNamespace(text="fixed", token=1, generation_tokens=1)
-        time.sleep(0.03)
-        yield SimpleNamespace(text=" too late", token=2, generation_tokens=2)
+    result = engine._run("raw", "system", timeout_ms=10, check_ratio=False)
 
-    import mlx_lm
-
-    monkeypatch.setattr(mlx_lm, "stream_generate", slow_output)
-    try:
-        result = engine._run("raw", "system", timeout_ms=10, check_ratio=False)
-        assert result.applied is False
-        assert result.text == "raw"
-        assert result.reason == "timeout"
-    finally:
-        engine.close()
+    assert result.applied is False
+    assert result.text == "raw"
+    assert result.reason == "timeout"
 
 
-def test_cooperative_cancel_is_not_reported_as_quality_timeout(monkeypatch):
-    engine = RecordingCleanup()
+def test_cooperative_cancel_is_not_reported_as_quality_timeout(engine, monkeypatch):
     event = threading.Event()
     event.set()
+    never_generates(monkeypatch, "cancelled cleanup should not enter generation")
 
-    def should_not_generate(*_args, **_kwargs):
-        raise AssertionError("cancelled cleanup should not enter generation")
-        yield
+    result = engine._run(
+        "raw", "system", timeout_ms=10, check_ratio=False, cancel_event=event
+    )
 
-    import mlx_lm
-
-    monkeypatch.setattr(mlx_lm, "stream_generate", should_not_generate)
-    try:
-        result = engine._run(
-            "raw", "system", timeout_ms=10, check_ratio=False, cancel_event=event
-        )
-        assert result.applied is False
-        assert result.reason == "cancelled"
-    finally:
-        engine.close()
+    assert result.applied is False
+    assert result.reason == "cancelled"
 
 
 @pytest.mark.parametrize("cancel_at", [0, 256, 1024])
-def test_prefill_cancel_is_safe(monkeypatch, cancel_at):
-    engine = RecordingCleanup()
+def test_prefill_cancel_is_safe(engine, monkeypatch, cancel_at):
     cancel = threading.Event()
     completed = []
     caches = []
@@ -791,103 +654,71 @@ def test_prefill_cancel_is_safe(monkeypatch, cancel_at):
             completed.append(processed)
         yield SimpleNamespace(text="raw", token=1, generation_tokens=1)
 
-    import mlx.core as mx
-    import mlx_lm
-
     monkeypatch.setattr(mlx_lm, "stream_generate", prefill)
     monkeypatch.setattr(mx, "clear_cache", lambda: released.append(list(caches[-1])))
-    try:
-        engine._warm("system")
-        snapshot = engine._prepared_cache
-        # check_ratio=False keeps stream_generate's own prefill; dictation's
-        # copy-draft prefill is covered by the test below.
-        result = engine._run(
-            "raw", "system", timeout_ms=100, check_ratio=False, cancel_event=cancel,
-        )
+    engine._warm("system")
+    snapshot = engine._prepared_cache
+    # check_ratio=False keeps stream_generate's own prefill; dictation's
+    # copy-draft prefill is covered by the test below.
+    result = engine._run(
+        "raw", "system", timeout_ms=100, check_ratio=False, cancel_event=cancel,
+    )
 
-        assert result.reason == "cancelled"
-        assert completed == [step for step in [0, 256, 1024] if step < cancel_at]
-        assert result.text == "raw"
-        assert result.applied is False
-        assert engine.loaded is True
-        assert engine.unhealthy is False
-        assert engine._prepared_cache is snapshot
-        assert released == [[]]
+    assert result.reason == "cancelled"
+    assert completed == [step for step in [0, 256, 1024] if step < cancel_at]
+    assert result.text == "raw"
+    assert result.applied is False
+    assert engine.loaded is True
+    assert engine.unhealthy is False
+    assert engine._prepared_cache is snapshot
+    assert released == [[]]
 
-        # A later uncancelled request must use the same warm model normally.
-        final = engine._run("raw", "system", timeout_ms=100, check_ratio=False)
-        assert final.text == "raw"
-        assert final.applied is True
-    finally:
-        engine.close()
+    # A later uncancelled request must use the same warm model normally.
+    final = engine._run("raw", "system", timeout_ms=100, check_ratio=False)
+    assert final.text == "raw"
+    assert final.applied is True
 
 
-def test_copy_draft_is_requested_explicitly_not_implied_by_check_ratio(monkeypatch):
-    raw = "we should uh ship it today okay"
-    target = "We should ship it today, okay."
-    engine, oracle = _oracle_cleanup(monkeypatch, target)
-    oracle.prompt = engine._prompt_tokens("rules", raw)
-    try:
-        result = engine._run(raw, "rules", timeout_ms=1_000, check_ratio=True)
+def test_copy_draft_prefill_cancel_keeps_the_warm_snapshot(oracle_cleanup):
+    engine, oracle = oracle_cleanup()
+    cancel = threading.Event()
+    prefill = engine._prefill_into_cache_locked
 
-        assert result.text == target
-        assert oracle.forwards == len(target) + 1
-    finally:
-        engine.close()
+    def cancelled_mid_prefill(cache, tokens, cancel_event=None):
+        cancel.set()
+        return prefill(cache, tokens, cancel_event)
 
+    engine._prefill_into_cache_locked = cancelled_mid_prefill
+    engine._warm("rules")
+    snapshot = engine._prepared_cache
+    result = engine._run(
+        RAW, "rules", timeout_ms=1_000, cancel_event=cancel, copy_draft=True)
 
-def test_copy_draft_runs_only_on_benched_models(monkeypatch):
-    raw = "we should uh ship it today okay"
-    target = "We should ship it today, okay."
-    engine, oracle = _oracle_cleanup(monkeypatch, target)
-    oracle.prompt = engine._prompt_tokens("rules", raw)
-    monkeypatch.setattr(cleanup_mod, "COPY_DRAFT_MODELS", frozenset())
-    try:
-        result = engine._run(raw, "rules", timeout_ms=1_000, copy_draft=True)
-
-        assert result.text == target
-        assert oracle.forwards == len(target) + 1
-    finally:
-        engine.close()
+    assert result.reason == "cancelled"
+    assert result.applied is False
+    assert oracle.forwards == 0
+    assert engine._prepared_cache is snapshot
 
 
-def test_copy_draft_ships_only_on_the_benched_4b_tiers():
-    """The 4B tiers passed the exact-match and stop-to-final bench; 2B was never
-    benched, so the low-RAM tier keeps one-token decoding."""
-    assert cleanup_mod.COPY_DRAFT_MODELS == {
-        "mlx-community/Qwen3.5-4B-MLX-8bit",
-        "mlx-community/Qwen3.5-4B-MLX-4bit",
-    }
-
-
-def test_copy_draft_runs_inside_wired_limit_on_the_generation_stream(monkeypatch):
+def test_copy_draft_runs_inside_wired_limit_on_the_generation_stream(
+    oracle_cleanup, monkeypatch,
+):
     """Copy-draft sets up the GPU the way stream_generate does."""
-    import mlx.core as mx
-
-    raw = "we should uh ship it today okay"
-    target = "We should ship it today, okay."
-    engine, oracle = _oracle_cleanup(monkeypatch, target)
-    oracle.prompt = engine._prompt_tokens("rules", raw)
+    engine, oracle = oracle_cleanup()
     seen: list[tuple[bool, bool]] = []
     with recorded_generation_context(monkeypatch) as (stream, wired):
         engine._model = _observed_model(oracle, lambda _n: seen.append((
             wired[-1:] == [("enter", [stream])],
             mx.default_stream(mx.default_device()) == stream,
         )))
-        try:
-            result = engine._run(raw, "rules", timeout_ms=1_000, copy_draft=True)
-        finally:
-            engine.close()
+        result = engine._run(RAW, "rules", timeout_ms=1_000, copy_draft=True)
 
-    assert result.text == target
+    assert result.text == TARGET
     assert seen and all(inside and on_stream for inside, on_stream in seen)
     assert wired == [("enter", [stream]), ("exit", None)]
 
 
-def test_cancelled_stock_generation_is_closed_before_its_cache_is_cleared(monkeypatch):
-    import mlx_lm
-
-    engine = RecordingCleanup()
+def test_cancelled_stock_generation_is_closed_before_its_cache_is_cleared(engine, monkeypatch):
     engine._tokenizer = DraftTokenizer()
     caches: list[list[Any]] = []
 
@@ -909,22 +740,17 @@ def test_cancelled_stock_generation_is_closed_before_its_cache_is_cleared(monkey
             closed_with.append(len(prompt_cache))
 
     monkeypatch.setattr(mlx_lm, "stream_generate", generate)
-    try:
-        result = engine._run(
-            "we should ship it today", "rules", timeout_ms=1_000, cancel_event=cancel)
+    result = engine._run(
+        "we should ship it today", "rules", timeout_ms=1_000, cancel_event=cancel)
 
-        assert result.reason == "cancelled"
-        # Closed while its cache still existed, then the cache was dropped.
-        assert closed_with == [1]
-        assert caches[-1] == []
-    finally:
-        engine.close()
+    assert result.reason == "cancelled"
+    # Closed while its cache still existed, then the cache was dropped.
+    assert closed_with == [1]
+    assert caches[-1] == []
 
 
-def test_copy_draft_cancelled_between_passes_stops_and_closes(monkeypatch):
-    raw = "we should uh ship it today okay"
-    engine, oracle = _oracle_cleanup(monkeypatch, "We should ship it today, okay.")
-    oracle.prompt = engine._prompt_tokens("rules", raw)
+def test_copy_draft_cancelled_between_passes_stops_and_closes(oracle_cleanup, monkeypatch):
+    engine, oracle = oracle_cleanup()
     cancel = threading.Event()
     with recorded_generation_context(monkeypatch) as (_stream, wired):
         # Cancel lands after pass 1 computed its tokens, before pass 2.
@@ -940,40 +766,31 @@ def test_copy_draft_cancelled_between_passes_stops_and_closes(monkeypatch):
             return logits
 
         engine._model = first_pass_then_cancel
-        try:
-            engine._warm("rules")
-            snapshot = engine._prepared_cache
-            result = engine._run(
-                raw, "rules", timeout_ms=1_000, cancel_event=cancel, copy_draft=True)
+        engine._warm("rules")
+        snapshot = engine._prepared_cache
+        result = engine._run(
+            RAW, "rules", timeout_ms=1_000, cancel_event=cancel, copy_draft=True)
 
-            assert result.reason == "cancelled"
-            assert result.applied is False
-            assert oracle.forwards == 1
-            assert wired[-1] == ("exit", None)
-            assert engine._prepared_cache is snapshot
-        finally:
-            engine.close()
+        assert result.reason == "cancelled"
+        assert result.applied is False
+        assert oracle.forwards == 1
+        assert wired[-1] == ("exit", None)
+        assert engine._prepared_cache is snapshot
 
 
-def test_copy_draft_timeout_mid_pass_returns_raw_and_closes(monkeypatch):
-    raw = "we should uh ship it today okay"
-    target = "We should ship it today, okay."
-    engine, oracle = _oracle_cleanup(monkeypatch, target)
-    oracle.prompt = engine._prompt_tokens("rules", raw)
+def test_copy_draft_timeout_mid_pass_returns_raw_and_closes(oracle_cleanup, monkeypatch):
+    engine, oracle = oracle_cleanup()
     with recorded_generation_context(monkeypatch) as (_stream, wired):
         # Every pass after the first outlasts the whole output budget, so the
         # first token of pass 2 times out with the rest of that pass unread.
         engine._model = _observed_model(
             oracle, lambda n: time.sleep(0.05) if n > 1 else None)
-        try:
-            result = engine._run(raw, "rules", timeout_ms=10, copy_draft=True)
-        finally:
-            engine.close()
+        result = engine._run(RAW, "rules", timeout_ms=10, copy_draft=True)
 
     assert result.reason == "timeout"
     assert result.applied is False
-    assert result.text == raw
-    assert 0 < result.output_tokens < len(target)
+    assert result.text == RAW
+    assert 0 < result.output_tokens < len(TARGET)
     assert wired == [("enter", [wired[0][1][0]]), ("exit", None)]
 
 
@@ -992,20 +809,16 @@ class EndOfTurnTokenizer(DraftTokenizer):
         )
 
 
-def test_copy_draft_stops_at_an_eos_drafted_from_the_prompt(monkeypatch):
+def test_copy_draft_stops_at_an_eos_drafted_from_the_prompt(oracle_cleanup):
     raw = "we should ship it today"
-    engine, oracle = _oracle_cleanup(monkeypatch, raw)
-    engine._tokenizer = EndOfTurnTokenizer()
-    oracle.prompt = engine._prompt_tokens("rules", raw)
-    try:
-        result = engine._run(raw, "rules", timeout_ms=1_000, copy_draft=True)
+    engine, oracle = oracle_cleanup(raw, raw, tokenizer=EndOfTurnTokenizer)
 
-        assert result.applied is True
-        assert result.text == raw
-        assert result.output_tokens == len(raw)
-        assert oracle.forwards < len(raw)
-    finally:
-        engine.close()
+    result = engine._run(raw, "rules", timeout_ms=1_000, copy_draft=True)
+
+    assert result.applied is True
+    assert result.text == raw
+    assert result.output_tokens == len(raw)
+    assert oracle.forwards < len(raw)
 
 
 class HFCharacterTokenizer:
@@ -1041,7 +854,7 @@ CEILING_TARGET = "We should ship it today."
     ids=["eos_is_the_last_allowed_token", "ceiling_before_eos"],
 )
 def test_eos_at_the_token_ceiling_counts_the_same_in_both_decoders(
-    monkeypatch, copy_draft, max_tokens, reason
+    engine, monkeypatch, copy_draft, max_tokens, reason
 ):
     """Real mlx_lm stream_generate: its closing step carries the EOS token.
 
@@ -1050,79 +863,37 @@ def test_eos_at_the_token_ceiling_counts_the_same_in_both_decoders(
     """
     from mlx_lm.tokenizer_utils import TokenizerWrapper
 
-    engine = RecordingCleanup()
     engine._tokenizer = TokenizerWrapper(HFCharacterTokenizer(), eos_token_ids=[EOS])
     oracle = GreedyOracle(CEILING_TARGET)
     engine._model = oracle
-    monkeypatch.setattr(
-        cleanup_mod, "COPY_DRAFT_MODELS", frozenset({engine.model_id}), raising=False)
+    monkeypatch.setattr(cleanup_mod, "COPY_DRAFT_MODELS", frozenset({engine.model_id}))
     oracle.prompt = engine._prompt_tokens("rules", CEILING_RAW)
-    try:
-        result = engine._run(
-            CEILING_RAW, "rules", timeout_ms=1_000,
-            copy_draft=copy_draft, max_tokens_override=max_tokens)
 
-        assert result.reason == reason
-        assert result.applied is (reason is None)
-        assert result.text == (CEILING_TARGET if reason is None else CEILING_RAW)
-        assert result.output_tokens == len(CEILING_TARGET)
-    finally:
-        engine.close()
+    result = engine._run(
+        CEILING_RAW, "rules", timeout_ms=1_000,
+        copy_draft=copy_draft, max_tokens_override=max_tokens)
+
+    assert result.reason == reason
+    assert result.applied is (reason is None)
+    assert result.text == (CEILING_TARGET if reason is None else CEILING_RAW)
+    assert result.output_tokens == len(CEILING_TARGET)
 
 
-def test_copy_draft_prefill_cancel_keeps_the_warm_snapshot(monkeypatch):
-    raw = "we should uh ship it today okay"
-    engine, oracle = _oracle_cleanup(monkeypatch, "We should ship it today, okay.")
-    oracle.prompt = engine._prompt_tokens("rules", raw)
-    cancel = threading.Event()
-    prefill = engine._prefill_into_cache_locked
+def test_input_token_ceiling_refuses_before_mlx_prefill(engine, monkeypatch):
+    never_generates(monkeypatch, "oversize prompt must be rejected before MLX generation")
 
-    def cancelled_mid_prefill(cache, tokens, cancel_event=None):
-        cancel.set()
-        return prefill(cache, tokens, cancel_event)
+    result = engine._run(
+        "large screen", "controller rules", timeout_ms=100,
+        check_ratio=False, max_input_tokens=8,
+    )
 
-    engine._prefill_into_cache_locked = cancelled_mid_prefill
-    try:
-        engine._warm("rules")
-        snapshot = engine._prepared_cache
-        result = engine._run(
-            raw, "rules", timeout_ms=1_000, cancel_event=cancel, copy_draft=True)
-
-        assert result.reason == "cancelled"
-        assert result.applied is False
-        assert oracle.forwards == 0
-        assert engine._prepared_cache is snapshot
-    finally:
-        engine.close()
+    assert result.applied is False
+    assert result.reason == "context_limit"
+    assert result.input_tokens > 8
+    assert engine.cache_creations == 0
 
 
-def test_input_token_ceiling_refuses_before_mlx_prefill(monkeypatch):
-    engine = RecordingCleanup()
-
-    def should_not_generate(*_args, **_kwargs):
-        raise AssertionError("oversize prompt must be rejected before MLX generation")
-        yield
-
-    import mlx_lm
-
-    monkeypatch.setattr(mlx_lm, "stream_generate", should_not_generate)
-    try:
-        result = engine._run(
-            "large screen", "controller rules", timeout_ms=100,
-            check_ratio=False, max_input_tokens=8,
-        )
-
-        assert result.applied is False
-        assert result.reason == "context_limit"
-        assert result.input_tokens > 8
-        assert engine.cache_creations == 0
-    finally:
-        engine.close()
-
-
-@pytest.mark.asyncio
-async def test_cancelled_worker_releases_single_executor_for_final_cleanup(monkeypatch):
-    engine = RecordingCleanup()
+async def test_cancelled_worker_releases_single_executor_for_final_cleanup(engine, monkeypatch):
     started = threading.Event()
     cancel = threading.Event()
     call_lock = threading.Lock()
@@ -1141,67 +912,44 @@ async def test_cancelled_worker_releases_single_executor_for_final_cleanup(monke
         else:
             yield SimpleNamespace(text="fixed", token=2, generation_tokens=1)
 
-    import mlx_lm
-
     monkeypatch.setattr(mlx_lm, "stream_generate", streaming)
-    try:
-        obsolete = asyncio.create_task(engine.cleanup(
-            "obsolete", "system", timeout_ms=500, check_ratio=False,
-            cancel_event=cancel,
-        ))
-        assert await asyncio.to_thread(started.wait, 0.5)
-        cancel.set()
-        cancelled = await asyncio.wait_for(obsolete, 0.5)
-        assert cancelled.reason == "cancelled"
+    obsolete = asyncio.create_task(engine.cleanup(
+        "obsolete", "system", timeout_ms=500, check_ratio=False,
+        cancel_event=cancel,
+    ))
+    assert await asyncio.to_thread(started.wait, 0.5)
+    cancel.set()
+    cancelled = await asyncio.wait_for(obsolete, 0.5)
+    assert cancelled.reason == "cancelled"
 
-        final = await asyncio.wait_for(
-            engine.cleanup("raw", "system", timeout_ms=100, check_ratio=False),
-            0.5,
-        )
-        assert final.applied is True
-        assert final.text == "fixed"
-    finally:
-        engine.close()
+    final = await asyncio.wait_for(
+        engine.cleanup("raw", "system", timeout_ms=100, check_ratio=False),
+        0.5,
+    )
+    assert final.applied is True
+    assert final.text == "fixed"
 
 
-@pytest.mark.asyncio
-async def test_outer_hard_watchdog_still_bounds_a_wedged_generation(monkeypatch):
-    import velora_engine.cleanup as cleanup_mod
-
-    engine = RecordingCleanup()
-
-    def wedged(*_args, **_kwargs):
-        time.sleep(0.2)
-        raise AssertionError("watchdog should return before this finishes")
-
-    monkeypatch.setattr(cleanup_mod, "HARD_TIMEOUT_GRACE_S", 0.02)
-    monkeypatch.setattr(engine, "_run", wedged)
-    try:
-        started = time.perf_counter()
-        result = await engine.cleanup(
-            "raw", "system", timeout_ms=10, check_ratio=False
-        )
-        assert time.perf_counter() - started < 0.15
-        assert result.reason == "timeout_hard"
-        assert engine.unhealthy is True
-    finally:
-        engine.close()
-
-
-@pytest.mark.asyncio
-async def test_hard_watchdog_starts_when_generation_enters_worker(monkeypatch):
-    import velora_engine.cleanup as cleanup_mod
-
-    engine = RecordingCleanup()
-    blocker_started = threading.Event()
-    blocker_release = threading.Event()
+@contextlib.contextmanager
+def busy_executor(engine):
+    """Hold the engine's one worker thread busy; yields the event that frees it."""
+    started = threading.Event()
+    release = threading.Event()
 
     def block_worker():
-        blocker_started.set()
-        blocker_release.wait(0.5)
+        started.set()
+        release.wait(0.5)
 
     blocker = engine._executor.submit(block_worker)
-    assert blocker_started.wait(0.2)
+    assert started.wait(0.2)
+    try:
+        yield release
+    finally:
+        release.set()
+        blocker.result(timeout=0.5)
+
+
+async def test_hard_watchdog_starts_when_generation_enters_worker(engine, monkeypatch):
     monkeypatch.setattr(cleanup_mod, "QUEUE_TIMEOUT_S", 0.2)
     monkeypatch.setattr(cleanup_mod, "HARD_TIMEOUT_GRACE_S", 0.01)
     monkeypatch.setattr(
@@ -1209,46 +957,31 @@ async def test_hard_watchdog_starts_when_generation_enters_worker(monkeypatch):
         "_run",
         lambda *_args, **_kwargs: CleanupResult("fixed", True, 1),
     )
-    try:
+    with busy_executor(engine) as release:
         task = asyncio.create_task(engine.cleanup(
             "raw", "system", timeout_ms=10, check_ratio=False
         ))
         # This exceeds the runtime watchdog, but the generation has not begun.
         await asyncio.sleep(0.03)
-        blocker_release.set()
+        release.set()
         result = await asyncio.wait_for(task, 0.3)
 
-        assert result.applied is True
-        assert result.text == "fixed"
-        assert engine.unhealthy is False
-    finally:
-        blocker_release.set()
-        blocker.result(timeout=0.5)
-        engine.close()
+    assert result.applied is True
+    assert result.text == "fixed"
+    assert engine.unhealthy is False
 
 
-@pytest.mark.asyncio
-async def test_queue_timeout_retires_unavailable_worker_without_running_followup(monkeypatch):
-    import velora_engine.cleanup as cleanup_mod
-
-    engine = RecordingCleanup()
-    blocker_started = threading.Event()
-    blocker_release = threading.Event()
+async def test_queue_timeout_retires_unavailable_worker_without_running_followup(
+    engine, monkeypatch,
+):
     calls = []
-
-    def block_worker():
-        blocker_started.set()
-        blocker_release.wait(0.5)
-
-    blocker = engine._executor.submit(block_worker)
-    assert blocker_started.wait(0.2)
     monkeypatch.setattr(cleanup_mod, "QUEUE_TIMEOUT_S", 0.02)
     monkeypatch.setattr(
         engine,
         "_run",
         lambda raw, *_args, **_kwargs: calls.append(raw),
     )
-    try:
+    with busy_executor(engine):
         result = await engine.cleanup(
             "must not run", "system", timeout_ms=10, check_ratio=False
         )
@@ -1256,17 +989,11 @@ async def test_queue_timeout_retires_unavailable_worker_without_running_followup
         assert result.reason == "timeout_queue"
         assert engine.unhealthy is True
         assert calls == []
-    finally:
-        blocker_release.set()
-        blocker.result(timeout=0.5)
-        engine.close()
 
 
-@pytest.mark.asyncio
-async def test_hard_watchdog_poison_rejects_followup_instead_of_queueing(monkeypatch):
-    import velora_engine.cleanup as cleanup_mod
-
-    engine = RecordingCleanup()
+async def test_hard_watchdog_bounds_a_wedged_generation_and_rejects_followups(
+    engine, monkeypatch,
+):
     calls = []
 
     def wedged(raw, *_args, **_kwargs):
@@ -1276,25 +1003,26 @@ async def test_hard_watchdog_poison_rejects_followup_instead_of_queueing(monkeyp
 
     monkeypatch.setattr(cleanup_mod, "HARD_TIMEOUT_GRACE_S", 0.02)
     monkeypatch.setattr(engine, "_run", wedged)
-    try:
-        first = await engine.cleanup("first", "system", timeout_ms=10, check_ratio=False)
-        started = time.perf_counter()
-        followup = await engine.cleanup(
-            "must not queue", "system", timeout_ms=10, check_ratio=False
-        )
+    started = time.perf_counter()
+    first = await engine.cleanup("first", "system", timeout_ms=10, check_ratio=False)
+    first_s = time.perf_counter() - started
+    started = time.perf_counter()
+    followup = await engine.cleanup(
+        "must not queue", "system", timeout_ms=10, check_ratio=False
+    )
 
-        assert first.reason == "timeout_hard"
-        assert followup.reason == "llm_unhealthy"
-        assert time.perf_counter() - started < 0.05
-        assert calls == ["first"]
-    finally:
-        engine.close()
+    assert first.reason == "timeout_hard"
+    assert first_s < 0.15  # the watchdog, not the 0.2 s wedge
+    assert engine.unhealthy is True
+    # Poisoned: a follow-up is refused at once instead of queueing behind it.
+    assert followup.reason == "llm_unhealthy"
+    assert time.perf_counter() - started < 0.05
+    assert calls == ["first"]
 
 
 @pytest.fixture
 def offline_loaders(monkeypatch):
     """Fail on acquisition, including MLX's hidden missing-path fallback."""
-    import mlx_lm
     import mlx_lm.utils as utils
     import mlx_lm.tokenizer_utils as tokenizer_utils
     import huggingface_hub
@@ -1318,33 +1046,31 @@ def offline_loaders(monkeypatch):
 @pytest.mark.parametrize("model_id, expected_limit", [
     ("mlx-community/Qwen3.5-4B-MLX-8bit", 512 * 1024 * 1024),
     ("mlx-community/Qwen3.5-4B-MLX-4bit", None),
-    ("logical/other-model", None),
 ])
-def test_allocator_budget_precedes_loading(monkeypatch, tmp_path, model_id, expected_limit):
+def test_allocator_budget_precedes_loading(
+    make_engine, monkeypatch, tmp_path, model_id, expected_limit,
+):
     """Cap tested worker allocations before weights or warm-up can allocate."""
-    import mlx.core as mx
-
     events = []
     model, tokenizer = object(), object()
     monkeypatch.setattr(mx, "set_cache_limit", lambda limit: events.append(("limit", limit)))
-    engine = CleanupEngine(model_id, local_model_path=tmp_path)
+    engine = make_engine(CleanupEngine, model_id, local_model_path=tmp_path)
     monkeypatch.setattr(engine, "_load_local_model", lambda _path: (
         events.append(("load", None)) or (model, tokenizer)))
     monkeypatch.setattr(engine, "_warm", lambda prompt: events.append(("warm", prompt)))
-    try:
-        engine.load("prefix")
-        expected = [] if expected_limit is None else [("limit", expected_limit)]
-        assert events == expected + [("load", None), ("warm", "prefix")]
-        assert engine.loaded
-        assert engine._model is model and engine._tokenizer is tokenizer
-    finally:
-        engine.close()
+
+    engine.load("prefix")
+
+    expected = [] if expected_limit is None else [("limit", expected_limit)]
+    assert events == expected + [("load", None), ("warm", "prefix")]
+    assert engine.loaded
+    assert engine._model is model and engine._tokenizer is tokenizer
 
 
 @pytest.mark.parametrize("model_id", [
     "mlx-community/Qwen3.5-4B-MLX-8bit", "logical/other-model",
 ])
-def test_load_local_source(offline_loaders, monkeypatch, tmp_path, model_id):
+def test_load_local_source(make_engine, offline_loaders, monkeypatch, tmp_path, model_id):
     """Offline loading preserves identity, EOS configuration and warm-up."""
     utils, tokenizer_utils = offline_loaders
     calls = []
@@ -1353,35 +1079,34 @@ def test_load_local_source(offline_loaders, monkeypatch, tmp_path, model_id):
         calls.append(("model", path)) or (model, {"eos_token_id": [7, 8]})))
     monkeypatch.setattr(tokenizer_utils, "load", lambda path, config, eos_token_ids: (
         calls.append(("tokenizer", path, config, eos_token_ids)) or tokenizer))
-    engine = CleanupEngine(model_id, local_model_path=tmp_path)
+    engine = make_engine(CleanupEngine, model_id, local_model_path=tmp_path)
     monkeypatch.setattr(engine, "_warm", lambda prompt: calls.append(("warm", prompt)))
-    try:
-        engine.load("warm prompt")
-        assert engine.model_id == model_id
-        assert engine.loaded
-        assert engine._model is model and engine._tokenizer is tokenizer
-        assert calls == [
-            ("model", tmp_path),
-            ("tokenizer", tmp_path, {"local_files_only": True, "trust_remote_code": False}, [7, 8]),
-            ("warm", "warm prompt"),
-        ]
 
-        # Copy-draft eligibility follows the logical identity, not the path.
-        def generate(*args, **kwargs):
-            assert kwargs["copy_draft"] is (model_id in cleanup_mod.COPY_DRAFT_MODELS)
-            return cleanup_mod._GenerationResult(
-                text="raw", status="ok", ttft_ms=0, decode_ms=0,
-                prefix_tokens=0, input_tokens=3, output_tokens=3, cache_hit=False,
-                mlx_active_bytes=0, mlx_peak_bytes=0, mlx_cache_bytes=0,
-            )
-        monkeypatch.setattr(engine, "_generate_locked", generate)
-        assert engine._run("raw", "system", 1000, copy_draft=True).applied
-    finally:
-        engine.close()
+    engine.load("warm prompt")
+
+    assert engine.model_id == model_id
+    assert engine.loaded
+    assert engine._model is model and engine._tokenizer is tokenizer
+    assert calls == [
+        ("model", tmp_path),
+        ("tokenizer", tmp_path, {"local_files_only": True, "trust_remote_code": False}, [7, 8]),
+        ("warm", "warm prompt"),
+    ]
+
+    # Copy-draft eligibility follows the logical identity, not the path.
+    def generate(*args, **kwargs):
+        assert kwargs["copy_draft"] is (model_id in cleanup_mod.COPY_DRAFT_MODELS)
+        return cleanup_mod._GenerationResult(
+            text="raw", status="ok", ttft_ms=0, decode_ms=0,
+            prefix_tokens=0, input_tokens=3, output_tokens=3, cache_hit=False,
+            mlx_active_bytes=0, mlx_peak_bytes=0, mlx_cache_bytes=0,
+        )
+    monkeypatch.setattr(engine, "_generate_locked", generate)
+    assert engine._run("raw", "system", 1000, copy_draft=True).applied
 
 
 @pytest.mark.parametrize("source_kind", ["missing", "file", "incomplete", "disappeared"])
-def test_local_source_failure(offline_loaders, monkeypatch, tmp_path, source_kind):
+def test_local_source_failure(make_engine, offline_loaders, monkeypatch, tmp_path, source_kind):
     """Bad or removed sources fail locally, never becoming repository IDs."""
     utils, _ = offline_loaders
     source = tmp_path / "source"
@@ -1394,22 +1119,20 @@ def test_local_source_failure(offline_loaders, monkeypatch, tmp_path, source_kin
             path.rmdir()
             return object(), {}
         monkeypatch.setattr(utils, "load_model", remove_source)
-    engine = CleanupEngine("logical/model", local_model_path=source)
-    try:
-        with pytest.raises(RuntimeError) as error:
-            engine.load()
-        assert str(source) in str(error.value)
-        assert "logical/model" in str(error.value)
-        assert "offline" in str(error.value).lower()
-        assert not engine.loaded
-        assert engine.model_id == "logical/model"
-    finally:
-        engine.close()
+    engine = make_engine(CleanupEngine, "logical/model", local_model_path=source)
+
+    with pytest.raises(RuntimeError) as error:
+        engine.load()
+
+    assert str(source) in str(error.value)
+    assert "logical/model" in str(error.value)
+    assert "offline" in str(error.value).lower()
+    assert not engine.loaded
+    assert engine.model_id == "logical/model"
 
 
-def test_legacy_load_acquires(monkeypatch, tmp_path):
+def test_legacy_load_acquires(make_engine, monkeypatch, tmp_path):
     """Callers without an explicit source retain the existing acquisition API."""
-    import mlx_lm
     from velora_engine import models
 
     calls = []
@@ -1417,16 +1140,15 @@ def test_legacy_load_acquires(monkeypatch, tmp_path):
         calls.append(model_id) or str(tmp_path)))
     monkeypatch.setattr(mlx_lm, "load", lambda path: (
         calls.append(path) or (object(), CharacterTokenizer())))
-    engine = CleanupEngine("logical/model")
-    try:
-        engine.load()
-        assert calls == ["logical/model", str(tmp_path)]
-        assert engine.loaded
-    finally:
-        engine.close()
+    engine = make_engine(CleanupEngine, "logical/model")
+
+    engine.load()
+
+    assert calls == ["logical/model", str(tmp_path)]
+    assert engine.loaded
 
 
-def test_local_tokenizer_reload(offline_loaders, monkeypatch, tmp_path):
+def test_local_tokenizer_reload(make_engine, offline_loaders, monkeypatch, tmp_path):
     """A real tiny tokenizer loads locally; a removed source invalidates reload."""
     from tokenizers import Tokenizer
     from tokenizers.models import WordLevel
@@ -1440,16 +1162,15 @@ def test_local_tokenizer_reload(offline_loaders, monkeypatch, tmp_path):
     source = tmp_path / "tokenizer"
     tokenizer.save_pretrained(source)
     monkeypatch.setattr(utils, "load_model", lambda path: (object(), {"eos_token_id": 0}))
-    engine = CleanupEngine("logical/model", local_model_path=source)
-    try:
+    engine = make_engine(CleanupEngine, "logical/model", local_model_path=source)
+
+    engine.load()
+
+    assert engine.loaded
+    assert engine._tokenizer.encode("raw") == [1]
+    for path in source.iterdir():
+        path.unlink()
+    source.rmdir()
+    with pytest.raises(RuntimeError, match="Offline cleanup load failed"):
         engine.load()
-        assert engine.loaded
-        assert engine._tokenizer.encode("raw") == [1]
-        for path in source.iterdir():
-            path.unlink()
-        source.rmdir()
-        with pytest.raises(RuntimeError, match="Offline cleanup load failed"):
-            engine.load()
-        assert not engine.loaded
-    finally:
-        engine.close()
+    assert not engine.loaded

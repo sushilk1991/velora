@@ -39,6 +39,7 @@ class FakeOllama:
         self.connections = 0
         self.reply = CLEAN
         self.delay_s = 0.0
+        self.released = threading.Event()
         self.reject_think = False
         outer = self
 
@@ -69,7 +70,7 @@ class FakeOllama:
                 outer.requests.append((self.path, body))
                 if outer.reject_think and "think" in body:
                     return self._send(400, {"error": "model does not support think"})
-                time.sleep(outer.delay_s)
+                outer.released.wait(outer.delay_s)
                 self._send(200, {"message": {"role": "assistant", "content": outer.reply}, "done": True})
 
         self.server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
@@ -80,8 +81,14 @@ class FakeOllama:
         return [body for path, body in self.requests if path == "/api/chat"]
 
     def close(self):
-        self.server.shutdown()
-        self.server.server_close()
+        def stop():
+            self.server.shutdown()
+            self.server.server_close()
+
+        # shutdown() waits out serve_forever's 0.5 s poll. Polling faster made
+        # test_a_slow_model_times_out lose its race more often on a loaded
+        # machine, so the wait runs off the test's thread instead.
+        threading.Thread(target=stop, daemon=True).start()
 
 
 @pytest.fixture
@@ -219,6 +226,9 @@ async def test_a_cancelled_take_stops_waiting(remote, ollama):
     asyncio.get_running_loop().call_later(0.1, cancel.set)
     result = await remote.run("ollama", "qwen3.5:4b", "S", LONG, timeout_s=5, cancel_event=cancel)
     assert (result.ok, result.reason) == (False, "cancelled")
+    # The abandoned client thread reads until the server answers, and the
+    # loop's close joins it: answer now, not after the 2 s delay.
+    ollama.released.set()
 
 
 async def test_ollama_not_running_fails_quietly():

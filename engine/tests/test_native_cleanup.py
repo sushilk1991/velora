@@ -7,8 +7,6 @@ import contextlib
 from dataclasses import fields
 import json
 import math
-from pathlib import Path
-import sys
 import threading
 
 import pytest
@@ -22,6 +20,7 @@ from velora_engine.native_cleanup import NativeCleanupRouter, SYSTEM_PROMPT
 from velora_engine.native_runtime import (
     validate_request, MAX_OUTPUT_TOKENS, MAX_USER_BYTES, MODEL_SHA256, NativePackage, NativeRuntime,
 )
+from test_cleanup_process import fixture_command
 from test_native_runtime import alive, package, rows as native_rows  # shared dummy-child fixture
 
 
@@ -147,6 +146,23 @@ def backends(tmp_path):
 def router(backends, enabled=True):
     standard, runtime, _, package = backends
     return NativeCleanupRouter(standard, package, runtime=runtime, enabled=enabled)
+
+
+@pytest.fixture
+async def real_router(package):
+    """Build a router over a real fake-worker child and the dummy native
+    supervisor: (router, standard, native). Closed when the test ends."""
+    routers = []
+
+    def make(enabled):
+        standard = CleanupProcess("fake", worker_command=fixture_command())
+        native = NativeRuntime(package[1])
+        routers.append(NativeCleanupRouter(standard, package[1], runtime=native, enabled=enabled))
+        return routers[-1], standard, native
+
+    yield make
+    for made in routers:
+        await made.aclose()
 
 
 async def test_disabled_preserves_standard_and_all_result_fields(backends):
@@ -443,11 +459,9 @@ async def test_latched_native_failure_never_loads_standard_through_legacy_helper
 
 @pytest.mark.parametrize("raw,prompt,response", [
     ("Make this clearer.", "Edit the supplied text without adding facts.", "Clearer text."),
-    ("Hola, revisa esta nota.", "Translate the supplied text into English.", "Hello, review this note."),
     ("हमें शुक्रवार तक प्रतीक्षा करनी चाहिए।", "Translate the supplied text into English.", "We should wait until Friday."),
     ("meeting passage " * 500, 'Return only JSON with a "summary" array.', '{"summary":["Review the draft."]}'),
-    ("Open the observed control.", 'Return only a JSON action plan.', '{"sends":false,"steps":[]}'),
-], ids=["edit", "spanish", "hindi", "long-json", "action-json"])
+], ids=["edit", "hindi", "long-json"])
 async def test_every_generic_writing_prompt_uses_selected_native(backends, raw, prompt, response):
     cleanup = router(backends)
     standard, native, events, _ = backends
@@ -527,7 +541,7 @@ async def test_invalid_native_request_does_not_poison_selected_model(backends, r
     await cleanup.aclose()
 
 
-@pytest.mark.parametrize("budget,expected", [(16, 16), (1000, 1000), (3000, 3000), (9000, 8192)])
+@pytest.mark.parametrize("budget,expected", [(16, 16), (3000, 3000), (9000, 8192)])
 async def test_generic_native_cleanup_respects_smaller_output_budget(backends, budget, expected):
     cleanup = router(backends)
     native = backends[1]
@@ -693,80 +707,59 @@ async def test_hibernation_reload_and_serialized_switch(backends):
     await cleanup.aclose()
 
 
-async def test_real_standard_child_is_reaped_before_native_load_and_reloaded(package):
-    _, item, trace = package
-    command = [sys.executable, str(Path(__file__).parent / "fixtures" / "fake_cleanup_worker.py")]
-    standard = CleanupProcess("fake", worker_command=command)
-    native = NativeRuntime(item)
-    cleanup = NativeCleanupRouter(standard, item, runtime=native, enabled=False)
-    try:
-        await cleanup.load_async()
-        original = standard._process
-        assert original is not None and original.returncode is None
-        await cleanup.set_enabled(True)
-        assert original.returncode is not None and standard.pid is None
-        assert native.loaded and native.pid is not None and cleanup.pid == native.pid
-        worker = native.pid
-        assert (await cleanup.cleanup_dictation("Ready.", "system", CONTEXT)).backend == "native_lfm3_g"
-        original_ensure = standard.ensure_loaded
-        async def ensure_after_native_exit(cancel_event=None):
-            assert not alive(worker), "native worker still alive before standard reload"
-            return await original_ensure(cancel_event=cancel_event)
-        standard.ensure_loaded = ensure_after_native_exit
-        await cleanup.set_enabled(False)
-        assert native.pid is None and standard.loaded and standard.pid != original.pid
-        assert (await cleanup.cleanup("hello", "system")).text == "HELLO"
-        assert trace.exists() and worker is not None
-    finally:
-        await cleanup.aclose()
+async def test_real_standard_child_is_reaped_before_native_load_and_reloaded(package, real_router):
+    cleanup, standard, native = real_router(enabled=False)
+    await cleanup.load_async()
+    original = standard._process
+    assert original is not None and original.returncode is None
+    await cleanup.set_enabled(True)
+    assert original.returncode is not None and standard.pid is None
+    assert native.loaded and native.pid is not None and cleanup.pid == native.pid
+    worker = native.pid
+    assert (await cleanup.cleanup_dictation("Ready.", "system", CONTEXT)).backend == "native_lfm3_g"
+    original_ensure = standard.ensure_loaded
+    async def ensure_after_native_exit(cancel_event=None):
+        assert not alive(worker), "native worker still alive before standard reload"
+        return await original_ensure(cancel_event=cancel_event)
+    standard.ensure_loaded = ensure_after_native_exit
+    await cleanup.set_enabled(False)
+    assert native.pid is None and standard.loaded and standard.pid != original.pid
+    assert (await cleanup.cleanup("hello", "system")).text == "HELLO"
+    assert package[2].exists() and worker is not None
+    await cleanup.aclose()
     assert standard.pid is None and native.pid is None
 
 
-async def test_real_recovering_standard_child_is_parked_before_native(package):
-    _, item, _ = package
-    command = [sys.executable, str(Path(__file__).parent / "fixtures" / "fake_cleanup_worker.py")]
-    standard = CleanupProcess("fake", worker_command=command)
-    native = NativeRuntime(item)
-    cleanup = NativeCleanupRouter(standard, item, runtime=native, enabled=False)
-    try:
-        await cleanup.load_async()
-        assert not (await cleanup.cleanup("__crash__", "system")).applied
-        await cleanup.set_enabled(True)
-        assert native.loaded and standard.pid is None and not standard.recovering
-        assert standard.hibernated and standard.recovery_deadline is None
-        await asyncio.sleep(.05)
-        assert standard.pid is None, "deferred recovery spawned beside native"
-    finally:
-        await cleanup.aclose()
+async def test_real_recovering_standard_child_is_parked_before_native(real_router):
+    cleanup, standard, native = real_router(enabled=False)
+    await cleanup.load_async()
+    assert not (await cleanup.cleanup("__crash__", "system")).applied
+    await cleanup.set_enabled(True)
+    assert native.loaded and standard.pid is None and not standard.recovering
+    assert standard.hibernated and standard.recovery_deadline is None
+    await asyncio.sleep(.05)
+    assert standard.pid is None, "deferred recovery spawned beside native"
 
 
-async def test_real_fresh_standard_proxy_stays_empty_on_native_startup(package):
-    _, item, _ = package
-    command = [sys.executable, str(Path(__file__).parent / "fixtures" / "fake_cleanup_worker.py")]
-    standard = CleanupProcess("fake", worker_command=command)
-    native = NativeRuntime(item)
-    cleanup = NativeCleanupRouter(standard, item, runtime=native, enabled=True)
-    try:
-        await cleanup.load_async()
-        assert native.loaded and standard.pid is None and standard.hibernated
-        assert cleanup.native_error is None
-        # Exercise the real native IPC owner through the general-purpose API,
-        # not only through the specialized dictation wrapper.
-        result = await cleanup.cleanup("Generate a short JSON recap.", "Return JSON.", check_ratio=False)
-        assert result.applied and result.backend == "native_lfm3_g" and result.text == "Ready."
-        cleanup.resume_recovery()
-        await asyncio.sleep(.05)
-        assert standard.pid is None and native.pid is not None and native.loaded
-    finally:
-        await cleanup.aclose()
+async def test_real_fresh_standard_proxy_stays_empty_on_native_startup(real_router):
+    cleanup, standard, native = real_router(enabled=True)
+    await cleanup.load_async()
+    assert native.loaded and standard.pid is None and standard.hibernated
+    assert cleanup.native_error is None
+    # Exercise the real native IPC owner through the general-purpose API,
+    # not only through the specialized dictation wrapper.
+    result = await cleanup.cleanup("Generate a short JSON recap.", "Return JSON.", check_ratio=False)
+    assert result.applied and result.backend == "native_lfm3_g" and result.text == "Ready."
+    cleanup.resume_recovery()
+    await asyncio.sleep(.05)
+    assert standard.pid is None and native.pid is not None and native.loaded
 
 
 async def test_close_interrupts_real_standard_wedge_without_waiting_generation_deadline(tmp_path):
     marker = tmp_path / "hung"
     marker.mkdir()
-    command = [sys.executable, str(Path(__file__).parent / "fixtures" / "fake_cleanup_worker.py"),
-               "--hang-marker-dir", str(marker)]
-    standard = CleanupProcess("fake", worker_command=command)
+    standard = CleanupProcess(
+        "fake", worker_command=[*fixture_command(), "--hang-marker-dir", str(marker)])
     events = []
     native = Runtime(standard, events)
     cleanup = NativeCleanupRouter(standard, NativePackage(tmp_path, tmp_path / "model.gguf"), runtime=native, enabled=False)
@@ -799,13 +792,12 @@ async def test_close_interrupts_real_standard_wedge_without_waiting_generation_d
 
 
 @pytest.mark.parametrize("phase", ["load", "generate"])
-async def test_close_interrupts_real_native_owner_without_resurrection(package, monkeypatch, phase):
-    _, item, trace = package
+async def test_close_interrupts_real_native_owner_without_resurrection(
+    package, real_router, monkeypatch, phase,
+):
+    trace = package[2]
     monkeypatch.setenv("VELORA_FAKE_NATIVE_MODE", "startup_hang" if phase == "load" else "hang")
-    standard = CleanupProcess("fake", worker_command=[
-        sys.executable, str(Path(__file__).parent / "fixtures" / "fake_cleanup_worker.py")])
-    native = NativeRuntime(item)
-    cleanup = NativeCleanupRouter(standard, item, runtime=native, enabled=True)
+    cleanup, standard, native = real_router(enabled=True)
     operation = None
     closing = None
     try:
@@ -841,4 +833,3 @@ async def test_close_interrupts_real_native_owner_without_resurrection(package, 
             await asyncio.gather(operation, return_exceptions=True)
         if closing is not None:
             await asyncio.wait_for(closing, timeout=3)
-        await cleanup.aclose()

@@ -70,6 +70,21 @@ def package(tmp_path, monkeypatch):
                     pass
 
 
+@pytest.fixture
+async def runtime(package):
+    made = native.NativeRuntime(package[1])
+    yield made
+    await made.aclose()
+
+
+def assert_children_exited(trace):
+    """Every supervisor and worker the fake recorded has exited."""
+    assert rows(trace)
+    for row in rows(trace):
+        for key in ("worker", "supervisor"):
+            assert key not in row or not alive(row[key])
+
+
 def test_pins_match_approved_contract():
     assert native.MODEL_SHA256 == "1b3716520b13517485335da2aefbaeebe5d047173ab12f5b191e129e680eb1fa"
     assert native.MODEL_BYTES == 1099627136
@@ -126,79 +141,80 @@ def test_verify_rejects_modified_worker_or_supervisor(package, filename):
         item.verify()
 
 
-async def test_load_generate_close_and_reload_own_both_processes(package):
-    _, item, trace = package
-    runtime = native.NativeRuntime(item)
-    try:
-        ready = await runtime.load()
-        assert runtime.loaded and runtime.ready == ready and not runtime.unhealthy
-        first = rows(trace)[0]
-        assert runtime.pid == first["worker"]
-        assert "--copy-draft" in first["args"] and "--prefix-cache" in first["args"]
-        assert first["args"][first["args"].index("--draft-max") + 1] == "8"
-        for _ in range(2):
-            result = await runtime.generate("Edit faithfully.", "hello", max_tokens=64, deadline_ms=500)
-            assert result["status"] == "eos" and result["text"] == "Ready."
-            assert result["prompt_tokens"] == [1, 2] and result["output_tokens"] == [3]
-            assert result["partial_text"] == ""
-        await runtime.aclose()
-        assert not runtime.loaded and runtime.pid is None and not runtime.ready
-        assert not alive(first["worker"]) and not alive(first["supervisor"])
-        await runtime.aclose()
-        await runtime.load()
-        assert runtime.pid != first["worker"]
-    finally:
-        await runtime.aclose()
-    for row in rows(trace):
-        for key in ("worker", "supervisor"):
-            if key in row:
-                assert not alive(row[key])
+async def test_load_generate_close_and_reload_own_both_processes(package, runtime):
+    _, _, trace = package
+    ready = await runtime.load()
+    assert runtime.loaded and runtime.ready == ready and not runtime.unhealthy
+    first = rows(trace)[0]
+    args = first["args"]
+    assert runtime.pid == first["worker"]
+    # The long-context launch contract.
+    for flag in ("--copy-draft", "--prefix-cache", "--research-long-context", "--bounded-swa"):
+        assert flag in args
+    for flag, expected in (("--draft-max", "8"), ("--context", "32768"),
+                           ("--prefill-batch", "512"), ("--max-output-tokens", "8192")):
+        assert args[args.index(flag) + 1] == expected
+    for _ in range(2):
+        result = await runtime.generate("Edit faithfully.", "hello", max_tokens=64, deadline_ms=500)
+        assert result["status"] == "eos" and result["text"] == "Ready."
+        assert result["prompt_tokens"] == [1, 2] and result["output_tokens"] == [3]
+        assert result["partial_text"] == ""
+    await runtime.aclose()
+    assert not runtime.loaded and runtime.pid is None and not runtime.ready
+    assert not alive(first["worker"]) and not alive(first["supervisor"])
+    await runtime.aclose()
+    await runtime.load()
+    assert runtime.pid != first["worker"]
+    await runtime.aclose()
+    assert_children_exited(trace)
+
+
+async def test_every_ready_field_is_checked(runtime):
+    ready = await runtime.load()
+    for field, value in [
+        ("event", "other"), ("protocol", True), ("model_sha256", "wrong"),
+        ("llama_commit", "wrong"), ("architecture", "qwen3"), ("context_tokens", 8192),
+        ("copy_draft", False), ("copy_draft_max", 3), ("prefix_reuse", False),
+        ("prefill_batch_tokens", 256), ("max_output_tokens", 2048),
+        ("batch_tokens", 256), ("ubatch_tokens", 256), ("swa_full", True),
+        ("max_rss_mb", 32768),
+        ("student_prefix_cache", True), ("recurrent_rollback", True),
+        ("research_long_context", False), ("bounded_swa", False),
+        ("sampling", "backend_greedy"), ("backend_token_only", True),
+        ("trace_runtime", True), ("pid", True), ("pid", os.getpid()),
+    ]:
+        with pytest.raises(RuntimeError, match=f"native ready mismatch: {field}$"):
+            await runtime._check_ready({**ready, field: value}, runtime._process)
 
 
 @pytest.mark.parametrize("field,value", [
-    ("event", "other"), ("protocol", True), ("model_sha256", "wrong"),
-    ("llama_commit", "wrong"), ("architecture", "qwen3"), ("context_tokens", 8192),
-    ("copy_draft", False), ("copy_draft_max", 3), ("prefix_reuse", False),
-    ("prefill_batch_tokens", 256), ("max_output_tokens", 2048),
-    ("batch_tokens", 256), ("ubatch_tokens", 256), ("swa_full", True),
-    ("max_rss_mb", 32768),
-    ("student_prefix_cache", True), ("recurrent_rollback", True),
-    ("research_long_context", False), ("bounded_swa", False),
-    ("sampling", "backend_greedy"), ("backend_token_only", True),
-    ("trace_runtime", True), ("pid", True), ("pid", os.getpid()),
+    ("event", "other"),  # the first field checked
+    ("protocol", True),  # a bool where an int is pinned
+    ("trace_runtime", True),  # the last field checked
+    ("pid", os.getpid()),  # a worker pid the supervisor does not own
 ])
-async def test_ready_mismatch_retires_both_processes(package, monkeypatch, field, value):
-    _, item, trace = package
+async def test_ready_mismatch_retires_both_processes(package, runtime, monkeypatch, field, value):
+    """A real supervisor whose ready line is wrong; the field table above
+    covers the rest, which fail in the same loop."""
     monkeypatch.setenv("VELORA_FAKE_NATIVE_READY", json.dumps({field: value}))
-    runtime = native.NativeRuntime(item)
-    try:
-        with pytest.raises(RuntimeError):
-            await runtime.load()
-    finally:
-        await runtime.aclose()
+    with pytest.raises(RuntimeError, match=f"native ready mismatch: {field}$"):
+        await runtime.load()
+    await runtime.aclose()
     assert runtime.unhealthy and not runtime.loaded
-    for key in ("worker", "supervisor"):
-        assert not alive(rows(trace)[0][key])
+    assert_children_exited(package[2])
 
 
-@pytest.mark.parametrize("status", ["length", "deadline", "context_limit"])
-async def test_failed_text_is_never_accepted_and_context_recovers(package, status):
-    _, item, _ = package
-    runtime = native.NativeRuntime(item)
-    try:
+async def test_failed_text_is_never_accepted_and_context_recovers(runtime):
+    for status in ("length", "deadline", "context_limit"):
         failed = await runtime.generate("Edit.", status, max_tokens=64, deadline_ms=500)
         assert failed["status"] == status and failed["text"] == failed["partial_text"] == ""
         assert failed["output_tokens"] == [3]
         assert (await runtime.generate("Edit.", "hello", max_tokens=64, deadline_ms=500))["status"] == "eos"
-    finally:
-        await runtime.aclose()
 
 
 @pytest.mark.parametrize("mode", ["eof", "malformed", "oversize", "truncated", "wrong_id", "invalid_id", "invalid_event", "hang"])
-async def test_transport_failures_are_bounded_and_retire_every_child(package, monkeypatch, mode):
-    _, item, trace = package
+async def test_transport_failures_are_bounded_and_retire_every_child(package, runtime, monkeypatch, mode):
     monkeypatch.setenv("VELORA_FAKE_NATIVE_MODE", mode)
-    runtime = native.NativeRuntime(item)
     await runtime.load()
     started = time.monotonic()
     try:
@@ -207,34 +223,26 @@ async def test_transport_failures_are_bounded_and_retire_every_child(package, mo
         await runtime.aclose()
     assert result["status"] == "native_transport_failure" and result["text"] == ""
     assert runtime.unhealthy and not runtime.loaded and time.monotonic() - started < 2
-    for key in ("worker", "supervisor"):
-        assert not alive(rows(trace)[0][key])
+    assert_children_exited(package[2])
 
 
 @pytest.mark.parametrize("mode", ["", "cancel_race", "ignore_cancel"])
-async def test_cooperative_cancel_never_returns_racing_eos(package, monkeypatch, mode):
-    _, item, trace = package
+async def test_cooperative_cancel_never_returns_racing_eos(package, runtime, monkeypatch, mode):
     monkeypatch.setenv("VELORA_FAKE_NATIVE_MODE", mode or "hang")
-    runtime = native.NativeRuntime(item)
     cancel = asyncio.Event()
-    try:
-        await runtime.load()
-        task = asyncio.create_task(runtime.generate("Edit.", "hello", max_tokens=64, deadline_ms=5000, cancel_event=cancel))
-        await asyncio.sleep(.03)
-        cancel.set()
-        result = await asyncio.wait_for(task, 2)
-        assert result["text"] == result.get("partial_text", "") == ""
-        assert result["status"] in {"cancelled", "native_transport_failure"}
-        assert any(row.get("op") == "cancel" for row in rows(trace))
-        assert runtime.loaded is (mode != "ignore_cancel")
-    finally:
-        await runtime.aclose()
+    await runtime.load()
+    task = asyncio.create_task(runtime.generate("Edit.", "hello", max_tokens=64, deadline_ms=5000, cancel_event=cancel))
+    await asyncio.sleep(.03)
+    cancel.set()
+    result = await asyncio.wait_for(task, 2)
+    assert result["text"] == result.get("partial_text", "") == ""
+    assert result["status"] in {"cancelled", "native_transport_failure"}
+    assert any(row.get("op") == "cancel" for row in rows(package[2]))
+    assert runtime.loaded is (mode != "ignore_cancel")
 
 
-async def test_task_cancel_reaps_processes_and_leaves_engine_loop_responsive(package, monkeypatch):
-    _, item, trace = package
+async def test_task_cancel_reaps_processes_and_leaves_engine_loop_responsive(package, runtime, monkeypatch):
     monkeypatch.setenv("VELORA_FAKE_NATIVE_MODE", "hang")
-    runtime = native.NativeRuntime(item)
     await runtime.load()
     task = asyncio.create_task(runtime.generate("Edit.", "hello", max_tokens=64, deadline_ms=5000))
     await asyncio.sleep(.03)
@@ -246,17 +254,27 @@ async def test_task_cancel_reaps_processes_and_leaves_engine_loop_responsive(pac
     with pytest.raises(asyncio.CancelledError):
         await task
     assert ticks > 0 and not runtime.loaded
-    for key in ("worker", "supervisor"):
-        assert not alive(rows(trace)[0][key])
+    assert_children_exited(package[2])
 
 
-@pytest.mark.parametrize("cancel_load", [False, True])
-@pytest.mark.parametrize("mode", ["startup_hang", "startup_stubborn"])
-async def test_startup_timeout_or_cancel_reaps_worker_before_ready(package, monkeypatch, cancel_load, mode):
-    _, item, trace = package
+@pytest.fixture
+def stubborn(package, monkeypatch):
+    """A supervisor and worker that ignore SIGTERM, so only the SIGKILL steps
+    end them. The wait after SIGTERM is dead time: cut it from 0.5 s."""
+    monkeypatch.setenv("VELORA_FAKE_NATIVE_MODE", "stubborn")
+    monkeypatch.setattr(native, "TERMINATE_GRACE_S", .1)
+
+
+# A stubborn start that is cancelled reaches the same retire as these rows.
+@pytest.mark.parametrize("mode,cancel_load", [
+    ("startup_hang", False), ("startup_hang", True), ("startup_stubborn", False),
+])
+async def test_startup_timeout_or_cancel_reaps_worker_before_ready(
+    package, runtime, monkeypatch, mode, cancel_load,
+):
     monkeypatch.setenv("VELORA_FAKE_NATIVE_MODE", mode)
     monkeypatch.setattr(native, "LOAD_TIMEOUT_S", .12)
-    runtime = native.NativeRuntime(item)
+    monkeypatch.setattr(native, "TERMINATE_GRACE_S", .1)  # dead time, as in `stubborn`
     cancel = asyncio.Event()
     task = asyncio.create_task(runtime.load(cancel_event=cancel))
     if cancel_load:
@@ -264,29 +282,21 @@ async def test_startup_timeout_or_cancel_reaps_worker_before_ready(package, monk
         cancel.set()
     with pytest.raises(asyncio.CancelledError if cancel_load else TimeoutError):
         await asyncio.wait_for(task, 3)
-    for key in ("worker", "supervisor"):
-        assert not alive(rows(trace)[0][key])
+    assert_children_exited(package[2])
 
 
-async def test_close_interrupts_stuck_request_and_reaps_before_reload(package, monkeypatch):
-    _, item, trace = package
-    monkeypatch.setenv("VELORA_FAKE_NATIVE_MODE", "stubborn")
-    runtime = native.NativeRuntime(item)
+async def test_close_interrupts_stuck_request_and_reaps_before_reload(package, runtime, stubborn, monkeypatch):
     await runtime.load()
     task = asyncio.create_task(runtime.generate("Edit.", "hello", max_tokens=64, deadline_ms=5000))
     await asyncio.sleep(.03)
     await asyncio.wait_for(runtime.aclose(), 2)
     await asyncio.wait_for(task, 2)
-    for key in ("worker", "supervisor"):
-        assert not alive(rows(trace)[0][key])
+    assert_children_exited(package[2])
     monkeypatch.delenv("VELORA_FAKE_NATIVE_MODE")
     await runtime.load()
-    await runtime.aclose()
 
 
-async def test_close_waits_for_spawn_handle_before_proving_exit(package, monkeypatch):
-    _, item, trace = package
-    runtime = native.NativeRuntime(item)
+async def test_close_waits_for_spawn_handle_before_proving_exit(package, runtime, monkeypatch):
     spawned = asyncio.Event()
     release = asyncio.Event()
     original = asyncio.create_subprocess_exec
@@ -308,32 +318,23 @@ async def test_close_waits_for_spawn_handle_before_proving_exit(package, monkeyp
         release.set()
         await asyncio.gather(loading, closing, return_exceptions=True)
         await runtime.aclose()
-    for key in ("worker", "supervisor"):
-        assert not alive(rows(trace)[0][key])
+    assert_children_exited(package[2])
 
 
-async def test_cancel_result_before_ack_does_not_poison_next_request(package, monkeypatch):
-    _, item, _ = package
+async def test_cancel_result_before_ack_does_not_poison_next_request(runtime, monkeypatch):
     monkeypatch.setenv("VELORA_FAKE_NATIVE_MODE", "cancel_result_first")
-    runtime = native.NativeRuntime(item)
     cancel = asyncio.Event()
-    try:
-        await runtime.load()
-        task = asyncio.create_task(runtime.generate("Edit.", "hello", max_tokens=64, deadline_ms=5000, cancel_event=cancel))
-        await asyncio.sleep(.03)
-        cancel.set()
-        result = await task
-        assert result["status"] == "cancelled" and result["text"] == ""
-        next_result = await runtime.generate("Edit.", "hello", max_tokens=64, deadline_ms=500)
-        assert next_result["status"] == "eos"
-    finally:
-        await runtime.aclose()
+    await runtime.load()
+    task = asyncio.create_task(runtime.generate("Edit.", "hello", max_tokens=64, deadline_ms=5000, cancel_event=cancel))
+    await asyncio.sleep(.03)
+    cancel.set()
+    result = await task
+    assert result["status"] == "cancelled" and result["text"] == ""
+    next_result = await runtime.generate("Edit.", "hello", max_tokens=64, deadline_ms=500)
+    assert next_result["status"] == "eos"
 
 
-async def test_cancelling_close_waits_for_exit_before_propagating(package, monkeypatch):
-    _, item, trace = package
-    monkeypatch.setenv("VELORA_FAKE_NATIVE_MODE", "stubborn")
-    runtime = native.NativeRuntime(item)
+async def test_cancelling_close_waits_for_exit_before_propagating(package, runtime, stubborn):
     await runtime.load()
     closing = asyncio.create_task(runtime.aclose())
     await asyncio.sleep(.03)
@@ -341,21 +342,15 @@ async def test_cancelling_close_waits_for_exit_before_propagating(package, monke
     with pytest.raises(asyncio.CancelledError):
         await closing
     assert not runtime.loaded and runtime.pid is None
-    for key in ("worker", "supervisor"):
-        assert not alive(rows(trace)[0][key])
+    assert_children_exited(package[2])
 
 
-async def test_native_request_error_drops_text_and_preserves_warm_worker(package, monkeypatch):
-    _, item, _ = package
+async def test_native_request_error_drops_text_and_preserves_warm_worker(runtime, monkeypatch):
     monkeypatch.setenv("VELORA_FAKE_NATIVE_MODE", "error")
-    runtime = native.NativeRuntime(item)
-    try:
-        result = await runtime.generate("Edit.", "hello", max_tokens=64, deadline_ms=500)
-        assert result["event"] == "error" and result["error"] == "context_limit"
-        assert result["text"] == result["partial_text"] == ""
-        assert runtime.loaded and not runtime.unhealthy
-    finally:
-        await runtime.aclose()
+    result = await runtime.generate("Edit.", "hello", max_tokens=64, deadline_ms=500)
+    assert result["event"] == "error" and result["error"] == "context_limit"
+    assert result["text"] == result["partial_text"] == ""
+    assert runtime.loaded and not runtime.unhealthy
 
 
 @pytest.mark.parametrize("kwargs", [
@@ -366,37 +361,17 @@ async def test_native_request_error_drops_text_and_preserves_warm_worker(package
     {"max_tokens": 64, "deadline_ms": 500, "draft_text": "x" * 131073},
     {"max_tokens": 64, "deadline_ms": 500, "user": "é" * 131073},
 ])
-async def test_invalid_request_is_rejected_before_starting_process(package, kwargs):
-    _, item, trace = package
-    runtime = native.NativeRuntime(item)
+async def test_invalid_request_is_rejected_before_starting_process(package, runtime, kwargs):
     user = kwargs.pop("user", "hello")
     with pytest.raises(ValueError):
         await runtime.generate("Edit.", user, **kwargs)
-    assert not trace.exists()
+    assert not package[2].exists()
 
 
 def test_long_context_request_bounds_accept_32k_prompts():
     # A 32K-token prompt is ~128-200 KiB of UTF-8; the draft is the raw text.
     native.validate_request("s", "x" * native.MAX_USER_BYTES, 8192, 120000, "x" * native.MAX_DRAFT_BYTES)
     native.validate_request("s", "é" * (native.MAX_USER_BYTES // 2), 1, 1, "")
-
-
-async def test_long_context_launch_and_ready_contract(package):
-    _, item, trace = package
-    runtime = native.NativeRuntime(item)
-    try:
-        ready = await runtime.load()
-        args = rows(trace)[0]["args"]
-        assert "--research-long-context" in args and "--bounded-swa" in args
-        for flag, expected in (("--context", "32768"), ("--prefill-batch", "512"),
-                               ("--max-output-tokens", "8192")):
-            assert args[args.index(flag) + 1] == expected
-        assert ready["context_tokens"] == 32768 and ready["max_output_tokens"] == 8192
-        assert ready["bounded_swa"] is True and ready["swa_full"] is False
-        assert ready["batch_tokens"] == ready["ubatch_tokens"] == ready["prefill_batch_tokens"] == 512
-        assert ready["research_long_context"] is True
-    finally:
-        await runtime.aclose()
 
 
 @pytest.fixture
