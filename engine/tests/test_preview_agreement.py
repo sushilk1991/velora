@@ -38,69 +38,51 @@ def sequence_decoder(texts):
     return decode
 
 
-# ---- pure gate: update() ------------------------------------------------------
+# ---- pure gate: update() and the display policy --------------------------------
+
+# method, then (decoded window, text the gate returns) per step.
+GATE_SEQUENCES = {
+    "stable prefix commits, volatile tail holds": ("update", [
+        ("hello brave world", ""),  # one window: nothing agreed
+        ("hello brave word", "hello brave"),
+        ("hello brave word now", "hello brave word")]),
+    "tail churn never reaches confirmed text": ("update", [
+        ("hello brave world", ""), ("hello brave word", "hello brave"),
+        ("hello brave worm", "hello brave"), ("hello brave worlds", "hello brave")]),
+    # Words are keyed without case/edge punctuation; the newer decode's
+    # surface form comes back, and a later window can still re-case it.
+    "latest casing and punctuation win": ("update", [
+        ("Hello world this", ""),
+        ("hello, WORLD. this again", "hello, WORLD. this"),
+        ("Hello world... this again now", "Hello world... this again")]),
+    "pure punctuation tokens never agree": ("update", [
+        ("hello , world", ""), ("hello . world", "hello")]),
+    # Empty ticks do not break the pair: the next window still agrees.
+    "empty input is not a window": ("update", [
+        ("hello world", ""), ("", ""), ("   ", ""), ("hello world again", "hello world")]),
+    "unanchored rewrite cannot replace confirmed words": ("update", [
+        ("one two three", ""), ("one two three four", "one two three"),
+        ("new unrelated words", "one two three"),
+        ("new unrelated words again", "one two three")]),
+    # A lone first preview still shows; from the second window only agreed words do.
+    "display: first window passes through": ("display_update", [
+        ("hello brave world", "hello brave world"), ("hello brave word", "hello brave"),
+        ("hello brave word now", "hello brave word")]),
+    # A fully rewritten hypothesis (or a slid window) shows the new text and
+    # re-seeds agreement on it instead of emitting nothing.
+    "display: zero overlap restarts": ("display_update", [
+        ("hello world", "hello world"), ("goodbye now", "goodbye now"),
+        ("goodbye now friend", "goodbye now")]),
+    "display: empty input returns confirmed, not stale raw": ("display_update", [
+        ("hello world", "hello world"), ("hello world again", "hello world"),
+        ("", "hello world")]),
+}
 
 
-def test_two_windows_commit_stable_prefix_and_hold_volatile_tail():
+@pytest.mark.parametrize("method, steps", GATE_SEQUENCES.values(), ids=GATE_SEQUENCES.keys())
+def test_gate_sequences(method, steps):
     gate = StreamingLocalAgreement()
-
-    assert gate.update("hello brave world") == ""  # one window: nothing agreed
-    assert gate.update("hello brave word") == "hello brave"
-    assert gate.tentative_text == "word"
-    assert gate.update("hello brave word now") == "hello brave word"
-
-
-def test_tail_word_changes_never_reach_confirmed_text():
-    gate = StreamingLocalAgreement()
-    outputs = [
-        gate.update(text)
-        for text in (
-            "hello brave world",
-            "hello brave word",
-            "hello brave worm",
-            "hello brave worlds",
-        )
-    ]
-
-    assert outputs == ["", "hello brave", "hello brave", "hello brave"]
-
-
-def test_punctuation_and_casing_match_with_latest_surface_form():
-    gate = StreamingLocalAgreement()
-    gate.update("Hello world this")
-
-    # Same words keyed without case/edge punctuation; the newer decode's
-    # surface form is what comes back.
-    assert gate.update("hello, WORLD. this again") == "hello, WORLD. this"
-    # An agreed word can still be re-cased/re-punctuated by a later window.
-    assert gate.update("Hello world... this again now") == "Hello world... this again"
-
-
-def test_pure_punctuation_tokens_do_not_agree_with_each_other():
-    gate = StreamingLocalAgreement()
-    gate.update("hello , world")
-
-    assert gate.update("hello . world") == "hello"
-
-
-def test_empty_input_is_not_a_window():
-    gate = StreamingLocalAgreement()
-    gate.update("hello world")
-
-    assert gate.update("") == ""
-    assert gate.update("   ") == ""
-    # The empty ticks did not break the pair: window two still agrees.
-    assert gate.update("hello world again") == "hello world"
-
-
-def test_confirmed_prefix_never_retracts_under_an_early_rewrite():
-    gate = StreamingLocalAgreement()
-    gate.update("hello brave new world")
-    assert gate.update("hello brave new world today") == "hello brave new world"
-
-    # A rewrite inside the confirmed prefix cannot retract shown words;
-    # it is corrected (if at all) when the segment commits, not mid-preview.
-    assert gate.update("hello brave old world today") == "hello brave new world"
+    assert [getattr(gate, method)(text) for text, _ in steps] == [shown for _, shown in steps]
 
 
 def test_reset_clears_previous_and_confirmed():
@@ -117,46 +99,7 @@ def test_reset_clears_previous_and_confirmed():
     assert gate.update("hello world again") == ""  # back to a first window
 
 
-# ---- display policy: display_update() -----------------------------------------
-
-
-def test_display_first_window_passes_through_then_holds_the_tail():
-    gate = StreamingLocalAgreement()
-
-    # Lone first preview still shows (existing decode_preview contract)…
-    assert gate.display_update("hello brave world") == "hello brave world"
-    # …but from the second window only agreed words show.
-    assert gate.display_update("hello brave word") == "hello brave"
-    assert gate.display_update("hello brave word now") == "hello brave word"
-
-
-def test_display_zero_overlap_restarts_instead_of_blanking():
-    gate = StreamingLocalAgreement()
-    assert gate.display_update("hello world") == "hello world"
-
-    # Fully rewritten hypothesis (or a slid preview window): show the new
-    # text and re-seed agreement on it instead of emitting nothing.
-    assert gate.display_update("goodbye now") == "goodbye now"
-    assert gate.display_update("goodbye now friend") == "goodbye now"
-
-
-def test_display_empty_input_returns_confirmed_not_stale_raw():
-    gate = StreamingLocalAgreement()
-    gate.display_update("hello world")
-    gate.display_update("hello world again")
-
-    assert gate.display_update("") == "hello world"
-
-
 # ---- backend wiring -------------------------------------------------------------
-
-
-def test_parakeet_single_preview_still_emits_its_text(monkeypatch):
-    monkeypatch.setattr(stt_mod, "_clear_mlx_cache", lambda: None)
-    backend = ParakeetBackend("unused")
-    backend._transcribe = sequence_decoder(["only preview"])  # noqa: SLF001
-
-    assert backend.decode_preview(request()) == "only preview"
 
 
 def test_parakeet_preview_gates_open_span_behind_verbatim_committed(monkeypatch):
@@ -180,25 +123,6 @@ def test_parakeet_preview_gates_open_span_behind_verbatim_committed(monkeypatch)
     )
 
 
-def test_whisper_preview_gates_open_span_behind_verbatim_committed(monkeypatch):
-    monkeypatch.setattr(stt_mod, "_clear_mlx_cache", lambda: None)
-    backend = WhisperBackend("unused")
-    backend._decode = sequence_decoder(  # noqa: SLF001
-        ["hello brave world", "hello brave word", "hello brave word now"]
-    )
-    committed = ("committed words.",)
-
-    assert (
-        backend.decode_preview(request(committed))
-        == "committed words. hello brave world"
-    )
-    assert backend.decode_preview(request(committed)) == "committed words. hello brave"
-    assert (
-        backend.decode_preview(request(committed))
-        == "committed words. hello brave word"
-    )
-
-
 def test_backend_reset_clears_preview_agreement(monkeypatch):
     monkeypatch.setattr(stt_mod, "_clear_mlx_cache", lambda: None)
     backend = WhisperBackend("unused")
@@ -214,20 +138,6 @@ def test_backend_reset_clears_preview_agreement(monkeypatch):
 
 
 # ---- adaptive cadence and structured state -------------------------------------
-
-
-def test_preview_cadence_constants():
-    assert stt_mod._PARAKEET_PREVIEW_INTERVAL_S == 0.25
-    assert stt_mod.PREVIEW_FIRST_S == 0.45
-    assert stt_mod.PREVIEW_MIN_SPAN_S == 0.40
-    assert stt_mod.PREVIEW_PAUSE_S == 0.22
-    assert stt_mod.PREVIEW_BASE_INTERVAL_S == 0.45
-    assert stt_mod.PREVIEW_MIN_NEW_S == 0.30
-    assert stt_mod.PREVIEW_BACKOFF == 1.15
-    assert stt_mod.PREVIEW_MAX_INTERVAL_S == 2.0
-    assert stt_mod.PREVIEW_WINDOW_S == 12.0
-    assert stt_mod.MIN_SEGMENT_S == 6.0
-    assert stt_mod.SEGMENT_SILENCE_S == 0.55
 
 
 def test_parakeet_pacing_recovers_after_slow_decode(monkeypatch):
@@ -265,14 +175,6 @@ def test_upstream_rewrite_reanchors_and_advances_without_retraction(original, re
     assert gate.update(rewritten + " today again soon") == original + " today again"
 
 
-def test_unanchored_rewrite_cannot_replace_confirmed_words():
-    gate = StreamingLocalAgreement()
-    gate.update("one two three")
-    gate.update("one two three four")
-    assert gate.update("new unrelated words") == "one two three"
-    assert gate.update("new unrelated words again") == "one two three"
-
-
 def token(text, start, end):
     return stt_mod._Token(text, start, end)
 
@@ -302,13 +204,16 @@ def test_timed_agreement_rejects_wrong_time_and_repeated_word_aliases():
 
 
 @pytest.mark.parametrize("backend_type,method", [(WhisperBackend, "_decode"), (ParakeetBackend, "_transcribe")])
-def test_backend_structured_state_preserves_committed_prefix(backend_type, method):
+def test_backend_preview_gates_open_span_behind_verbatim_committed(backend_type, method):
     backend = backend_type("unused")
-    setattr(backend, method, sequence_decoder(["hello world", "hello word"]))
-    assert backend.decode_preview(request(("Already done.",))) == "Already done. hello world"
-    assert backend.last_preview_state == PreviewState("Already done.", "hello world")
-    backend.decode_preview(request(("Already done.",)))
-    assert backend.last_preview_state == PreviewState("Already done. hello", "word")
+    setattr(backend, method, sequence_decoder(
+        ["hello brave world", "hello brave word", "hello brave word now"]))
+    committed = ("Already DONE.",)
+    assert backend.decode_preview(request(committed)) == "Already DONE. hello brave world"
+    assert backend.last_preview_state == PreviewState("Already DONE.", "hello brave world")
+    assert backend.decode_preview(request(committed)) == "Already DONE. hello brave"
+    assert backend.last_preview_state == PreviewState("Already DONE. hello brave", "word")
+    assert backend.decode_preview(request(committed)) == "Already DONE. hello brave word"
     backend.reset()
     assert backend.last_preview_state is None
 

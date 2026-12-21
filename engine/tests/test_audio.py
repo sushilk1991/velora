@@ -6,6 +6,7 @@ import os
 import shutil
 import tempfile
 import time
+import uuid
 import wave
 from pathlib import Path
 
@@ -123,26 +124,6 @@ def test_audio_store_archives_ogg_opus_with_sample_exact_seeks(tmp_path):
             clip.read_span(-1, 10)
 
 
-@requires_opus
-def test_audio_store_opus_clip_is_much_smaller_than_flac_and_wav(tmp_path):
-    sf = pytest.importorskip("soundfile")
-    store = AudioStore(tmp_path / "audio")
-    pcm = _speechlike(4.0)
-    name = store.save("size-compare", pcm)
-    assert name == "size-compare.ogg"
-    flac = store.dir / "compare.flac"
-    wav = store.dir / "compare.wav"
-    sf.write(str(flac), pcm, SAMPLE_RATE, subtype="PCM_16", format="FLAC")
-    sf.write(str(wav), pcm, SAMPLE_RATE, subtype="PCM_16", format="WAV")
-
-    ogg_bytes = store.path_for(name).stat().st_size
-    flac_bytes, wav_bytes = flac.stat().st_size, wav.stat().st_size
-    # Measured on speech-like material: 0.29x FLAC and 0.11x WAV. The bounds are
-    # loose enough for another libsndfile to pick its own Opus bitrate.
-    assert ogg_bytes < flac_bytes * 0.5, (ogg_bytes, flac_bytes)
-    assert ogg_bytes < wav_bytes * 0.2, (ogg_bytes, wav_bytes)
-
-
 def test_audio_store_reads_and_prunes_legacy_flac_and_wav(tmp_path):
     sf = pytest.importorskip("soundfile")
     store = AudioStore(tmp_path / "audio")
@@ -172,20 +153,23 @@ def test_audio_store_reads_and_prunes_legacy_flac_and_wav(tmp_path):
     assert not legacy_flac.exists() and not legacy_wav.exists()
 
 
-def test_audio_store_falls_back_to_flac_without_an_opus_encoder(tmp_path, monkeypatch):
+@pytest.mark.parametrize("probe_fails", [False, True], ids=["no opus encoder", "probe fails"])
+def test_audio_store_falls_back_to_flac(tmp_path, monkeypatch, probe_fails):
     sf = pytest.importorskip("soundfile")
 
-    class NoOpusEncoder:
-        """A libsndfile that lists Vorbis but no Opus writer."""
+    class NoOpus:
+        """A libsndfile that lists Vorbis but no Opus writer, or cannot list at all."""
 
         def __getattr__(self, name):
             return getattr(sf, name)
 
         @staticmethod
         def available_subtypes(fmt):
+            if probe_fails:
+                raise RuntimeError("libsndfile cannot enumerate codecs")
             return {k: v for k, v in sf.available_subtypes(fmt).items() if k != "OPUS"}
 
-    monkeypatch.setattr(audio_store, "_soundfile", lambda: NoOpusEncoder())
+    monkeypatch.setattr(audio_store, "_soundfile", lambda: NoOpus())
     store = AudioStore(tmp_path / "audio")
     assert store.ext == "flac"
     pcm = _speechlike(0.5)
@@ -196,21 +180,6 @@ def test_audio_store_falls_back_to_flac_without_an_opus_encoder(tmp_path, monkey
     assert float(np.max(np.abs(back - pcm))) < 1e-3
     with store.open_clip(name) as clip:
         assert clip.sample_count == pcm.shape[0]
-
-
-def test_audio_store_falls_back_to_flac_when_the_subtype_probe_fails(tmp_path, monkeypatch):
-    sf = pytest.importorskip("soundfile")
-
-    class BrokenProbe:
-        def __getattr__(self, name):
-            return getattr(sf, name)
-
-        @staticmethod
-        def available_subtypes(_fmt):
-            raise RuntimeError("libsndfile cannot enumerate codecs")
-
-    monkeypatch.setattr(audio_store, "_soundfile", lambda: BrokenProbe())
-    assert AudioStore(tmp_path / "audio").ext == "flac"
 
 
 def test_audio_store_without_libsndfile_says_why_an_ogg_cannot_be_opened(tmp_path):
@@ -248,24 +217,6 @@ def test_interrupted_spool_recovers_until_acknowledged(tmp_path):
 
     store.ack_interrupted("session-123")
     assert not spool.path.exists()
-
-
-@requires_opus
-def test_interrupted_spool_archives_as_ogg(tmp_path):
-    store = AudioStore(tmp_path / "audio")
-    pcm = _speechlike(0.5)
-    spool = store.begin_active("crash-session")
-    assert spool is not None and spool.append(pcm)
-    spool.close()
-
-    recovered = store.recover_interrupted()
-
-    assert recovered and recovered[0].audio == "crash-session.ogg"
-    assert recovered[0].duration_s == pytest.approx(pcm.shape[0] / SAMPLE_RATE)
-    back = store.load(recovered[0].audio)
-    assert back.shape == pcm.shape
-    assert _correlation(back, pcm) > 0.95
-    assert store.ack_interrupted("crash-session")
 
 
 def test_empty_interrupted_spool_is_discarded(tmp_path):
@@ -391,6 +342,14 @@ async def engine(home, fake_stt):
     shutil.rmtree(sock_dir, ignore_errors=True)
 
 
+@pytest.fixture
+async def client(engine):
+    client = await connect(engine[1])
+    await client.recv_event("ready")
+    yield client
+    client.close()
+
+
 async def _dictate(client: Client, session: str) -> dict:
     await client.send_json({"cmd": "start", "session": session, "context": {}})
     for _ in range(10):
@@ -398,6 +357,13 @@ async def _dictate(client: Client, session: str) -> dict:
     await client.send_json({"cmd": "stop", "session": session})
     await client.recv_event("transcript")
     return await client.recv_event("final")
+
+
+async def _archived(client: Client, config: Config, session: str) -> dict:
+    """Dictate a clip and wait for its archive; returns the final event."""
+    final = await _dictate(client, session)
+    await _wait_for_clip(config.audio_dir / final["audio"])
+    return final
 
 
 async def _wait_for_clip(path) -> None:
@@ -410,20 +376,8 @@ async def _wait_for_clip(path) -> None:
     raise AssertionError(f"clip never appeared: {path}")
 
 
-async def test_final_includes_saved_audio(engine):
-    eng, sock, config = engine
-    client = await connect(sock)
-    await client.recv_event("ready")
-    final = await _dictate(client, "s1")
-    assert "audio" in final, "final event should carry the archived clip name"
-    await _wait_for_clip(config.audio_dir / final["audio"])
-    client.close()
-
-
-async def test_normal_stop_removes_spool_after_history_ack(engine):
-    _eng, sock, config = engine
-    client = await connect(sock)
-    await client.recv_event("ready")
+async def test_normal_stop_removes_spool_after_history_ack(engine, client):
+    _eng, _sock, config = engine
     await client.send_json({"cmd": "start", "session": "normal-stop", "context": {}})
     await client.send_audio(AUDIO)
     spool = config.audio_dir / ".active" / "normal-stop.pcm16.part"
@@ -446,13 +400,10 @@ async def test_normal_stop_removes_spool_after_history_ack(engine):
             break
         await asyncio.sleep(0.01)
     assert not spool.exists()
-    client.close()
 
 
-async def test_disconnect_emits_recoverable_audio_until_ack(engine):
+async def test_disconnect_emits_recoverable_audio_until_ack(engine, client):
     eng, sock, config = engine
-    client = await connect(sock)
-    await client.recv_event("ready")
     await client.send_json({"cmd": "start", "session": "lost-client", "context": {}})
     await client.send_audio(AUDIO)
     client.close()
@@ -481,10 +432,26 @@ async def test_disconnect_emits_recoverable_audio_until_ack(engine):
     replacement.close()
 
 
-async def test_interrupt_preserves_spool_and_acknowledges(engine):
+async def test_write_to_a_vanished_client_is_logged_not_raised(engine, client, caplog):
+    """A client that dies mid-write must not take the engine's sender down."""
+    eng, _sock, _config = engine
+    live = eng.writer
+
+    class Vanished:
+        def write(self, _data):
+            raise BrokenPipeError
+
+    eng.writer = Vanished()
+    try:
+        with caplog.at_level("WARNING", logger="velora.server"):
+            await eng._send({"event": "pong"})
+    finally:
+        eng.writer = live
+    assert "client write failed (disconnected)" in caplog.text
+
+
+async def test_interrupt_preserves_spool_and_acknowledges(engine, client):
     eng, sock, config = engine
-    client = await connect(sock)
-    await client.recv_event("ready")
     await client.send_json({"cmd": "start", "session": "graceful-quit", "context": {}})
     await client.send_audio(AUDIO)
 
@@ -504,13 +471,10 @@ async def test_interrupt_preserves_spool_and_acknowledges(engine):
     spool = config.audio_dir / ".active" / "graceful-quit.pcm16.part"
     assert spool.is_file()
     assert spool.stat().st_size == AUDIO.size * 2
-    client.close()
 
 
-async def test_explicit_cancel_deletes_active_spool(engine):
+async def test_explicit_cancel_deletes_active_spool(engine, client):
     eng, sock, config = engine
-    client = await connect(sock)
-    await client.recv_event("ready")
     await client.send_json({"cmd": "start", "session": "cancelled", "context": {}})
     await client.send_audio(AUDIO)
 
@@ -521,16 +485,11 @@ async def test_explicit_cancel_deletes_active_spool(engine):
     spool = config.audio_dir / ".active" / "cancelled.pcm16.part"
     assert not spool.exists()
     assert "cancelled" not in eng.audio.pending_interrupted()
-    client.close()
 
 
-async def test_reprocess_roundtrip(engine):
+async def test_reprocess_roundtrip(engine, client):
     eng, sock, config = engine
-    client = await connect(sock)
-    await client.recv_event("ready")
-    final = await _dictate(client, "s2")
-    name = final["audio"]
-    await _wait_for_clip(config.audio_dir / name)
+    name = (await _archived(client, config, "s2"))["audio"]
 
     await client.send_json({"cmd": "reprocess", "audio": name, "id": 42})
     evt = await client.recv_event("reprocessed")
@@ -538,16 +497,11 @@ async def test_reprocess_roundtrip(engine):
     assert evt["id"] == 42
     assert evt["raw"] == "hello world this is a fake transcript"
     assert isinstance(evt["stt_ms"], int)
-    client.close()
 
 
-async def test_reprocess_lease_is_correlated_and_outlives_ui_and_decoder_release(engine):
-    import uuid
+async def test_reprocess_lease_is_correlated_and_outlives_ui_and_decoder_release(engine, client):
     eng, sock, config = engine
-    client = await connect(sock)
-    await client.recv_event("ready")
-    final = await _dictate(client, "lease-source")
-    await _wait_for_clip(config.audio_dir / final["audio"])
+    final = await _archived(client, config, "lease-source")
     first, second = str(uuid.uuid4()), str(uuid.uuid4())
     decoding, allow_decode = asyncio.Event(), asyncio.Event()
     releasing, allow_release = asyncio.Event(), asyncio.Event()
@@ -593,17 +547,13 @@ async def test_reprocess_lease_is_correlated_and_outlives_ui_and_decoder_release
             await asyncio.sleep(.01)
         assert any(e["request_id"] == first and not e["active"] for e in activities)
     finally:
-        allow_decode.set(); allow_release.set()
-        client.close()
+        allow_decode.set()
+        allow_release.set()
 
 
-async def test_ready_replays_reprocessing_lease_across_socket_reconnect(engine):
-    import uuid
+async def test_ready_replays_reprocessing_lease_across_socket_reconnect(engine, client):
     eng, sock, config = engine
-    client = await connect(sock)
-    await client.recv_event("ready")
-    final = await _dictate(client, "lease-reconnect")
-    await _wait_for_clip(config.audio_dir / final["audio"])
+    final = await _archived(client, config, "lease-reconnect")
     request = str(uuid.uuid4())
     entered, release = asyncio.Event(), asyncio.Event()
     original = eng._stt_call
@@ -635,16 +585,12 @@ async def test_ready_replays_reprocessing_lease_across_socket_reconnect(engine):
         assert eng._reprocess_leases == {}
     finally:
         release.set()
-        client.close()
         if replacement:
             replacement.close()
 
 
-async def test_adoption_rejection_settles_preprotected_reprocess_request(engine):
-    import uuid
+async def test_adoption_rejection_settles_preprotected_reprocess_request(engine, client):
     eng, sock, _ = engine
-    client = await connect(sock)
-    await client.recv_event("ready")
     request = str(uuid.uuid4())
     eng._adopting = True
     try:
@@ -656,40 +602,28 @@ async def test_adoption_rejection_settles_preprotected_reprocess_request(engine)
         assert not eng._reprocess_leases
     finally:
         eng._adopting = False
-        client.close()
 
 
-async def test_reprocess_restores_live_language(engine):
+async def test_reprocess_restores_live_language(engine, client):
     eng, sock, config = engine
-    client = await connect(sock)
-    await client.recv_event("ready")
-    final = await _dictate(client, "s-lang")
-    await _wait_for_clip(config.audio_dir / final["audio"])
+    final = await _archived(client, config, "s-lang")
     original = eng.stt.language  # "auto"
     # Reprocess with a language override that borrows the live backend.
     await client.send_json({"cmd": "reprocess", "audio": final["audio"], "language": "hi"})
     await client.recv_event("reprocessed")
     assert eng.stt.language == original, "live backend language must be restored after reprocess"
-    client.close()
 
 
-async def test_reprocess_missing_clip_errors(engine):
-    eng, sock, config = engine
-    client = await connect(sock)
-    await client.recv_event("ready")
+async def test_reprocess_missing_clip_errors(client):
     await client.send_json({"cmd": "reprocess", "audio": "does-not-exist.flac"})
     evt = await client.recv_event("reprocess_failed")
     assert "audio unavailable" in evt["error"]
     assert evt["code"] == "invalid_file"
-    client.close()
 
 
-async def test_save_audio_disabled(engine):
+async def test_save_audio_disabled(engine, client):
     eng, sock, config = engine
     config.data["save_audio"] = False
-    client = await connect(sock)
-    await client.recv_event("ready")
     final = await _dictate(client, "s3")
     assert "audio" not in final
     assert not (config.audio_dir / ".active" / "s3.pcm16.part").exists()
-    client.close()

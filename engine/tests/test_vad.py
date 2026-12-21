@@ -17,7 +17,6 @@ from velora_engine.stt import (
 from velora_engine.vad import (
     DEFAULT_TRIM_PAD_S,
     MIN_VAD_CLIP_S,
-    SILERO_WINDOW_SAMPLES,
     NeuralSilenceTracker,
     resolve_model_path,
 )
@@ -101,6 +100,11 @@ def _silence(seconds: float, amp: float = 0.0) -> np.ndarray:
     return np.full(n, amp, dtype=np.float32)
 
 
+def _neural(detector=None) -> NeuralSilenceTracker:
+    return NeuralSilenceTracker(
+        SilenceTracker(), detector_factory=lambda: detector or _FakeNeuralVad(threshold=0.05))
+
+
 def test_fallback_to_rms_when_model_absent(home, monkeypatch):
     monkeypatch.delenv("VELORA_SILERO_VAD_MODEL", raising=False)
     assert resolve_model_path() is None
@@ -129,7 +133,7 @@ def test_fallback_to_rms_when_model_absent(home, monkeypatch):
 
 def test_neural_tracker_streaming_and_queue_drain():
     det = _FakeNeuralVad(threshold=0.05)
-    tracker = NeuralSilenceTracker(SilenceTracker(), detector_factory=lambda: det)
+    tracker = _neural(det)
 
     # Low-level room noise (0.01 RMS) would trigger RMS tracker (>0.003), but
     # neural VAD rejects it as silence.
@@ -165,10 +169,7 @@ def test_neural_tracker_streaming_and_queue_drain():
 
 
 def test_trim_silence_removes_leading_and_trailing_silence_with_padding():
-    tracker = NeuralSilenceTracker(
-        SilenceTracker(),
-        detector_factory=lambda: _FakeNeuralVad(threshold=0.05),
-    )
+    tracker = _neural()
     # 1.5s silence + 1.0s speech + 0.5s interior pause + 1.0s speech + 2.0s trailing silence = 6.0s
     clip = np.concatenate([
         _silence(1.5),
@@ -185,27 +186,20 @@ def test_trim_silence_removes_leading_and_trailing_silence_with_padding():
 
 
 def test_trim_silence_short_clip_below_min_falls_back_untouched():
-    tracker = NeuralSilenceTracker(
-        SilenceTracker(),
-        detector_factory=lambda: _FakeNeuralVad(threshold=0.05),
-    )
+    tracker = _neural()
     short = _silence(MIN_VAD_CLIP_S - 0.05)
     assert tracker.trim_silence(short) is short
 
 
 def test_trim_silence_returns_empty_when_clip_has_no_neural_speech():
-    tracker = NeuralSilenceTracker(
-        SilenceTracker(),
-        detector_factory=lambda: _FakeNeuralVad(threshold=0.05),
-    )
+    tracker = _neural()
     noise_only = _silence(1.2, amp=0.01)
     trimmed = tracker.trim_silence(noise_only)
     assert trimmed.size == 0
 
 
 def test_neural_tracker_degrades_gracefully_on_detector_error():
-    det = _FakeNeuralVad(threshold=0.05, fail_on_call=2)
-    tracker = NeuralSilenceTracker(SilenceTracker(), detector_factory=lambda: det)
+    tracker = _neural(_FakeNeuralVad(threshold=0.05, fail_on_call=2))
 
     # First chunk succeeds (sub-chunk or 3 windows -> fails on call 2 -> degrades to RMS).
     assert tracker.feed(_tone(0.1, amp=0.2)) is True
@@ -213,42 +207,22 @@ def test_neural_tracker_degrades_gracefully_on_detector_error():
     assert tracker.trailing_silence_s == pytest.approx(0.1)
 
 
-def test_whisper_and_parakeet_finalize_trim_trailing_silence(monkeypatch):
+@pytest.mark.parametrize("backend_type, ready, decode", [
+    (WhisperBackend, "_loaded", "_decode"), (ParakeetBackend, "_model", "_transcribe")])
+def test_finalize_trims_leading_and_trailing_silence(monkeypatch, backend_type, ready, decode):
     # 0.5s silence + 1.0s speech + 2.5s trailing silence = 4.0s clip.
     clip = np.concatenate([_silence(0.5), _tone(1.0, amp=0.2), _silence(2.5)])
     chunk = SAMPLE_RATE // 10
+    backend = backend_type("unused")
+    backend._silence = create_silence_tracker(lambda: _FakeNeuralVad(threshold=0.05))
+    setattr(backend, ready, True)
+    seen: list[int] = []
+    monkeypatch.setattr(
+        backend, decode, lambda audio, **_kwargs: seen.append(len(audio)) or "hello world")
 
-    # --- WhisperBackend ---
-    w = WhisperBackend("mlx-community/whisper-large-v3-turbo")
-    w._silence = create_silence_tracker(lambda: _FakeNeuralVad(threshold=0.05))
-    w._loaded = True
-    seen_whisper: list[int] = []
-
-    def fake_w_decode(audio, **kwargs):
-        seen_whisper.append(len(audio))
-        return "hello world"
-
-    monkeypatch.setattr(w, "_decode", fake_w_decode)
     for i in range(0, len(clip), chunk):
-        w.feed_chunk(clip[i : i + chunk])
-    assert w.finalize() == "hello world"
-    assert len(seen_whisper) == 1
-    assert seen_whisper[0] < len(clip) * 0.5  # trimmed leading & trailing silence
+        backend.feed_chunk(clip[i : i + chunk])
 
-    # --- ParakeetBackend ---
-    p = ParakeetBackend("mlx-community/parakeet-tdt-0.6b-v3")
-    p._silence = create_silence_tracker(lambda: _FakeNeuralVad(threshold=0.05))
-    p._model = object()
-    seen_parakeet: list[int] = []
-
-    def fake_p_transcribe(audio):
-        seen_parakeet.append(len(audio))
-        return "hello world"
-
-    monkeypatch.setattr(p, "_transcribe", fake_p_transcribe)
-    for i in range(0, len(clip), chunk):
-        p.feed_chunk(clip[i : i + chunk])
-    assert p.finalize() == "hello world"
-    assert len(seen_parakeet) == 1
-    assert seen_parakeet[0] < len(clip) * 0.5
-    assert SILERO_WINDOW_SAMPLES == 512
+    assert backend.finalize() == "hello world"
+    assert len(seen) == 1
+    assert seen[0] < len(clip) * 0.5

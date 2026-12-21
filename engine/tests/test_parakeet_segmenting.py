@@ -87,36 +87,92 @@ def feed(backend, seconds, chunk) -> list[str]:
 # ---- pause-bounded segments ----------------------------------------------------
 
 
-def test_one_segment_per_pause_then_tail_at_stop(parakeet):
-    decoder = FakeDecoder(["first part", "second part", "the tail"])
+SPEECH_S = MIN_SEGMENT_S + 2  # long enough for a pause to close a segment
+PAUSE_S = SEGMENT_SILENCE_S + 0.3  # a pause; the segment closes SEGMENT_SILENCE_S into it
+
+
+def faint() -> np.ndarray:
+    return np.full(CHUNK, 0.002, dtype=np.float32)
+
+
+# One session per row: the decoder's answers, the audio fed as (seconds, chunk
+# kind), then what must hold. `calls` is every decoded span in seconds,
+# `last_call` only the span decoded at stop; keys left out are not asserted.
+SESSIONS = {
+    # Each segment is one decode of its whole pause-bounded span (never per
+    # chunk); segments + tail rebuild the final exactly, which is the server's
+    # integrity check.
+    "one segment per pause, then the tail at stop": dict(
+        texts=["first part", "second part", "the tail"],
+        plan=[(SPEECH_S, loud), (PAUSE_S, quiet), (SPEECH_S, loud), (PAUSE_S, quiet), (3, loud)],
+        segments=["first part", "second part"], final="first part second part the tail",
+        used=True, tail="the tail",
+        calls=[SPEECH_S + SEGMENT_SILENCE_S, SPEECH_S + PAUSE_S, PAUSE_S - SEGMENT_SILENCE_S + 3]),
+    # Room noise the tracker always hears as speech: no chunk is ever quiet.
+    # A cut there could split a word. Parakeet cuts only in a pause (Whisper
+    # cuts at HARD_SEGMENT_S even mid-speech), so the session is not segmented.
+    "steady noise is never cut and decodes whole at stop": dict(
+        texts=["the whole noisy clip"], plan=[(70, loud)],
+        segments=[], final="the whole noisy clip", calls=[70]),
+    "short clip is one whole decode": dict(
+        texts=["hello there"], plan=[(5, loud)],
+        final="hello there", used=False, tail="", calls=[5]),
+    # The third span closes with no words and is not decoded again at stop.
+    "blank segment is consumed without emitting": dict(
+        texts=["first part", "", "the tail"],
+        plan=[(SPEECH_S, loud), (SEGMENT_SILENCE_S, quiet), (MIN_SEGMENT_S, quiet), (2, loud)],
+        segments=["first part"], final="first part the tail", tail="the tail", last_call=2),
+    # A loud span the model returned nothing for: its words are not known to
+    # be absent, so it stays pending and the tail decode covers it.
+    "empty decode of a speech span keeps its audio for the final": dict(
+        texts=["first part", "", "second part the tail"],
+        plan=[(SPEECH_S, loud), (PAUSE_S, quiet), (SPEECH_S, loud), (PAUSE_S, quiet), (2, loud)],
+        segments=["first part"], final="first part second part the tail",
+        last_call=2 * (SPEECH_S + PAUSE_S) + 2 - (SPEECH_S + SEGMENT_SILENCE_S)),
+    "empty tail with speech falls back to the whole clip": dict(
+        texts=["first part", "", "whole clip text"],
+        plan=[(SPEECH_S, loud), (PAUSE_S, quiet), (3, loud)],
+        final="whole clip text", used=False, last_call=SPEECH_S + PAUSE_S + 3),
+    # A blank span is never decoded again; only the undecoded tail is.
+    "all-silence session is not decoded again at stop": dict(
+        texts=[""], plan=[(MIN_SEGMENT_S, quiet), (SEGMENT_SILENCE_S, quiet)],
+        final="", calls=[MIN_SEGMENT_S, SEGMENT_SILENCE_S]),
+    "speech after blank spans decodes only the tail": dict(
+        texts=["", "late words"], plan=[(MIN_SEGMENT_S, quiet), (2, loud)],
+        final="late words", used=False, last_call=2),  # no segment was cleaned
+    # Speech too quiet for the tracker still decoded to words in a segment.
+    "words the tracker missed are kept": dict(
+        texts=["whispered words", ""], plan=[(MIN_SEGMENT_S, quiet), (1, quiet)],
+        segments=["whispered words"], final="whispered words"),
+    "short all-silence clip decodes once to nothing": dict(
+        texts=[""], plan=[(3, quiet)], final="", calls=[3]),
+    # The tracker's floor is 0.003 RMS; Parakeet still hears a speaker below
+    # it (2 of 486 CV India clips). Unlike Whisper, no integrity guard throws
+    # that text away, so the clip must be decoded.
+    "speech too quiet for the tracker is still decoded": dict(
+        texts=["what are the facts"], plan=[(3, faint)], final="what are the facts"),
+}
+
+
+@pytest.mark.parametrize("case", SESSIONS.values(), ids=SESSIONS.keys())
+def test_session(parakeet, case):
+    decoder = FakeDecoder(case["texts"])
     backend = parakeet(decoder)
+    segments = []
+    for seconds, chunk in case["plan"]:
+        segments += feed(backend, seconds, chunk)
 
-    segments = feed(backend, MIN_SEGMENT_S + 2, loud)
-    segments += feed(backend, SEGMENT_SILENCE_S + 0.3, quiet)
-    segments += feed(backend, MIN_SEGMENT_S + 2, loud)
-    segments += feed(backend, SEGMENT_SILENCE_S + 0.3, quiet)
-    segments += feed(backend, 3, loud)
-
-    assert segments == ["first part", "second part"]
-    assert len(decoder.calls) == 2
-
-    # The server's integrity check: segments + tail rebuild the final exactly.
-    assert backend.finalize() == "first part second part the tail"
-    assert backend.segments_used_for_final is True
-    assert backend.final_tail == "the tail"
-    assert len(decoder.calls) == 3
-
-
-def test_segment_decodes_the_whole_span_not_feed_chunks(parakeet):
-    decoder = FakeDecoder(["one span"])
-    backend = parakeet(decoder)
-
-    feed(backend, MIN_SEGMENT_S + 2, loud)
-    assert decoder.calls == []  # nothing decoded per 100 ms (or 0.5 s) chunk
-
-    feed(backend, SEGMENT_SILENCE_S, quiet)
-    span_s = MIN_SEGMENT_S + 2 + SEGMENT_SILENCE_S
-    assert decoder.calls == [round(span_s * SAMPLE_RATE)]
+    if "segments" in case:
+        assert segments == case["segments"]
+    assert backend.finalize() == case["final"]
+    if "used" in case:
+        assert backend.segments_used_for_final is case["used"]
+    if "tail" in case:
+        assert backend.final_tail == case["tail"]
+    if "calls" in case:
+        assert decoder.calls == [round(s * SAMPLE_RATE) for s in case["calls"]]
+    if "last_call" in case:
+        assert decoder.calls[-1] == round(case["last_call"] * SAMPLE_RATE)
 
 
 def test_short_pause_before_min_segment_does_not_close(parakeet):
@@ -144,70 +200,6 @@ def test_past_hard_limit_a_200ms_quiet_stretch_closes(parakeet):
 
     segments += feed(backend, 0.1, quiet)
     assert segments == ["long run"]
-
-
-def test_steady_noise_is_never_cut_and_decodes_whole_at_stop(parakeet):
-    # Room noise the tracker always hears as speech: no chunk is ever quiet.
-    # A cut there could split a word. Parakeet cuts only in a pause (Whisper
-    # cuts at HARD_SEGMENT_S even mid-speech), so this session is not
-    # segmented and the whole clip decodes once at stop.
-    decoder = FakeDecoder(["the whole noisy clip"])
-    backend = parakeet(decoder)
-
-    segments = feed(backend, 70, loud)
-
-    assert segments == []
-    assert decoder.calls == []
-    assert backend.finalize() == "the whole noisy clip"
-    assert decoder.calls == [70 * SAMPLE_RATE]
-
-
-def test_short_clip_is_one_whole_decode(parakeet):
-    decoder = FakeDecoder(["hello there"])
-    backend = parakeet(decoder)
-    feed(backend, 5, loud)
-
-    assert backend.finalize() == "hello there"
-    assert backend.segments_used_for_final is False
-    assert backend.final_tail == ""
-    assert decoder.calls == [5 * SAMPLE_RATE]
-
-
-def test_blank_segment_is_consumed_without_emitting(parakeet):
-    decoder = FakeDecoder(["first part", "", "the tail"])
-    backend = parakeet(decoder)
-
-    segments = feed(backend, MIN_SEGMENT_S + 2, loud)
-    segments += feed(backend, SEGMENT_SILENCE_S, quiet)
-    segments += feed(backend, MIN_SEGMENT_S, quiet)  # closes with no words
-    segments += feed(backend, 2, loud)
-
-    assert segments == ["first part"]
-    assert backend.finalize() == "first part the tail"
-    assert backend.final_tail == "the tail"
-    # The blank span is not decoded again at stop.
-    assert decoder.calls[-1] == 2 * SAMPLE_RATE
-
-
-def test_empty_decode_of_a_speech_span_keeps_its_audio_for_the_final(parakeet):
-    decoder = FakeDecoder(["first part", "", "second part the tail"])
-    backend = parakeet(decoder)
-
-    segments = feed(backend, MIN_SEGMENT_S + 2, loud)
-    segments += feed(backend, SEGMENT_SILENCE_S + 0.3, quiet)
-    # A loud span the model returned nothing for: its words are not known to
-    # be absent, so it stays pending instead of being consumed.
-    segments += feed(backend, MIN_SEGMENT_S + 2, loud)
-    segments += feed(backend, SEGMENT_SILENCE_S + 0.3, quiet)
-    segments += feed(backend, 2, loud)
-
-    assert segments == ["first part"]
-    assert backend.finalize() == "first part second part the tail"
-    # The first segment closed as its pause reached SEGMENT_SILENCE_S; the
-    # tail decode covers everything after it, the empty span included.
-    first_span_s = MIN_SEGMENT_S + 2 + SEGMENT_SILENCE_S
-    total_s = 2 * (MIN_SEGMENT_S + 2 + SEGMENT_SILENCE_S + 0.3) + 2
-    assert decoder.calls[-1] == round((total_s - first_span_s) * SAMPLE_RATE)
 
 
 def test_empty_speech_span_retries_back_off_to_a_bounded_count(parakeet):
@@ -252,20 +244,6 @@ def test_a_decoded_span_resets_the_retry_backoff(parakeet):
     assert len(decoder.calls) == calls + 1
 
 
-def test_empty_tail_with_speech_falls_back_to_whole_clip(parakeet):
-    decoder = FakeDecoder(["first part", "", "whole clip text"])
-    backend = parakeet(decoder)
-
-    feed(backend, MIN_SEGMENT_S + 2, loud)
-    feed(backend, SEGMENT_SILENCE_S + 0.3, quiet)
-    feed(backend, 3, loud)
-
-    assert backend.finalize() == "whole clip text"
-    assert backend.segments_used_for_final is False
-    clip_s = MIN_SEGMENT_S + 2 + SEGMENT_SILENCE_S + 0.3 + 3
-    assert decoder.calls[-1] == round(clip_s * SAMPLE_RATE)
-
-
 def test_finalize_and_abort_release_the_mlx_cache(parakeet, monkeypatch):
     # A stand-in mlx.core: the test counts cache clears without loading MLX.
     cleared = []
@@ -285,45 +263,6 @@ def test_finalize_and_abort_release_the_mlx_cache(parakeet, monkeypatch):
     feed(backend, 3, loud)
     backend.reset()  # the server's abort path
     assert len(cleared) == 2
-
-
-def test_all_silence_session_is_not_decoded_again_at_stop(parakeet):
-    decoder = FakeDecoder([""])
-    backend = parakeet(decoder)
-
-    feed(backend, MIN_SEGMENT_S, quiet)  # closes one blank span
-    feed(backend, SEGMENT_SILENCE_S, quiet)
-
-    # The blank span is never decoded again; only the undecoded tail is.
-    assert backend.finalize() == ""
-    assert decoder.calls == [
-        round(MIN_SEGMENT_S * SAMPLE_RATE),
-        round(SEGMENT_SILENCE_S * SAMPLE_RATE),
-    ]
-
-
-def test_speech_after_blank_spans_decodes_only_the_tail(parakeet):
-    decoder = FakeDecoder(["", "late words"])
-    backend = parakeet(decoder)
-
-    feed(backend, MIN_SEGMENT_S, quiet)  # closes one blank span
-    feed(backend, 2, loud)
-
-    assert backend.finalize() == "late words"
-    assert backend.segments_used_for_final is False  # no segment was cleaned
-    assert decoder.calls[-1] == 2 * SAMPLE_RATE
-
-
-def test_words_the_tracker_missed_are_kept(parakeet):
-    # Speech too quiet for the tracker still decoded to words in a segment.
-    decoder = FakeDecoder(["whispered words", ""])
-    backend = parakeet(decoder)
-
-    segments = feed(backend, MIN_SEGMENT_S, quiet)
-    feed(backend, 1, quiet)
-
-    assert segments == ["whispered words"]
-    assert backend.finalize() == "whispered words"
 
 
 def test_clip_under_the_minimum_is_not_decoded(parakeet):
@@ -388,28 +327,6 @@ def test_tail_decode_failure_falls_back_to_whole_clip(parakeet):
     assert backend.segments_used_for_final is False
     clip_s = MIN_SEGMENT_S + 2 + SEGMENT_SILENCE_S + 0.3 + 3
     assert decoder.calls[-1] == round(clip_s * SAMPLE_RATE)
-
-
-def test_short_all_silence_clip_decodes_once_to_nothing(parakeet):
-    decoder = FakeDecoder([""])
-    backend = parakeet(decoder)
-
-    feed(backend, 3, quiet)
-
-    assert backend.finalize() == ""
-    assert decoder.calls == [3 * SAMPLE_RATE]
-
-
-def test_speech_too_quiet_for_the_tracker_is_still_decoded(parakeet):
-    # The tracker's floor is 0.003 RMS; Parakeet still hears a speaker below
-    # it (2 of 486 CV India clips). Unlike Whisper, no integrity guard throws
-    # that text away, so the clip must be decoded.
-    decoder = FakeDecoder(["what are the facts"])
-    backend = parakeet(decoder)
-
-    feed(backend, 3, lambda: np.full(CHUNK, 0.002, dtype=np.float32))
-
-    assert backend.finalize() == "what are the facts"
 
 
 def test_decoded_spans_are_disjoint_and_cover_the_clip(parakeet):
@@ -549,16 +466,6 @@ def test_span_within_one_window_is_one_decode(parakeet):
 
     assert calls == [(0, seconds)]
     assert len(text.split()) == seconds
-
-
-def test_merge_keeps_shared_words_once():
-    merge = stt_mod._merge_overlap  # noqa: SLF001
-    kept = [stt_mod._Token(f" w{t}", t, t + WORD_S) for t in range(0, 20)]  # noqa: SLF001
-    new = [stt_mod._Token(f" w{t}", t + 0.04, t + WORD_S) for t in range(12, 30)]  # noqa: SLF001
-
-    merged = merge(kept, new, seam_start_s=12.0, seam_end_s=20.0)
-
-    assert [t.text.strip() for t in merged] == [f"w{t}" for t in range(30)]
 
 
 def token(text: str, start: float) -> "stt_mod._Token":

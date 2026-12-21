@@ -26,15 +26,24 @@ def _write_wav(path, seconds: float = 2.0) -> None:
         w.writeframes(pcm16.tobytes())
 
 
-async def test_transcribe_file_happy_path(engine, tmp_path, monkeypatch):
-    monkeypatch.setenv("VELORA_FAKE_STT_TEXT", "meeting notes from the file")
-    eng, sock = engine
-    clip = tmp_path / "memo.wav"
-    _write_wav(clip)
+@pytest.fixture
+def clip(tmp_path) -> str:
+    path = tmp_path / "memo.wav"
+    _write_wav(path)
+    return str(path)
 
-    client = await connect(sock)
+
+@pytest.fixture
+async def client(engine):
+    client = await connect(engine[1])
     await client.recv_event("ready")
-    await client.send_json({"cmd": "transcribe_file", "path": str(clip), "id": "job1"})
+    yield client
+    client.close()  # an open client holds the engine's shutdown for 5 s
+
+
+async def test_transcribe_file_happy_path(engine, client, clip, monkeypatch):
+    monkeypatch.setenv("VELORA_FAKE_STT_TEXT", "meeting notes from the file")
+    await client.send_json({"cmd": "transcribe_file", "path": clip, "id": "job1"})
 
     # Immediate ack, before any decoding (lets the app detect dropped cmds).
     ack = await client.recv_event("transcribe_accepted")
@@ -50,25 +59,19 @@ async def test_transcribe_file_happy_path(engine, tmp_path, monkeypatch):
 
     done = await client.recv_event("transcribed", timeout=10)
     assert done["id"] == "job1"
-    assert done["path"] == str(clip)
+    assert done["path"] == clip
     assert done["text"] == "meeting notes from the file"
-    assert not eng._transcribing
+    assert not engine[0]._transcribing
 
 
-async def test_transcribe_file_applies_explicit_mode(engine, tmp_path, monkeypatch):
+async def test_transcribe_file_applies_explicit_mode(engine, client, clip, monkeypatch):
     monkeypatch.setenv("VELORA_FAKE_STT_TEXT", "meeting notes from the file")
-    eng, sock = engine
-    clip = tmp_path / "memo.wav"
-    _write_wav(clip)
+    eng, _ = engine
     eng._apply_formatting = AsyncMock(
         return_value=("Formatted notes.", "Note", 17, True, "llm"))
 
-    client = await connect(sock)
-    await client.recv_event("ready")
     await client.send_json({
-        "cmd": "transcribe_file", "path": str(clip), "id": "formatted",
-        "mode": "Note",
-    })
+        "cmd": "transcribe_file", "path": clip, "id": "formatted", "mode": "Note"})
     await client.recv_event("transcribe_accepted")
     done = await client.recv_event("transcribed", timeout=10)
 
@@ -86,12 +89,9 @@ async def test_transcribe_file_applies_explicit_mode(engine, tmp_path, monkeypat
 
 
 async def test_explicit_formatting_is_preempted_then_retried_for_dictation(
-    engine, tmp_path, monkeypatch
+    engine, client, clip, monkeypatch
 ):
     monkeypatch.setenv("VELORA_FAKE_STT_TEXT", "background file words")
-    eng, sock = engine
-    clip = tmp_path / "memo.wav"
-    _write_wav(clip)
     generation_started = asyncio.Event()
     file_calls = 0
 
@@ -107,13 +107,9 @@ async def test_explicit_formatting_is_preempted_then_retried_for_dictation(
             return raw, "Note", 1, False, "cancelled"
         return "Formatted after dictation.", "Note", 2, True, "llm"
 
-    eng._apply_formatting = formatting
-    client = await connect(sock)
-    await client.recv_event("ready")
+    engine[0]._apply_formatting = formatting
     await client.send_json({
-        "cmd": "transcribe_file", "path": str(clip), "id": "preempt-format",
-        "mode": "Note",
-    })
+        "cmd": "transcribe_file", "path": clip, "id": "preempt-format", "mode": "Note"})
     await client.recv_event("transcribe_accepted")
     await asyncio.wait_for(generation_started.wait(), timeout=5)
 
@@ -128,12 +124,9 @@ async def test_explicit_formatting_is_preempted_then_retried_for_dictation(
 
 
 async def test_cancel_during_explicit_formatting_never_emits_success(
-    engine, tmp_path, monkeypatch
+    engine, client, clip, monkeypatch
 ):
     monkeypatch.setenv("VELORA_FAKE_STT_TEXT", "background file words")
-    eng, sock = engine
-    clip = tmp_path / "memo.wav"
-    _write_wav(clip)
     generation_started = asyncio.Event()
 
     async def formatting(raw, *, cancel_event=None, **_kwargs):
@@ -142,13 +135,9 @@ async def test_cancel_during_explicit_formatting_never_emits_success(
             await asyncio.sleep(0.01)
         return raw, "Note", 1, False, "cancelled"
 
-    eng._apply_formatting = formatting
-    client = await connect(sock)
-    await client.recv_event("ready")
+    engine[0]._apply_formatting = formatting
     await client.send_json({
-        "cmd": "transcribe_file", "path": str(clip), "id": "cancel-format",
-        "mode": "Note",
-    })
+        "cmd": "transcribe_file", "path": clip, "id": "cancel-format", "mode": "Note"})
     await client.recv_event("transcribe_accepted")
     await asyncio.wait_for(generation_started.wait(), timeout=5)
     await client.send_json({"cmd": "transcribe_cancel"})
@@ -160,81 +149,56 @@ async def test_cancel_during_explicit_formatting_never_emits_success(
 
 
 async def test_long_explicit_transcript_formats_in_bounded_chunks(
-    engine, tmp_path, monkeypatch
+    engine, client, clip, monkeypatch
 ):
     monkeypatch.setenv("VELORA_FAKE_STT_TEXT", "word " * 7000)
-    eng, sock = engine
-    clip = tmp_path / "memo.wav"
-    _write_wav(clip)
     sizes = []
 
     async def formatting(raw, **_kwargs):
         sizes.append(len(raw))
         return raw, "Note", 0, False, "test"
 
-    eng._apply_formatting = formatting
-    client = await connect(sock)
-    await client.recv_event("ready")
+    engine[0]._apply_formatting = formatting
     await client.send_json({
-        "cmd": "transcribe_file", "path": str(clip), "id": "bounded",
-        "mode": "Note",
-    })
+        "cmd": "transcribe_file", "path": clip, "id": "bounded", "mode": "Note"})
     await client.recv_event("transcribe_accepted")
     await client.recv_event("transcribed", timeout=10)
     assert len(sizes) >= 2
     assert max(sizes) <= 12_000
 
 
-async def test_transcribe_file_rejects_invalid_mode(engine, tmp_path):
-    eng, sock = engine
-    clip = tmp_path / "memo.wav"
-    _write_wav(clip)
-    client = await connect(sock)
-    await client.recv_event("ready")
+async def test_transcribe_file_rejects_invalid_mode(engine, client, clip):
     await client.send_json({
-        "cmd": "transcribe_file", "path": str(clip), "id": "bad-mode",
+        "cmd": "transcribe_file", "path": clip, "id": "bad-mode",
         "mode": {"not": "a string"},
     })
     failed = await client.recv_event("transcribe_failed")
     assert failed["id"] == "bad-mode"
     assert failed["error"] == "invalid formatting mode"
-    assert not eng._transcribing
+    assert not engine[0]._transcribing
 
 
-async def test_transcribe_file_missing_file(engine):
-    eng, sock = engine
-    client = await connect(sock)
-    await client.recv_event("ready")
+async def test_transcribe_file_missing_file(engine, client):
     await client.send_json({"cmd": "transcribe_file", "path": "/nope/x.m4a", "id": "j"})
     evt = await client.recv_event("transcribe_failed")
     assert "not found" in evt["error"]
-    assert not eng._transcribing
+    assert not engine[0]._transcribing
 
 
-async def test_transcribe_file_missing_path(engine):
-    eng, sock = engine
-    client = await connect(sock)
-    await client.recv_event("ready")
+async def test_transcribe_file_missing_path(client):
     await client.send_json({"cmd": "transcribe_file", "id": "j"})
     evt = await client.recv(timeout=5)
     assert evt["event"] == "error"
 
 
-async def test_transcribe_waits_for_live_dictation(engine, tmp_path, monkeypatch):
+async def test_transcribe_waits_for_live_dictation(client, clip, monkeypatch):
     """Dictation priority: a job started mid-session must not produce its
     result (nor touch the backend) until the session finalizes."""
     monkeypatch.setenv("VELORA_FAKE_STT_TEXT", "spoken words")
-    eng, sock = engine
-    clip = tmp_path / "memo.wav"
-    _write_wav(clip)
-
-    client = await connect(sock)
-    await client.recv_event("ready")
-
     await client.send_json({"cmd": "start", "session": "live1", "context": {}})
     for _ in range(3):
         await client.send_audio(AUDIO)
-    await client.send_json({"cmd": "transcribe_file", "path": str(clip), "id": "j2"})
+    await client.send_json({"cmd": "transcribe_file", "path": clip, "id": "j2"})
     await client.recv_event("transcribe_started")
 
     # While the session is open the job stays paused: no transcribed event.
@@ -251,21 +215,16 @@ async def test_transcribe_waits_for_live_dictation(engine, tmp_path, monkeypatch
     assert done["text"] == "spoken words"
 
 
-async def test_transcribe_busy_rejects_second_job(engine, tmp_path, monkeypatch):
+async def test_busy_rejects_second_job_and_cancel_leaves_the_session(
+    engine, client, clip, monkeypatch
+):
     monkeypatch.setenv("VELORA_FAKE_STT_TEXT", "text")
-    eng, sock = engine
-    clip = tmp_path / "memo.wav"
-    _write_wav(clip)
-
-    client = await connect(sock)
-    await client.recv_event("ready")
-
     # Hold the job paused behind an open session so the second request
     # deterministically sees _transcribing == True.
     await client.send_json({"cmd": "start", "session": "s", "context": {}})
-    await client.send_json({"cmd": "transcribe_file", "path": str(clip), "id": "a"})
+    await client.send_json({"cmd": "transcribe_file", "path": clip, "id": "a"})
     await client.recv_event("transcribe_started")
-    await client.send_json({"cmd": "transcribe_file", "path": str(clip), "id": "b"})
+    await client.send_json({"cmd": "transcribe_file", "path": clip, "id": "b"})
     evt = await client.recv_event("transcribe_failed")
     assert evt["id"] == "b"
     assert "already running" in evt["error"]
@@ -274,25 +233,7 @@ async def test_transcribe_busy_rejects_second_job(engine, tmp_path, monkeypatch)
     failed = await client.recv_event("transcribe_failed", timeout=10)
     assert failed["id"] == "a"
     assert failed["error"] == "cancelled"
-    assert not eng._transcribing
-    await client.send_json({"cmd": "cancel", "session": "s"})
-
-
-async def test_transcribe_cancel_while_paused(engine, tmp_path, monkeypatch):
-    monkeypatch.setenv("VELORA_FAKE_STT_TEXT", "text")
-    eng, sock = engine
-    clip = tmp_path / "memo.wav"
-    _write_wav(clip)
-
-    client = await connect(sock)
-    await client.recv_event("ready")
-    await client.send_json({"cmd": "start", "session": "s", "context": {}})
-    await client.send_json({"cmd": "transcribe_file", "path": str(clip), "id": "c"})
-    await client.recv_event("transcribe_started")
-    await client.send_json({"cmd": "transcribe_cancel"})
-    failed = await client.recv_event("transcribe_failed", timeout=10)
-    assert failed["error"] == "cancelled"
-    assert not eng._transcribing
+    assert not engine[0]._transcribing
     # The live session is untouched by the cancelled job.
     await client.send_json({"cmd": "stop", "session": "s"})
     final = await client.recv_event("final", timeout=10)
@@ -300,26 +241,18 @@ async def test_transcribe_cancel_while_paused(engine, tmp_path, monkeypatch):
 
 
 async def test_transcription_cancellation_is_kind_and_job_scoped(
-    engine, tmp_path, monkeypatch
+    engine, client, clip, monkeypatch
 ):
     monkeypatch.setenv("VELORA_FAKE_STT_TEXT", "text")
-    eng, sock = engine
-    clip = tmp_path / "memo.wav"
-    _write_wav(clip)
-
-    client = await connect(sock)
-    await client.recv_event("ready")
     await client.send_json({"cmd": "start", "session": "scope", "context": {}})
-    await client.send_json({
-        "cmd": "transcribe_file", "path": str(clip), "id": "file-job",
-    })
+    await client.send_json({"cmd": "transcribe_file", "path": clip, "id": "file-job"})
     await client.recv_event("transcribe_started")
 
     await client.send_json({"cmd": "meeting_transcribe_cancel", "id": "meeting-job"})
     await client.send_json({"cmd": "transcribe_cancel", "id": "other-file-job"})
     with pytest.raises(asyncio.TimeoutError):
         await client.recv_event("transcribe_failed", timeout=0.5)
-    assert eng._transcribing
+    assert engine[0]._transcribing
 
     await client.send_json({"cmd": "transcribe_cancel", "id": "file-job"})
     failed = await client.recv_event("transcribe_failed", timeout=10)
@@ -328,18 +261,13 @@ async def test_transcription_cancellation_is_kind_and_job_scoped(
     await client.send_json({"cmd": "cancel", "session": "scope"})
 
 
-async def test_engine_shutdown_emits_terminal_file_failure(engine, tmp_path):
-    eng, sock = engine
-    clip = tmp_path / "shutdown.wav"
-    _write_wav(clip)
-    client = await connect(sock)
-    await client.recv_event("ready")
-
+async def test_engine_shutdown_emits_terminal_file_failure(engine, client, clip):
+    eng, _ = engine
     eng._send = AsyncMock()
     eng._transcribing = True
     eng._file_transcribe_job_id = "shutdown-file"
     eng.shutdown.set()
-    await eng._run_transcribe_file({"path": str(clip), "id": "shutdown-file"})
+    await eng._run_transcribe_file({"path": clip, "id": "shutdown-file"})
 
     payloads = [call.args[0] for call in eng._send.await_args_list]
     assert payloads == [{

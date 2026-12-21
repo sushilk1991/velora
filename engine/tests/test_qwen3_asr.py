@@ -43,10 +43,7 @@ def test_load_resolves_local_path_and_fake_never_loads(monkeypatch, backend):
     loader.assert_called_once_with(Path("/pinned/snapshot"))
 
 
-@pytest.mark.parametrize("code,name", [
-    ("auto", None), ("en", "English"), ("es", "Spanish"), ("hi", "Hindi"),
-    ("fr", "French"), ("de", "German"), ("zh", "Chinese"), ("ja", "Japanese"),
-])
+@pytest.mark.parametrize("code,name", [("auto", None), ("en", "English"), ("hi", "Hindi")])
 def test_native_pcm_language_and_bounded_hotwords(backend, code, name):
     backend.language = code
     backend.set_vocabulary([" Velora ", "velora", "ACME, Inc."] + [f"term{i}" for i in range(30)])

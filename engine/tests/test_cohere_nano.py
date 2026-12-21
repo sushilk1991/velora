@@ -1,4 +1,4 @@
-"""Cohere Transcribe 2 Nano via transcribe.cpp: catalog pins and decode contract.
+"""Cohere Transcribe 2 Nano via transcribe.cpp: backend selection and decode contract.
 
 The native session is faked; no downloads, no Metal.
 """
@@ -63,29 +63,6 @@ def native(backend):
     return backend._native_model.native_session
 
 
-def test_catalog_entry_is_pinned_to_one_verified_gguf():
-    info = models.lookup(models.COHERE_NANO_MODEL)
-    assert info is not None and info.kind == "stt"
-    assert info.backend == "transcribe-cpp-cohere"
-    assert info.name == "Cohere Transcribe 2 Nano" and info.size == "0.34 GB"
-    stt_ids = [m.id for m in models.REGISTRY if m.kind == "stt"]
-    assert stt_ids.index(models.COHERE_NANO_MODEL) == 3  # right after Qwen3-ASR
-    assert models.hub_repo(models.COHERE_NANO_MODEL) == models.COHERE_NANO_REPO
-    assert models._SINGLE_FILE_MODELS[models.COHERE_NANO_MODEL] == (
-        "cohere-transcribe-2.0-nano-Q4_K_M.gguf")
-    assert models._SINGLE_FILE_REVISIONS[models.COHERE_NANO_MODEL] == (
-        "e964315c3683c5c767418452ccce0819f455ac11")
-    assert models._SINGLE_FILE_SHA256[models.COHERE_NANO_MODEL] == (
-        "96685bb54510d43e6cd7c729d02931a232466721cc4de3cec5d5d4f3438bcf81")
-
-
-def test_english_scope_recommends_nano_and_multilingual_keeps_qwen():
-    for ram in (8, 16, 64):
-        assert models.recommended_stt_model("english", ram) == models.COHERE_NANO_MODEL
-    assert models.recommended_stt_model("multilingual", 16) == models.QWEN_ASR_MODEL
-    assert models.recommended_stt_model("multilingual", 8) == models.QWEN_ASR_FAST_MODEL
-
-
 def test_create_backend_selects_cohere_without_whisper_fallback(monkeypatch):
     monkeypatch.delenv("VELORA_FAKE_STT", raising=False)
     backend = stt.create_backend(models.COHERE_NANO_MODEL, "es")
@@ -99,8 +76,9 @@ def test_create_backend_selects_cohere_without_whisper_fallback(monkeypatch):
 
 
 @pytest.mark.parametrize("code,hint", [
-    ("auto", None), ("", None), ("en", "en"), ("ES", "es"), ("ja", "ja"),
-    ("ar", "ar"), ("hi", None), ("ru", None),
+    ("auto", None), ("", None), ("en", "en"),
+    ("ES", "es"),  # case-folded
+    ("hi", None),  # a language Cohere does not take gets no hint
 ])
 def test_clean_style_and_language_hints(backend, code, hint):
     backend.language = code

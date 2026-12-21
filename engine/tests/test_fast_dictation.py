@@ -1,5 +1,4 @@
 """Fast dictation never invokes the writing model, including transliteration."""
-import numpy as np
 import pytest
 from velora_engine.config import Config
 from velora_engine import formatting, stt

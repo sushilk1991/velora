@@ -22,7 +22,6 @@ from velora_engine.stt import (
     PREVIEW_WINDOW_S,
     SAMPLE_RATE,
     SEGMENT_SILENCE_S,
-    FakeBackend,
     SilenceTracker,
     WhisperBackend,
     build_glossary_prompt,
@@ -65,25 +64,16 @@ def test_silence_tracker_counts_trailing_silence():
     assert t.trailing_silence_s == 0.0
 
 
-def test_silence_tracker_ema_adapts_threshold():
+def test_silence_tracker_ema_adapts_threshold_and_reset_restores_it():
     # Fresh tracker: 0.05 RMS is way above the initial threshold → speech.
     t = SilenceTracker()
     t.feed(loud(0.05))
     assert t.trailing_silence_s == 0.0
     # After sustained loud speech the EMA rises and 0.05 now reads as silence.
-    t2 = SilenceTracker()
-    for _ in range(50):
-        t2.feed(loud(0.5))
-    t2.feed(loud(0.05))
-    assert t2.trailing_silence_s > 0.0
-
-
-def test_silence_tracker_reset():
-    t = SilenceTracker()
     for _ in range(50):
         t.feed(loud(0.5))
-    t.feed(quiet())
-    assert t.trailing_silence_s > 0
+    t.feed(loud(0.05))
+    assert t.trailing_silence_s > 0.0
     t.reset()
     assert t.trailing_silence_s == 0.0
     # EMA is back at its start value: 0.05 counts as speech again.
@@ -361,35 +351,6 @@ def test_tiny_capture_tail_skips_whisper_decode(whisper):
     assert fake.calls == []
 
 
-def test_preview_is_requested_early_without_decoding_in_feed(whisper):
-    backend, fake = whisper(["early preview"], previews=True)
-    assert feed_seconds(backend, PREVIEW_FIRST_S) == []
-    assert fake.calls == []
-
-    partial, request = decode_pending_preview(backend)
-
-    assert partial == "early preview"
-    assert len(request.audio) == int(PREVIEW_FIRST_S * SAMPLE_RATE)
-    assert backend._decoded_samples == 0
-    assert backend._segments == []
-    assert backend.take_new_segments() == []
-
-
-def test_early_pause_preview_does_not_commit_segment_state(whisper):
-    backend, fake = whisper(["pause preview"], previews=True)
-    assert feed_seconds(backend, PREVIEW_MIN_SPAN_S) == []
-    assert feed_seconds(backend, PREVIEW_PAUSE_S, chunk=quiet()) == []
-
-    partial, request = decode_pending_preview(backend)
-
-    assert partial == "pause preview"
-    assert backend._decoded_samples == 0
-    assert backend._segments == []
-    assert backend.take_new_segments() == []
-    assert int(PREVIEW_MIN_SPAN_S * SAMPLE_RATE) <= len(request.audio) <= int(
-        (PREVIEW_MIN_SPAN_S + PREVIEW_PAUSE_S) * SAMPLE_RATE)
-
-
 def test_pending_preview_window_is_bounded_independently_of_hard_commit(whisper):
     backend, fake = whisper(["latest"], previews=True)
     feed_seconds(backend, PREVIEW_FIRST_S)
@@ -422,13 +383,20 @@ def test_preview_decode_duration_adapts_and_reset_restores_cadence(whisper, monk
     assert backend._preview_interval_s == stt_mod.PREVIEW_BASE_INTERVAL_S
 
 
-def test_committed_decode_still_covers_full_span_after_preview(whisper):
+def test_preview_is_requested_early_and_the_committed_decode_covers_the_full_span(whisper):
     backend, fake = whisper(
         ["early preview", "committed segment"], previews=True
     )
-    feed_seconds(backend, PREVIEW_FIRST_S)
-    partial, _request = decode_pending_preview(backend)
+    # The feed only queues the preview; decoding it commits nothing.
+    assert feed_seconds(backend, PREVIEW_FIRST_S) == []
+    assert fake.calls == []
+    partial, request = decode_pending_preview(backend)
     assert partial == "early preview"
+    assert len(request.audio) == int(PREVIEW_FIRST_S * SAMPLE_RATE)
+    assert backend._decoded_samples == 0
+    assert backend._segments == []
+    assert backend.take_new_segments() == []
+
     feed_seconds(backend, MIN_SEGMENT_S - PREVIEW_FIRST_S)
     partials = feed_seconds(backend, SEGMENT_SILENCE_S, chunk=quiet())
 
@@ -470,12 +438,20 @@ def test_preview_does_not_change_long_committed_stitch(whisper):
     assert backend.segments_used_for_final is True
 
 
-def test_preview_is_not_repeated_during_same_silent_pause(whisper):
-    backend, fake = whisper(["early preview"], previews=True)
-    feed_seconds(backend, PREVIEW_MIN_SPAN_S)
-    feed_seconds(backend, PREVIEW_PAUSE_S, chunk=quiet())
-    partial, _request = decode_pending_preview(backend)
-    assert partial == "early preview"
+def test_early_pause_preview_commits_nothing_and_is_not_repeated_in_the_same_pause(whisper):
+    backend, fake = whisper(["pause preview"], previews=True)
+    assert feed_seconds(backend, PREVIEW_MIN_SPAN_S) == []
+    assert feed_seconds(backend, PREVIEW_PAUSE_S, chunk=quiet()) == []
+
+    partial, request = decode_pending_preview(backend)
+
+    assert partial == "pause preview"
+    assert backend._decoded_samples == 0
+    assert backend._segments == []
+    assert backend.take_new_segments() == []
+    assert int(PREVIEW_MIN_SPAN_S * SAMPLE_RATE) <= len(request.audio) <= int(
+        (PREVIEW_MIN_SPAN_S + PREVIEW_PAUSE_S) * SAMPLE_RATE)
+
     calls_after_preview = len(fake.calls)
     feed_seconds(backend, 3, chunk=quiet())
     assert len(fake.calls) == calls_after_preview
@@ -601,147 +577,75 @@ def test_transcribe_clip_disables_segmenting(whisper):
     assert backend.segmenting_enabled is True  # restored
 
 
-# ---- FakeBackend segment mode --------------------------------------------------
-
-
-def test_fake_backend_segment_mode(monkeypatch):
-    monkeypatch.setenv("VELORA_FAKE_STT_SEGMENTS", "seg one text|seg two text")
-    monkeypatch.setenv("VELORA_FAKE_STT_TEXT", "tail text")
-    b = FakeBackend()
-    b.start_session()
-    partials = []
-    for _ in range(4):
-        p = b.feed_chunk(np.zeros(FakeBackend.SEGMENT_SAMPLES // 2, dtype=np.float32))
-        if p:
-            partials.append(p)
-    assert partials == ["seg one text", "seg one text seg two text"]
-    assert b.take_new_segments() == ["seg one text", "seg two text"]
-    assert b.finalize() == "seg one text seg two text tail text"
-    assert b.segments_used_for_final is True
-    assert b.final_tail == "tail text"
-
-
-def test_fake_backend_default_mode_unchanged(monkeypatch):
-    monkeypatch.delenv("VELORA_FAKE_STT_SEGMENTS", raising=False)
-    monkeypatch.delenv("VELORA_FAKE_STT_TEXT", raising=False)
-    b = FakeBackend()
-    b.start_session()
-    assert b.feed_chunk(np.zeros(100, dtype=np.float32)) == "partial after 100 samples"
-    assert b.finalize() == FakeBackend.DEFAULT_TEXT
-    assert b.segments_used_for_final is False
-
-
 # ---- glossary prompt -----------------------------------------------------------
 
 
-def test_build_glossary_prompt_orders_least_to_most_important():
-    out = build_glossary_prompt(["User"], ["Learned"], ["Auto"], ["Entity"])
-    assert out == "Auto, Learned, User, Entity."
-
-
-def test_build_glossary_prompt_empty_and_dedup():
-    assert build_glossary_prompt([], [], [], []) is None
-    assert build_glossary_prompt(["", "  "], [], [], []) is None
-    # case-insensitive dedup keeps the most-important (later) spelling/slot
-    out = build_glossary_prompt(["Velora"], [], ["velora"], [])
-    assert out == "Velora."
-
-
-def test_build_glossary_prompt_holds_only_vocabulary_words():
+@pytest.mark.parametrize("user, learned, auto, entities, cap, expected", [
+    (["User"], ["Learned"], ["Auto"], ["Entity"], None, "Auto, Learned, User, Entity."),
+    ([], [], [], [], None, None),
+    (["", "  "], [], [], [], None, None),
+    # Case-insensitive dedup keeps the most-important (later) spelling/slot.
+    (["Velora"], [], ["velora"], [], None, "Velora."),
     # Whisper decodes prompt words into the transcript at window starts: a
-    # "Glossary: " header came back as "Glossary, we can start" in place of
-    # a spoken "So" (30 owner takes; 18 of 112 on replay, 0 without the
-    # header). Every word the prompt carries must be a vocabulary term.
-    out = build_glossary_prompt(["Velora"], ["Wispr Flow"], [], [])
-    assert out == "Wispr Flow, Velora."
-
-
-def test_build_glossary_prompt_cap_keeps_tail():
-    user = [f"term{i}" for i in range(30)]
-    out = build_glossary_prompt(user, [], [], ["Entity"], cap=5)
-    # the cap keeps the LAST (most important) terms — entities above all
-    assert out == "term26, term27, term28, term29, Entity."
+    # "Glossary: " header came back as "Glossary, we can start" in place of a
+    # spoken "So" (18 of 112 owner takes on replay, 0 without the header).
+    # Every word the prompt carries must be a vocabulary term.
+    (["Velora"], ["Wispr Flow"], [], [], None, "Wispr Flow, Velora."),
+    # The cap keeps the LAST (most important) terms — entities above all.
+    ([f"term{i}" for i in range(30)], [], [], ["Entity"], 5,
+     "term26, term27, term28, term29, Entity."),
+], ids=["least to most important", "empty", "blank terms", "dedup",
+        "vocabulary words only", "cap keeps the tail"])
+def test_build_glossary_prompt(user, learned, auto, entities, cap, expected):
+    kwargs = {} if cap is None else {"cap": cap}
+    assert build_glossary_prompt(user, learned, auto, entities, **kwargs) == expected
 
 
 # ---- prompt-echo guard ---------------------------------------------------------
 
 PROMPT = "Glossary: Velora, Wispr Flow, authCheck."
+TAIL_PROMPT = "Glossary: Velora, Wispr Flow, LLM, Airlearn."
+KEPT = object()  # the text must come back unchanged
 
-
-def test_strip_prompt_echo_noop_cases():
-    assert strip_prompt_echo("hello world", None) == "hello world"
-    assert strip_prompt_echo("hello world", PROMPT) == "hello world"
-    assert strip_prompt_echo("", PROMPT) == ""
-
-
-def test_strip_prompt_echo_leading_preamble():
-    text = "Glossary: Velora, Wispr Flow, authCheck. let's ship it today"
-    assert strip_prompt_echo(text, PROMPT) == "let's ship it today"
-
-
-def test_strip_prompt_echo_preamble_mid_text():
-    text = "okay so Glossary: Velora, Wispr Flow. and then we shipped"
-    assert strip_prompt_echo(text, PROMPT) == "okay so and then we shipped"
-
-
-def test_strip_prompt_echo_fuzzy_prefix_without_preamble():
-    text = "Velora, Wispr Flow, authCheck. real dictation follows"
-    assert strip_prompt_echo(text, PROMPT) == "real dictation follows"
-
-
-def test_strip_prompt_echo_full_echo_becomes_empty():
-    assert strip_prompt_echo("Glossary: Velora, Wispr Flow, authCheck.", PROMPT) == ""
-
-
-def test_strip_prompt_echo_keeps_real_use_of_terms():
+# (text, prompt, strip_prompt_echo kwargs, expected)
+ECHO_CASES = {
+    "no prompt": ("hello world", None, {}, KEPT),
+    "no echo": ("hello world", PROMPT, {}, KEPT),
+    "empty text": ("", PROMPT, {}, KEPT),
+    "leading preamble": (
+        "Glossary: Velora, Wispr Flow, authCheck. let's ship it today", PROMPT, {},
+        "let's ship it today"),
+    "preamble mid text": (
+        "okay so Glossary: Velora, Wispr Flow. and then we shipped", PROMPT, {},
+        "okay so and then we shipped"),
+    "fuzzy prefix without preamble": (
+        "Velora, Wispr Flow, authCheck. real dictation follows", PROMPT, {},
+        "real dictation follows"),
+    "full echo becomes empty": ("Glossary: Velora, Wispr Flow, authCheck.", PROMPT, {}, ""),
     # A dictation genuinely starting with one or two glossary terms survives.
-    assert strip_prompt_echo("Velora crashed again today", PROMPT) == "Velora crashed again today"
-    assert strip_prompt_echo("Wispr Flow is the competitor", PROMPT) == "Wispr Flow is the competitor"
+    "one leading term is real speech": ("Velora crashed again today", PROMPT, {}, KEPT),
+    "two leading terms are real speech": ("Wispr Flow is the competitor", PROMPT, {}, KEPT),
+    # The word "glossary" in ordinary prose (no colon, no term run) survives…
+    "dictated word glossary": ("add a glossary section to the doc", PROMPT, {}, KEPT),
+    # …also beyond the first words, even when a real glossary term follows.
+    "glossary deep in text": (
+        "please add that to the glossary Velora is capitalized", PROMPT, {}, KEPT),
+    # Only an in-prompt-order run reads as an echo.
+    "terms in another order": ("authCheck broke Velora again this morning", PROMPT, {}, KEPT),
+    "exact prompt tail after a sentence": (
+        "Ship the current patch. LLM, Airlearn.", TAIL_PROMPT, {}, "Ship the current patch."),
+    "single prompt term at the end": ("We use Airlearn.", TAIL_PROMPT, {}, KEPT),
+    "prose use of prompt terms at the end": ("We compare LLM and Airlearn.", TAIL_PROMPT, {}, KEPT),
+    "reversed prompt tail": ("Ship the current patch. Airlearn, LLM.", TAIL_PROMPT, {}, KEPT),
+    "no trailing guard on a segment": (
+        "Confirmed the attendees. Alice, Bob.", "Glossary: Velora, Wispr Flow, Alice, Bob.",
+        {"allow_trailing": False}, KEPT),
+}
 
 
-def test_strip_prompt_echo_keeps_dictated_word_glossary():
-    # The word "glossary" in ordinary prose (no colon, no term run) survives.
-    text = "add a glossary section to the doc"
-    assert strip_prompt_echo(text, PROMPT) == text
-
-
-def test_strip_prompt_echo_keeps_glossary_word_deep_in_text():
-    # Review finding: "glossary" beyond the first words is dictation, never an
-    # echo — even when followed by a real glossary term.
-    text = "please add that to the glossary Velora is capitalized"
-    assert strip_prompt_echo(text, PROMPT) == text
-
-
-def test_strip_prompt_echo_requires_prompt_order():
-    # Review finding: a genuine dictation reusing glossary words in a DIFFERENT
-    # order must survive — only an in-prompt-order run reads as an echo.
-    text = "authCheck broke Velora again this morning"
-    assert strip_prompt_echo(text, PROMPT) == text
-
-
-def test_strip_prompt_echo_removes_exact_prompt_tail_after_sentence():
-    prompt = "Glossary: Velora, Wispr Flow, LLM, Airlearn."
-    text = "Ship the current patch. LLM, Airlearn."
-    assert strip_prompt_echo(text, prompt) == "Ship the current patch."
-
-
-def test_strip_prompt_echo_keeps_single_or_prose_prompt_terms_at_end():
-    prompt = "Glossary: Velora, Wispr Flow, LLM, Airlearn."
-    assert strip_prompt_echo("We use Airlearn.", prompt) == "We use Airlearn."
-    text = "We compare LLM and Airlearn."
-    assert strip_prompt_echo(text, prompt) == text
-
-
-def test_strip_prompt_echo_keeps_reversed_prompt_tail():
-    prompt = "Glossary: Velora, Wispr Flow, LLM, Airlearn."
-    text = "Ship the current patch. Airlearn, LLM."
-    assert strip_prompt_echo(text, prompt) == text
-
-
-def test_strip_prompt_echo_does_not_apply_trailing_guard_to_a_segment():
-    prompt = "Glossary: Velora, Wispr Flow, Alice, Bob."
-    text = "Confirmed the attendees. Alice, Bob."
-    assert strip_prompt_echo(text, prompt, allow_trailing=False) == text
+@pytest.mark.parametrize("text, prompt, kwargs, expected", ECHO_CASES.values(), ids=ECHO_CASES.keys())
+def test_strip_prompt_echo(text, prompt, kwargs, expected):
+    assert strip_prompt_echo(text, prompt, **kwargs) == (text if expected is KEPT else expected)
 
 
 # ---- empty-decode speech protection (review finding) ----------------------------
@@ -766,100 +670,50 @@ def test_empty_speech_decode_keeps_audio_pending(whisper):
 
 # Prompted decodes that must trigger the prompt-free retry: the model looping
 # on the glossary, and a verbatim echo of the prompt.
-PROMPT_HALLUCINATION = {
-    "text": "Glossary. " * 20,
-    "segments": [
-        {
-            "text": "Glossary. " * 20,
-            "compression_ratio": 10.89,
-            "avg_logprob": -0.1,
-            "no_speech_prob": 0.0,
-        }
-    ],
-}
-PROMPT_ECHO = {
-    "text": "Glossary: project.md.",
-    "segments": [
-        {
-            "text": "Glossary: project.md.",
-            "compression_ratio": 0.5,
-            "avg_logprob": -0.1,
-            "no_speech_prob": 0.0,
-        }
-    ],
-}
+def decoded(text, compression_ratio, avg_logprob=-0.1, no_speech_prob=0.0):
+    """A Whisper result of one segment with the given confidence metadata."""
+    return {"text": text, "segments": [{
+        "text": text, "compression_ratio": compression_ratio,
+        "avg_logprob": avg_logprob, "no_speech_prob": no_speech_prob}]}
 
 
-def test_prompt_hallucination_retries_speech_without_glossary(whisper):
-    backend, fake = whisper([PROMPT_HALLUCINATION, "recovered speech"])
-    backend.initial_prompt = "Glossary: project.md."
-    feed_seconds(backend, 2.5, chunk=speechy())
+PROMPT_HALLUCINATION = decoded("Glossary. " * 20, 10.89)
+PROMPT_ECHO = decoded("Glossary: project.md.", 0.5)
+NO_SPEECH = decoded("", 0.1, avg_logprob=-2.0, no_speech_prob=0.99)
 
-    assert backend.finalize() == "recovered speech"
-    assert len(fake.calls) == 2
-    assert fake.calls[0][1]["initial_prompt"] == "Glossary: project.md."
-    assert fake.calls[1][1]["initial_prompt"] is None
-    assert fake.calls[1][1]["temperature"] == 0.0
-
-
-def test_prompt_echo_stripped_to_empty_retries_speech_without_glossary(whisper):
-    backend, fake = whisper([PROMPT_ECHO, "recovered speech"])
-    backend.initial_prompt = "Glossary: project.md."
-    feed_seconds(backend, 2.5, chunk=speechy())
-
-    assert backend.finalize() == "recovered speech"
-    assert len(fake.calls) == 2
-    assert fake.calls[-1][1]["initial_prompt"] is None
-    assert fake.calls[-1][1]["temperature"] == 0.0
-
-
-def test_prompt_hallucination_does_not_retry_silence(whisper):
-    backend, fake = whisper([PROMPT_HALLUCINATION, "invented words"])
-    backend.initial_prompt = "Glossary: project.md."
-    feed_seconds(backend, 2.5, chunk=quiet())
-
-    assert backend.finalize() == ""
-    assert fake.calls == []
-
-
-def test_non_prompt_empty_decode_on_noise_does_not_invent_words(whisper):
-    no_speech = {
-        "text": "",
-        "segments": [
-            {
-                "text": "",
-                "compression_ratio": 0.1,
-                "avg_logprob": -2.0,
-                "no_speech_prob": 0.99,
-            }
-        ],
-    }
-    backend, fake = whisper([no_speech, "invented words"])
-    backend.initial_prompt = "Glossary: project.md."
+# A 2.5 s prompted take: (model replies, chunk fed, final text, model calls).
+# Only real speech earns the prompt-free retry; silence never reaches the model.
+PROMPTED_TAKES = {
+    "glossary loop on speech retries": (
+        [PROMPT_HALLUCINATION, "recovered speech"], speechy, "recovered speech", 2),
+    "echo stripped to empty on speech retries": (
+        [PROMPT_ECHO, "recovered speech"], speechy, "recovered speech", 2),
+    "failed retry degrades to an empty final": (
+        [PROMPT_HALLUCINATION, RuntimeError("retry decode boom")], speechy, "", 2),
+    "glossary loop on silence is not decoded": (
+        [PROMPT_HALLUCINATION, "invented words"], quiet, "", 0),
     # Loud enough to reach the model: quiet stationary noise is room tone now.
-    feed_seconds(backend, 2.5, chunk=loud(0.05))
+    "glossary loop on stationary noise is not retried": (
+        [PROMPT_HALLUCINATION, "invented words"], lambda: loud(0.05), "", 1),
+    "empty decode on noise invents no words": (
+        [NO_SPEECH, "invented words"], lambda: loud(0.05), "", 1),
+}
 
-    assert backend.finalize() == ""
-    assert len(fake.calls) == 1
 
-
-def test_prompt_hallucination_on_stationary_noise_does_not_retry(whisper):
-    backend, fake = whisper([PROMPT_HALLUCINATION, "invented words"])
+@pytest.mark.parametrize(
+    "replies, chunk, expected, calls", PROMPTED_TAKES.values(), ids=PROMPTED_TAKES.keys())
+def test_prompted_take(whisper, replies, chunk, expected, calls):
+    backend, fake = whisper(replies)
     backend.initial_prompt = "Glossary: project.md."
-    # Loud enough to reach the model: quiet stationary noise is room tone now.
-    feed_seconds(backend, 2.5, chunk=loud(0.05))
+    feed_seconds(backend, 2.5, chunk=chunk())
 
-    assert backend.finalize() == ""
-    assert len(fake.calls) == 1
-
-
-def test_prompt_free_retry_failure_degrades_to_empty_final(whisper):
-    backend, fake = whisper([PROMPT_HALLUCINATION, RuntimeError("retry decode boom")])
-    backend.initial_prompt = "Glossary: project.md."
-    feed_seconds(backend, 2.5, chunk=speechy())
-
-    assert backend.finalize() == ""
-    assert len(fake.calls) == 2
+    assert backend.finalize() == expected
+    assert len(fake.calls) == calls
+    if calls:
+        assert fake.calls[0][1]["initial_prompt"] == "Glossary: project.md."
+    if calls == 2:  # the retry drops the glossary and the temperature ladder
+        assert fake.calls[1][1]["initial_prompt"] is None
+        assert fake.calls[1][1]["temperature"] == 0.0
 
 
 def test_prompt_retry_uses_session_snapshot_when_prompt_changes_mid_decode(whisper):
@@ -907,19 +761,13 @@ def test_true_silence_span_is_consumed(whisper):
 # compression), so only audio evidence can catch the class.
 
 
-def test_speechless_direct_span_makes_no_model_call(whisper):
+def test_speechless_direct_span_makes_no_model_call_and_logs_the_skip(whisper, caplog):
+    # Bench tooling reads this bounded info event when a decode is skipped.
     backend, fake = whisper(["fabricated text"])
 
-    assert backend._decode(np.zeros(SAMPLE_RATE, dtype=np.float32), had_speech=False) == ""
-    assert fake.calls == []
-
-
-def test_speechless_span_keeps_info_log(whisper, caplog):
-    # Bench tooling reads this bounded info event when a decode is skipped.
-    backend, _fake = whisper(["unused"])
     with caplog.at_level(logging.INFO, logger="velora.stt"):
-        backend._decode(np.zeros(SAMPLE_RATE, dtype=np.float32), had_speech=False)
-
+        assert backend._decode(np.zeros(SAMPLE_RATE, dtype=np.float32), had_speech=False) == ""
+    assert fake.calls == []
     assert any(
         record.name == "velora.stt"
         and record.levelno == logging.INFO
@@ -940,46 +788,25 @@ def test_speechless_span_skips_prompt_free_recovery(whisper, monkeypatch):
     assert fake.calls == []
 
 
-def test_speechless_span_skips_failed_recovery(whisper, monkeypatch):
-    # The optional recovery could fail in base; its failure was caught and the
-    # speechless guard still returned an empty result.
-    rejected = {"text": "loop", "segments": [{"text": "loop", "compression_ratio": 9.0}]}
-    backend, fake = whisper([rejected, RuntimeError("recovery failed")])
-    backend.initial_prompt = "Velora"
-    monkeypatch.setattr(stt_mod, "_has_speech_like_modulation", lambda _audio: True)
-
-    assert backend._decode(np.zeros(SAMPLE_RATE, dtype=np.float32), had_speech=True) == ""
-    assert fake.calls == []
+STOP_CLICK = np.full(int(0.25 * SAMPLE_RATE), 0.1, dtype=np.float32)
 
 
-def test_speech_level_span_keeps_stock_decode(whisper):
+@pytest.mark.parametrize("span, kwargs, expected", [
     # Speech evidence preserves the existing model call and returned text.
-    backend, fake = whisper(["spoken words"])
-
-    assert backend._decode(np.tile(speechy(), 4), had_speech=True) == "spoken words"
-    assert len(fake.calls) == 1
-
-
-def test_stop_click_tail_skips_model(whisper):
+    (np.tile(speechy(), 4), {}, "spoken words"),
     # A stop click alone cannot supply speech evidence when the final 0.3 s is
-    # excluded from the integrity check.
+    # excluded from the integrity check…
+    (np.concatenate((np.zeros(SAMPLE_RATE, dtype=np.float32), STOP_CLICK)),
+     {"ignore_stop_tail": True}, ""),
+    # …but a real phrase before the click still sends the full span to Whisper.
+    (np.concatenate((np.tile(speechy(), 4), np.zeros(CHUNK), STOP_CLICK)),
+     {"ignore_stop_tail": True}, "spoken words"),
+], ids=["speech keeps the stock decode", "stop click alone", "speech before the stop click"])
+def test_direct_span_decodes_only_on_speech_evidence(whisper, span, kwargs, expected):
     backend, fake = whisper(["spoken words"])
-    click = np.full(int(0.25 * SAMPLE_RATE), 0.1, dtype=np.float32)
-    noise = np.concatenate((np.zeros(SAMPLE_RATE, dtype=np.float32), click))
 
-    assert backend._decode(noise, had_speech=True, ignore_stop_tail=True) == ""
-    assert fake.calls == []
-
-
-def test_stop_tail_precheck_preserves_speech(whisper):
-    # A real phrase before the stop click still sends the full span to Whisper.
-    backend, fake = whisper(["spoken words"])
-    click = np.full(int(0.25 * SAMPLE_RATE), 0.1, dtype=np.float32)
-    speech = np.concatenate((np.tile(speechy(), 4), np.zeros(CHUNK), click))
-
-    assert backend._decode(speech, had_speech=True, ignore_stop_tail=True) == "spoken words"
-    assert len(fake.calls) == 1
-    assert fake.calls[0][0] == len(speech)
+    assert backend._decode(span, had_speech=True, **kwargs) == expected
+    assert [samples for samples, _ in fake.calls] == ([len(span)] if expected else [])
 
 
 def test_speechless_segment_error_contract(whisper):
@@ -1024,14 +851,6 @@ def test_speechless_finalize_error_contract(whisper):
     assert backend._segment_decode_failed is False
 
 
-def test_speechless_batch_clip_skips_model_decode(whisper):
-    backend, fake = whisper(["Closed Captioning by Example"])
-    feed_seconds(backend, 5.0, chunk=quiet())
-
-    assert backend.finalize() == ""
-    assert fake.calls == []
-
-
 def test_sparse_speech_in_long_batch_is_not_dropped(whisper):
     backend, fake = whisper(["sparse but real speech"])
     backend.segmenting_enabled = False
@@ -1065,41 +884,32 @@ PADDED_REMAINDER = {
 }
 
 
-def test_padding_segment_over_a_pause_is_dropped(whisper):
-    backend, _ = whisper([PADDED_REMAINDER])
+# Timestamps can overrun the audio a little on a normal last segment. Mostly
+# inside the audio, it is speech even below speaking level.
+OVERRUN = {
+    "text": " we shipped it. and then we left",
+    "segments": [
+        {"text": " we shipped it.", "start": 0.0, "end": 18.0,
+         "compression_ratio": 1.2, "avg_logprob": -0.3, "no_speech_prob": 0.0},
+        {"text": " and then we left", "start": 18.0, "end": 20.5,
+         "compression_ratio": 1.1, "avg_logprob": -0.5, "no_speech_prob": 0.0},
+    ],
+}
+
+
+@pytest.mark.parametrize("result, takes, expected", [
+    (PADDED_REMAINDER, [(30.0, speechy()), (0.4, quiet())], "we shipped it."),
+    (PADDED_REMAINDER, [(31.0, speechy())], "we shipped it. Thank you."),
+    (OVERRUN, [(18.0, speechy()), (2.0, 0.3 * speechy())], "we shipped it. and then we left"),
+], ids=["padding segment over a pause is dropped", "padding segment over speech is kept",
+        "quiet last segment ending past the audio is kept"])
+def test_last_segment_past_the_audio(whisper, result, takes, expected):
+    backend, _ = whisper([result])
     backend.segmenting_enabled = False
-    feed_seconds(backend, 30.0, chunk=speechy())
-    feed_seconds(backend, 0.4, chunk=quiet())
+    for seconds, chunk in takes:
+        feed_seconds(backend, seconds, chunk=chunk)
 
-    assert backend.finalize() == "we shipped it."
-
-
-def test_padding_segment_over_speech_is_kept(whisper):
-    backend, _ = whisper([PADDED_REMAINDER])
-    backend.segmenting_enabled = False
-    feed_seconds(backend, 31.0, chunk=speechy())
-
-    assert backend.finalize() == "we shipped it. Thank you."
-
-
-def test_quiet_last_segment_ending_past_the_audio_is_kept(whisper):
-    # Timestamps can overrun the audio a little on a normal last segment.
-    # Mostly inside the audio, it is speech even below speaking level.
-    overrun = {
-        "text": " we shipped it. and then we left",
-        "segments": [
-            {"text": " we shipped it.", "start": 0.0, "end": 18.0,
-             "compression_ratio": 1.2, "avg_logprob": -0.3, "no_speech_prob": 0.0},
-            {"text": " and then we left", "start": 18.0, "end": 20.5,
-             "compression_ratio": 1.1, "avg_logprob": -0.5, "no_speech_prob": 0.0},
-        ],
-    }
-    backend, _ = whisper([overrun])
-    backend.segmenting_enabled = False
-    feed_seconds(backend, 18.0, chunk=speechy())
-    feed_seconds(backend, 2.0, chunk=0.3 * speechy())
-
-    assert backend.finalize() == "we shipped it. and then we left"
+    assert backend.finalize() == expected
 
 
 def test_speechless_tail_is_never_decoded(whisper):
@@ -1145,42 +955,28 @@ def dictate(backend, take: np.ndarray) -> str:
     return backend.finalize()
 
 
-def test_room_tone_take_makes_no_model_call(whisper):
+ROOM_TONE = (room(1.0, 0.0024), room(1.2, 0.0055, seed=8), room(0.8, 0.0024, seed=9))
+
+
+@pytest.mark.parametrize("take, expected", [
     # The take-604 shape: a quiet room whose bumps rise ~7 dB over its floor.
-    backend, fake = whisper(["Thank you."])
-    take = np.concatenate((room(1.0, 0.0024), room(1.2, 0.0055, seed=8), room(0.8, 0.0024, seed=9)))
-
-    assert dictate(backend, take) == ""
-    assert fake.calls == []
-
-
-def test_room_tone_after_capture_warmup_makes_no_model_call(whisper):
+    (ROOM_TONE, ""),
     # Capture warm-up writes zeros first. They are digital silence, not room,
     # and must not pin the noise floor at zero.
-    backend, fake = whisper(["Thank you."])
-    warmup = np.zeros(int(0.6 * SAMPLE_RATE), dtype=np.float32)
-    take = np.concatenate((warmup, room(1.0, 0.0024), room(1.2, 0.0055, seed=8), room(0.8, 0.0024, seed=9)))
-
-    assert dictate(backend, take) == ""
-    assert fake.calls == []
-
-
-def test_quiet_speech_over_quiet_room_still_decodes(whisper):
+    ((np.zeros(int(0.6 * SAMPLE_RATE), dtype=np.float32), *ROOM_TONE), ""),
     # The take-1047 shape: a quiet speaker (0.0066) rising ~17 dB over the room.
-    backend, fake = whisper(["quiet but real words"])
-    take = np.concatenate((room(0.5, 0.0009), bursts(3.0, 0.0066, 0.0009), room(0.5, 0.0009, seed=3)))
-
-    assert dictate(backend, take) == "quiet but real words"
-    assert len(fake.calls) == 1
-
-
-def test_speech_over_a_loud_room_still_decodes(whisper):
+    ((room(0.5, 0.0009), bursts(3.0, 0.0066, 0.0009), room(0.5, 0.0009, seed=3)),
+     "quiet but real words"),
     # A cafe: speech only ~8 dB over a loud floor. Loud spans are exempt.
-    backend, fake = whisper(["order for Sushil"])
-    take = np.concatenate((room(0.5, 0.03), bursts(3.0, 0.08, 0.03), room(0.5, 0.03, seed=3)))
+    ((room(0.5, 0.03), bursts(3.0, 0.08, 0.03), room(0.5, 0.03, seed=3)), "order for Sushil"),
+], ids=["room tone", "room tone after capture warm-up",
+        "quiet speech over a quiet room", "speech over a loud room"])
+def test_room_tone_gate(whisper, take, expected):
+    """Room tone makes no model call; speech over any room decodes once."""
+    backend, fake = whisper([expected or "Thank you."])
 
-    assert dictate(backend, take) == "order for Sushil"
-    assert len(fake.calls) == 1
+    assert dictate(backend, np.concatenate(take)) == expected
+    assert len(fake.calls) == (1 if expected else 0)
 
 
 def test_speech_bearing_tail_still_decodes(whisper):

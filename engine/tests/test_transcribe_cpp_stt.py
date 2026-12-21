@@ -5,6 +5,7 @@ from types import SimpleNamespace
 import sys
 
 import numpy as np
+import pytest
 
 from velora_engine import models
 import velora_engine.stt as stt_mod
@@ -123,29 +124,33 @@ class FakeNativeModel:
         type(self).close_calls += 1
 
 
-def test_transcribe_cpp_backend_preserves_language_prompt_and_guard_surface(
-    monkeypatch,
-):
-    fake_module = SimpleNamespace(
-        Model=FakeNativeModel,
-        WhisperRunOptions=FakeWhisperRunOptions,
-    )
-    monkeypatch.setitem(sys.modules, "transcribe_cpp", fake_module)
-    monkeypatch.setattr(
-        models,
-        "ensure_downloaded",
-        lambda model_id: "/cache/whisper-large-v3-turbo-Q8_0.gguf",
-    )
-    backend = TranscribeCppWhisperBackend(models.TRANSCRIBE_CPP_Q8_MODEL, "hi")
+@pytest.fixture
+def native(monkeypatch):
+    """The fake transcribe.cpp runtime with a cached model; returns a backend factory."""
+    monkeypatch.setitem(sys.modules, "transcribe_cpp", SimpleNamespace(
+        Model=FakeNativeModel, WhisperRunOptions=FakeWhisperRunOptions))
+    monkeypatch.setattr(models, "ensure_downloaded", lambda _model_id: "/cache/q8.gguf")
 
-    backend.load()
-    backend.initial_prompt = "Glossary: Velora, SwiftUI."
+    def make(*language):
+        backend = TranscribeCppWhisperBackend(models.TRANSCRIBE_CPP_Q8_MODEL, *language)
+        backend.load()
+        return backend
+
+    return make
+
+
+def dictate(backend, pcm=None) -> str:
     backend.start_session()
-    backend.feed_chunk(np.full(16_000, 0.1, dtype=np.float32))
+    backend.feed_chunk(np.full(16_000, 0.1, dtype=np.float32) if pcm is None else pcm)
+    return backend.finalize()
 
-    assert backend.finalize() == "Velora uses SwiftUI"
-    assert FakeNativeModel.last_path == "/cache/whisper-large-v3-turbo-Q8_0.gguf"
-    assert FakeNativeModel.last_session is not None
+
+def test_transcribe_cpp_backend_preserves_language_prompt_and_guard_surface(native):
+    backend = native("hi")
+    backend.initial_prompt = "Glossary: Velora, SwiftUI."
+
+    assert dictate(backend) == "Velora uses SwiftUI"
+    assert FakeNativeModel.last_path == "/cache/q8.gguf"
     _audio, call = FakeNativeModel.last_session.calls[0]
     assert call["language"] == "hi"
     assert call["timestamps"] == "segment"
@@ -155,88 +160,38 @@ def test_transcribe_cpp_backend_preserves_language_prompt_and_guard_surface(
     }
 
 
-def test_transcribe_cpp_backend_passes_none_for_automatic_language(monkeypatch):
-    fake_module = SimpleNamespace(
-        Model=FakeNativeModel,
-        WhisperRunOptions=FakeWhisperRunOptions,
-    )
-    monkeypatch.setitem(sys.modules, "transcribe_cpp", fake_module)
-    monkeypatch.setattr(models, "ensure_downloaded", lambda _model_id: "/cache/q8.gguf")
-    backend = TranscribeCppWhisperBackend(models.TRANSCRIBE_CPP_Q8_MODEL, "auto")
+def test_transcribe_cpp_backend_passes_none_for_automatic_language(native):
+    dictate(native("auto"))
 
-    backend.load()
-    backend.start_session()
-    backend.feed_chunk(np.full(16_000, 0.1, dtype=np.float32))
-    backend.finalize()
-
-    assert FakeNativeModel.last_session is not None
     assert FakeNativeModel.last_session.calls[0][1]["language"] is None
 
 
-def test_transcribe_cpp_backend_closes_native_handles_in_dependency_order(monkeypatch):
-    fake_module = SimpleNamespace(
-        Model=FakeNativeModel,
-        WhisperRunOptions=FakeWhisperRunOptions,
-    )
-    monkeypatch.setitem(sys.modules, "transcribe_cpp", fake_module)
-    monkeypatch.setattr(models, "ensure_downloaded", lambda _model_id: "/cache/q8.gguf")
-    backend = TranscribeCppWhisperBackend(models.TRANSCRIBE_CPP_Q8_MODEL)
-    backend.load()
+def test_transcribe_cpp_backend_closes_native_handles_in_dependency_order(native):
+    backend = native()
     session = FakeNativeModel.last_session
 
     backend.close()
     backend.close()
 
-    assert session is not None
     assert session.close_calls == 1
     assert FakeNativeModel.close_calls == 1
 
 
-def test_transcribe_cpp_backend_keeps_compression_hallucination_guard(
-    monkeypatch,
-):
-    fake_module = SimpleNamespace(
-        Model=FakeNativeModel,
-        WhisperRunOptions=FakeWhisperRunOptions,
-    )
-    monkeypatch.setitem(sys.modules, "transcribe_cpp", fake_module)
-    monkeypatch.setattr(models, "ensure_downloaded", lambda _model_id: "/cache/q8.gguf")
+def test_transcribe_cpp_backend_keeps_compression_hallucination_guard(native, monkeypatch):
     monkeypatch.setattr(FakeNativeSession, "result_text", "Velora " * 100)
-    backend = TranscribeCppWhisperBackend(models.TRANSCRIBE_CPP_Q8_MODEL)
 
-    backend.load()
-    backend.start_session()
-    backend.feed_chunk(np.full(16_000, 0.1, dtype=np.float32))
-
-    assert backend.finalize() == ""
+    assert dictate(native()) == ""
 
 
-def test_transcribe_cpp_prompt_free_retry_disables_temperature_fallback(
-    monkeypatch,
-):
-    fake_module = SimpleNamespace(
-        Model=FakeNativeModel,
-        WhisperRunOptions=FakeWhisperRunOptions,
-    )
-    monkeypatch.setitem(sys.modules, "transcribe_cpp", fake_module)
-    monkeypatch.setattr(models, "ensure_downloaded", lambda _model_id: "/cache/q8.gguf")
+def test_transcribe_cpp_prompt_free_retry_disables_temperature_fallback(native, monkeypatch):
     monkeypatch.setattr(
-        FakeNativeSession,
-        "result_texts",
-        ["Glossary: Velora.", "Velora works"],
-    )
-    backend = TranscribeCppWhisperBackend(models.TRANSCRIBE_CPP_Q8_MODEL)
-
-    backend.load()
+        FakeNativeSession, "result_texts", ["Glossary: Velora.", "Velora works"])
+    backend = native()
     backend.initial_prompt = "Glossary: Velora."
-    backend.start_session()
     carrier = np.sin(np.linspace(0, 200 * np.pi, 16_000)).astype(np.float32)
     envelope = np.concatenate((np.full(8_000, 0.02), np.full(8_000, 0.1)))
-    speech_like = carrier * envelope
-    backend.feed_chunk(speech_like)
 
-    assert backend.finalize() == "Velora works"
-    assert FakeNativeModel.last_session is not None
+    assert dictate(backend, carrier * envelope) == "Velora works"
     calls = FakeNativeModel.last_session.calls
     assert len(calls) == 2
     assert calls[1][1]["family"].values == {

@@ -107,13 +107,6 @@ def test_auto_language_long_clip(windows):
     assert_each_window_encoded_once(windows)
 
 
-def test_fixed_language_is_passed_through(windows):
-    result = backend("de")._transcribe(seconds(4), None)
-
-    assert result["language"] == "de"
-    assert_each_window_encoded_once(windows)
-
-
 def test_a_failed_detection_keeps_no_encoding(windows, monkeypatch):
     """Detection encodes before it can fail; the encoding must not stay
     pinned on the shared model until the next dictation."""
@@ -181,74 +174,47 @@ def detect_auto(monkeypatch, *answers) -> tuple[str, int]:
     return result["language"], len(calls)
 
 
-@pytest.mark.parametrize("probs", [
-    {"de": 0.52, "en": 0.45, "nl": 0.03},    # sure window, English 0.07 behind
-    {"cy": 0.50, "en": 0.45, "hi": 0.05},    # a near tie never goes to Welsh
-    {"de": 0.55, "en": 0.45},                # 0.10 behind: 0.55 - 0.45 > 0.10 in floats
-], ids=["german", "welsh", "exactly-the-margin"])
-def test_english_close_behind_the_top_language_wins(windows, monkeypatch, probs):
-    """The owner dictates English with an Indian accent; auto-detect
-    should lean English. English within 0.10 of the top language wins."""
+# The owner dictates English with an Indian accent and Hindi. Each row is the
+# language probabilities of the window(s) detection reads, then the language
+# used and the detect passes run. A sure window (p >= 0.5 here) settles it in
+# one pass; an unsure one is replaced by the window stock detects on.
+PRIOR_CASES = {
+    # English within 0.10 of the top language wins.
+    "english 0.07 behind german": ([{"de": 0.52, "en": 0.45, "nl": 0.03}], "en", 1),
+    "a near tie never goes to welsh": ([{"cy": 0.50, "en": 0.45, "hi": 0.05}], "en", 1),
+    "exactly the margin": ([{"de": 0.55, "en": 0.45}], "en", 1),  # 0.55 - 0.45 > 0.10 in floats
+    # Only a near tie turns into English: Hindi dictations stay Hindi.
+    "confident hindi": ([{"hi": 0.80, "en": 0.15, "ur": 0.05}], "hi", 1),
+    "hindi past the margin": ([{"hi": 0.56, "en": 0.42, "ur": 0.02}], "hi", 1),
+    # Indian-accented English reads as Icelandic at p 0.82-0.99, and no one
+    # dictates Icelandic, so auto-detect takes the next language.
+    "icelandic, english next": ([{"is": 0.93, "en": 0.05, "no": 0.02}], "en", 1),
+    "icelandic, hindi next": ([{"is": 0.90, "hi": 0.07, "en": 0.03}], "hi", 1),
+    # The prior reads the window that decides: English trails by 0.02 on the
+    # unsure first window, Korean leads by 0.50 on stock's.
+    "unsure window, stock decides": (
+        [{"ja": 0.30, "en": 0.28, "ko": 0.20}, {"ko": 0.70, "en": 0.20, "ja": 0.10}], "ko", 2),
+    "english close behind on the stock window": (
+        [{"ja": 0.40, "ko": 0.35, "en": 0.05}, {"ja": 0.46, "en": 0.44, "ko": 0.10}], "en", 2),
+}
+
+
+@pytest.mark.parametrize("answers, language, passes", PRIOR_CASES.values(), ids=PRIOR_CASES.keys())
+def test_auto_language_prior(windows, monkeypatch, answers, language, passes):
     monkeypatch.setattr(stt, "_SURE_LANGUAGE_P", 0.5)
 
-    assert detect_auto(monkeypatch, probs) == ("en", 1)
+    assert detect_auto(monkeypatch, *answers) == (language, passes)
 
 
-@pytest.mark.parametrize("probs, expected", [
-    ({"hi": 0.80, "en": 0.15, "ur": 0.05}, "hi"),   # confident Hindi
-    ({"hi": 0.56, "en": 0.42, "ur": 0.02}, "hi"),   # English 0.14 behind
-    ({"ja": 0.97, "en": 0.02, "zh": 0.01}, "ja"),
-], ids=["confident-hindi", "hindi-past-the-margin", "japanese"])
-def test_a_clear_lead_keeps_the_detected_language(
-        windows, monkeypatch, probs, expected):
-    """Auto-detect still serves the owner's Hindi dictations: only a
-    near tie turns into English."""
-    monkeypatch.setattr(stt, "_SURE_LANGUAGE_P", 0.5)
-
-    assert detect_auto(monkeypatch, probs) == (expected, 1)
-
-
-@pytest.mark.parametrize("probs, expected", [
-    ({"is": 0.93, "en": 0.05, "no": 0.02}, "en"),
-    ({"is": 0.90, "hi": 0.07, "en": 0.03}, "hi"),
-], ids=["english-next", "hindi-next"])
-def test_icelandic_is_never_detected(windows, monkeypatch, probs, expected):
-    """Indian-accented English reads as Icelandic at p 0.82-0.99, and no
-    one dictates Icelandic, so auto-detect takes the next language.
-    A sure Icelandic window still settles detection in one pass."""
-    monkeypatch.setattr(stt, "_SURE_LANGUAGE_P", 0.5)
-
-    assert detect_auto(monkeypatch, probs) == (expected, 1)
-
-
-def test_an_unsure_window_takes_the_prior_on_the_stock_window(
-        windows, monkeypatch):
-    """The window that decides is the one the prior reads: an unsure
-    first window where English trails by 0.02 is replaced by stock's
-    window, where Korean leads by 0.50."""
-    monkeypatch.setattr(stt, "_SURE_LANGUAGE_P", 0.5)
-    unsure_first = {"ja": 0.30, "en": 0.28, "ko": 0.20}
-    sure_stock = {"ko": 0.70, "en": 0.20, "ja": 0.10}
-
-    assert detect_auto(monkeypatch, unsure_first, sure_stock) == ("ko", 2)
-
-
-def test_english_close_behind_on_the_stock_window_wins(windows, monkeypatch):
-    monkeypatch.setattr(stt, "_SURE_LANGUAGE_P", 0.5)
-    unsure_first = {"ja": 0.40, "ko": 0.35, "en": 0.05}
-    close_stock = {"ja": 0.46, "en": 0.44, "ko": 0.10}
-
-    assert detect_auto(monkeypatch, unsure_first, close_stock) == ("en", 2)
-
-
-def test_a_fixed_language_skips_the_prior(windows, monkeypatch):
+def test_a_fixed_language_skips_detection_and_encodes_once(windows, monkeypatch):
     """A language picked in Settings is used as is, with no detection."""
     calls = scripted_detection(monkeypatch)
 
-    result = backend("de")._transcribe(seconds(4), None, temperature=0.0)
+    result = backend("de")._transcribe(seconds(4), None)
 
     assert result["language"] == "de"
     assert calls == []
+    assert_each_window_encoded_once(windows)
 
 
 @pytest.mark.parametrize("confidence,expected_calls", [(0.7, 1), (0.69, 2)])

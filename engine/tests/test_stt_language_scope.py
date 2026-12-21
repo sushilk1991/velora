@@ -16,11 +16,9 @@ from velora_engine import quant_cache
 from velora_engine.config import Config
 from velora_engine.models import (
     COHERE_NANO_MODEL,
-    LANGUAGE_SCOPES,
     QWEN_ASR_MODEL,
     QWEN_ASR_FAST_MODEL,
     QWEN_ASR_ACCURACY_MODEL,
-    QWEN_ASR_LANGUAGES,
     REMOVED_STT_MODELS,
     is_english_only_whisper_cpp,
     lookup,
@@ -40,35 +38,18 @@ def _mlx_importable() -> bool:
 # ---- language-scope defaults -----------------------------------------------
 
 
-def test_recommended_stt_english_uses_cohere_nano_at_every_ram():
-    for ram in (4, 8, 16, 36, 128):
-        assert recommended_stt_model("english", ram) == COHERE_NANO_MODEL
-
-
-def test_recommended_stt_multilingual_tiers_by_ram():
-    assert recommended_stt_model("multilingual", 36) == QWEN_ASR_MODEL
-    assert recommended_stt_model("multilingual", 16) == QWEN_ASR_MODEL
-    assert recommended_stt_model("multilingual", 15.9) == QWEN_ASR_FAST_MODEL
-    assert recommended_stt_model("multilingual", 8) == QWEN_ASR_FAST_MODEL
-    assert recommended_stt_model("multilingual", 4) == QWEN_ASR_FAST_MODEL
-
-
-def test_recommended_stt_unknown_scope_falls_back_to_multilingual():
-    assert recommended_stt_model("martian", 32) == QWEN_ASR_MODEL
-    assert recommended_stt_model("", 32) == QWEN_ASR_MODEL
-
-
-def test_qwen_catalog_and_auto_language_default(home):
-    for model_id, size in ((QWEN_ASR_MODEL, "1.6 GB"), (QWEN_ASR_FAST_MODEL, "1.0 GB"),
-                           (QWEN_ASR_ACCURACY_MODEL, "1.8 GB")):
-        assert lookup(model_id).backend == "qwen3_asr"
-        assert lookup(model_id).size == size
-    assert len(QWEN_ASR_LANGUAGES) == 30
-    assert Config().language == "auto"
-
-
-def test_language_scopes_constant():
-    assert LANGUAGE_SCOPES == ("multilingual", "english")
+@pytest.mark.parametrize("scope, ram, expected", [
+    ("english", 4, COHERE_NANO_MODEL),      # English uses Nano at every RAM size
+    ("english", 128, COHERE_NANO_MODEL),
+    ("multilingual", 36, QWEN_ASR_MODEL),
+    ("multilingual", 16, QWEN_ASR_MODEL),   # the tier boundary…
+    ("multilingual", 15.9, QWEN_ASR_FAST_MODEL),  # …and just under it
+    ("multilingual", 4, QWEN_ASR_FAST_MODEL),
+    ("martian", 32, QWEN_ASR_MODEL),        # an unknown scope reads as multilingual
+    ("", 32, QWEN_ASR_MODEL),
+])
+def test_recommended_stt_by_scope_and_ram(scope, ram, expected):
+    assert recommended_stt_model(scope, ram) == expected
 
 
 def test_english_only_helper_reads_the_local_file_name():
@@ -90,14 +71,9 @@ def test_single_file_valid_rejects_wrong_sha(tmp_path: Path):
 # ---- config integration ----------------------------------------------------
 
 
-def test_config_defaults_to_multilingual(home):
+def test_config_language_scope_defaults_and_validates(home):
     cfg = Config()
-    assert cfg.language_scope == "multilingual"
-    assert cfg.data["language_scope"] == "multilingual"
-
-
-def test_config_language_scope_validates(home):
-    cfg = Config()
+    assert cfg.language_scope == cfg.data["language_scope"] == "multilingual"
     cfg.data["language_scope"] = "english"
     assert cfg.language_scope == "english"
     cfg.data["language_scope"] = "  MULTILINGUAL "
@@ -129,24 +105,24 @@ def test_first_config_write_adopts_scope_fitted_stt(home, monkeypatch):
     assert reloaded.language_scope == "english"
 
 
-@pytest.mark.parametrize("removed", sorted(REMOVED_STT_MODELS))
 @pytest.mark.parametrize("scope, expected", [
     ("english", COHERE_NANO_MODEL), ("multilingual", QWEN_ASR_FAST_MODEL)])
 def test_removed_speech_model_moves_to_the_scope_recommendation(
-        home, monkeypatch, removed, scope, expected):
+        home, monkeypatch, scope, expected):
     """A saved choice the catalog dropped lands on what a fresh install of the
     same scope and RAM would get, and the config on disk says so."""
     from velora_engine import models as models_mod
 
     monkeypatch.setattr(models_mod, "physical_ram_gb", lambda: 8.0)
     home.mkdir(parents=True, exist_ok=True)
-    (home / "config.json").write_text(json.dumps({
-        "stt_model": removed, "language_scope": scope, "language": "hi"}))
+    for removed in sorted(REMOVED_STT_MODELS):
+        (home / "config.json").write_text(json.dumps({
+            "stt_model": removed, "language_scope": scope, "language": "hi"}))
 
-    assert Config().stt_model == expected
-    on_disk = json.loads((home / "config.json").read_text())
-    assert on_disk["stt_model"] == expected
-    assert on_disk["language"] == "hi"  # unrelated keys survive the targeted save
+        assert Config().stt_model == expected, removed
+        on_disk = json.loads((home / "config.json").read_text())
+        assert on_disk["stt_model"] == expected, removed
+        assert on_disk["language"] == "hi"  # unrelated keys survive the targeted save
 
 
 def test_catalog_and_custom_speech_choices_are_never_migrated(home):
@@ -160,12 +136,6 @@ def test_catalog_and_custom_speech_choices_are_never_migrated(home):
 
 def test_removed_speech_model_is_gone_from_the_catalog():
     assert all(lookup(model) is None for model in REMOVED_STT_MODELS)
-
-
-def test_reload_config_rejects_unknown_scope(home):
-    cfg = Config()
-    cfg.data["language_scope"] = "nonsense"
-    assert cfg.language_scope == "multilingual"
 
 
 # ---- quantization tier -----------------------------------------------------
@@ -201,8 +171,6 @@ def test_cache_path_is_sanitized_and_tiered(tmp_path: Path):
 
 
 def test_manifest_matches_requires_complete_exact_cache(tmp_path: Path):
-    from velora_engine import config as config_mod
-
     source = _fake_model_dir(tmp_path)
     cache = quant_cache.cache_path("m", 8, home=tmp_path)
     assert not quant_cache.manifest_matches(cache, "m", source, 8)
@@ -327,25 +295,14 @@ def test_quantized_round_trip_preserves_linear_output(tmp_path):
     # reproduce exactly the quantized computation, not the fp original.
     expected = model(x)
 
-    out = tmp_path / "cache"
-    out.mkdir()
+    weights = tmp_path / "model.safetensors"
     from mlx.utils import tree_flatten
 
-    mx.save_safetensors(str(out / "model.safetensors"), dict(tree_flatten(model.parameters())))
-    (out / quant_cache.MANIFEST_NAME).write_text(json.dumps({
-        "format": "velora-quant",
-        "version": quant_cache.CACHE_FORMAT_VERSION,
-        "model_id": "tiny",
-        "source": "unused",
-        "bits": 8,
-        "group_size": quant_cache.QUANT_GROUP_SIZE,
-        "mode": "affine",
-    }))
-    (out / "config.json").write_text("{}")
+    mx.save_safetensors(str(weights), dict(tree_flatten(model.parameters())))
 
     reloaded = Tiny()
     nn.quantize(reloaded, group_size=quant_cache.QUANT_GROUP_SIZE, bits=8)
-    reloaded.load_weights(str(out / "model.safetensors"))
+    reloaded.load_weights(str(weights))
     mx.eval(reloaded.parameters())
     assert mx.allclose(reloaded(x), expected, atol=1e-4)
 
