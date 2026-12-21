@@ -10,10 +10,12 @@ struct KeyboardRoutingSettingsView: View {
     var body: some View {
         GroupCard(
             header: L10n.text("Keyboard language rules"),
-            footer: "Add a rule for each keyboard you use. Your selected speech model remains the manual fallback. Rules take effect on the next recording and never start a download; install a model in Models first. Turn this off to use the language above."
+            footer: model.followKeyboardLanguage
+                ? "Rules apply on the next recording and never start a download." : nil
         ) {
             SettingsToggleRow(
                 title: "Follow keyboard language",
+                subtitle: "Pick the speech language from the keyboard you are typing with.",
                 isOn: $model.followKeyboardLanguage)
             if model.followKeyboardLanguage {
                 if let source {
@@ -30,7 +32,7 @@ struct KeyboardRoutingSettingsView: View {
                         } else {
                             Text(L10n.text("Configured"))
                                 .font(.system(size: 12))
-                                .foregroundStyle(.secondary)
+                                .foregroundStyle(VeloraPanel.ink2)
                         }
                     }
                 }
@@ -50,7 +52,7 @@ struct KeyboardRoutingSettingsView: View {
                         HStack(spacing: VeloraSpacing.m) {
                             Text(L10n.text("Language"))
                                 .font(.system(size: 12))
-                                .foregroundStyle(.secondary)
+                                .foregroundStyle(VeloraPanel.ink2)
                             Spacer()
                             CapsuleOptionMenu(
                                 L10n.text("Language"),
@@ -62,7 +64,7 @@ struct KeyboardRoutingSettingsView: View {
                         HStack(spacing: VeloraSpacing.m) {
                             Text(L10n.text("Speech model"))
                                 .font(.system(size: 12))
-                                .foregroundStyle(.secondary)
+                                .foregroundStyle(VeloraPanel.ink2)
                             Spacer()
                             CapsuleOptionMenu(
                                 L10n.text("Speech model"),

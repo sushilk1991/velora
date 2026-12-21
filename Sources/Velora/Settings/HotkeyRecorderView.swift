@@ -22,6 +22,11 @@ struct HotkeyRecorderView: View {
     /// Send while recording): bare Space or Return are valid and must not warn
     /// about colliding with ordinary typing.
     var allowsBareTypingKey = false
+    /// False draws "Not set": the feature is off until a shortcut is recorded.
+    var isSet = true
+    /// Present when clearing the shortcut turns the feature off; adds the
+    /// clear button beside a set shortcut.
+    var onClear: (() -> Void)?
 
     @State private var isRecording = false
     @State private var monitor: Any?
@@ -31,7 +36,21 @@ struct HotkeyRecorderView: View {
 
     var body: some View {
         VStack(alignment: .trailing, spacing: VeloraSpacing.s) {
-            recorderField
+            HStack(spacing: VeloraSpacing.xs) {
+                if isSet, let onClear, !isRecording {
+                    Button(action: onClear) {
+                        Image(systemName: "xmark.circle.fill")
+                            .font(.system(size: 13))
+                            .foregroundStyle(.tertiary)
+                            .frame(width: 22, height: 22)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .help("Clear the shortcut to turn this off.")
+                    .accessibilityLabel(feature.map { "Clear \($0) shortcut" } ?? "Clear shortcut")
+                }
+                recorderField
+            }
             if showsQuickPicks {
                 quickPicks
             }
@@ -50,23 +69,27 @@ struct HotkeyRecorderView: View {
                 if isRecording {
                     Text("Press your shortcut…")
                         .font(.system(size: 12, weight: .medium, design: .rounded))
-                        .foregroundStyle(.secondary)
-                } else {
+                        .foregroundStyle(VeloraPanel.ink2)
+                } else if isSet {
                     KeycapsLabel(hotkey: hotkey)
+                } else {
+                    Text("Not set")
+                        .font(.system(size: 12, weight: .medium, design: .rounded))
+                        .foregroundStyle(VeloraPanel.ink3)
                 }
             }
-            .frame(minWidth: 130)
-            .padding(.horizontal, VeloraSpacing.m)
-            .padding(.vertical, 6)
+            .frame(minWidth: 80)
+            .padding(.horizontal, 8)
+            .padding(.vertical, 2)
+            .frame(minWidth: 96, minHeight: 28)
+            // The raised well keycaps sit in; accent while it listens.
             .background(
                 RoundedRectangle(cornerRadius: VeloraRadius.tile, style: .continuous)
-                    .fill(isRecording
-                          ? Color.accentColor.opacity(0.08)
-                          : Color.primary.opacity(0.03)))
+                    .fill(isRecording ? VeloraPanel.accentSoft : VeloraPanel.raised))
             .overlay(
                 RoundedRectangle(cornerRadius: VeloraRadius.tile, style: .continuous)
                     .strokeBorder(
-                        isRecording ? Color.accentColor : Color(nsColor: .separatorColor),
+                        isRecording ? VeloraBrand.accent : VeloraPanel.hairline,
                         lineWidth: 1))
             .contentShape(RoundedRectangle(cornerRadius: VeloraRadius.tile, style: .continuous))
         }
@@ -102,9 +125,9 @@ struct HotkeyRecorderView: View {
     // MARK: - Inline conflict warning
 
     @ViewBuilder private var warningLabel: some View {
-        if !isRecording, !allowsBareTypingKey, let warning = hotkey.conflictWarning {
+        if isSet, !isRecording, !allowsBareTypingKey, let warning = hotkey.conflictWarning {
             Label(warning, systemImage: "exclamationmark.triangle.fill")
-                .font(.callout)
+                .font(.system(size: 12))
                 .foregroundStyle(VeloraStatus.warningText)
                 .fixedSize(horizontal: false, vertical: true)
         }

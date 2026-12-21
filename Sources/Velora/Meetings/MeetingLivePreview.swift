@@ -46,7 +46,7 @@ final class MeetingLivePreview: ObservableObject {
     }
     @Published private(set) var passages: [MeetingLivePassage] = []
     @Published private(set) var chapters: [MeetingChapter] = []
-    @Published private(set) var status = "Live preview is experimental. Final notes may change."
+    @Published private(set) var status = "Listening for the first passage…"
     @Published private(set) var meetingID: String?
     private let store: MeetingStore
     private let engineReady: () -> Bool
@@ -476,40 +476,39 @@ final class MeetingLivePreview: ObservableObject {
     }
 }
 
+/// The recording card's live passages: recent audio blocks (Me is the
+/// microphone, Them is Mac audio), newest last. Final notes use the full
+/// recording, so the preview may skip audio while models are busy.
 struct MeetingLivePreviewView: View {
     @ObservedObject var model: MeetingLivePreview
-    @State private var expanded = true
 
     var body: some View {
-        GroupCard {
-            DisclosureGroup(isExpanded: $expanded) {
+        VStack(alignment: .leading, spacing: VeloraSpacing.s) {
+            Text(L10n.text("Live preview"))
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(.secondary)
+            ScrollView {
                 VStack(alignment: .leading, spacing: 8) {
-                    Text(L10n.text(model.status)).font(.caption).foregroundStyle(.secondary)
-                    Text(L10n.text("Shows recent audio blocks, not word-level timing. Me is your microphone; Them is Mac audio."))
-                        .font(.caption).foregroundStyle(.secondary)
-                    Text(L10n.text("Preview may skip audio while models are busy. Final transcription uses the complete recording."))
-                        .font(.caption).foregroundStyle(.secondary)
-                    ScrollView {
-                        VStack(alignment: .leading, spacing: 8) {
-                            ForEach(Array(model.chapters.enumerated()), id: \.offset) { _, chapter in
-                                Text(chapter.title).font(.callout.weight(.semibold))
-                            }
-                            // The most recent rows: a long meeting holds
-                            // thousands, and this is a non-lazy stack.
-                            ForEach(model.passages.suffix(200)) { passage in
-                                HStack(alignment: .top, spacing: 8) {
-                                    Text(L10n.text(passage.speaker == "me" ? "Me" : "Them"))
-                                        .font(.caption.weight(.semibold)).frame(width: 42, alignment: .leading)
-                                    Text(passage.text).font(.callout).textSelection(.enabled)
-                                        .frame(maxWidth: .infinity, alignment: .leading)
-                                }
-                            }
-                        }.frame(maxWidth: .infinity, alignment: .leading)
-                    }.frame(maxHeight: 200)
-                }.padding(.top, 8)
-            } label: {
-                Text(L10n.text("Live preview · Experimental")).font(.callout.weight(.semibold))
-            }
+                    ForEach(Array(model.chapters.enumerated()), id: \.offset) { _, chapter in
+                        Text(chapter.title).font(.callout.weight(.semibold))
+                    }
+                    // The most recent rows: a long meeting holds
+                    // thousands, and this is a non-lazy stack.
+                    ForEach(model.passages.suffix(200)) { passage in
+                        HStack(alignment: .top, spacing: 8) {
+                            Text(L10n.text(passage.speaker == "me" ? "Me" : "Them"))
+                                .font(.caption.weight(.semibold)).frame(width: 42, alignment: .leading)
+                            Text(passage.text).font(.callout).textSelection(.enabled)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                        }
+                    }
+                    if model.passages.isEmpty {
+                        Text(L10n.text(model.status)).font(.caption).foregroundStyle(.secondary)
+                    }
+                }.frame(maxWidth: .infinity, alignment: .leading)
+            }.frame(maxHeight: 160)
         }
+        .padding(.horizontal, MeetingNotesCards.rowInset)
+        .padding(.vertical, VeloraSpacing.m)
     }
 }

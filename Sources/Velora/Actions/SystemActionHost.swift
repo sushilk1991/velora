@@ -882,6 +882,7 @@ final class SystemActionHost: ActionHost {
             pb.clearContents()
             pb.setString(text, forType: .string)
             pb.setData(Data(), forType: concealedType)
+            OwnPasteboardWrites.note(pb)
             return items
         }
         let changeCountAfterWrite: Int = onMain { NSPasteboard.general.changeCount }
@@ -914,6 +915,8 @@ final class SystemActionHost: ActionHost {
             let pb = NSPasteboard.general
             // Never clobber something the user copied during the paste window.
             guard pb.changeCount == expectedChangeCount else { return }
+            // Putting the old clipboard back is not a fresh copy.
+            defer { OwnPasteboardWrites.note(pb) }
             pb.clearContents()
             guard !saved.isEmpty else { return }
             let items: [NSPasteboardItem] = saved.map { pairs in

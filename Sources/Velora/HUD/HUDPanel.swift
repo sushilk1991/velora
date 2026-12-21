@@ -17,8 +17,10 @@ extension Notification.Name {
 /// toggles dictation, right-click opens quick actions, drag repositions;
 /// the transparent panel margins stay click-through.
 final class HUDPanel: NSObject {
-    /// Widest capsule plus room for the shadow and entrance offset.
-    static let panelSize = NSSize(width: 500, height: 184)
+    /// Widest capsule plus room for the shadow and entrance offset, and for
+    /// the mode strip above (or below) the tallest card: 124 pt card, 36 pt
+    /// strip and its gap, and the strip's shadow.
+    static let panelSize = NSSize(width: 500, height: 240)
 
     /// Everything the HUD's click/menu surface needs from the app. Wired by
     /// AppDelegate once the modules exist.
@@ -86,8 +88,19 @@ final class HUDPanel: NSObject {
     /// on the next move. Keying on the full tuple means there is no separate
     /// invalidation step to forget.
     private let hitRectCache = HUDHitRectCache()
+    /// The mode strip's rect, memoized the same way: measuring every mode name
+    /// on each mouse move would put Core Text on the hot path.
+    private let stripRectCache = HUDHitRectCache()
 
-    init(pillEnabled: @escaping () -> Bool = { AppConfig.shared.hudVisible }) {
+    /// False for a selftest that needs the pill "open" (so keys and strips
+    /// run their real paths) without a window ever reaching the screen.
+    private let ordersWindow: Bool
+
+    init(
+        pillEnabled: @escaping () -> Bool = { AppConfig.shared.hudVisible },
+        ordersWindow: Bool = true
+    ) {
+        self.ordersWindow = ordersWindow
         visibility = pillEnabled
         panel = NSPanel(
             contentRect: NSRect(origin: .zero, size: Self.panelSize),
@@ -128,6 +141,8 @@ final class HUDPanel: NSObject {
 
         let hosting = HUDHostingView(rootView: HUDView(model: model))
         hosting.capsuleHitRect = { [weak self] in self?.currentHitRect() ?? .zero }
+        hosting.stripHitRect = { [weak self] in self?.currentStripRect() ?? .zero }
+        hosting.chipHitRect = { [weak self] in self?.currentChipRect() ?? .zero }
         // Error and meeting states host real SwiftUI buttons — let SwiftUI own
         // the mouse there instead of the tap/drag interceptor.
         hosting.wantsNativeMouse = { [weak self] in
@@ -217,12 +232,42 @@ final class HUDPanel: NSObject {
     private func interactiveRect() -> NSRect {
         hitRectCache.rect(for: HUDHitRectCache.Key(
             frame: panel.frame, state: model.state, edge: model.edge,
-            context: model.sessionContext)
+            context: model.sessionContext, standby: expandedStandby,
+            timer: model.timerTier)
         ) { key in
             Self.interactiveScreenRect(
                 panelFrame: key.frame,
-                hitRect: Self.hitRect(for: key.state, edge: key.edge, context: key.context))
+                hitRect: Self.hitRect(
+                    for: key.state, edge: key.edge, context: key.context,
+                    standby: key.standby, timer: key.timer))
         }
+    }
+
+    /// The mode strip's footprint on screen, or `.zero` with none open.
+    private func interactiveStripRect() -> NSRect {
+        guard model.strip != nil else { return .zero }
+        return stripRectCache.rect(for: HUDHitRectCache.Key(
+            frame: panel.frame, state: model.state, edge: model.edge,
+            context: model.sessionContext, standby: expandedStandby,
+            timer: model.timerTier, strip: model.strip, stripAbove: model.stripAbove)
+        ) { key in
+            guard let strip = key.strip else { return .zero }
+            return Self.interactiveScreenRect(
+                panelFrame: key.frame,
+                hitRect: Self.stripHitRect(
+                    for: key.state, edge: key.edge, context: key.context,
+                    standby: key.standby, timer: key.timer,
+                    strip: strip, above: key.stripAbove))
+        }
+    }
+
+    /// The widened idle pill's context while the pointer is over it.
+    private var expandedStandby: HUDSessionContext? {
+        model.pointerOverStandby ? model.standbyContext : nil
+    }
+
+    private func pointerIsOverHUD(_ point: NSPoint) -> Bool {
+        interactiveRect().contains(point) || interactiveStripRect().contains(point)
     }
 
     /// Makes the panel interactive exactly while the cursor is over the
@@ -234,7 +279,16 @@ final class HUDPanel: NSObject {
             return
         }
         guard NSEvent.pressedMouseButtons == 0 else { return }
-        let interactive = interactiveRect().contains(NSEvent.mouseLocation)
+        let mouse = NSEvent.mouseLocation
+        let interactive = pointerIsOverHUD(mouse)
+        // The idle pill widens while the pointer is over it. Tracked here, not
+        // in SwiftUI, so the click region grows with the pill and the pointer
+        // moving to its new edge never reads as leaving it.
+        let overStandby = interactive && model.state == .standby
+            && model.standbyContext != nil
+        if model.pointerOverStandby != overStandby {
+            model.pointerOverStandby = overStandby
+        }
         if panel.ignoresMouseEvents != !interactive {
             panel.ignoresMouseEvents = !interactive
         }
@@ -554,7 +608,7 @@ final class HUDPanel: NSObject {
         //     state → transition ─┬─ hudVisible ── position + orderFront
         //                         └─ closed ───── orderOut, no mouse sync
         let pillClosed = !pillEnabled
-        if !target.isHidden, !pillClosed {
+        if !target.isHidden, !pillClosed, ordersWindow {
             let promptShouldFollowMainDisplay: Bool = {
                 guard AppConfig.shared.hudPosition != .custom,
                       model.state.isAvailable else { return false }
@@ -599,6 +653,37 @@ final class HUDPanel: NSObject {
         if target.isAvailable {
             onAvailable?()
         }
+    }
+
+    /// Shows or hides the mode strip beside the pill. It sits above the
+    /// capsule, or below it where a screen's top edge leaves no room, and
+    /// takes the pointer while it is up.
+    func setStrip(_ strip: HUDModeStrip?) {
+        guard model.strip != strip else { return }
+        if strip != nil {
+            model.stripAbove = stripFitsAbove()
+        }
+        model.strip = strip
+        if panel.isVisible { startMouseSync() }
+    }
+
+    /// Whether the pill may be shown at all (the user can close it).
+    var canShow: Bool { pillEnabled }
+
+    /// True while the pointer is over the pill or the strip.
+    var pointerIsOverHUD: Bool {
+        panel.isVisible && pointerIsOverHUD(NSEvent.mouseLocation)
+    }
+
+    /// Whether the strip fits between the capsule and the top of the screen.
+    private func stripFitsAbove() -> Bool {
+        guard let screen = panel.screen ?? NSScreen.main else { return true }
+        let capsule = HUDView.capsuleMetrics(
+            for: model.state, context: model.sessionContext,
+            standby: expandedStandby, timer: model.timerTier).size
+        let capsuleTop = panel.frame.midY + capsule.height / 2
+        let needed = HUDGeometry.stripGap + HUDGeometry.stripHeight + VeloraSpacing.m
+        return screen.visibleFrame.maxY - capsuleTop >= needed
     }
 
     /// Places the panel per the position preference; capsule edges keep a
@@ -662,7 +747,26 @@ final class HUDPanel: NSObject {
     // MARK: - Hit testing
 
     private func currentHitRect() -> NSRect {
-        Self.hitRect(for: model.state, edge: model.edge, context: model.sessionContext)
+        Self.hitRect(
+            for: model.state, edge: model.edge, context: model.sessionContext,
+            standby: expandedStandby, timer: model.timerTier)
+    }
+
+    /// The strip's rect in panel coordinates (bottom-left origin), or `.zero`.
+    private func currentStripRect() -> NSRect {
+        guard let strip = model.strip else { return .zero }
+        return Self.stripHitRect(
+            for: model.state, edge: model.edge, context: model.sessionContext,
+            standby: expandedStandby, timer: model.timerTier,
+            strip: strip, above: model.stripAbove)
+    }
+
+    /// The chip's rect in panel coordinates: the part of the pill that is a
+    /// button (it opens the mode strip) rather than the dictation click.
+    private func currentChipRect() -> NSRect {
+        Self.chipHitRect(
+            for: model.state, edge: model.edge, context: model.sessionContext,
+            standby: expandedStandby, timer: model.timerTier)
     }
 
     /// The capsule's interactive footprint inside the panel for a state —
@@ -670,15 +774,95 @@ final class HUDPanel: NSObject {
     /// margin. An oversized rect is an invisible click-to-record strip over
     /// the frontmost app (the `.inserted` circle is 56 pt, not 420).
     static func hitRect(
-        for state: HUDState, edge: HUDEdge, context: HUDSessionContext?
+        for state: HUDState, edge: HUDEdge, context: HUDSessionContext?,
+        standby: HUDSessionContext? = nil, timer: HUDGeometry.TimerTier = .minutes
     ) -> NSRect {
         if state.isHidden { return .zero }
-        let capsule = HUDView.capsuleMetrics(for: state, context: context).size
+        let capsule = HUDView.capsuleMetrics(
+            for: state, context: context, standby: standby, timer: timer).size
         let width = capsule.width + VeloraSpacing.s
         let height = capsule.height + VeloraSpacing.m
         let x = capsuleMinX(edge: edge, capsuleWidth: capsule.width) - VeloraSpacing.xs
         let y = (panelSize.height - height) / 2
         return NSRect(x: x, y: y, width: width, height: height)
+    }
+
+    /// The mode strip's footprint, reaching down to the capsule so the pointer
+    /// can cross the gap between them without the panel going click-through.
+    static func stripHitRect(
+        for state: HUDState, edge: HUDEdge, context: HUDSessionContext?,
+        standby: HUDSessionContext? = nil, timer: HUDGeometry.TimerTier = .minutes,
+        strip: HUDModeStrip, above: Bool
+    ) -> NSRect {
+        let capsule = HUDView.capsuleMetrics(
+            for: state, context: context, standby: standby, timer: timer).size
+        let width = HUDGeometry.stripWidth(strip)
+        let x = capsuleMinX(edge: edge, capsuleWidth: width)
+        let reach = HUDGeometry.stripGap + HUDGeometry.stripHeight
+        let nearEdge = capsule.height / 2
+        // Panel coordinates grow upward: "above" is the larger y.
+        let y = above
+            ? panelSize.height / 2 + nearEdge
+            : panelSize.height / 2 - nearEdge - reach
+        return NSRect(x: x, y: y, width: width, height: reach)
+    }
+
+    /// The part of the pill that is a button, in panel coordinates; `.zero`
+    /// when the chip is plain.
+    static func chipHitRect(
+        for state: HUDState, edge: HUDEdge, context: HUDSessionContext?,
+        standby: HUDSessionContext? = nil, timer: HUDGeometry.TimerTier = .minutes
+    ) -> NSRect {
+        let capsule = HUDView.capsuleMetrics(
+            for: state, context: context, standby: standby, timer: timer).size
+        let local: CGRect
+        switch state {
+        case .standby:
+            guard let standby else { return .zero }
+            local = CGRect(
+                x: HUDGeometry.standbyInset, y: 0,
+                width: HUDGeometry.standbyChipWidth(standby), height: capsule.height)
+        case .listening, .transcribing:
+            guard let context, context.switchable else { return .zero }
+            if context.livePreview {
+                // The footer's chip plate: dot, then the chip, 38 pt tall.
+                local = CGRect(
+                    x: HUDGeometry.liveChipOriginX, y: capsule.height - HUDGeometry.liveFooterHeight,
+                    width: HUDGeometry.chipWidth(for: context, limit: HUDGeometry.liveChipLimit)
+                        + HUDGeometry.liveChipPadding * 2,
+                    height: HUDGeometry.liveFooterHeight)
+            } else {
+                local = CGRect(
+                    x: HUDGeometry.contentInsetH, y: HUDGeometry.contentInsetV,
+                    width: HUDGeometry.chipWidth(for: context),
+                    height: HUDGeometry.waveformSize.height)
+            }
+        default:
+            return .zero
+        }
+        // Capsule-local coordinates run down from the top; the panel's run up.
+        let minX = capsuleMinX(edge: edge, capsuleWidth: capsule.width)
+        let capsuleBottom = (panelSize.height - capsule.height) / 2
+        return NSRect(
+            x: minX + local.minX, y: capsuleBottom + capsule.height - local.maxY,
+            width: local.width, height: local.height)
+    }
+
+    /// The rule offer's Yes and No buttons in panel coordinates, or nil for
+    /// any other state.
+    static func ruleOfferAnswerRects(
+        for state: HUDState, edge: HUDEdge
+    ) -> (yes: NSRect, no: NSRect)? {
+        guard case .ruleOffer = state else { return nil }
+        let capsule = HUDView.capsuleMetrics(for: state, context: nil).size
+        let local = HUDGeometry.ruleOfferAnswerRects(capsule: capsule)
+        let minX = capsuleMinX(edge: edge, capsuleWidth: capsule.width)
+        let capsuleBottom = (panelSize.height - capsule.height) / 2
+        func place(_ rect: CGRect) -> NSRect {
+            NSRect(x: minX + rect.minX, y: capsuleBottom + capsule.height - rect.maxY,
+                   width: rect.width, height: rect.height)
+        }
+        return (place(local.yes), place(local.no))
     }
 
     // MARK: - Context menu
@@ -812,6 +996,7 @@ final class HUDPanel: NSObject {
         let pasteboard = NSPasteboard.general
         pasteboard.clearContents()
         pasteboard.setString(box.record.final, forType: .string)
+        OwnPasteboardWrites.note(pasteboard)
     }
 
     @objc private func openMainAction() {
@@ -951,6 +1136,10 @@ final class HUDHitRectCache {
         let state: HUDState
         let edge: HUDEdge
         let context: HUDSessionContext?
+        var standby: HUDSessionContext? = nil
+        var timer: HUDGeometry.TimerTier = .minutes
+        var strip: HUDModeStrip? = nil
+        var stripAbove = true
     }
 
     private var key: Key?
@@ -976,6 +1165,10 @@ final class HUDHitRectCache {
 private final class HUDHostingView<Content: View>: NSHostingView<Content> {
     /// Current interactive capsule footprint (state-dependent).
     var capsuleHitRect: (() -> NSRect)?
+    /// The mode strip's footprint; SwiftUI owns every click inside it.
+    var stripHitRect: (() -> NSRect)?
+    /// The chip on the pill, a button inside an otherwise dictation-click pill.
+    var chipHitRect: (() -> NSRect)?
     /// True when SwiftUI should own mouse events (error state's Retry button).
     var wantsNativeMouse: (() -> Bool)?
     var onTap: (() -> Void)?
@@ -986,40 +1179,56 @@ private final class HUDHostingView<Content: View>: NSHostingView<Content> {
 
     private var pressStart: NSPoint?
     private var didDrag = false
+    /// The press began on a SwiftUI control (a whole error pill, the mode
+    /// strip, the chip), so SwiftUI keeps the drag and the release too, even
+    /// if the pill reshapes under the pointer.
+    private var pressIsNative = false
 
     override var mouseDownCanMoveWindow: Bool { false }
 
-    /// The pill must react to the first click even though the panel never
+    /// The pill reacts to the first click even though the panel never
     /// becomes key (it's a non-activating overlay).
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
 
+    /// Whether SwiftUI, not the dictation tap/drag logic, owns a click at
+    /// `point` (window coordinates): states made of buttons, the mode strip,
+    /// and the chip.
+    private func swiftUIOwns(_ point: NSPoint) -> Bool {
+        if wantsNativeMouse?() == true { return true }
+        if (stripHitRect?() ?? .zero).contains(point) { return true }
+        return (chipHitRect?() ?? .zero).contains(point)
+    }
+
     override func hitTest(_ point: NSPoint) -> NSView? {
         let capsule = capsuleHitRect?() ?? .zero
-        guard capsule.contains(point) else { return nil }
+        guard capsule.contains(point) || (stripHitRect?() ?? .zero).contains(point) else {
+            return nil
+        }
         // In non-button states (standby pill, listening, transcribing…), claim
         // the hit directly so hidden `.opacity(0)` SwiftUI buttons or macOS 26+
         // glass subviews cannot swallow right-clicks or drags.
-        if wantsNativeMouse?() == true {
+        if swiftUIOwns(point) {
             return super.hitTest(point) ?? self
         }
         return self
     }
 
     override func menu(for event: NSEvent) -> NSMenu? {
-        let location = convert(event.locationInWindow, from: nil)
+        let location = event.locationInWindow
         guard (capsuleHitRect?() ?? .zero).contains(location) else { return nil }
         return menuProvider?()
     }
 
     override func mouseDown(with event: NSEvent) {
         if event.modifierFlags.contains(.control) {
-            let location = convert(event.locationInWindow, from: nil)
+            let location = event.locationInWindow
             if (capsuleHitRect?() ?? .zero).contains(location) {
-                presentContextMenu(at: location)
+                presentContextMenu(at: convert(location, from: nil))
                 return
             }
         }
-        if wantsNativeMouse?() == true {
+        pressIsNative = swiftUIOwns(event.locationInWindow)
+        if pressIsNative {
             super.mouseDown(with: event)
             return
         }
@@ -1028,7 +1237,7 @@ private final class HUDHostingView<Content: View>: NSHostingView<Content> {
     }
 
     override func mouseDragged(with event: NSEvent) {
-        if wantsNativeMouse?() == true {
+        if pressIsNative {
             super.mouseDragged(with: event)
             return
         }
@@ -1045,7 +1254,8 @@ private final class HUDHostingView<Content: View>: NSHostingView<Content> {
     }
 
     override func mouseUp(with event: NSEvent) {
-        if wantsNativeMouse?() == true {
+        if pressIsNative {
+            pressIsNative = false
             super.mouseUp(with: event)
             return
         }
@@ -1057,9 +1267,8 @@ private final class HUDHostingView<Content: View>: NSHostingView<Content> {
     }
 
     override func rightMouseDown(with event: NSEvent) {
-        let location = convert(event.locationInWindow, from: nil)
-        guard (capsuleHitRect?() ?? .zero).contains(location) else { return }
-        presentContextMenu(at: location)
+        guard (capsuleHitRect?() ?? .zero).contains(event.locationInWindow) else { return }
+        presentContextMenu(at: convert(event.locationInWindow, from: nil))
     }
 
     func presentContextMenu(at location: NSPoint) {

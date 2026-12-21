@@ -31,6 +31,22 @@ enum SnapshotRenderer {
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
 
         DispatchQueue.main.async {
+            useRepoVersion()
+            // VELORA_SNAPSHOT_ONLY=dictionary renders just the Dictionary.
+            if ProcessInfo.processInfo.environment["VELORA_SNAPSHOT_ONLY"] == "dictionary" {
+                renderDictionary(into: dir)
+                exit(0)
+            }
+            // VELORA_SNAPSHOT_ONLY=modes renders just the Modes studio.
+            if ProcessInfo.processInfo.environment["VELORA_SNAPSHOT_ONLY"] == "modes" {
+                ModesSnapshots.renderOnly(into: dir)
+                exit(0)
+            }
+            // VELORA_SNAPSHOT_ONLY=settings renders just the one-page Settings.
+            if ProcessInfo.processInfo.environment["VELORA_SNAPSHOT_ONLY"] == "settings" {
+                SettingsSnapshots.renderOnly(into: dir)
+                exit(0)
+            }
             renderModelSwitch(into: dir)
             // VELORA_SNAPSHOT_ONLY=model-switch renders just the new-models
             // announcement and the Models page mid-switch.
@@ -38,6 +54,10 @@ enum SnapshotRenderer {
                 exit(0)
             }
             renderHUDStates(into: dir)
+            // VELORA_SNAPSHOT_ONLY=hud renders just the pill's states.
+            if ProcessInfo.processInfo.environment["VELORA_SNAPSHOT_ONLY"] == "hud" {
+                exit(0)
+            }
             renderSidebarRows(into: dir)
             renderUpdateWindow(into: dir)
             renderOnboarding(into: dir)
@@ -211,6 +231,133 @@ enum SnapshotRenderer {
             )
             snapshot(view, size: HUDPanel.panelSize, name: name, dir: dir)
         }
+        renderHUDModeStates(into: dir)
+    }
+
+    /// The pill as the mode work shapes it: the idle pill naming the app and
+    /// mode, recording with short and long names and long timers, the strip
+    /// open, the live card with its context badges, processing, done, the
+    /// Retry strip and the rule offer. Follows VELORA_SNAPSHOT_APPEARANCE.
+    @MainActor
+    private static func renderHUDModeStates(into dir: URL) {
+        let dark = ProcessInfo.processInfo.environment["VELORA_SNAPSHOT_APPEARANCE"] == "dark"
+        func icon(_ path: String) -> NSImage { NSWorkspace.shared.icon(forFile: path) }
+        let terminal = icon("/System/Applications/Utilities/Terminal.app")
+        let notes = icon("/System/Applications/Notes.app")
+        let mail = icon("/System/Applications/Mail.app")
+        let safari = icon("/Applications/Safari.app")
+        let modes = ModeRules.switchOrder([
+            ModeChoice(name: "Default", symbol: "slider.horizontal.3"),
+            ModeChoice(name: "Code", symbol: "chevron.left.forwardslash.chevron.right"),
+            ModeChoice(name: "Email", symbol: "envelope"),
+            ModeChoice(name: "Message", symbol: "bubble.left"),
+            ModeChoice(name: "Note", symbol: "note.text"),
+            ModeChoice(name: "Terminal", symbol: "terminal"),
+        ])
+        func context(
+            _ image: NSImage, _ mode: String, site: String? = nil, live: Bool = false,
+            switchable: Bool = true
+        ) -> HUDSessionContext {
+            HUDSessionContext(
+                appIcon: image, appID: "snapshot", modeName: mode, siteName: site,
+                livePreview: live, switchable: switchable)
+        }
+        let cases: [(String, (HUDModel) -> Void)] = [
+            ("hud-mode-standby-hover", { m in
+                m.state = .standby
+                m.standbyContext = context(notes, "Note")
+                m.pointerOverStandby = true
+            }),
+            ("hud-mode-standby-hover-site", { m in
+                m.state = .standby
+                m.standbyContext = context(safari, "Pulls", site: "github.com")
+                m.pointerOverStandby = true
+            }),
+            ("hud-mode-standby-hover-long", { m in
+                m.state = .standby
+                m.standbyContext = context(terminal, "A Very Long Custom Mode Name For Reviews")
+                m.pointerOverStandby = true
+            }),
+            ("hud-mode-recording-short", { m in
+                m.state = .listening
+                m.recordingStart = Date(timeIntervalSinceNow: -15)
+                m.sessionContext = context(terminal, "Note")
+            }),
+            ("hud-mode-recording-site", { m in
+                m.state = .listening
+                m.recordingStart = Date(timeIntervalSinceNow: -42)
+                m.sessionContext = context(safari, "Pulls", site: "github.com")
+            }),
+            ("hud-mode-recording-long", { m in
+                m.state = .listening
+                m.recordingStart = Date(timeIntervalSinceNow: -15)
+                m.sessionContext = context(terminal, "A Very Long Custom Mode Name For Reviews")
+            }),
+            ("hud-mode-recording-hours", { m in
+                m.state = .listening
+                m.recordingStart = Date(timeIntervalSinceNow: -(10 * 3_600 + 125))
+                m.sessionContext = context(mail, "A Very Long Custom Mode Name For Reviews", site: "mail.google.com")
+            }),
+            ("hud-mode-recording-strip", { m in
+                m.state = .listening
+                m.recordingStart = Date(timeIntervalSinceNow: -9)
+                m.sessionContext = context(mail, "Email")
+                m.strip = HUDModeStrip(kind: .choose, modes: modes, selectedName: "Email")
+            }),
+            ("hud-mode-live-badges", { m in
+                m.state = .listening
+                m.recordingStart = Date(timeIntervalSinceNow: -21)
+                m.sessionContext = context(mail, "Email", live: true)
+                m.liveTranscript = "Thanks for the update, let's go with the second option."
+                m.contextBadges = HUDContextBadges(app: true, selection: true, clipboard: true)
+            }),
+            ("hud-mode-live-strip", { m in
+                m.state = .listening
+                m.recordingStart = Date(timeIntervalSinceNow: -21)
+                m.sessionContext = context(terminal, "Code", live: true)
+                m.liveTranscript = "Rename the helper and add a unit test."
+                m.contextBadges = HUDContextBadges(app: true, selection: false, clipboard: true)
+                m.strip = HUDModeStrip(kind: .choose, modes: modes, selectedName: "Code")
+            }),
+            ("hud-mode-processing", { m in
+                m.state = .transcribing
+                m.recordingStart = Date(timeIntervalSinceNow: -12)
+                m.sessionContext = context(notes, "Note", switchable: false)
+                m.transcribeProgress = "Transcribing…"
+            }),
+            ("hud-mode-processing-steps", { m in
+                m.state = .transcribing
+                m.recordingStart = Date(timeIntervalSinceNow: -95)
+                m.sessionContext = context(mail, "Email", switchable: false)
+                m.showsMultiStepProgress = true
+                m.transcribeProgress = "Transcribing…"
+            }),
+            ("hud-mode-done", { m in m.state = .inserted }),
+            ("hud-mode-retry-strip", { m in
+                m.state = .standby
+                m.strip = HUDModeStrip(kind: .retry, modes: modes, selectedName: "Note")
+            }),
+            ("hud-mode-rule-offer", { m in
+                m.state = .ruleOffer(mode: "Note", appName: "Notes", bundleID: "com.apple.Notes")
+                m.sessionContext = context(notes, "Note")
+            }),
+            ("hud-mode-rule-offer-long", { m in
+                m.state = .ruleOffer(
+                    mode: "A Very Long Custom Mode Name", appName: "Visual Studio Code",
+                    bundleID: "com.microsoft.VSCode")
+            }),
+        ]
+        for (name, configure) in cases {
+            let model = HUDModel()
+            model.edge = .center
+            configure(model)
+            let view = NSHostingView(rootView: ZStack {
+                dark ? Color(red: 0.10, green: 0.11, blue: 0.13)
+                    : Color(red: 0.95, green: 0.94, blue: 0.91)
+                HUDView(model: model)
+            }.environment(\.colorScheme, dark ? .dark : .light))
+            snapshot(view, size: HUDPanel.panelSize, name: name, dir: dir)
+        }
     }
 
     // MARK: - Update window
@@ -371,16 +518,6 @@ enum SnapshotRenderer {
     /// faithful — this is the proof the selected state actually draws.
     @MainActor
     private static func renderSidebarRows(into dir: URL) {
-        let settingsSelection = MainWindowSelection()
-        settingsSelection.pane = .settings
-        settingsSelection.settingsTab = .dictation  // mid-strip, so one selected tab is visible
-        let strip = SettingsSectionStrip(selection: settingsSelection)
-            .padding(VeloraSpacing.m)
-            .frame(width: 680)
-            .background(VeloraPanel.canvas)
-        let view = NSHostingView(rootView: strip)
-        snapshot(view, size: NSSize(width: 680, height: 64), name: "settings-sidebar-rows", dir: dir)
-
         // The main sidebar's rows with History selected, without and with
         // keyboard focus: grey, then accent, as Finder shows it.
         for (focus, name) in [
@@ -406,10 +543,11 @@ enum SnapshotRenderer {
     // MARK: - Main + Settings windows
 
     /// Renders the main window once per `MainPane` (`main-<pane>.png`) and
-    /// the Settings window once per `SettingsTab` (`settings-<tab>.png`),
-    /// both in production-sized windows with the shell's own chrome.
+    /// at its minimum size, in production-sized windows with the shell's
+    /// own chrome.
     @MainActor
     private static func renderShellWindows(into dir: URL) {
+        useRepoVersion()
         // The scratch home's stores start empty; seed what `--window-snapshot`
         // seeds so the panes draw content.
         let history = HistoryStore()
@@ -419,7 +557,7 @@ enum SnapshotRenderer {
         seedFixtureDictionary(dictionary)
         let sync = ICloudDictionarySync(repository: dictionary)
         let meetings = MeetingStore()
-        seedFixtureMeeting(meetings)
+        let meetingID = seedFixtureMeeting(meetings)
         let supervisor = EngineSupervisor()  // never started — status stays idle
         let processor = MeetingProcessor(supervisor: supervisor, store: meetings)
         let coordinator = MeetingCoordinator(
@@ -433,9 +571,9 @@ enum SnapshotRenderer {
         model.updateCheckStatus = SettingsModel.statusAfterSuccessfulUpdateCheck(
             availableUpdate: nil, currentVersion: VeloraAppInfo.shortVersion)
 
-        // Home's tiles load on appear; the nested runloop below never drains
-        // the background reload, so let the first load run inline here.
-        IntelligenceViewModel.loadsFirstReloadInline = true
+        // History's stats strip loads on appear; the nested runloop below
+        // never drains the background reload, so let the load run inline.
+        StatsViewModel.loadsInline = true
         // `cacheDisplay` drops Swift Charts axes and marks; draw charts
         // through ImageRenderer instead (StatsChartBox).
         StatsSnapshot.rasterizesCharts = true
@@ -444,9 +582,7 @@ enum SnapshotRenderer {
             model: model, selection: mainSelection, supervisor: nil,
             history: history, meetings: meetings,
             meetingCoordinator: coordinator, meetingProcessor: processor,
-            actions: MainWindowActions(
-                toggleDictation: {}, startMeeting: {}, openSettings: { _ in },
-                openMeetingNotes: { _ in }))
+            actions: MainWindowActions(openSetupAssistant: {}))
         let mainWindow = shellWindow(root: mainRoot, size: NSSize(width: 1180, height: 760))
         for pane in MainPane.allCases {
             mainSelection.pane = pane
@@ -458,32 +594,41 @@ enum SnapshotRenderer {
         RunLoop.current.run(until: Date(timeIntervalSinceNow: 0.8))
         scrollToEnd(in: mainWindow.contentView)
         writeShell(mainWindow, name: "main-dictionary-end", into: dir)
-        // Stats at the window's minimum size (MainWindowController's
-        // contentMinSize): the tiles fold to 2 × 2 so no caption, and no
-        // "Change…" link, is clipped.
-        mainSelection.pane = .stats
+        // Every pane at the window's minimum size (MainWindowController's
+        // contentMinSize): the five sidebar rows and the footer, engine
+        // line over update line, must stay whole.
         mainWindow.setContentSize(NSSize(width: 960, height: 620))
-        writeShell(mainWindow, name: "main-stats-min", into: dir)
-        // Home at the minimum: the week card's three numbers stay whole.
-        mainSelection.pane = .home
-        writeShell(mainWindow, name: "main-home-min", into: dir)
-        renderBusyHome(
+        for pane in [MainPane.history, .meetings, .settings] {
+            mainSelection.pane = pane
+            writeShell(mainWindow, name: "main-\(pane.rawValue)-min", into: dir)
+        }
+        renderBusyHistory(
             model: model, meetings: meetings, coordinator: coordinator,
             processor: processor, into: dir)
 
-        // Settings inside the one main shell, once per SettingsTab, plus wide
-        // (1440 × 900) and minimum (960 × 620) breakpoint proofs.
+        // One meeting's detail page, then the preferences popover's two
+        // pages (a popover is its own window, so its content draws alone).
         mainWindow.setContentSize(NSSize(width: 1180, height: 760))
-        mainSelection.pane = .settings
-        for tab in SettingsTab.allCases {
-            mainSelection.settingsTab = tab
-            writeShell(mainWindow, name: "settings-\(tab.rawValue)", into: dir)
+        mainSelection.pane = .modes
+        RunLoop.current.run(until: Date(timeIntervalSinceNow: 0.3))
+        MeetingsSettingsView.requestOpen(meetingID)
+        mainSelection.pane = .meetings
+        writeShell(mainWindow, name: "main-meeting-detail", into: dir)
+        for (page, name) in [(false, "meeting-preferences"), (true, "meeting-notes-prompt")] {
+            let content: AnyView = page
+                ? AnyView(MeetingNotesPromptPage(model: model, done: {}).frame(width: MeetingPreferencesPopover.width))
+                : AnyView(MeetingPreferencesPopover(model: model, coordinator: coordinator))
+            snapshot(
+                NSHostingView(rootView: content.padding(VeloraSpacing.m).background(VeloraPanel.canvas)),
+                size: NSSize(width: MeetingPreferencesPopover.width + 2 * VeloraSpacing.m, height: 380),
+                name: name, dir: dir)
         }
-        mainSelection.settingsTab = .general
+        renderSidebarFooter(model: model, into: dir)
+
+        // Settings inside the one main shell, wide (1440 × 900) breakpoint proof.
+        mainSelection.pane = .settings
         mainWindow.setContentSize(NSSize(width: 1440, height: 900))
-        writeShell(mainWindow, name: "settings-general-wide", into: dir)
-        mainWindow.setContentSize(NSSize(width: 960, height: 620))
-        writeShell(mainWindow, name: "settings-general-min", into: dir)
+        writeShell(mainWindow, name: "settings-wide", into: dir)
 
         // Onboarding's microphone step: the permission card plus the device
         // check, inside the real 640 × 520 onboarding window. The card is new
@@ -518,11 +663,19 @@ enum SnapshotRenderer {
         // draw from the live — possibly empty — history).
         renderSeededStats(model: model, into: dir)
         renderExpandedHistory(model: model, history: history, into: dir)
-        let shortcutsView = NSHostingView(
-            rootView: ShortcutsSettingsView(model: model))
-        snapshot(
-            shortcutsView, size: NSSize(width: 660, height: 1050),
-            name: "settings-shortcuts-tall", dir: dir)
+        SettingsSnapshots.render(model: model, into: dir)
+    }
+
+    /// Shows the repo's `VERSION` wherever the app prints its version, as the
+    /// bundled app does (see `VeloraAppInfo.versionOverride`). Shared with
+    /// `--window-snapshot`.
+    @MainActor
+    static func useRepoVersion() {
+        guard let root = ResourceLocator.repoRoot,
+              let text = try? String(contentsOf: root.appendingPathComponent("VERSION"), encoding: .utf8)
+        else { return }
+        let version = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !version.isEmpty { VeloraAppInfo.versionOverride = version }
     }
 
     /// The History journal with its newest entry expanded
@@ -583,7 +736,7 @@ enum SnapshotRenderer {
     /// runloop turn between, because a lazy stack grows its height as the
     /// rows near the end are built.
     @MainActor
-    private static func scrollToEnd(in view: NSView?) {
+    static func scrollToEnd(in view: NSView?) {
         guard let view else {
             return
         }
@@ -607,9 +760,9 @@ enum SnapshotRenderer {
         return own + view.subviews.flatMap { scrollViews(in: $0) }
     }
 
-    /// Stats dashboard over a deterministic 12-week fixture history — proves
-    /// the heatmap intensity ramp, gradient bars, breakdown rows, and the
-    /// below-the-fold Performance/Accuracy/Share cards actually render.
+    /// The Stats sheet over a deterministic 12-week fixture history, at its
+    /// own size, for each range: the pace headline, the three tiles and the
+    /// words-per-day chart.
     @MainActor
     private static func renderSeededStats(model: SettingsModel, into dir: URL) {
         let fixtureRoot = FileManager.default.temporaryDirectory
@@ -622,29 +775,71 @@ enum SnapshotRenderer {
 
         seedFixtureHistory(store)
 
-        // Preload insights on this thread (serial history queue, so it sees
-        // every row) instead of trusting `.onAppear`'s async reload to finish
-        // inside the snapshot's runloop budget.
-        let vm = IntelligenceViewModel(history: store)
-        vm.reloadNow()
-
         // Standalone view, no window: paint the canvas so dark text has a
-        // dark page behind it instead of a transparent PNG.
-        let view = NSHostingView(
-            rootView: IntelligenceSettingsView(model: model, viewModel: vm)
-                .background(VeloraPanel.canvas))
-        snapshot(
-            view, size: NSSize(width: 960, height: 1560),
-            name: "settings-stats-seeded", dir: dir)
+        // dark page behind it instead of a transparent PNG. Loads run inline
+        // (`StatsViewModel.loadsInline`), so the first frame has real numbers.
+        for range in [StatsRange.sevenDays, .thirtyDays] {
+            let vm = StatsViewModel(history: store)
+            vm.range = range
+            vm.reloadFull()
+            let view = NSHostingView(
+                rootView: StatsSheet(model: model, viewModel: vm)
+                    .background(VeloraPanel.canvas))
+            snapshot(
+                view, size: NSSize(width: StatsSheet.size.width, height: StatsSheet.size.height),
+                name: "stats-sheet-\(range.rawValue)", dir: dir)
+        }
         try? FileManager.default.removeItem(at: fixtureRoot)
     }
 
-    /// Home at the window's minimum after a very busy week
-    /// (`main-home-min-busy.png`): the week card's widest numbers, six
-    /// digits of words and hours of time saved, must stay whole beside the
-    /// chart.
+    /// The sidebar footer in each state worth looking at: ready and up to
+    /// date, an update waiting, an update downloading, and the engine still
+    /// downloading its speech model. The rail's vibrancy doesn't survive
+    /// offscreen drawing, so the real footer views draw on the canvas.
     @MainActor
-    private static func renderBusyHome(
+    private static func renderSidebarFooter(model: SettingsModel, into dir: URL) {
+        let savedAvailable = model.availableUpdate
+        let savedStatus = model.updateCheckStatus
+        defer {
+            model.availableUpdate = savedAvailable
+            model.updateCheckStatus = savedStatus
+        }
+        func footer(engine: EngineSupervisor?, name: String) {
+            let rows = VStack(alignment: .leading, spacing: VeloraSpacing.xs) {
+                EngineStatusLine(supervisor: engine)
+                SidebarUpdateRow(model: model)
+            }
+            .padding(VeloraSpacing.s)
+            .frame(width: 215, alignment: .leading)
+            .background(VeloraPanel.canvas)
+            snapshot(NSHostingView(rootView: rows), size: NSSize(width: 215, height: 64), name: name, dir: dir)
+        }
+        let ready = EngineSupervisor()
+        ready.simulateState(.ready)
+        let starting = EngineSupervisor()
+        starting.simulateSpawn(firstBootstrap: true, engineRefreshed: false)
+        let broken = EngineSupervisor()
+        broken.simulateState(.degraded("uv not found. Install it from https://astral.sh/uv"))
+
+        model.availableUpdate = nil
+        model.updateCheckStatus = SettingsModel.statusAfterSuccessfulUpdateCheck(
+            availableUpdate: nil, currentVersion: VeloraAppInfo.shortVersion)
+        footer(engine: ready, name: "main-footer-ready")
+        footer(engine: starting, name: "main-footer-starting")
+        footer(engine: broken, name: "main-footer-problem")
+        model.updateCheckStatus = SidebarUpdate.checkingStatus
+        footer(engine: ready, name: "main-footer-checking")
+        model.availableUpdate = UpdateChecker.Update(
+            version: "9.9.9", page: URL(string: "https://example.invalid/releases/9.9.9")!,
+            notes: "", publishedAt: nil, asset: nil)
+        footer(engine: ready, name: "main-footer-update")
+    }
+
+    /// History at the window's minimum after a very busy week
+    /// (`main-history-min-busy.png`): the stats strip's widest numbers, six
+    /// digits of words and hours of time saved, must stay whole on one line.
+    @MainActor
+    private static func renderBusyHistory(
         model: SettingsModel, meetings: MeetingStore, coordinator: MeetingCoordinator,
         processor: MeetingProcessor, into dir: URL
     ) {
@@ -673,15 +868,19 @@ enum SnapshotRenderer {
             }
         }
 
+        let drained = DispatchSemaphore(value: 0)
+        store.drain { drained.signal() }
+        drained.wait()
+
+        let selection = MainWindowSelection()
+        selection.pane = .history
         let root = MainRootView(
-            model: model, selection: MainWindowSelection(), supervisor: nil,
+            model: model, selection: selection, supervisor: nil,
             history: store, meetings: meetings,
             meetingCoordinator: coordinator, meetingProcessor: processor,
-            actions: MainWindowActions(
-                toggleDictation: {}, startMeeting: {}, openSettings: { _ in },
-                openMeetingNotes: { _ in }))
+            actions: MainWindowActions(openSetupAssistant: {}))
         let window = shellWindow(root: root, size: NSSize(width: 960, height: 620))
-        writeShell(window, name: "main-home-min-busy", into: dir)
+        writeShell(window, name: "main-history-min-busy", into: dir)
     }
 
     /// Twelve weeks of deterministic dictations across five apps. Shared
@@ -689,7 +888,7 @@ enum SnapshotRenderer {
     @MainActor
     static func seedFixtureHistory(_ store: HistoryStore) {
         let apps: [(name: String, bundle: String, mode: String)] = [
-            ("Slack", "com.tinyspeck.slackmacgap", "Message"),
+            ("Messages", "com.apple.MobileSMS", "Message"),
             ("Notes", "com.apple.Notes", "Notes"),
             ("Mail", "com.apple.mail", "Email"),
             ("Safari", "com.apple.Safari", "Default"),
@@ -698,7 +897,7 @@ enum SnapshotRenderer {
         let calendar = Calendar.current
         let now = Date()
         let today = calendar.startOfDay(for: now)
-        for daysAgo in 0..<HistoryStore.heatmapDays {
+        for daysAgo in 0..<84 {  // twelve weeks
             // Deterministic gaps + a weekly rhythm so the heatmap shows all
             // four intensity buckets and the bar chart varies visibly.
             if daysAgo % 9 == 3 || daysAgo % 13 == 7 { continue }
@@ -735,12 +934,102 @@ enum SnapshotRenderer {
         drained.wait()
     }
 
-    /// Three dictionary words. Shared with `--window-snapshot`.
+    /// Words and rules everywhere and in two modes, a rule for a mode that
+    /// no longer exists, two learned corrections and two auto-learned words:
+    /// every kind of row the Dictionary draws. Shared with `--window-snapshot`.
     @MainActor
     static func seedFixtureDictionary(_ dictionary: DictionaryRepository) {
         for term in ["Velora", "Kubernetes", "Harshi"] {
             _ = try? dictionary.add(writeAs: term)
         }
+        _ = try? dictionary.add(writeAs: "Kubectl", heardAs: "cube control")
+        _ = try? dictionary.add(writeAs: "Velora", heardAs: "valora")
+        for term in ["Rex", "Orca"] {
+            _ = try? dictionary.add(writeAs: term, mode: "Agent")
+        }
+        _ = try? dictionary.add(writeAs: "Claude Code", heardAs: "cloud code", mode: "Agent")
+        _ = try? dictionary.add(writeAs: "Slack", heardAs: "slack app", mode: "Message")
+        _ = try? dictionary.add(writeAs: "Terraform", heardAs: "terra form", mode: "Legacy shell")
+        let date = Date()
+        let learned = [
+            try? DictionaryEntry.learned(
+                wrong: "social kumar", right: "Sushil Kumar", soft: false, deviceID: "fixture", at: date),
+            try? DictionaryEntry.learned(
+                wrong: "lung", right: "Airlearn", soft: true, deviceID: "fixture", at: date),
+            try? DictionaryEntry.automatic(term: "Anviti", banned: false, deviceID: "fixture", at: date),
+            try? DictionaryEntry.automatic(term: "Hermes", banned: false, deviceID: "fixture", at: date),
+        ].compactMap { $0 }
+        try? dictionary.mergeRemote(DictionaryDocument(entries: learned))
+    }
+
+    /// The Dictionary pane in each state worth looking at: every kind of row
+    /// with a live test result, one mode's scope, a quiet engine-not-ready
+    /// tester, Snippets, and the entry sheet for a new and an existing entry.
+    @MainActor
+    private static func renderDictionary(into dir: URL) {
+        let dictionary = DictionaryRepository(deviceID: "snapshot-dictionary")
+        seedFixtureDictionary(dictionary)
+        let snippets = SnippetStore()
+        for (trigger, text) in [
+            ("my signature", "Sushil Kumar\nFounder, Velora"),
+            ("booking link", "You can book a time at https://cal.example.com/sushil"),
+        ] { try? snippets.save(trigger: trigger, text: text) }
+        let model = SettingsModel(
+            supervisor: nil, dictionary: dictionary,
+            dictionarySync: ICloudDictionarySync(repository: dictionary))
+        let scopes = DictionaryScopes(modes: Mode.loadAll(from: AppConfig.modesDirectory))
+
+        func tester(ready: Bool, text: String, mode: String?) -> DictionaryTester {
+            let canned: [String: Any] = [
+                "before": "open cloud code in valora and ask rex to run the terra form plan",
+                "after": mode == "Agent"
+                    ? "open Claude Code in Velora and ask Rex to run the terra form plan"
+                    : "open cloud code in Velora and ask rex to run the terra form plan",
+                "rules": (mode == "Agent"
+                    ? [["heard": "cloud code", "written": "Claude Code", "scope": "agent"]] : [])
+                    + [["heard": "valora", "written": "Velora", "scope": "global"]],
+            ]
+            let tester = DictionaryTester(ask: { _, _, done in
+                done(ready ? canned : nil)
+                return nil
+            })
+            tester.mode = mode
+            tester.text = text
+            tester.send()
+            return tester
+        }
+        func pane<Content: View>(_ content: Content, status: DictionarySyncStatus, name: String,
+                                 size: NSSize = NSSize(width: 900, height: 1040), padded: Bool = true) {
+            model.dictionarySyncStatus = status
+            let view = content
+                .padding(.horizontal, padded ? 24 : 0).padding(.vertical, padded ? 16 : 0)
+                .frame(width: size.width, height: size.height)
+                .background(VeloraPanel.canvas)
+            let window = NSWindow(contentViewController: NSHostingController(rootView: view))
+            window.setContentSize(size)
+            writeShell(window, name: name, into: dir)
+        }
+        let sentence = "open cloud code in valora and ask rex to run the terra form plan"
+        pane(DictionarySettingsView(model: model, tester: tester(ready: true, text: sentence, mode: "Agent")),
+             status: .synced, name: "dictionary-words", size: NSSize(width: 900, height: 1300))
+        pane(DictionarySettingsView(
+                model: model, tester: tester(ready: true, text: sentence, mode: "Agent"),
+                filter: .mode("agent")),
+             status: .syncing, name: "dictionary-agent-scope")
+        pane(DictionarySettingsView(
+                model: model, tester: tester(ready: false, text: sentence, mode: nil), filter: .everywhere),
+             status: .error("iCloud Drive could not sync the dictionary. Try again."),
+             name: "dictionary-quiet-tester", size: NSSize(width: 900, height: 900))
+        pane(DictionarySettingsView(model: model, section: .snippets),
+             status: .localOnly, name: "dictionary-snippets", size: NSSize(width: 900, height: 420))
+        pane(DictionaryEditorSheet(
+                model: model, editing: nil, scopes: scopes,
+                defaultScope: scopes.item(forKey: "agent"), onSave: { _ in }),
+             status: .synced, name: "dictionary-editor-add", size: NSSize(width: 440, height: 320), padded: false)
+        pane(DictionaryEditorSheet(
+                model: model, editing: model.dictionaryRows.first { $0.mode == "Legacy shell" },
+                scopes: scopes, defaultScope: nil, onSave: { _ in }),
+             status: .synced, name: "dictionary-editor-removed-mode", size: NSSize(width: 440, height: 320), padded: false)
     }
 
     /// One finished "Product review" meeting with notes and two speakers.

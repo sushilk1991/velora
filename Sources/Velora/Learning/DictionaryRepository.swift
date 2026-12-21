@@ -18,6 +18,15 @@ struct DictionaryRow: Identifiable, Equatable {
     let source: DictionarySource
     let isSoftCorrection: Bool
     let modifiedAt: Date
+    /// The mode this word or rule is limited to; nil applies everywhere.
+    var mode: String?
+}
+
+/// A word or rule to place in a mode's scope.
+struct ScopedDictionaryDraft: Equatable {
+    let mode: String
+    let writeAs: String
+    let heardAs: String?
 }
 
 enum DictionaryRepositoryError: Error, LocalizedError {
@@ -63,6 +72,7 @@ final class DictionaryRepository: ObservableObject {
     private let now: () -> Date
     private let reload: () -> Void
     private var projectionIsCurrent = false
+    private var renameObserver: NSObjectProtocol?
 
     static var defaultStateURL: URL {
         AppConfig.veloraDirectory.appendingPathComponent("dictionary_sync.json")
@@ -77,7 +87,8 @@ final class DictionaryRepository: ObservableObject {
             .appendingPathComponent(".velora/auto_learned.json"),
         deviceID: String = DictionaryRepository.persistedDeviceID(),
         now: @escaping () -> Date = Date.init,
-        reload: @escaping () -> Void = {}
+        reload: @escaping () -> Void = {},
+        modesDirectory: URL? = nil
     ) {
         self.stateURL = stateURL
         self.configURL = configURL
@@ -106,14 +117,38 @@ final class DictionaryRepository: ObservableObject {
             lastError = DictionaryRepositoryError.couldNotProject.localizedDescription
         }
         refreshRows()
+
+        // A mode renamed in Modes takes its words and rules with it.
+        renameObserver = NotificationCenter.default.addObserver(
+            forName: .veloraModeRenamed, object: nil, queue: .main
+        ) { [weak self] note in
+            guard let self, let from = note.userInfo?["from"] as? String,
+                  let to = note.userInfo?["to"] as? String else { return }
+            do { try self.renameMode(from: from, to: to) } catch {
+                NSLog("Velora: could not move dictionary entries to renamed mode: \(error)")
+            }
+        }
+        // Words and rules that lived in mode files move into the Dictionary
+        // once, as entries scoped to their mode.
+        DictionaryModeMigration.run(
+            repository: self,
+            modesDirectory: modesDirectory
+                ?? stateURL.deletingLastPathComponent().appendingPathComponent("modes", isDirectory: true),
+            markerURL: stateURL.deletingLastPathComponent()
+                .appendingPathComponent("dictionary_modes_migrated"))
+    }
+
+    deinit {
+        if let renameObserver { NotificationCenter.default.removeObserver(renameObserver) }
     }
 
     @discardableResult
-    func add(writeAs: String, heardAs: String? = nil) throws -> DictionaryRow {
+    func add(writeAs: String, heardAs: String? = nil, mode: String? = nil) throws -> DictionaryRow {
         let date = now()
         let desired = try DictionaryEntry.manual(
             writeAs: writeAs,
             heardAs: normalizedOptional(heardAs),
+            mode: mode,
             deviceID: deviceID,
             at: date,
             generation: document.generation(for: .manual))
@@ -131,6 +166,13 @@ final class DictionaryRepository: ObservableObject {
     }
 
     func update(id: String, writeAs: String, heardAs: String? = nil) throws {
+        try update(id: id, writeAs: writeAs, heardAs: heardAs, mode: document.entry(id: id)?.mode)
+    }
+
+    /// Edits an added word or rule, and moves it to `mode` (nil: everywhere).
+    /// The scope is part of an entry's identity, so a move to a scope that
+    /// already holds the same phrase is refused, as any other collision is.
+    func update(id: String, writeAs: String, heardAs: String?, mode: String?) throws {
         guard let existing = document.entry(id: id), !existing.deleted else {
             throw DictionaryRepositoryError.missingEntry
         }
@@ -139,6 +181,7 @@ final class DictionaryRepository: ObservableObject {
         let desired = try DictionaryEntry.manual(
             writeAs: writeAs,
             heardAs: normalizedOptional(heardAs),
+            mode: mode,
             deviceID: deviceID,
             at: date,
             generation: document.generation(for: .manual))
@@ -161,6 +204,69 @@ final class DictionaryRepository: ObservableObject {
             }
         }
         try commit(next)
+    }
+
+    /// Moves every active entry scoped to `old` to `new`, in one commit. An
+    /// entry the new mode already has is dropped from the old scope instead.
+    /// Returns how many moved.
+    @discardableResult
+    func renameMode(from old: String, to new: String) throws -> Int {
+        let oldKey = DictionaryScope.key(old)
+        let target = try DictionaryScope.validated(new)
+        guard oldKey != DictionaryScope.key(target) else { return 0 }
+        let moving = document.activeEntries.filter { $0.scopeKey == oldKey }
+        guard !moving.isEmpty else { return 0 }
+        let date = now()
+        var next = document
+        for entry in moving {
+            next = next.upserting(entry.deleting(deviceID: deviceID, at: date))
+            let desired = try DictionaryEntry.manual(
+                writeAs: entry.writeAs, heardAs: entry.heardAs, mode: target,
+                deviceID: deviceID, at: date, generation: next.generation(for: .manual))
+            if let present = next.entry(id: desired.logicalKey), next.isActive(present) { continue }
+            next = try placing(desired, into: next, at: date)
+        }
+        try commit(next)
+        return moving.count
+    }
+
+    /// Makes sure each draft is an active scoped entry, in one commit. Returns
+    /// the indices now present exactly as given: added, revived, or already
+    /// there. A draft that is invalid, or clashes with a different active
+    /// entry for the same word or phrase, is left out and nothing is
+    /// overwritten. Throws when the dictionary could not be saved or
+    /// projected, so the caller keeps its source data.
+    func ensureScoped(_ drafts: [ScopedDictionaryDraft]) throws -> Set<Int> {
+        var next = document
+        let date = now()
+        var satisfied: Set<Int> = []
+        for (index, draft) in drafts.enumerated() {
+            guard let desired = try? DictionaryEntry.manual(
+                writeAs: draft.writeAs, heardAs: draft.heardAs, mode: draft.mode,
+                deviceID: deviceID, at: date, generation: next.generation(for: .manual))
+            else { continue }
+            if let existing = next.entry(id: desired.logicalKey), next.isActive(existing) {
+                if existing.writeAs == desired.writeAs { satisfied.insert(index) }
+                continue
+            }
+            guard let placed = try? placing(desired, into: next, at: date) else { continue }
+            next = placed
+            satisfied.insert(index)
+        }
+        if next != document { try commit(next) } else { try ensureProjectionCurrent() }
+        return satisfied
+    }
+
+    /// `desired`, as a new entry or a revival of its tombstone; an active
+    /// entry at its key is a collision.
+    private func placing(
+        _ desired: DictionaryEntry, into base: DictionaryDocument, at date: Date
+    ) throws -> DictionaryDocument {
+        guard let collision = base.entry(id: desired.logicalKey) else { return base.upserting(desired) }
+        if base.isActive(collision) { throw collisionError(existing: collision, desired: desired) }
+        return base.upserting(try collision.readding(
+            writeAs: desired.writeAs, deviceID: deviceID, at: date)
+            .withGeneration(base.generation(for: .manual)))
     }
 
     /// Converts a learned correction into an explicit user-owned rule in one
@@ -510,16 +616,21 @@ final class DictionaryRepository: ObservableObject {
     ) -> Bool {
         let active = document.activeEntries
         let manual = active.filter { $0.namespace == .manual }
-        let manualVocabulary = Self.deduplicated(manual.map(\.writeAs))
-        var manualReplacements: [String: String] = [:]
-        for entry in manual where entry.kind == .manualReplacement {
-            if let heard = entry.heardAs {
-                manualReplacements[Self.normalized(heard)] = entry.writeAs
+        var snapshot = AppConfig.ManualDictionarySnapshot(
+            vocabulary: Self.deduplicated(manual.filter { $0.mode == nil }.map(\.writeAs)),
+            replacements: [:])
+        for entry in manual {
+            guard let heard = entry.heardAs, entry.kind == .manualReplacement else { continue }
+            if let scope = entry.scopeKey {
+                snapshot.modeReplacements[scope, default: [:]][Self.normalized(heard)] = entry.writeAs
+            } else {
+                snapshot.replacements[Self.normalized(heard)] = entry.writeAs
             }
         }
-        guard AppConfig.applyManualDictionary(
-            .init(vocabulary: manualVocabulary, replacements: manualReplacements),
-            at: configURL) else { return false }
+        for entry in manual {
+            if let scope = entry.scopeKey { snapshot.modeVocabulary[scope, default: []].append(entry.writeAs) }
+        }
+        guard AppConfig.applyManualDictionary(snapshot, at: configURL) else { return false }
 
         var hard: [String: String] = [:]
         var soft: [String: String] = [:]
@@ -581,7 +692,8 @@ final class DictionaryRepository: ObservableObject {
             heardAs: entry.heardAs,
             source: source,
             isSoftCorrection: entry.kind == .learnedSoft,
-            modifiedAt: entry.modifiedAt)
+            modifiedAt: entry.modifiedAt,
+            mode: entry.mode)
     }
 
     private func upsertingCaptured(
@@ -637,6 +749,17 @@ final class DictionaryRepository: ObservableObject {
         entries += manual.replacements.compactMap { heard, written in
             try? DictionaryEntry.manual(
                 writeAs: written, heardAs: heard, deviceID: deviceID, at: date)
+        }
+        for (mode, terms) in manual.modeVocabulary {
+            entries += terms.compactMap {
+                try? DictionaryEntry.manual(writeAs: $0, mode: mode, deviceID: deviceID, at: date)
+            }
+        }
+        for (mode, rules) in manual.modeReplacements {
+            entries += rules.compactMap { heard, written in
+                try? DictionaryEntry.manual(
+                    writeAs: written, heardAs: heard, mode: mode, deviceID: deviceID, at: date)
+            }
         }
         let learned = learning.portableSnapshot()
         entries += learned.replacements.compactMap { wrong, right in

@@ -65,8 +65,8 @@ struct MeetingChapterRange: Identifiable {
     var endMs: Int { sources.map(\.endMs).max() ?? startMs }
 }
 
-/// Search answers are exact excerpts, never a generated claim. Matching is
-/// deliberately conservative; no matching passage means an explicit no-answer.
+/// Passage matching is exact excerpts, never a generated claim. Matching is
+/// deliberately conservative; no matching passage means no source link.
 enum MeetingPassageSearch {
     private static let ignored: Set<String> = Set("a an the and or but to of for from in on at by with is are was were be been being it its this that these those i we you they he she me them our their my your what which who whom whose when where why how do does did can could would should will shall have has had about please tell said say us as any there here happened discussed discuss meeting".split(separator: " ").map(String.init))
 
@@ -176,6 +176,8 @@ final class MeetingIntelligenceModel: ObservableObject {
         }
     }
 
+    /// Exact transcript excerpts for a question, found on this Mac. No match
+    /// is an explicit no-answer, never a generated claim.
     func ask(_ question: String) {
         clearQuestion()
         asked = true
@@ -275,41 +277,14 @@ struct MeetingIntelligenceCards: View {
                 sourceFor: { intelligence.noteSources[$0] },
                 onShowSource: { intelligence.open([$0]) })
             MeetingPersonalNotesCard(record: record, store: store)
-            if record.status == .ready || record.status == .failed {
-                GroupCard(header: "Ask this meeting") {
-                    VStack(alignment: .leading, spacing: VeloraSpacing.s) {
-                        HStack {
-                            TextField("What would you like to find?", text: $question)
-                                .textFieldStyle(.roundedBorder).onSubmit { intelligence.ask(question) }
-                                .onChange(of: question) { _, _ in intelligence.clearQuestion() }
-                            Button("Find passages") { intelligence.ask(question) }
-                                .disabled(question.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || intelligence.loading)
-                        }
-                        Text("Searches this meeting on your Mac and returns exact transcript excerpts.")
-                            .font(.caption).foregroundStyle(.secondary)
-                        if intelligence.searching { ProgressView("Finding passages…").controlSize(.small) }
-                        else if intelligence.asked {
-                            if intelligence.answer.isEmpty {
-                                Text("No supporting passage was found in this meeting. Try different words or check the transcript.")
-                                    .font(.callout).foregroundStyle(.secondary)
-                            } else {
-                                Text("Matching transcript passages").font(.caption).foregroundStyle(.secondary)
-                                ForEach(intelligence.answer) { reference in sourceRow(reference) }
-                            }
-                        }
-                    }.padding(14)
-                }
-            }
             if let error = intelligence.sourceError {
                 Text(error).font(.caption).foregroundStyle(VeloraStatus.warningText)
             }
-            if !intelligence.selectedSources.isEmpty {
-                GroupCard(header: "Source passages") {
-                    VStack(alignment: .leading, spacing: VeloraSpacing.m) {
-                        ForEach(intelligence.selectedSources) { reference in sourceRow(reference) }
-                        Button("Show full transcript", action: showTranscript)
-                    }.padding(14)
-                }
+            if record.status == .ready || record.status == .failed || !intelligence.selectedSources.isEmpty {
+                MeetingPassagesCard(
+                    intelligence: intelligence, question: $question, playback: playback,
+                    canSearch: record.status == .ready || record.status == .failed,
+                    showTranscript: showTranscript)
             }
         }
         .onAppear { intelligence.load(record) }
@@ -318,14 +293,6 @@ struct MeetingIntelligenceCards: View {
     }
 
     private func clock(_ ms: Int) -> String { MeetingAudioPlayback.clock(Double(ms) / 1_000) }
-    private func sourceRow(_ reference: MeetingSourceReference) -> some View {
-        VStack(alignment: .leading, spacing: VeloraSpacing.xs) {
-            Text(reference.text).font(.callout).textSelection(.enabled)
-            Button("Play at " + clock(reference.startMs)) {
-                intelligence.open([reference], play: { playback.play($0) })
-            }.font(.caption)
-        }
-    }
 }
 
 struct MeetingPersonalNotesCard: View {
@@ -337,44 +304,131 @@ struct MeetingPersonalNotesCard: View {
     @State private var saving = false
     @State private var error: String?
     @State private var token = UUID()
+    @State private var pending: DispatchWorkItem?
+
+    /// Typing pauses this long before the notes save.
+    static let autosaveDelay: TimeInterval = 0.8
 
     var body: some View {
         GroupCard(header: "Personal notes") {
             VStack(alignment: .leading, spacing: VeloraSpacing.s) {
                 TextEditor(text: $draft).font(.body).frame(minHeight: 90)
+                    .scrollContentBackground(.hidden)
+                    .background(OverlayTextScrollStyle())
+                    .padding(6)
+                    .veloraWell()
                     .accessibilityLabel("Personal meeting notes")
                 HStack {
-                    Text("Kept when generated notes are recreated.").font(.caption).foregroundStyle(.secondary)
+                    Text(saving ? "Saving…" : "Saved as you type. Kept when generated notes are recreated.")
+                        .font(.caption).foregroundStyle(.secondary)
                     Spacer()
-                    Button(saving ? "Saving…" : "Save") { save() }.disabled(saving || draft == savedText)
                 }
                 if let error { Text(error).font(.caption).foregroundStyle(VeloraStatus.warningText) }
             }.padding(14)
         }
         .onAppear { reset(record) }
+        .onChange(of: draft) { _, _ in scheduleSave() }
         .onChange(of: record) { old, fresh in
             if old.id != fresh.id { reset(fresh) }
             else if draft == savedText && !saving { reset(fresh) }
         }
-        .onDisappear { token = UUID() }
+        .onDisappear { flush(); token = UUID() }
     }
 
     private func reset(_ record: MeetingRecord) {
+        pending?.cancel(); pending = nil
         token = UUID(); draft = record.personalNotes; savedText = draft
         revision = record.personalNotesRevision; error = nil; saving = false
     }
 
-    private func save() {
+    private func scheduleSave() {
+        pending?.cancel()
+        guard draft != savedText else { pending = nil; return }
+        let item = DispatchWorkItem { save() }
+        pending = item
+        DispatchQueue.main.asyncAfter(deadline: .now() + Self.autosaveDelay, execute: item)
+    }
+
+    /// Leaving the card saves what was typed in the last moments.
+    private func flush() {
+        guard pending != nil else { return }
+        pending?.cancel(); pending = nil
+        guard draft != savedText, !saving else { return }
+        save(reportsBack: false)
+    }
+
+    private func save(reportsBack: Bool = true) {
+        guard draft != savedText, !saving else { return }
         let text = draft, id = record.id, expected = revision, request = UUID()
         token = request; saving = true; error = nil
         DispatchQueue.global(qos: .userInitiated).async {
             let saved = store.savePersonalNotes(meetingID: id, text: text, expectedRevision: expected)
+            guard reportsBack else { return }
             DispatchQueue.main.async {
                 guard token == request, record.id == id else { return }
                 saving = false
-                if saved { savedText = text; revision = expected + 1 }
-                else { error = "These notes changed in another window or could not be saved. Your draft is still here; copy it before reopening the meeting." }
+                if saved {
+                    savedText = text; revision = expected + 1
+                    if draft != savedText { scheduleSave() }
+                } else { error = "These notes changed in another window or could not be saved. Your draft is still here; copy it before reopening the meeting." }
             }
+        }
+    }
+}
+
+/// One card for every way into the transcript: the passage a note or
+/// chapter points at (the default list), or the matches for a typed
+/// question, which replace that list until the field is cleared.
+struct MeetingPassagesCard: View {
+    @ObservedObject var intelligence: MeetingIntelligenceModel
+    @Binding var question: String
+    @ObservedObject var playback: MeetingAudioPlayback
+    let canSearch: Bool
+    var showTranscript: () -> Void = {}
+
+    var body: some View {
+        GroupCard(header: "Passages") {
+            VStack(alignment: .leading, spacing: VeloraSpacing.m) {
+                if canSearch {
+                    HStack {
+                        SettingsSearchBox(prompt: "Search or ask about this meeting…", query: $question)
+                            .frame(height: 28)
+                            .onSubmit { intelligence.ask(question) }
+                            .onChange(of: question) { _, _ in intelligence.clearQuestion() }
+                        Button("Find") { intelligence.ask(question) }
+                            .buttonStyle(.capsule)
+                            .disabled(question.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || intelligence.loading)
+                    }
+                }
+                if intelligence.searching {
+                    ProgressView("Finding passages…").controlSize(.small)
+                } else if intelligence.asked {
+                    if intelligence.answer.isEmpty {
+                        Text("No supporting passage was found in this meeting. Try different words or check the transcript.")
+                            .font(.callout).foregroundStyle(.secondary)
+                    } else {
+                        Text("Matching transcript passages").font(.caption).foregroundStyle(.secondary)
+                        ForEach(intelligence.answer) { reference in sourceRow(reference) }
+                    }
+                } else if !intelligence.selectedSources.isEmpty {
+                    ForEach(intelligence.selectedSources) { reference in sourceRow(reference) }
+                } else {
+                    Text("Searches this meeting on your Mac and returns exact transcript excerpts.")
+                        .font(.caption).foregroundStyle(.secondary)
+                }
+                if !intelligence.asked && !intelligence.selectedSources.isEmpty {
+                    Button("Show full transcript", action: showTranscript)
+                }
+            }.padding(14)
+        }
+    }
+
+    private func sourceRow(_ reference: MeetingSourceReference) -> some View {
+        VStack(alignment: .leading, spacing: VeloraSpacing.xs) {
+            Text(reference.text).font(.callout).textSelection(.enabled)
+            Button("Play at " + MeetingAudioPlayback.clock(Double(reference.startMs) / 1_000)) {
+                intelligence.open([reference], play: { playback.play($0) })
+            }.buttonStyle(.capsule)
         }
     }
 }

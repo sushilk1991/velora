@@ -2,41 +2,56 @@ import AppKit
 import Combine
 import SwiftUI
 
-/// The panes of the one "Velora" window, in sidebar order. Settings sits last,
-/// separated by a divider from the content panes, and owns its own horizontal
-/// section strip (`SettingsTab`).
+/// The panes of the one "Velora" window, in sidebar order: four content
+/// panes, then Settings below a divider. Settings owns its own sections.
 enum MainPane: String, CaseIterable, Identifiable {
-    case home, history, stats, meetings, dictionary, modes, settings
+    case modes, history, dictionary, meetings, settings
 
-    /// The six content panes reachable via View › ⌘1–⌘6. Settings is reached
+    /// The four content panes reachable via View › ⌘1–⌘4. Settings is reached
     /// via ⌘, in the App menu (and ↑/↓ or click in the sidebar).
-    static let contentPanes: [MainPane] = [
-        .home, .history, .stats, .meetings, .dictionary, .modes,
-    ]
+    static let contentPanes: [MainPane] = [.modes, .history, .dictionary, .meetings]
 
     var id: String { rawValue }
 
     var title: String {
         switch self {
-        case .home: return L10n.text("Home")
-        case .history: return L10n.text("History")
-        case .stats: return L10n.text("Stats")
-        case .meetings: return L10n.text("Meetings")
-        case .dictionary: return L10n.text("Dictionary")
         case .modes: return L10n.text("Modes")
+        case .history: return L10n.text("History")
+        case .dictionary: return L10n.text("Dictionary")
+        case .meetings: return L10n.text("Meetings")
         case .settings: return L10n.text("Settings")
         }
     }
 
-    /// Monochrome, non-filled sidebar symbols (Finder/Notes idiom).
+    /// The colour of the pane's sidebar tile.
+    var tint: Color {
+        switch self {
+        case .modes: return VeloraTileColor.modes
+        case .history: return VeloraTileColor.history
+        case .dictionary: return VeloraTileColor.dictionary
+        case .meetings: return VeloraTileColor.meetings
+        case .settings: return VeloraTileColor.settings
+        }
+    }
+
+    /// The key hint on the row's trailing edge (⌘1–⌘4 and ⌘,).
+    var shortcutHint: String {
+        switch self {
+        case .modes: return "⌘1"
+        case .history: return "⌘2"
+        case .dictionary: return "⌘3"
+        case .meetings: return "⌘4"
+        case .settings: return "⌘,"
+        }
+    }
+
+    /// White symbols on the pane's tile.
     var symbol: String {
         switch self {
-        case .home: return "house"
-        case .history: return "clock.arrow.circlepath"
-        case .stats: return "chart.bar"
-        case .meetings: return "person.2.wave.2"
-        case .dictionary: return "character.book.closed"
         case .modes: return "slider.horizontal.3"
+        case .history: return "clock.arrow.circlepath"
+        case .dictionary: return "character.book.closed"
+        case .meetings: return "person.2.wave.2"
         case .settings: return "gearshape"
         }
     }
@@ -62,19 +77,19 @@ enum MainPane: String, CaseIterable, Identifiable {
 
 /// Sidebar selection shared between the window controller (deep links from
 /// the menubar/HUD) and the SwiftUI shell. `pane` stays optional for API
-/// stability; `current` resolves nil to Home.
+/// stability; `current` resolves nil to Modes, the pane a fresh window opens on.
 final class MainWindowSelection: ObservableObject {
-    @Published var pane: MainPane? = .home
-    @Published var settingsTab: SettingsTab? = .general
+    @Published var pane: MainPane? = .modes
+    /// The Settings section to scroll to; the page clears it once it has.
+    @Published var settingsSection: SettingsSection?
 
     /// The Modes pane's model while it shows. It can hold a switch while
     /// a mode has unsaved edits, and switches once the user answers.
     weak var openModes: ModesViewModel?
 
-    var current: MainPane { pane ?? .home }
-    var currentSettingsTab: SettingsTab { settingsTab ?? .general }
+    var current: MainPane { pane ?? .modes }
 
-    /// Every switch: a sidebar click, ⌘1–⌘6, ⌘,, Open Velora and deep links
+    /// Every switch: a sidebar click, ⌘1–⌘4, ⌘,, Open Velora and deep links
     /// (`MainWindowController.show(selecting:)`). Switches unless the open
     /// pane holds it.
     func request(_ target: MainPane) {
@@ -89,20 +104,20 @@ final class MainWindowSelection: ObservableObject {
         pane = target
     }
 
-    /// Switches to the Settings pane and optionally selects an inner section
-    /// tab. Leaving Modes with unsaved edits goes through the same leave guard.
-    func requestSettings(_ tab: SettingsTab? = nil) {
+    /// Switches to the Settings pane and optionally scrolls to a section.
+    /// Leaving Modes with unsaved edits goes through the same leave guard.
+    func requestSettings(_ section: SettingsSection? = nil) {
         if current == .settings {
-            if let tab { settingsTab = tab }
+            if let section { settingsSection = section }
             return
         }
         if let openModes, !openModes.requestLeave({ [weak self] in
-            if let tab { self?.settingsTab = tab }
+            if let section { self?.settingsSection = section }
             self?.pane = .settings
         }) {
             return
         }
-        if let tab { settingsTab = tab }
+        if let section { settingsSection = section }
         pane = .settings
     }
 }
@@ -110,28 +125,8 @@ final class MainWindowSelection: ObservableObject {
 /// App actions the main window triggers but does not own. Injected by the
 /// AppDelegate so the window never reaches for a global.
 struct MainWindowActions {
-    /// Home's Start/Stop Dictation: the menubar's toggle, except that a take
-    /// it starts only copies (`DictationController.toggleFromHome`).
-    var toggleDictation: () -> Void
-    /// The same action as the menubar "Start Meeting Notes…".
-    var startMeeting: () -> Void
-    /// Selects the Settings pane (optionally deep-linking to a section tab).
-    var openSettings: (SettingsTab?) -> Void = { _ in }
-    /// Opens the focused notes window for one meeting.
-    var openMeetingNotes: (String) -> Void
-    /// Opens Settings › Advanced, where the meeting preferences live.
-    var openMeetingSettings: () -> Void = {}
     /// Opens the first-run setup assistant (Settings › Advanced › Tools).
     var openSetupAssistant: () -> Void = {}
-    /// The dictation phase behind `toggleDictation`, for Home's button.
-    var dictation = DictationActivity()
-}
-
-/// The dictation phase as the main window sees it. The AppDelegate mirrors
-/// the controller's phase in here, as it does for the menubar icon, so
-/// Home's Start Dictation reads Stop while listening.
-final class DictationActivity: ObservableObject {
-    @Published var phase: DictationController.Phase = .idle
 }
 
 /// A shell window that opens with nothing focused. On every order-in AppKit
@@ -163,16 +158,17 @@ private final class ShellWindow: NSWindow {
     }
 }
 
-/// The main window: a floating glass sidebar (Home, History, Stats, Meetings,
-/// Dictionary, Modes, then Settings and the engine status) beside one pane.
+/// The main window: a floating glass sidebar (Modes, History, Dictionary,
+/// Meetings, then Settings, the engine status and the updater) beside one pane.
 ///
 ///     ┌──────────────────────────────────────────────┐
 ///     │ ●●●                                          │  traffic lights in the glass
-///     │ ┌────────┐  Home              [mic] [Start]  │
+///     │ ┌────────┐  Modes                  [New mode] │
 ///     │ │ ▒rows▒ │                                   │
 ///     │ │        │  pane content                     │
 ///     │ │ ⚙ ⌘,   │                                   │
-///     │ │ ● ready│                                   │
+///     │ │ ● Ready│                                   │
+///     │ │ Updates│                                   │
 ///     │ └────────┘                                   │
 ///     └──────────────────────────────────────────────┘
 final class MainWindowController: NSWindowController, NSWindowDelegate {
@@ -184,7 +180,6 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
     private let model: SettingsModel
     private let selection = MainWindowSelection()
     private var paneObserver: AnyCancellable?
-    private var tabObserver: AnyCancellable?
     /// Whether this window currently holds the regular-app activation. An
     /// `isVisible` check would double-acquire when show() reopens a
     /// MINIATURIZED window (isVisible is false there) and the hold would
@@ -223,10 +218,7 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
 
         // The log line makes "clicked a row, nothing happened" diagnosable.
         paneObserver = selection.$pane.sink { pane in
-            veloraLog("Velora: main pane → \((pane ?? .home).title)")
-        }
-        tabObserver = selection.$settingsTab.sink { tab in
-            veloraLog("Velora: settings pane → \((tab ?? .general).title)")
+            veloraLog("Velora: main pane → \((pane ?? .modes).title)")
         }
     }
 
@@ -333,16 +325,16 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
     }
 
     /// Shows the window, activating the app so it becomes key. Optionally
-    /// selects a pane (e.g. the HUD's "Open Velora" → Home, or ⌘, → Settings).
+    /// selects a pane (e.g. the HUD's "Open Velora" → Modes, or ⌘, → Settings).
     /// While the window is open the app runs as a regular app so the menu bar
     /// carries the Velora menus (user report: no app menu when focused).
-    func show(selecting pane: MainPane? = nil, settingsTab: SettingsTab? = nil) {
+    func show(selecting pane: MainPane? = nil, settingsSection: SettingsSection? = nil) {
         if pane == .settings {
-            selection.requestSettings(settingsTab)
+            selection.requestSettings(settingsSection)
         } else if let pane {
             selection.request(pane)
-        } else if let settingsTab {
-            selection.requestSettings(settingsTab)
+        } else if let settingsSection {
+            selection.requestSettings(settingsSection)
         }
         Self.presentShell(self, holding: &holdsActivation)
     }
@@ -438,7 +430,7 @@ struct MainRootView: View {
 
     var body: some View {
         WindowShell {
-            MainSidebar(selection: selection, supervisor: supervisor)
+            MainSidebar(selection: selection, supervisor: supervisor, model: model)
         } detail: {
             detail(for: selection.current)
         }
@@ -447,169 +439,62 @@ struct MainRootView: View {
     @ViewBuilder
     private func detail(for pane: MainPane) -> some View {
         switch pane {
-        case .home:
-            HomeView(
-                model: model, selection: selection, history: history,
-                meetings: meetings, actions: actions)
-        case .history:
-            HistoryPane(model: model, history: history, supervisor: supervisor,
-                        onEditStyle: { selection.request(.modes) })
-        case .stats:
-            StatsPane(model: model, history: history)
-        case .meetings:
-            // Draws its own PaneHeader (search, Start Meeting Notes…) and
-            // swaps list and detail in place.
-            MeetingsSettingsView(
-                model: model, coordinator: meetingCoordinator,
-                processor: meetingProcessor, store: meetings,
-                openMeetingSettings: actions.openMeetingSettings)
-        case .dictionary:
-            // Draws its own PaneHeader: the search and Add state live inside it.
-            DictionarySettingsView(model: model)
         case .modes:
             // Draws its own PaneHeader (New Mode, or Save on a mode) and
             // swaps list and editor in place.
             ModesSettingsView(supervisor: supervisor, selection: selection)
+        case .history:
+            HistoryPane(model: model, history: history, supervisor: supervisor)
+        case .dictionary:
+            // Draws its own PaneHeader: the search and Add state live inside it.
+            DictionarySettingsView(model: model)
+        case .meetings:
+            // Draws its own PaneHeader (search, Start Meeting Notes…, ⚙) and
+            // swaps list and detail in place.
+            MeetingsSettingsView(
+                model: model, coordinator: meetingCoordinator,
+                processor: meetingProcessor, store: meetings)
         case .settings:
             SettingsPane(
                 model: model, selection: selection,
-                meetingCoordinator: meetingCoordinator,
                 openSetupAssistant: actions.openSetupAssistant)
         }
     }
 }
 
-/// Settings inside the one Velora window: `PaneHeader` carries the snug
-/// segmented section picker in its trailing slot (matching Home and History),
-/// over a full-width responsive canvas with zero dead right-hand void.
+/// Settings inside the one Velora window: the pane title over the one-page
+/// `SettingsPage`.
 struct SettingsPane: View {
     @ObservedObject private var interfaceLocale = InterfaceLocale.shared
     @ObservedObject var model: SettingsModel
     @ObservedObject var selection: MainWindowSelection
-    let meetingCoordinator: MeetingCoordinator
     let openSetupAssistant: () -> Void
 
     var body: some View {
         VStack(alignment: .leading, spacing: VeloraSpacing.l) {
-            PaneHeader(title: MainPane.settings.title) {
-                SettingsSectionStrip(selection: selection)
-            }
-            detail(for: selection.currentSettingsTab)
-                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-        }
-    }
-
-    @ViewBuilder
-    private func detail(for tab: SettingsTab) -> some View {
-        switch tab {
-        case .general:
-            GeneralSettingsView(model: model)
-        case .dictation:
-            DictationSettingsView(model: model)
-        case .shortcuts:
-            ShortcutsSettingsView(model: model)
-        case .models:
-            ModelSettingsView(model: model)
-        case .advanced:
-            AdvancedSettingsView(
-                model: model, coordinator: meetingCoordinator,
+            PaneHeader(title: MainPane.settings.title)
+            SettingsPage(
+                model: model, scrollTarget: $selection.settingsSection,
                 openSetupAssistant: openSetupAssistant)
         }
     }
 }
 
-/// Concentric glass capsule section picker for the Settings header
-/// (`General` … `Advanced`). Every segment — first, middle, and last — shares
-/// the same concentric inner radius (`VeloraRadius.capsule - 2 = 12 pt`) so
-/// switching tabs never flashes mismatched square/rounded corners.
-struct SettingsSectionStrip: View {
-    @ObservedObject private var interfaceLocale = InterfaceLocale.shared
-    @ObservedObject var selection: MainWindowSelection
-    @State private var hovered: SettingsTab?
-
-    private static let trackHeight: CGFloat = 30
-    private static let trackPadding: CGFloat = 2
-    private static let outerRadius: CGFloat = VeloraRadius.capsule
-    private static let innerRadius: CGFloat = VeloraRadius.capsule - 2
-
-    var body: some View {
-        HStack(spacing: 2) {
-            ForEach(SettingsTab.allCases) { tab in
-                let selected = selection.currentSettingsTab == tab
-                Button {
-                    withAnimation(VeloraMotion.quick) {
-                        selection.settingsTab = tab
-                    }
-                } label: {
-                    Text(tab.title)
-                        .font(.system(size: 12.5, weight: selected ? .semibold : .medium))
-                        .foregroundStyle(selected ? .primary : .secondary)
-                        .lineLimit(1)
-                        .padding(.horizontal, 12)
-                        .frame(height: Self.trackHeight - Self.trackPadding * 2)
-                        .background(
-                            RoundedRectangle(cornerRadius: Self.innerRadius, style: .circular)
-                                .fill(pillFill(selected: selected, hovered: hovered == tab))
-                        )
-                        .contentShape(RoundedRectangle(cornerRadius: Self.innerRadius, style: .circular))
-                }
-                .buttonStyle(.plain)
-                .onHover { inside in
-                    if inside {
-                        hovered = tab
-                    } else if hovered == tab {
-                        hovered = nil
-                    }
-                }
-                .accessibilityAddTraits(selected ? [.isSelected] : [])
-            }
-        }
-        .padding(Self.trackPadding)
-        .frame(height: Self.trackHeight)
-        .fixedSize(horizontal: true, vertical: false)
-        .background(
-            RoundedRectangle(cornerRadius: Self.outerRadius, style: .circular)
-                .fill(VeloraPanel.groupFill)
-        )
-        .overlay(
-            RoundedRectangle(cornerRadius: Self.outerRadius, style: .circular)
-                .strokeBorder(VeloraPanel.hairline, lineWidth: 1)
-        )
-        .onMoveCommand { direction in
-            let tabs = SettingsTab.allCases
-            guard let index = tabs.firstIndex(of: selection.currentSettingsTab) else { return }
-            switch direction {
-            case .left:
-                selection.settingsTab = tabs[max(index - 1, 0)]
-            case .right:
-                selection.settingsTab = tabs[min(index + 1, tabs.count - 1)]
-            default:
-                break
-            }
-        }
-    }
-
-    private func pillFill(selected: Bool, hovered: Bool) -> Color {
-        if selected {
-            return VeloraPanel.sidebarSelection
-        }
-        return hovered ? Color.primary.opacity(0.05) : .clear
-    }
-}
-
 /// History: the pane title with the search box and app filter beside it,
-/// over the journal. One view model, owned here, feeds both.
+/// a one-line stats strip, then the journal. One view model, owned here,
+/// feeds the header, the strip and the journal; the strip opens the Stats
+/// sheet.
 struct HistoryPane: View {
     @ObservedObject private var interfaceLocale = InterfaceLocale.shared
     @ObservedObject var model: SettingsModel
-    var onEditStyle: () -> Void
     @StateObject private var viewModel: HistoryViewModel
+    @StateObject private var stats: StatsViewModel
+    @State private var showsStats = false
 
-    init(model: SettingsModel, history: HistoryStore, supervisor: EngineSupervisor?,
-         onEditStyle: @escaping () -> Void = {}) {
+    init(model: SettingsModel, history: HistoryStore, supervisor: EngineSupervisor?) {
         self.model = model
-        self.onEditStyle = onEditStyle
         _viewModel = StateObject(wrappedValue: HistoryViewModel(history: history, supervisor: supervisor))
+        _stats = StateObject(wrappedValue: StatsViewModel(history: history))
     }
 
     var body: some View {
@@ -617,39 +502,28 @@ struct HistoryPane: View {
             PaneHeader(title: MainPane.history.title) {
                 HistoryHeaderControls(viewModel: viewModel)
             }
-            HistorySettingsView(model: model, viewModel: viewModel, onEditStyle: onEditStyle)
+            StatsStrip(viewModel: stats) { showsStats = true }
+            HistorySettingsView(model: model, viewModel: viewModel)
+        }
+        .onAppear { stats.reload() }
+        .onReceive(NotificationCenter.default.publisher(for: .veloraHistoryChanged)) { _ in
+            stats.reload()
+        }
+        .sheet(isPresented: $showsStats) {
+            StatsSheet(model: model, viewModel: stats)
+                .tint(VeloraBrand.accent)
         }
     }
 }
 
-/// Stats: the pane title with the range picker and Share beside it, over
-/// the dashboard. Same one-view-model arrangement as `HistoryPane`.
-struct StatsPane: View {
-    @ObservedObject private var interfaceLocale = InterfaceLocale.shared
-    @ObservedObject var model: SettingsModel
-    @StateObject private var viewModel: IntelligenceViewModel
-
-    init(model: SettingsModel, history: HistoryStore) {
-        self.model = model
-        _viewModel = StateObject(wrappedValue: IntelligenceViewModel(history: history))
-    }
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: VeloraSpacing.m) {
-            PaneHeader(title: MainPane.stats.title) {
-                StatsHeaderControls(viewModel: viewModel)
-            }
-            IntelligenceSettingsView(model: model, viewModel: viewModel)
-        }
-    }
-}
-
-/// The main window's glass sidebar: content pane rows, a divided Settings row
-/// with the ⌘, hint, and the engine status line at the bottom.
+/// The main window's glass sidebar: the four content panes, a divided
+/// Settings row with the ⌘, hint, and at the bottom the engine status and
+/// the updater.
 struct MainSidebar: View {
     @ObservedObject private var interfaceLocale = InterfaceLocale.shared
     @ObservedObject var selection: MainWindowSelection
     let supervisor: EngineSupervisor?
+    let model: SettingsModel
     @FocusState private var listFocused: Bool
     @Environment(\.controlActiveState) private var controlActiveState
 
@@ -668,13 +542,17 @@ struct MainSidebar: View {
                         SidebarRow(
                             symbol: pane.symbol, title: pane.title,
                             selected: selection.current == pane,
-                            focus: focus)
+                            focus: focus, tint: pane.tint
+                        ) {
+                            Kbd(pane.shortcutHint)
+                        }
                     }
                     .buttonStyle(.plain)
                 }
                 Spacer(minLength: VeloraSpacing.m)
-                Divider()
-                    .opacity(0.45)
+                Rectangle()
+                    .fill(VeloraPanel.hairline)
+                    .frame(height: 1)
                     .padding(.horizontal, VeloraSpacing.s)
                     .padding(.bottom, VeloraSpacing.xs)
                 Button {
@@ -684,11 +562,9 @@ struct MainSidebar: View {
                         symbol: MainPane.settings.symbol,
                         title: MainPane.settings.title,
                         selected: selection.current == .settings,
-                        focus: focus
+                        focus: focus, tint: MainPane.settings.tint
                     ) {
-                        Text(L10n.text("⌘,"))
-                            .font(.system(size: 11))
-                            .foregroundStyle(.tertiary)
+                        Kbd(MainPane.settings.shortcutHint)
                     }
                 }
                 .buttonStyle(.plain)
@@ -699,21 +575,144 @@ struct MainSidebar: View {
             .onMoveCommand { direction in
                 selection.request(selection.current.moved(direction))
             }
-            EngineStatusLine(supervisor: supervisor)
-                .padding(.horizontal, VeloraSpacing.s)
-                .padding(.vertical, VeloraSpacing.s)
+            VStack(alignment: .leading, spacing: VeloraSpacing.xs) {
+                EngineStatusLine(supervisor: supervisor)
+                SidebarUpdateRow(model: model)
+            }
+            .padding(.horizontal, VeloraSpacing.s)
+            .padding(.vertical, VeloraSpacing.s)
         }
     }
 }
 
-/// "● Ready · 0.23.0" — a 6 pt dot and an 11 pt caption. Green once the
-/// supervisor's ready handshake landed; amber "Starting…", "Loading
-/// models…", "Updating the speech engine…" or what went wrong otherwise.
-/// `EngineStatusModel` keeps it current. A failure wraps rather than
-/// losing its fix to truncation, with the dot on its first line:
+/// What the sidebar's updater line says, from the one source Settings also
+/// reads (`SettingsModel`'s installer and checker mirrors).
+enum SidebarUpdate: Equatable {
+    case upToDate
+    case checking
+    case available(version: String)
+    case downloading(percent: Int)
+    case verifying
+    case ready(version: String)
+    case installing
+    case failed(String)
+
+    /// `SettingsModel.checkForUpdatesNow` sets this while a check runs.
+    static let checkingStatus = "Checking…"
+
+    /// An installer step outranks a found release, which outranks the last
+    /// check's caption.
+    static func make(
+        installer: UpdateInstaller.State, available: UpdateChecker.Update?, checkStatus: String?
+    ) -> SidebarUpdate {
+        switch installer {
+        case .downloading(_, let progress):
+            return .downloading(percent: min(99, max(0, Int((progress * 100).rounded()))))
+        case .verifying:
+            return .verifying
+        case .ready(let version):
+            return .ready(version: version)
+        case .installing:
+            return .installing
+        case .idle, .failed:
+            break
+        }
+
+        if let available {
+            return .available(version: available.version)
+        }
+
+        guard let checkStatus else {
+            return .upToDate
+        }
+        if checkStatus == checkingStatus {
+            return .checking
+        }
+        let upToDate = SettingsModel.statusAfterSuccessfulUpdateCheck(
+            availableUpdate: nil, currentVersion: VeloraAppInfo.shortVersion)
+        return checkStatus == upToDate ? .upToDate : .failed(checkStatus)
+    }
+
+    /// The line in plain words.
+    var title: String {
+        switch self {
+        case .upToDate: return "Up to date"
+        case .checking: return "Checking…"
+        case .available: return "Update available — Install"
+        case .downloading(let percent): return "Downloading update \(percent)%"
+        case .verifying: return "Verifying update…"
+        case .ready: return "Restart to update"
+        case .installing: return "Installing…"
+        case .failed: return "Couldn't check"
+        }
+    }
+}
+
+/// "Up to date · Check now" under the engine line. The state is
+/// `SidebarUpdate.make` over the settings model; the actions are the
+/// model's too, so Settings and the sidebar never disagree.
+struct SidebarUpdateRow: View {
+    @ObservedObject private var interfaceLocale = InterfaceLocale.shared
+    @ObservedObject var model: SettingsModel
+
+    private var state: SidebarUpdate {
+        SidebarUpdate.make(
+            installer: model.updateState, available: model.availableUpdate,
+            checkStatus: model.updateCheckStatus)
+    }
+
+    var body: some View {
+        let state = state
+        HStack(spacing: VeloraSpacing.s) {
+            switch state {
+            case .available:
+                linkButton(state.title, action: model.showUpdateWindow)
+            case .ready:
+                linkButton(state.title, action: model.installStagedUpdate)
+            case .upToDate:
+                caption(state.title)
+                Spacer(minLength: VeloraSpacing.xs)
+                linkButton("Check now", action: model.checkForUpdatesNow)
+            case .failed(let reason):
+                caption(state.title)
+                Spacer(minLength: VeloraSpacing.xs)
+                linkButton("Try again", action: model.checkForUpdatesNow)
+                    .help(reason)
+            case .checking, .downloading, .verifying, .installing:
+                ProgressView().controlSize(.mini)
+                caption(state.title)
+            }
+        }
+        .frame(minHeight: 16)
+    }
+
+    private func caption(_ text: String) -> some View {
+        Text(L10n.text(text))
+            .font(.system(size: 11.5))
+            .foregroundStyle(VeloraPanel.ink2)
+            .lineLimit(1)
+    }
+
+    private func linkButton(_ title: String, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Text(L10n.text(title))
+                .font(.system(size: 11.5, weight: .medium))
+                .foregroundStyle(VeloraBrand.link)
+                .lineLimit(1)
+        }
+        .buttonStyle(.plain)
+    }
+}
+
+/// "● Ready · 0.44.0" — a 6 pt dot and an 11 pt caption. Green once the
+/// supervisor's ready handshake landed; amber "Starting…", "Downloading
+/// 42%", "Loading models…", "Updating engine…" or "Problem" otherwise. A
+/// problem puts what went wrong, which names the fix, on the lines below.
+/// `EngineStatusModel` keeps it current.
 ///
-///     ● Ready · 0.25.0
-///     ● uv not found. Install it
+///     ● Ready · 0.44.0
+///     ● Problem
+///       uv not found. Install it
 ///       from https://astral.sh/uv
 struct EngineStatusLine: View {
     @ObservedObject private var interfaceLocale = InterfaceLocale.shared
@@ -730,7 +729,7 @@ struct EngineStatusLine: View {
     /// report is a stall.
     static let startupWait: TimeInterval = 60
     private static let dotDiameter: CGFloat = 6
-    private static let captionSize: CGFloat = 11
+    private static let captionSize: CGFloat = 11.5
     /// The dot's centre above the caption's first baseline: the middle of
     /// the font's line box, where centring put it beside one line.
     private static let dotLift: CGFloat = {
@@ -744,21 +743,28 @@ struct EngineStatusLine: View {
                 .fill(status.state == .ready ? VeloraStatus.success : VeloraStatus.warning)
                 .frame(width: Self.dotDiameter, height: Self.dotDiameter)
                 .alignmentGuide(.firstTextBaseline) { $0[VerticalAlignment.center] + Self.dotLift }
-            Text(L10n.text(status.caption))
-                .font(.system(size: Self.captionSize))
-                .foregroundStyle(.secondary)
-                .fixedSize(horizontal: false, vertical: true)
+            VStack(alignment: .leading, spacing: 2) {
+                Text(L10n.text(status.caption))
+                    .font(.system(size: Self.captionSize))
+                    .foregroundStyle(VeloraPanel.ink2)
+                    .fixedSize(horizontal: false, vertical: true)
+                if let detail = status.detail {
+                    Text(detail)
+                        .font(.system(size: 10.5))
+                        .foregroundStyle(VeloraPanel.ink3)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
         }
         .onAppear { status.refresh() }
         .accessibilityElement(children: .combine)
     }
 
-    /// The state in plain words, the version once ready. "Loading models…"
-    /// while startup reports progress, so a long download does not read as
-    /// a stuck start; an update's dependency sync reads as itself. A failure
-    /// the supervisor reports reads in its own words, which name the fix
-    /// ("uv not found. Install it from …"); a start with no report for
-    /// `startupWait` says so and what to do.
+    /// The state in plain words, the version once ready: "Ready · 0.44.0",
+    /// "Downloading 42%" while a model downloads, "Loading models…" for other
+    /// startup work, "Updating engine…" for an update's dependency sync. A
+    /// failure the supervisor reports, or a start with no report for
+    /// `startupWait`, reads "Problem" (`detail` says what and how to fix it).
     static func caption(
         state: EngineSupervisor.State, loading: String?, waited: TimeInterval, version: String
     ) -> String {
@@ -766,15 +772,45 @@ struct EngineStatusLine: View {
             return "Ready · \(version)"
         }
 
+        if case .degraded = state {
+            return "Problem"
+        }
+
+        if let loading {
+            if loading == EngineSupervisor.updatingStatus {
+                return "Updating engine…"
+            }
+            if let percent = downloadPercent(loading) {
+                return "Downloading \(percent)%"
+            }
+            return "Loading models…"
+        }
+
+        return waited < startupWait ? "Starting…" : "Problem"
+    }
+
+    /// What went wrong, when the line reads "Problem".
+    static func detail(
+        state: EngineSupervisor.State, loading: String?, waited: TimeInterval
+    ) -> String? {
         if case .degraded(let reason) = state {
             return reason
         }
 
-        if let loading {
-            return loading == EngineSupervisor.updatingStatus ? loading : "Loading models…"
+        guard state != .ready, loading == nil, waited >= startupWait else {
+            return nil
         }
+        return "Engine hasn't started. Quit and reopen Velora."
+    }
 
-        return waited < startupWait ? "Starting…" : "Engine hasn't started. Quit and reopen Velora."
+    /// 42 from "Downloading the speech model (1.6 GB): 42%".
+    static func downloadPercent(_ loading: String) -> Int? {
+        guard loading.hasPrefix("Download"), loading.hasSuffix("%"),
+              let digits = loading.dropLast().split(separator: " ").last
+                .map({ $0.drop(while: { !$0.isNumber }) }),
+              let percent = Int(digits)
+        else { return nil }
+        return min(max(percent, 0), 100)
     }
 }
 
@@ -788,15 +824,17 @@ struct EngineStatusLine: View {
 final class EngineStatusModel: ObservableObject {
     @Published private(set) var state = EngineSupervisor.State.stopped
     @Published private(set) var caption = ""
+    /// What went wrong, under a "Problem" caption.
+    @Published private(set) var detail: String?
 
     private let supervisor: EngineSupervisor?
     private let version: String
     private var observers: [NSObjectProtocol] = []
     private var stallTimer: Timer?
 
-    init(supervisor: EngineSupervisor?, version: String = VeloraAppInfo.shortVersion) {
+    init(supervisor: EngineSupervisor?, version: String? = nil) {
         self.supervisor = supervisor
-        self.version = version
+        self.version = version ?? VeloraAppInfo.shortVersion
         let names: [Notification.Name] = [
             .veloraEngineStateChanged, .veloraEngineLoading,
             .veloraEngineStatus, .veloraEngineSetupChanged,
@@ -824,6 +862,7 @@ final class EngineStatusModel: ObservableObject {
         let waited = quietSince.map { now.timeIntervalSince($0) } ?? 0
         caption = EngineStatusLine.caption(
             state: state, loading: loading, waited: waited, version: version)
+        detail = EngineStatusLine.detail(state: state, loading: loading, waited: waited)
 
         // Only a quiet start can turn into a stall; anything else waits for
         // the supervisor's next report. Without a supervisor (the snapshot

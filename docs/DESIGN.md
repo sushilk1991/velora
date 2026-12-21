@@ -60,11 +60,13 @@ reserved for the headline's full stop and "learned" moments.
 
 Dynamic pairs pick the right side per appearance: `VeloraBrand.accent`
 (sky / sky-deep), `VeloraBrand.warm` (apricot / apricot-deep),
-`VeloraBrand.link`. Glass sidebar fill is white 7 % on dark / 55 % on light
+`VeloraBrand.link`. Glass sidebar fill is white 6 % on dark / 62 % on light
 (`VeloraPanel.sidebar`, border `.sidebarLine`, top highlight
-`.sidebarHighlight`); the selected row is white 14 % / ink 9 %
-(`.sidebarSelection`); card borders and dividers use `.hairline` (white 10 %
-/ ink 10 %). A primary button is sky with ink text on dark, sky-deep with
+`.sidebarHighlight`); the selected row and quiet pills are white 13 % / ink
+8.5 % (`.selection`); card borders and dividers use `.hairline` (white 10 %
+/ ink 11 %). Secondary text is `.ink2`, hints and placeholders `.ink3`. A
+selected or active surface takes `.accentSoft` (sky 14 % / sky-deep 10 %)
+with accent text; `.warmSoft` with `.warmInk` marks a kind or a caution tag. A primary button is sky with ink text on dark, sky-deep with
 white text on light (`VeloraPanel.onAccent`). The HUD keeps its warm-dark
 material fill; only its accent hue changed. Apricot is never a status
 colour. The app takes system semantic colours for everything that is not
@@ -85,9 +87,11 @@ green/orange/red and are the only status colours.
   second webfont.
 - **Mono:** system monospace for shortcuts, timers, ledgers, and anything
   measured (`0 B audio`).
-- App text sizes: 22 pt bold for pane titles, 13 pt semibold for card
-  titles, 13 pt for rows, 11 pt secondary for sub-captions, `.caption` for
-  helper text, 26 pt bold with monospaced digits for stat values.
+- App text sizes: 24 pt serif for pane titles (`PaneTitle`, tracking −0.25;
+  22 pt for a rail title), 11.5 pt semibold capitals for card headers
+  (`CardHeaderLabel`, tracking 0.4, `.ink2`), 13 pt medium for row labels,
+  12 pt `.ink2` for sub-captions, `.caption` for helper text, 20 pt serif
+  with monospaced digits for stat values.
   Do not introduce a new size without a token in `SettingsDesign.swift`.
 
 ## 3. Spacing, radius, elevation
@@ -101,9 +105,10 @@ App (`HUDStyle.swift`, `SettingsDesign.swift`):
 | `VeloraRadius.sidebar / capsule / window` | 14 / 14 / 18 pt (window is cosmetic; AppKit owns the corners) |
 | `HUDGeometry.height` | 56 pt pill |
 | Card | `VeloraPanel.card` fill, hairline `separatorColor` at 0.8, shadow black 5 % radius 2 y 1 |
-| Group card | `VeloraPanel.card` fill, `VeloraPanel.hairline` border, no shadow |
+| Group card | `VeloraPanel.card` fill, `VeloraPanel.hairline` border, no shadow (`.veloraCard()`) |
+| Well | `VeloraPanel.raised` fill, `VeloraPanel.hairline` border (`.veloraWell()`): fields, editors, segmented tracks, chips, sample boxes |
 | Sidebar | inset 8 pt, glass over `VeloraPanel.sidebar`, rows 32 pt |
-| Window glow | `WindowGlow`: sky radial top-left (22 % dark / 18 % light), apricot bottom-right (16 % / 14 %); dark runs stronger because ink swallows the tint |
+| Window glow | `WindowGlow`, behind About, Onboarding, Update and Meeting Notes only. The main window is plain `VeloraPanel.canvas` |
 
 Site (`styles.css :root`): `--r-xs … --r-xl` (0.5 → 2.25 rem), shadows
 `--shadow-sm/md/lg/accent`, shell 76 rem, gutter `clamp(1.25rem, 4.5vw, 3rem)`.
@@ -177,7 +182,8 @@ person who types for a living and does not trust "AI" claims.
 | Element | Style | Example |
 |---|---|---|
 | Buttons, menu items, tabs | Title Case | `Download for Mac`, `Open History` |
-| Section titles, card titles | Sentence case | `Personal dictionary` |
+| Pane titles, row labels | Sentence case | `Personal dictionary` |
+| Card headers, tags | Written in sentence case, drawn in capitals | `WRITING BACKEND`, `BUILT-IN` |
 | Labels, toggles | Sentence case, no period | `Pause music while dictating` |
 | Helper / subtitle text | Sentence, ends with a period | `Fix spelling and grammar in selected text, no microphone needed.` |
 | Menu items that open a window or ask | trailing `…` (U+2026) | `Transcribe File…` |
@@ -225,27 +231,28 @@ The pill by the cursor is the product's face. Rules:
 
 ## 7. Settings
 
-- The main window's sidebar is a `FloatingSidebar` of monochrome
-  `SidebarRow`s (Finder/Notes style: symbol in `VeloraBrand.accent` when
-  selected, `.secondary` otherwise). The Settings rail uses coloured
-  `IconTile`s, as System Settings does, and shares no symbol with the main
-  sidebar. `WindowGlow` sits behind the whole window.
+- The main window's sidebar is a `FloatingSidebar` of `SidebarRow`s, each a
+  22 pt flat-colour `IconTile` (`VeloraTileColor`), a title and a `Kbd`
+  shortcut hint. Modes take a tile colour too (`VeloraTileColor.mode(named:)`).
+  The window ground is plain `VeloraPanel.canvas`.
 - Both windows carry an empty unified `NSToolbar` (`applyShellChrome`), so
   the traffic lights sit inside the floating sidebar's rounded corner and
   level with the pane title (`WindowShellMetrics.detailTop`,
   `sidebarTopClearance`). The selftest checks this geometry.
-- Every pane opens with a `PaneHeader` (22 pt bold title, trailing
+- Every pane opens with a `PaneHeader` (24 pt serif title, trailing
   controls). Main-window panes stack `GroupCard`s on `VeloraPanel.canvas`;
   Settings panes (Shortcuts included) are grouped `Form`s that scroll to the
   window edge (`WindowShell(detailEdges: .formScrolls)`), with the header
   inset `formInset` to line up with the cards.
-- One card style in both windows. `GroupCard` draws a grouped Form section:
-  a 13 pt semibold sentence-case header above the card (with an optional
-  trailing link or caption; Stats charts are titled this way too), a
-  radius-12 card on `VeloraPanel.groupFill` with no border, `GroupRow`s
-  (13 pt label, 11 pt sub-caption, trailing control) separated by
-  `GroupDivider` (inset 14 pt at both ends), and an optional
-  `SettingsFooter`.
+- One card style. `GroupCard` is a radius-12 `VeloraPanel.card` with a
+  hairline border. Its header sits inside the card in small capitals (with
+  an optional trailing link or caption), then `GroupRow`s (13 pt medium
+  label, 12 pt sub-caption, trailing control, 44 pt minimum) separated by
+  full-width `GroupDivider`s, and an optional `SettingsFooter` below.
+  `VeloraPanel.groupFill` is for the other windows only.
+- A choice among two to four options is a `VeloraSegmented` (raised track,
+  `card` pill on the selection), not a native segmented picker. A state or
+  kind label is a `VeloraTag`.
 - Buttons outside Forms use `.buttonStyle(.capsule)` (glass, 28 pt) or
   `.primaryCapsule` (accent fill). One primary per pane.
 - A pane's one sentence of welcome or celebration is a `SerifHeadline`.
@@ -279,7 +286,7 @@ The pill by the cursor is the product's face. Rules:
 
   If a concept already has a symbol, reuse it; a new symbol needs a row here.
 - Shortcuts render through `KeycapsLabel`, never as plain text.
-- Metrics use `StatTile` (12 pt secondary label over a 26 pt bold tabular
+- Metrics use `StatTile` (12 pt secondary label over a serif tabular
   value, an optional caption and a sparkline or day strip, on the
   `GroupCard` fill; `emphasis: .accent` for the one number that matters).
   No ad hoc `HStack(Text, Spacer, Text)`.

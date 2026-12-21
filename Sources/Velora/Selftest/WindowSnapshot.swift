@@ -277,7 +277,9 @@ enum WindowSnapshot {
                     suffix: suffix, into: dir)
             }
             if wants("settings") {
-                await shootSettings(model: model, coordinator: coordinator, suffix: suffix, into: dir)
+                await shootSettings(
+                    model: model, history: history, meetings: meetings,
+                    coordinator: coordinator, processor: processor, suffix: suffix, into: dir)
             }
             if wants("onboarding") {
                 await shootOnboarding(suffix: suffix, into: dir)
@@ -294,10 +296,9 @@ enum WindowSnapshot {
         coordinator: MeetingCoordinator, processor: MeetingProcessor,
         suffix: String, into dir: URL
     ) async {
+        SnapshotRenderer.useRepoVersion()
         let selection = MainWindowSelection()
-        let actions = MainWindowActions(
-            toggleDictation: {}, startMeeting: {}, openSettings: { _ in },
-            openMeetingNotes: { _ in })
+        let actions = MainWindowActions(openSetupAssistant: {})
         let root = MainRootView(
             model: model, selection: selection, supervisor: nil,
             history: history, meetings: meetings,
@@ -315,44 +316,99 @@ enum WindowSnapshot {
             }
 
             // One mode's editor: the open request lands when the Modes pane
-            // is rebuilt, hence the hop through Home.
-            selection.pane = .home
+            // is rebuilt, hence the hop through History.
+            selection.pane = .history
             await Task.yield()
             ModesViewModel.requestOpen("Code")
             selection.pane = .modes
             let editor = "main-modes-editor-\(Int(size.width))x\(Int(size.height))-\(suffix)"
             await shoot(window, name: editor, into: dir)
         }
-        selection.pane = .home
+        // One meeting's detail page: the open request lands when the
+        // Meetings pane is rebuilt, hence the hop through History.
         window.setContentSize(mainSizes[0])
-        await shoot(window, name: "main-home-resized-back-\(suffix)", into: dir)
+        if let meetingID = meetings.recentMetadata(limit: 1).first?.id {
+            selection.pane = .history
+            await Task.yield()
+            MeetingsSettingsView.requestOpen(meetingID)
+            selection.pane = .meetings
+            await shoot(window, name: "main-meeting-detail-\(suffix)", into: dir)
+            await shootMeetingQuestion(
+                window, question: "acceptance criteria", name: "main-meeting-passages-\(suffix)", into: dir)
+        }
 
-        // Home's dictation button while listening, then while writing up.
-        actions.dictation.phase = .recording(locked: true)
-        await shoot(window, name: "main-home-dictating-\(suffix)", into: dir)
-        actions.dictation.phase = .transcribing
-        await shoot(window, name: "main-home-transcribing-\(suffix)", into: dir)
-        actions.dictation.phase = .idle
+        selection.pane = .history
+        window.setContentSize(mainSizes[0])
+        await shoot(window, name: "main-history-resized-back-\(suffix)", into: dir)
 
         window.setContentSize(belowMinimum)
-        await shoot(window, name: "main-home-below-minimum-\(suffix)", into: dir)
+        await shoot(window, name: "main-history-below-minimum-\(suffix)", into: dir)
     }
 
+    /// The open meeting's Passages card with a question asked: scrolls to
+    /// the card, types into its field (the field editor, so the binding
+    /// updates as it does for a keystroke) and presses Return, then shoots
+    /// the window. Nothing is activated.
+    @MainActor
+    private static func shootMeetingQuestion(
+        _ window: NSWindow, question: String, name: String, into dir: URL
+    ) async {
+        window.orderFrontRegardless()
+        try? await Task.sleep(for: settle)
+        SnapshotRenderer.scrollToEnd(in: window.contentView)
+        func field(in view: NSView?) -> NSTextField? {
+            guard let view else { return nil }
+            if let text = view as? NSTextField, text.placeholderString?.hasPrefix("Search or ask about this meeting") == true {
+                return text
+            }
+            for child in view.subviews {
+                if let found = field(in: child) { return found }
+            }
+            return nil
+        }
+        if let field = field(in: window.contentView), window.makeFirstResponder(field),
+           let editor = field.currentEditor() as? NSTextView {
+            editor.insertText(question, replacementRange: editor.selectedRange())
+            try? await Task.sleep(for: .milliseconds(200))
+            editor.doCommand(by: #selector(NSResponder.insertNewline(_:)))
+            try? await Task.sleep(for: settle)
+        } else {
+            print("window-snapshot: the Passages field was not found")
+        }
+        SnapshotRenderer.scrollToEnd(in: window.contentView)
+        try? await Task.sleep(for: settle)
+        capture(window, name: name, into: dir)
+        window.orderOut(nil)
+    }
+
+    /// Settings in the real shell at both sizes, then deep-linked: the page
+    /// scrolls to Language & models (the Writing backend card under it),
+    /// Permissions, and Advanced opened.
     @MainActor
     private static func shootSettings(
-        model: SettingsModel, coordinator: MeetingCoordinator,
+        model: SettingsModel, history: HistoryStore, meetings: MeetingStore,
+        coordinator: MeetingCoordinator, processor: MeetingProcessor,
         suffix: String, into dir: URL
     ) async {
+        SnapshotRenderer.useRepoVersion()
+        SettingsSnapshots.markEngineReady(model)  // as a real user's page shows it
         let selection = MainWindowSelection()
         selection.pane = .settings
-        let root = SettingsPane(
-            model: model, selection: selection,
-            meetingCoordinator: coordinator, openSetupAssistant: {})
+        let root = MainRootView(
+            model: model, selection: selection, supervisor: nil,
+            history: history, meetings: meetings,
+            meetingCoordinator: coordinator, meetingProcessor: processor,
+            actions: MainWindowActions(openSetupAssistant: {}))
         let window = MainWindowController.makeShellWindow(
-            rootView: root, title: "Settings", size: mainSizes[0], minimumSize: mainMinimum)
-        for tab in SettingsTab.allCases {
-            selection.settingsTab = tab
-            await shoot(window, name: "settings-\(tab.rawValue)-\(suffix)", into: dir)
+            rootView: root, title: "Velora", size: mainSizes[1], minimumSize: mainMinimum)
+        await shoot(window, name: "main-settings-1180x760-\(suffix)", into: dir)
+        window.setContentSize(mainSizes[0])
+        await shoot(window, name: "main-settings-980x640-\(suffix)", into: dir)
+        window.setContentSize(mainSizes[1])
+        for section in [SettingsSection.models, .permissions, .advanced] {
+            selection.settingsSection = section
+            try? await Task.sleep(nanoseconds: 400_000_000)
+            await shoot(window, name: "main-settings-\(section.rawValue)-\(suffix)", into: dir)
         }
     }
 
@@ -418,7 +474,85 @@ enum WindowSnapshot {
         capture(panel, name: "hud-inserted-morph", into: dir)
         try? await Task.sleep(for: settle)
         capture(panel, name: "hud-inserted", into: dir)
+        await shootHUDModes(hud, panel: panel, into: dir)
         panel.orderOut(nil)
+    }
+
+    /// The real panel following the mode: the idle pill naming the app, a
+    /// chip that changes while recording (the case that clipped the pill), the
+    /// strip, the live card's badges, the Retry strip, and the rule offer.
+    @MainActor
+    private static func shootHUDModes(_ hud: HUDPanel, panel: NSWindow, into dir: URL) async {
+        func icon(_ path: String) -> NSImage { NSWorkspace.shared.icon(forFile: path) }
+        let notes = icon("/System/Applications/Notes.app")
+        let terminal = icon("/System/Applications/Utilities/Terminal.app")
+        let mail = icon("/System/Applications/Mail.app")
+        let modes = ModeRules.switchOrder([
+            ModeChoice(name: "Default"), ModeChoice(name: "Code", symbol: "chevron.left.forwardslash.chevron.right"),
+            ModeChoice(name: "Email", symbol: "envelope"), ModeChoice(name: "Message", symbol: "bubble.left"),
+            ModeChoice(name: "Note", symbol: "note.text"), ModeChoice(name: "Terminal", symbol: "terminal"),
+        ])
+        func chip(_ image: NSImage, _ mode: String, site: String? = nil, live: Bool = false) -> HUDSessionContext {
+            HUDSessionContext(
+                appIcon: image, appID: "snapshot", modeName: mode, siteName: site,
+                livePreview: live, switchable: true)
+        }
+
+        hud.transition(to: .hidden(.cancel))
+        try? await Task.sleep(for: settle)
+        hud.model.standbyContext = chip(notes, "Note")
+        hud.model.pointerOverStandby = true
+        try? await Task.sleep(for: settle)
+        capture(panel, name: "hud-mode-standby-hover", into: dir)
+        hud.model.pointerOverStandby = false
+
+        // The chip changes after the pill is up: the pill must follow it.
+        hud.model.beginSession(context: chip(terminal, "Note"))
+        hud.model.recordingStart = Date(timeIntervalSinceNow: -15)
+        hud.transition(to: .listening)
+        try? await Task.sleep(for: settle)
+        capture(panel, name: "hud-mode-recording-short", into: dir)
+        hud.model.sessionContext = chip(terminal, "A Very Long Custom Mode Name For Reviews", site: "github.com")
+        try? await Task.sleep(for: settle)
+        capture(panel, name: "hud-mode-recording-chip-changed", into: dir)
+        hud.model.recordingStart = Date(timeIntervalSinceNow: -(10 * 3_600 + 125))
+        try? await Task.sleep(for: settle)
+        capture(panel, name: "hud-mode-recording-hours", into: dir)
+        hud.model.recordingStart = Date(timeIntervalSinceNow: -9)
+        hud.model.sessionContext = chip(mail, "Email")
+        hud.setStrip(HUDModeStrip(kind: .choose, modes: modes, selectedName: "Email"))
+        try? await Task.sleep(for: settle)
+        capture(panel, name: "hud-mode-recording-strip", into: dir)
+        hud.setStrip(nil)
+
+        hud.model.sessionContext = chip(mail, "Email", live: true)
+        hud.model.liveTranscript = "Thanks for the update, let's go with the second option."
+        hud.model.contextBadges = HUDContextBadges(app: true, selection: true, clipboard: true)
+        try? await Task.sleep(for: settle)
+        capture(panel, name: "hud-mode-live-badges", into: dir)
+        hud.setStrip(HUDModeStrip(kind: .choose, modes: modes, selectedName: "Email"))
+        try? await Task.sleep(for: settle)
+        capture(panel, name: "hud-mode-live-strip", into: dir)
+        hud.setStrip(nil)
+        hud.model.liveTranscript = ""
+
+        hud.model.sessionContext = chip(notes, "Note").with(switchable: false)
+        hud.transition(to: .transcribing)
+        try? await Task.sleep(for: settle)
+        capture(panel, name: "hud-mode-processing", into: dir)
+        hud.transition(to: .inserted)
+        try? await Task.sleep(for: settle)
+        hud.transition(to: .hidden(.success))
+        try? await Task.sleep(for: settle)
+        hud.setStrip(HUDModeStrip(kind: .retry, modes: modes, selectedName: "Note"))
+        try? await Task.sleep(for: settle)
+        capture(panel, name: "hud-mode-retry-strip", into: dir)
+        hud.setStrip(nil)
+        hud.transition(to: .ruleOffer(mode: "Note", appName: "Notes", bundleID: "com.apple.Notes"))
+        try? await Task.sleep(for: settle)
+        capture(panel, name: "hud-mode-rule-offer", into: dir)
+        hud.transition(to: .hidden(.cancel))
+        try? await Task.sleep(for: settle)
     }
 
     // MARK: - Capture
@@ -435,6 +569,7 @@ enum WindowSnapshot {
     /// without its shadow (`-o`), wherever other windows overlap it.
     @MainActor
     private static func capture(_ window: NSWindow, name: String, into dir: URL) {
+        restScrollers(in: window)
         let path = dir.appendingPathComponent("\(name).png").path
         let tool = Process()
         tool.executableURL = URL(fileURLWithPath: "/usr/sbin/screencapture")
@@ -451,6 +586,27 @@ enum WindowSnapshot {
             source = " (offscreen: screen unavailable)"
         }
         print("window-snapshot \(name) id \(window.windowNumber) \(trafficLights(window))\(source)")
+    }
+
+    /// Puts every overlay scroller in the window at rest. A window that has
+    /// just appeared flashes its overlay scrollers (the first one in a
+    /// process stays lit through the settle), and the owner reads these
+    /// renders as the app's resting look, where an overlay thumb is
+    /// invisible. A legacy-style scroller is left alone: its always-visible
+    /// track is a real defect the render should show.
+    @MainActor
+    private static func restScrollers(in window: NSWindow) {
+        func walk(_ view: NSView) {
+            if let scrollView = view as? NSScrollView, scrollView.scrollerStyle == .overlay {
+                scrollView.verticalScroller?.alphaValue = 0
+                scrollView.horizontalScroller?.alphaValue = 0
+            }
+            view.subviews.forEach(walk)
+        }
+        if let root = window.contentView?.superview ?? window.contentView {
+            walk(root)
+        }
+        window.displayIfNeeded()
     }
 
     @MainActor

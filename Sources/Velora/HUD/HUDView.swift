@@ -17,6 +17,7 @@ struct HUDView: View {
     @ObservedObject var model: HUDModel
 
     @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.colorSchemeContrast) private var colorSchemeContrast
 
     @State private var width: CGFloat
@@ -33,7 +34,10 @@ struct HUDView: View {
     /// starts visually correct instead of assuming "hidden".
     init(model: HUDModel) {
         self.model = model
-        let metrics = Self.capsuleMetrics(for: model.state, context: model.sessionContext)
+        let metrics = Self.capsuleMetrics(
+            for: model.state, context: model.sessionContext,
+            standby: model.pointerOverStandby ? model.standbyContext : nil,
+            timer: model.timerTier)
         _width = State(initialValue: metrics.size.width)
         _height = State(initialValue: metrics.size.height)
         _opacity = State(initialValue: metrics.visible ? 1 : 0)
@@ -45,12 +49,21 @@ struct HUDView: View {
     /// testing so the interactive region always matches what's on screen —
     /// an oversized hit rect would swallow the frontmost app's clicks.
     static func capsuleMetrics(
-        for state: HUDState, context: HUDSessionContext?
+        for state: HUDState, context: HUDSessionContext?,
+        standby: HUDSessionContext? = nil,
+        timer: HUDGeometry.TimerTier = .minutes
     ) -> (size: CGSize, visible: Bool) {
         switch state {
         case .hidden:
             return (CGSize(width: HUDGeometry.minListeningWidth, height: HUDGeometry.height), false)
         case .standby:
+            if let standby {
+                return (
+                    CGSize(
+                        width: HUDGeometry.standbyExpandedWidth(standby),
+                        height: HUDGeometry.standbyExpandedHeight),
+                    true)
+            }
             return (HUDGeometry.standbySize, true)
         case .listening, .transcribing:
             if context?.livePreview == true {
@@ -62,7 +75,8 @@ struct HUDView: View {
             }
             let width = min(
                 max(
-                    HUDGeometry.controlRowWidth(chipWidth: Self.chipWidth(for: context)),
+                    HUDGeometry.controlRowWidth(
+                        chipWidth: HUDGeometry.chipWidth(for: context), timer: timer),
                     HUDGeometry.minListeningWidth),
                 HUDGeometry.maxListeningWidth)
             return (CGSize(width: width, height: HUDGeometry.height), true)
@@ -107,7 +121,21 @@ struct HUDView: View {
                     width: HUDGeometry.diffWidth,
                     height: HUDGeometry.diffHeight(lines: HUDGeometry.diffLines(text))),
                 true)
+        case .ruleOffer(let mode, let appName, _):
+            return (
+                CGSize(
+                    width: HUDGeometry.ruleOfferWidth(mode: mode, appName: appName),
+                    height: HUDGeometry.height),
+                true)
         }
+    }
+
+    /// The capsule for the model as it stands, every input the width reads.
+    private func liveMetrics(for state: HUDState) -> (size: CGSize, visible: Bool) {
+        Self.capsuleMetrics(
+            for: state, context: model.sessionContext,
+            standby: model.pointerOverStandby ? model.standbyContext : nil,
+            timer: model.timerTier)
     }
 
     private static func actionResultWidth(message: String, appName: String?) -> CGFloat {
@@ -119,25 +147,56 @@ struct HUDView: View {
         return min(max(value, 240), HUDGeometry.maxListeningWidth)
     }
 
-    private static func chipWidth(for context: HUDSessionContext?) -> CGFloat {
-        guard let context else { return 0 }
-        var value = HUDGeometry.textWidth(context.modeName, font: HUDGeometry.chipFont)
-        if context.appIcon != nil {
-            value += HUDGeometry.chipIconSide + VeloraSpacing.xs
+    var body: some View {
+        ZStack(alignment: panelAlignment) {
+            capsule
+                .padding(.horizontal, HUDGeometry.panelEdgePadding)
+            if let strip = model.strip {
+                HUDModeStripView(
+                    strip: strip,
+                    onPick: { model.onStripPick?($0) },
+                    onHover: { model.onStripHover?($0) })
+                    .padding(.horizontal, HUDGeometry.panelEdgePadding)
+                    .offset(y: stripOffset)
+                    .transition(.opacity.combined(with: .scale(scale: 0.96)))
+            }
         }
-        return value
+        .frame(
+            width: HUDPanel.panelSize.width,
+            height: HUDPanel.panelSize.height,
+            alignment: panelAlignment)
+        .animation(reduceMotion ? nil : VeloraMotion.modeSwitch, value: model.strip != nil)
+        .onChange(of: model.state) { old, new in
+            transition(from: old, to: new)
+        }
+        // The capsule's width is the model's, not a copy that only moves on a
+        // state change: a mode renamed by the route, a pick on the strip, a
+        // new app in front, the pointer over the idle pill, the timer rolling
+        // past an hour. Anything that changes what the row holds resizes the
+        // capsule with it, so the content never outgrows its frame.
+        .onChange(of: liveSize) { _, size in
+            guard followsLiveSize else { return }
+            withAnimation(reduceMotion ? nil : VeloraMotion.modeSwitch) {
+                width = size.width
+                height = size.height
+            }
+        }
     }
 
-    var body: some View {
-        capsule
-            .padding(.horizontal, HUDGeometry.panelEdgePadding)
-            .frame(
-                width: HUDPanel.panelSize.width,
-                height: HUDPanel.panelSize.height,
-                alignment: panelAlignment)
-            .onChange(of: model.state) { old, new in
-                transition(from: old, to: new)
-            }
+    /// Where the strip sits relative to the capsule's centre: just above it,
+    /// or just below near the top of a screen.
+    private var stripOffset: CGFloat {
+        let reach = height / 2 + HUDGeometry.stripGap + HUDGeometry.stripHeight / 2
+        return model.stripAbove ? -reach : reach
+    }
+
+    private var liveSize: CGSize { liveMetrics(for: model.state).size }
+
+    private var followsLiveSize: Bool {
+        switch model.state {
+        case .standby, .listening, .transcribing: return true
+        default: return false
+        }
     }
 
     /// Corner presets anchor the capsule to the panel edge so width changes
@@ -282,20 +341,48 @@ struct HUDView: View {
             actionResultContent
                 .opacity(isActionResult ? 1 : 0)
                 .allowsHitTesting(isActionResult)
+            ruleOfferContent
+                .opacity(isRuleOffer ? 1 : 0)
+                .allowsHitTesting(isRuleOffer)
         }
     }
 
     // MARK: - Standby pill
 
     /// The persistent idle pill: the brand waveform glyph, warming up on hover
-    /// to say "click me".
+    /// to say "click me". With the pointer over it the pill widens to name the
+    /// app in front and the mode that app will get; clicking that chip opens
+    /// the mode strip, clicking anywhere else dictates.
     private var standbyContent: some View {
-        Image(systemName: "waveform")
+        let glyph = Image(systemName: "waveform")
             .font(.system(size: 13, weight: .semibold))
             .foregroundStyle(
                 hovering && isStandby
                     ? AnyShapeStyle(VeloraBrand.iconGradient)
                     : AnyShapeStyle(hudSecondaryText))
+        return Group {
+            if model.pointerOverStandby, let context = model.standbyContext {
+                HStack(spacing: VeloraSpacing.s) {
+                    chipButton(
+                        context, iconSide: HUDGeometry.standbyIconSide,
+                        limit: HUDGeometry.standbyChipLimit - (
+                            context.appIcon != nil
+                                ? HUDGeometry.standbyIconSide - HUDGeometry.chipIconSide : 0),
+                        showsSite: false)
+                    glyph.frame(width: HUDGeometry.standbyGlyphWidth)
+                }
+                .padding(.horizontal, HUDGeometry.standbyInset)
+                .id(standbyIdentity(context))
+                .transition(.opacity)
+            } else {
+                glyph
+            }
+        }
+        .animation(reduceMotion ? nil : VeloraMotion.modeSwitch, value: standbyIdentity(model.standbyContext))
+    }
+
+    private func standbyIdentity(_ context: HUDSessionContext?) -> String {
+        context.map { "\($0.appID ?? "")|\($0.modeName)" } ?? ""
     }
 
     // MARK: - Listening and transcribing
@@ -315,12 +402,22 @@ struct HUDView: View {
         HStack(spacing: VeloraSpacing.s) {
             Image(systemName: "waveform")
                 .foregroundStyle(VeloraBrand.iconGradient)
-            Text(L10n.text(model.transcribeProgress))
+            Text(Self.processingLabel(
+                progress: L10n.text(model.transcribeProgress),
+                mode: model.sessionContext?.modeName))
                 .font(.system(size: 12, weight: .medium))
                 .foregroundStyle(hudPrimaryText)
                 .lineLimit(1)
+                .truncationMode(.tail)
         }
+        .padding(.horizontal, HUDGeometry.contentInsetH)
         .frame(width: desiredListeningSize.width, height: desiredListeningSize.height)
+    }
+
+    /// "Transcribing… · Email": the step, and the mode doing the work.
+    static func processingLabel(progress: String, mode: String?) -> String {
+        guard let mode, !mode.isEmpty else { return progress }
+        return "\(progress) · \(mode)"
     }
 
     private var livePreviewContent: some View {
@@ -355,8 +452,7 @@ struct HUDView: View {
 
             HStack(spacing: VeloraSpacing.s) {
                 liveCardDot(armed: autoSend && !autoSendGuarded)
-                contextChip
-                    .help(model.routeStatus)
+                liveChip(context)
                     .padding(.horizontal, 7)
                     .padding(.vertical, 3)
                     .background(
@@ -367,7 +463,7 @@ struct HUDView: View {
                         RoundedRectangle(cornerRadius: 7, style: .continuous)
                             .strokeBorder(Color.white.opacity(0.09), lineWidth: 0.75)
                     )
-                    .frame(maxWidth: 126, alignment: .leading)
+                contextBadgeRow
                 if let badge = model.activeInputBadge, !badge.isEmpty {
                     HStack(spacing: 4) {
                         Circle()
@@ -517,8 +613,7 @@ struct HUDView: View {
 
     private var recordingControls: some View {
         ZStack(alignment: .topLeading) {
-            contextChip
-                .help(model.routeStatus)
+            compactChip
                 .frame(
                     width: contextChipWidth,
                     height: HUDGeometry.waveformSize.height,
@@ -556,6 +651,9 @@ struct HUDView: View {
             width: desiredListeningWidth,
             height: HUDGeometry.waveformSize.height)
         .padding(.vertical, HUDGeometry.contentInsetV)
+        // Cluster and timer follow the capsule's spring instead of jumping to
+        // their new places while the capsule is still on its way.
+        .animation(reduceMotion ? nil : VeloraMotion.modeSwitch, value: desiredListeningWidth)
     }
 
     // MARK: - Meeting recording
@@ -778,9 +876,7 @@ struct HUDView: View {
     }
 
     private var contextChipWidth: CGFloat {
-        min(
-            Self.chipWidth(for: model.sessionContext),
-            HUDGeometry.maximumChipWidth)
+        HUDGeometry.chipWidth(for: model.sessionContext)
     }
 
     private var recordingInnerWidth: CGFloat {
@@ -800,25 +896,122 @@ struct HUDView: View {
             timerWidth: currentTimerWidth)
     }
 
-    @ViewBuilder private var contextChip: some View {
+    /// The chip on the compact pill: app icon, mode, and (with a website
+    /// rule) the site under it. A button while the mode can be changed.
+    @ViewBuilder private var compactChip: some View {
         if let context = model.sessionContext {
-            HStack(spacing: VeloraSpacing.xs) {
-                if let icon = context.appIcon {
-                    Image(nsImage: icon)
-                        .frame(
-                            width: HUDGeometry.chipIconSide,
-                            height: HUDGeometry.chipIconSide)
-                        .clipShape(RoundedRectangle(
-                            cornerRadius: HUDGeometry.chipIconCornerRadius,
-                            style: .continuous))
-                }
+            chipButton(
+                context, iconSide: HUDGeometry.chipIconSide,
+                limit: HUDGeometry.maximumChipWidth, showsSite: true)
+                .id(chipIdentity(context))
+                .transition(.opacity)
+                .animation(reduceMotion ? nil : VeloraMotion.modeSwitch, value: chipIdentity(context))
+        }
+    }
+
+    /// The chip in the live card's footer, inside its own rounded plate.
+    @ViewBuilder private func liveChip(_ context: HUDSessionContext?) -> some View {
+        if let context {
+            chipButton(
+                context, iconSide: HUDGeometry.chipIconSide,
+                limit: HUDGeometry.liveChipLimit, showsSite: true)
+                .id(chipIdentity(context))
+                .transition(.opacity)
+                .animation(reduceMotion ? nil : VeloraMotion.modeSwitch, value: chipIdentity(context))
+        }
+    }
+
+    private func chipIdentity(_ context: HUDSessionContext) -> String {
+        "\(context.appID ?? "")|\(context.modeName)|\(context.siteName ?? "")"
+    }
+
+    @ViewBuilder private func chipButton(
+        _ context: HUDSessionContext, iconSide: CGFloat, limit: CGFloat, showsSite: Bool
+    ) -> some View {
+        let label = chipLabel(context, iconSide: iconSide, limit: limit, showsSite: showsSite)
+        if context.switchable {
+            Button { model.onChipTap?() } label: { label.contentShape(Rectangle()) }
+                .buttonStyle(.plain)
+                .accessibilityLabel(String(format: L10n.text("Mode: %@. Choose another"), context.modeName))
+        } else {
+            label.help(model.routeStatus)
+        }
+    }
+
+    private func chipLabel(
+        _ context: HUDSessionContext, iconSide: CGFloat, limit: CGFloat, showsSite: Bool
+    ) -> some View {
+        let hasIcon = context.appIcon != nil
+        let site = showsSite ? context.siteName : nil
+        let labelWidth = HUDGeometry.chipLabelWidth(
+            modeName: context.modeName, siteName: site, hasIcon: hasIcon,
+            switchable: context.switchable, limit: limit)
+        return HStack(spacing: 0) {
+            if let icon = context.appIcon {
+                Image(nsImage: icon)
+                    .resizable()
+                    .interpolation(.high)
+                    .frame(width: iconSide, height: iconSide)
+                    .clipShape(RoundedRectangle(
+                        cornerRadius: HUDGeometry.chipIconCornerRadius,
+                        style: .continuous))
+                    .padding(.trailing, VeloraSpacing.xs)
+            }
+            VStack(alignment: .leading, spacing: 0) {
                 Text(context.modeName)
                     .font(.system(size: 11, weight: .medium))
                     .foregroundStyle(hudSecondaryText)
                     .lineLimit(1)
                     .truncationMode(.tail)
+                if let site {
+                    Text(site)
+                        .font(Font(HUDGeometry.siteFont))
+                        .foregroundStyle(hudSecondaryText.opacity(0.7))
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                }
+            }
+            .frame(width: labelWidth, alignment: .leading)
+            if context.switchable {
+                Image(systemName: "chevron.down")
+                    .font(.system(size: 7, weight: .bold))
+                    .foregroundStyle(hudSecondaryText.opacity(0.7))
+                    .frame(width: HUDGeometry.chipChevronWidth)
+                    .padding(.leading, HUDGeometry.chipChevronGap)
             }
         }
+    }
+
+    /// App, Sel, Clip: lit when that context reached this dictation.
+    private var contextBadgeRow: some View {
+        let badges = model.contextBadges
+        return HStack(spacing: 3) {
+            contextBadge("App", lit: badges.app)
+            contextBadge("Sel", lit: badges.selection)
+            contextBadge("Clip", lit: badges.clipboard)
+        }
+        .fixedSize()
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(Self.contextBadgeSummary(badges))
+    }
+
+    private func contextBadge(_ title: String, lit: Bool) -> some View {
+        Text(L10n.text(title))
+            .font(.system(size: 9.5, weight: .semibold))
+            .foregroundStyle(lit ? VeloraBrand.skyLink.color : Color.white.opacity(0.34))
+            .padding(.horizontal, 5)
+            .padding(.vertical, 2)
+            .background(
+                Capsule().fill(lit ? VeloraBrand.sky.color.opacity(0.18) : Color.white.opacity(0.05)))
+            .animation(reduceMotion ? nil : VeloraMotion.quick, value: lit)
+    }
+
+    static func contextBadgeSummary(_ badges: HUDContextBadges) -> String {
+        let used = [
+            badges.app ? "app" : nil, badges.selection ? "selected text" : nil,
+            badges.clipboard ? "clipboard" : nil,
+        ].compactMap { $0 }
+        return used.isEmpty ? "No context sent" : "Context: " + used.joined(separator: ", ")
     }
 
     private var timerText: some View {
@@ -1154,6 +1347,22 @@ struct HUDView: View {
         Self.capsuleMetrics(for: model.state, context: nil).size.width
     }
 
+    // MARK: - Rule offer
+
+    @ViewBuilder private var ruleOfferContent: some View {
+        if case .ruleOffer(let mode, let appName, let bundleID) = model.state {
+            HUDRuleOfferView(
+                mode: mode, appName: appName, bundleID: bundleID,
+                width: Self.capsuleMetrics(for: model.state, context: nil).size.width,
+                onAnswer: { model.onRuleOffer?($0) })
+        }
+    }
+
+    private var isRuleOffer: Bool {
+        if case .ruleOffer = model.state { return true }
+        return false
+    }
+
     // MARK: - State
 
     private var isListening: Bool { model.state == .listening }
@@ -1185,7 +1394,7 @@ struct HUDView: View {
     static func containsAccessibility(for state: HUDState) -> Bool {
         switch state {
         case .meetingSuggestion, .meeting, .meetingEnd, .meetingFailure, .actionResult,
-             .error:
+             .error, .ruleOffer:
             return true
         default:
             return false
@@ -1238,6 +1447,8 @@ struct HUDView: View {
             return "\(verification), \(message)"
         case .notice(_, let message):
             return message
+        case .ruleOffer(let mode, let appName, _):
+            return HUDRuleOfferView.question(mode: mode, appName: appName)
         case .diff(_, let message, let segments):
             return "\(message). \(Self.diffSummary(segments))"
         // The pill shows no status word while recording, so VoiceOver gets
@@ -1329,7 +1540,7 @@ struct HUDView: View {
     }
 
     private var desiredListeningSize: CGSize {
-        Self.capsuleMetrics(for: .listening, context: model.sessionContext).size
+        liveMetrics(for: .listening).size
     }
 
     private var desiredListeningWidth: CGFloat {
@@ -1496,6 +1707,22 @@ struct HUDView: View {
                 }
             } else {
                 resetInstant(width: noticeWidth, height: HUDGeometry.height)
+                withAnimation(VeloraMotion.spring) {
+                    opacity = 1
+                    scale = 1
+                    yOffset = 0
+                }
+            }
+
+        case .ruleOffer:
+            let target = liveMetrics(for: new).size
+            if old == .standby {
+                withAnimation(VeloraMotion.spring) {
+                    width = target.width
+                    height = HUDGeometry.height
+                }
+            } else {
+                resetInstant(width: target.width, height: HUDGeometry.height)
                 withAnimation(VeloraMotion.spring) {
                     opacity = 1
                     scale = 1

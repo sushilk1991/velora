@@ -86,50 +86,156 @@ final class SnippetStore: ObservableObject {
     }
 }
 
+/// The Snippets list. Click a snippet to edit it in place; it saves when you
+/// press Done, open another snippet, or leave. Header Add starts a new one.
+///
+///     ┌───────────────────────────────────────────────┐
+///     │ my signature                                  │
+///     │ Sushil Kumar, Velora                          │
+///     │   ├───────────────────────────────────────┤   │
+///     │ [trigger field]                               │
+///     │ [text editor]                 Delete   Done   │
+///     └───────────────────────────────────────────────┘
 struct SnippetSettingsCard: View {
-    @StateObject private var store = SnippetStore()
-    @State private var showingEditor = false
+    /// Counts the header's Add presses; each starts a new snippet.
+    let newRequests: Int
+    @StateObject private var store: SnippetStore
     @State private var editingID: UUID?
     @State private var trigger = ""
     @State private var text = ""
     @State private var message: String?
+    @FocusState private var triggerFocused: Bool
+
+    /// Stands for the snippet being added, until it has an identity of its own.
+    private static let newSnippetID = UUID()
+
+    init(newRequests: Int = 0, store: SnippetStore = SnippetStore()) {
+        self.newRequests = newRequests
+        _store = StateObject(wrappedValue: store)
+    }
+
     var body: some View {
-        DisclosureGroup("Voice snippets") {
-            VStack(alignment: .leading, spacing: 10) {
-                Text("Say a trigger as a complete dictation to insert saved text, such as a signature or booking link. Snippets are literal text and stay on this Mac. As Heard and technical modes skip expansion.")
-                    .font(.caption).foregroundStyle(.secondary)
-                ForEach(store.snippets) { item in
-                    HStack {
-                        VStack(alignment: .leading) {
-                            Text(item.trigger).fontWeight(.medium)
-                            Text(item.text).font(.caption).lineLimit(2).foregroundStyle(.secondary)
+        GroupCard {
+            if store.snippets.isEmpty && editingID != Self.newSnippetID {
+                ContentUnavailableView {
+                    Label("No snippets yet", systemImage: "text.badge.plus")
+                } description: {
+                    Text("Use Add. Say a trigger on its own to insert the saved text.")
+                }
+                .padding(.vertical, VeloraSpacing.xl)
+            }
+            if editingID == Self.newSnippetID {
+                editor(for: nil)
+            }
+            ForEach(Array(store.snippets.enumerated()), id: \.element.id) { index, item in
+                if index > 0 || editingID == Self.newSnippetID { GroupDivider() }
+                if editingID == item.id {
+                    editor(for: item)
+                } else {
+                    Button { startEditing(item) } label: {
+                        DictionaryRowLayout(
+                            title: item.trigger,
+                            caption: item.text.split(separator: "\n").first.map(String.init)
+                        ) {
+                            Image(systemName: "chevron.right")
+                                .font(.system(size: 11, weight: .semibold))
+                                .foregroundStyle(VeloraPanel.ink3)
+                                .accessibilityHidden(true)
                         }
-                        Spacer()
-                        Button("Edit") { editingID = item.id; trigger = item.trigger; text = item.text; message = nil; showingEditor = true }
-                        Button("Delete", role: .destructive) {
-                            do { try store.delete(item.id) } catch { message = error.localizedDescription }
-                        }
+                        .contentShape(Rectangle())
                     }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel(item.trigger)
+                    .accessibilityHint("Edit snippet")
                 }
-                Button("Add snippet…") { editingID = nil; trigger = ""; text = ""; message = nil; showingEditor = true }
-                if let error = store.error ?? message { Text(error).foregroundStyle(.red).font(.caption) }
-            }.padding(.top, 8)
+            }
         }
-        .sheet(isPresented: $showingEditor) {
-            VStack(alignment: .leading, spacing: 12) {
-                Text(editingID == nil ? "New voice snippet" : "Edit voice snippet").font(.headline)
-                TextField("Spoken trigger", text: $trigger).textFieldStyle(.roundedBorder)
-                TextEditor(text: $text).frame(minHeight: 170).border(.secondary.opacity(0.25))
-                if let message { Text(message).foregroundStyle(.red).font(.caption) }
-                HStack {
-                    Spacer()
-                    Button("Cancel") { showingEditor = false }.keyboardShortcut(.cancelAction)
-                    Button("Save") {
-                        do { try store.save(trigger: trigger, text: text, replacing: editingID); showingEditor = false }
-                        catch { message = error.localizedDescription }
-                    }.keyboardShortcut(.defaultAction)
+        .onChange(of: newRequests) { _, _ in
+            guard commit() else { return }
+            editingID = Self.newSnippetID
+            trigger = ""
+            text = ""
+            message = nil
+            triggerFocused = true
+        }
+        .onDisappear { _ = commit() }
+    }
+
+    private func editor(for item: VoiceSnippet?) -> some View {
+        VStack(alignment: .leading, spacing: VeloraSpacing.s) {
+            TextField("Spoken trigger", text: $trigger)
+                .textFieldStyle(.plain)
+                .font(.system(size: 13))
+                .padding(.horizontal, VeloraSpacing.s)
+                .frame(height: DictionaryMetrics.testerFieldHeight)
+                .veloraWell(radius: DictionaryMetrics.wellRadius)
+                .focused($triggerFocused)
+            TextEditor(text: $text)
+                .font(.system(size: 13))
+                .frame(minHeight: 96)
+                .scrollContentBackground(.hidden)
+                .padding(VeloraSpacing.xs)
+                .veloraWell(radius: DictionaryMetrics.wellRadius)
+                .accessibilityLabel("Snippet text")
+            if let error = message ?? store.error {
+                Label(error, systemImage: "exclamationmark.triangle.fill")
+                    .font(.caption)
+                    .foregroundStyle(.primary)
+                    .symbolRenderingMode(.multicolor)
+            }
+            HStack {
+                Spacer()
+                if let item {
+                    Button("Delete", role: .destructive) {
+                        do {
+                            try store.delete(item.id)
+                            editingID = nil
+                            message = nil
+                        } catch { message = error.localizedDescription }
+                    }
+                    .buttonStyle(.capsule)
                 }
-            }.padding(24).frame(width: 520)
+                Button("Done") { if commit() { editingID = nil } }
+                    .buttonStyle(.primaryCapsule)
+                    .keyboardShortcut(.defaultAction)
+            }
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, VeloraSpacing.m)
+    }
+
+    private func startEditing(_ item: VoiceSnippet) {
+        guard commit() else { return }
+        editingID = item.id
+        trigger = item.trigger
+        text = item.text
+        message = nil
+    }
+
+    /// Saves the snippet being edited. True when nothing is left unsaved:
+    /// it saved, was unchanged, or was a new one left empty.
+    @discardableResult
+    private func commit() -> Bool {
+        guard let id = editingID else { return true }
+        let isNew = id == Self.newSnippetID
+        if isNew, trigger.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+           text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            editingID = nil
+            return true
+        }
+        if let existing = store.snippets.first(where: { $0.id == id }),
+           existing.trigger == trigger.trimmingCharacters(in: .whitespacesAndNewlines), existing.text == text {
+            editingID = nil
+            return true
+        }
+        do {
+            try store.save(trigger: trigger, text: text, replacing: isNew ? nil : id)
+            editingID = nil
+            message = nil
+            return true
+        } catch {
+            message = error.localizedDescription
+            return false
         }
     }
 }

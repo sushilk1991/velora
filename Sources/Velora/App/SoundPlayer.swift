@@ -23,10 +23,20 @@ final class SoundPlayer {
     private var players: [Cue: AVAudioPlayer] = [:]
     private let cues: [Cue]
     private var loadedSet: SoundSet?
+    private let enabled: () -> Bool
+    private let onCue: ((Cue) -> Void)?
 
     /// Loads `cues`; a player that loads none stays silent (selftest).
-    init(cues: [Cue] = Cue.allCases) {
+    /// `enabled` is the sounds switch; `onCue` hears every cue that is due to
+    /// play, so a test can pin when one fires relative to the work around it.
+    init(
+        cues: [Cue] = Cue.allCases,
+        enabled: @escaping () -> Bool = { AppConfig.shared.soundsEnabled },
+        onCue: ((Cue) -> Void)? = nil
+    ) {
         self.cues = cues
+        self.enabled = enabled
+        self.onCue = onCue
         // The selftest's empty initializer must not resolve app preferences
         // or load a device-backed player.
         if !cues.isEmpty { load(AppConfig.shared.soundSet) }
@@ -55,9 +65,11 @@ final class SoundPlayer {
 
     /// Plays a cue if sounds are enabled; volume from the settings slider.
     func play(_ cue: Cue, preview: Bool = false) {
+        guard !cues.isEmpty || onCue != nil else { return }
+        guard preview || enabled() else { return }
+        onCue?(cue)
         guard !cues.isEmpty else { return }
         let config = AppConfig.shared
-        guard preview || config.soundsEnabled else { return }
         load(config.soundSet)
         guard let player = players[cue] else { return }
         player.volume = Float(config.soundVolume / 100.0)

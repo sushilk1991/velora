@@ -2,8 +2,8 @@ import AppKit
 import Charts
 import SwiftUI
 
-// The Stats pane's cards and Swift Charts views. The data maths lives in
-// IntelligenceSettingsView.swift (selftested); these views only draw it.
+// The Stats sheet's cards and Swift Charts views. The data maths lives in
+// StatsSheet.swift (selftested); these views only draw it.
 
 // MARK: - Snapshot rasterising
 
@@ -52,58 +52,10 @@ struct StatsChartBox<Content: View>: View {
     }
 }
 
-/// App icons as 32 px bitmaps, cached by bundle id. A live NSWorkspace
-/// icon drawn inside `ImageRenderer` greys the whole frame; a plain bitmap
-/// draws the same live and offscreen.
-enum StatsAppIcons {
-    private static let pixels = 32
-    private static var cache: [String: CGImage?] = [:]
-
-    static func image(for bundleID: String?) -> CGImage? {
-        guard let bundleID, !bundleID.isEmpty else {
-            return nil
-        }
-        if let cached = cache[bundleID] {
-            return cached
-        }
-        let image = rasterize(bundleID)
-        cache[bundleID] = image
-        return image
-    }
-
-    private static func rasterize(_ bundleID: String) -> CGImage? {
-        let icon: NSImage
-        if bundleID == DictationRecord.ownBundleID {
-            icon = VeloraAppInfo.icon
-        } else if let running = NSWorkspace.shared.runningApplications.first(where: { $0.bundleIdentifier == bundleID }),
-                  let runningIcon = running.icon {
-            icon = runningIcon
-        } else if let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: bundleID) {
-            icon = NSWorkspace.shared.icon(forFile: url.path)
-        } else {
-            return nil
-        }
-        guard let bitmap = NSBitmapImageRep(
-                bitmapDataPlanes: nil, pixelsWide: pixels, pixelsHigh: pixels, bitsPerSample: 8,
-                samplesPerPixel: 4, hasAlpha: true, isPlanar: false, colorSpaceName: .deviceRGB,
-                bytesPerRow: 0, bitsPerPixel: 0)
-        else {
-            return nil
-        }
-        NSGraphicsContext.saveGraphicsState()
-        NSGraphicsContext.current = NSGraphicsContext(bitmapImageRep: bitmap)
-        icon.draw(in: NSRect(x: 0, y: 0, width: pixels, height: pixels))
-        NSGraphicsContext.restoreGraphicsState()
-        return bitmap.cgImage
-    }
-}
-
 // MARK: - Cards and tiles
 
 /// A chart in a grouped card, titled like every other card: the title and
-/// an optional caption sit above it as the `GroupCard` header (Home's
-/// "Last 7 days" chart does the same). Cards in a `fixedSize` row stretch
-/// to the tallest one.
+/// an optional caption sit above it as the `GroupCard` header.
 ///
 ///     Words per day              Best day 30 Sep · 1,240 words
 ///     ┌───────────────────────────────────────────────────────┐
@@ -127,20 +79,10 @@ struct StatsChartCard<Content: View>: View {
     }
 }
 
-/// What a tile draws under its caption. Both fill the same 30 pt, so a
-/// row of tiles keeps one height and weight.
-enum StatTileTrend {
-    /// Sparkline of bucket values; fewer than 2 leaves the space blank.
-    case series([Double])
-    /// One dot per day, oldest first; trailing `streak` active days glow warm.
-    case days([Bool], streak: Int = 0)
-}
-
-/// The Stats tiles four across: equal columns, every tile as tall as the
+/// The Stats tiles in one row: equal columns, every tile as tall as the
 /// tallest. Its ideal width is the widest tile's times the count, so the
-/// pane's `ViewThatFits` picks this row only when an equal share holds every
-/// tile's text. An HStack reports the sum of ideals and then splits evenly,
-/// which truncated "at 40 wpm typing · Change…" at 980 pt.
+/// sheet's `ViewThatFits` picks this row only when an equal share holds every
+/// tile's text. An HStack reports the sum of ideals and then splits evenly.
 ///
 ///     ideal = count × widest + gaps       placed = equal columns
 ///     ┌ 90 ┐ ┌ 150 ┐ ┌ 120 ┐   →   ┌ 150 ┐┌ 150 ┐┌ 150 ┐
@@ -202,7 +144,8 @@ struct StatTile<Caption: View>: View {
     let label: String
     let value: String
     var emphasis: StatEmphasis = .plain
-    var trend: StatTileTrend = .series([])
+    /// Bucket values for the sparkline; fewer than 2 leaves the space blank.
+    var trend: [Double] = []
     @ViewBuilder var caption: Caption
 
     private var valueStyle: AnyShapeStyle {
@@ -216,10 +159,10 @@ struct StatTile<Caption: View>: View {
         VStack(alignment: .leading, spacing: VeloraSpacing.xs) {
             Text(label)
                 .font(.system(size: 12))
-                .foregroundStyle(.secondary)
+                .foregroundStyle(VeloraPanel.ink2)
                 .lineLimit(1)
             Text(value)
-                .font(.system(size: 26, weight: .bold))
+                .font(VeloraFont.serif(28))
                 .monospacedDigit()
                 .foregroundStyle(valueStyle)
                 .lineLimit(1)
@@ -233,20 +176,13 @@ struct StatTile<Caption: View>: View {
         }
         .padding(VeloraSpacing.l)
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-        // Same borderless fill as the GroupCards below the tiles.
-        .background(
-            RoundedRectangle(cornerRadius: VeloraRadius.card, style: .continuous)
-                .fill(VeloraPanel.groupFill))
+        // The same card surface as the GroupCards below the tiles.
+        .veloraCard()
         .accessibilityElement(children: .combine)
     }
 
-    @ViewBuilder private var trendView: some View {
-        switch trend {
-        case .series(let values):
-            StatsSparkline(series: values)
-        case .days(let days, let streak):
-            StatsDayStrip(days: days, streak: streak)
-        }
+    private var trendView: some View {
+        StatsSparkline(series: trend)
     }
 }
 
@@ -264,12 +200,11 @@ struct StatsEmptyNote: View {
 
 // MARK: - Charts
 
-/// Shared chart tokens: the accent, the empty-cell well, the gridline.
+/// Shared chart tokens: the gridline and axis font.
 private enum StatsChartStyle {
-    static let well = Color.primary.opacity(0.05)
     static let grid = VeloraPanel.hairline
     static let axisFont = Font.system(size: 10)
-    /// Height of a tile's sparkline or day strip.
+    /// Height of a tile's sparkline.
     static let trendHeight: CGFloat = 30
 }
 
@@ -302,80 +237,6 @@ private struct StatsSparkline: View {
                 .chartYScale(domain: 0...max(series.max() ?? 0, 1))
             }
         }
-    }
-}
-
-/// A tile's day strip: accent dots for active days, a faint well for idle
-/// ones, spread across the tile. More than `perRow` days wrap into a second
-/// row so 30 days keep dots as large as a week's. Plain shapes, so it draws
-/// the same live and in `--snapshot`.
-///
-///     ●   ●   ●   ●   ○   ○   ●              7 days, one row
-///     ● ● ● ○ ● ● ● ○ ○ ● ● ● ● ○ ●          30 days, two rows of 15,
-///     ● ● ● ○ ● ● ● ○ ● ● ● ● ○ ● ●          oldest top left, today last
-private struct StatsDayStrip: View {
-    let days: [Bool]
-    var streak: Int = 0
-
-    private static let height = StatsChartStyle.trendHeight
-    private static let perRow = 15
-    private static let maxDot: CGFloat = 8
-    private static let rowGap: CGFloat = 5
-    /// Share of each day's slot the dot fills; the rest is the gap.
-    private static let dotShare: CGFloat = 0.7
-    private static let idleOpacity = 0.14
-
-    /// Indices belonging to the live streak (trailing run ending on today or
-    /// yesterday when today hasn't started yet).
-    private var streakIndices: Set<Int> {
-        guard streak > 0, !days.isEmpty else { return [] }
-        guard let lastActive = days.lastIndex(of: true), lastActive >= days.count - 2 else {
-            return []
-        }
-        var result: Set<Int> = []
-        var idx = lastActive
-        while idx >= 0 && days[idx] && result.count < streak {
-            result.insert(idx)
-            idx -= 1
-        }
-        return result
-    }
-
-    var body: some View {
-        let highlighted = streakIndices
-        let rows = stride(from: 0, to: days.count, by: Self.perRow).map { start in
-            (start, Array(days[start..<min(start + Self.perRow, days.count)]))
-        }
-        let columns = min(days.count, Self.perRow)
-        GeometryReader { geometry in
-            let slot = geometry.size.width / CGFloat(max(columns, 1))
-            let side = min(Self.maxDot, slot * Self.dotShare)
-            VStack(spacing: Self.rowGap) {
-                ForEach(Array(rows.enumerated()), id: \.offset) { _, entry in
-                    let (baseIndex, row) = entry
-                    HStack(spacing: 0) {
-                        ForEach(Array(row.enumerated()), id: \.offset) { offset, active in
-                            let globalIndex = baseIndex + offset
-                            let color: Color = if !active {
-                                Color.primary.opacity(Self.idleOpacity)
-                            } else if highlighted.contains(globalIndex) {
-                                VeloraBrand.warm
-                            } else {
-                                VeloraBrand.accent
-                            }
-                            Circle()
-                                .fill(color)
-                                .frame(width: side, height: side)
-                                .frame(width: slot)
-                        }
-                    }
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                }
-            }
-            .frame(maxHeight: .infinity)
-        }
-        .frame(height: Self.height)
-        .accessibilityHidden(true)
     }
 }
 
@@ -433,6 +294,8 @@ struct StatsWordsChart: View {
                         AxisValueLabel(format: xFormat)
                     }
                 }
+                // Room for the last tick's label ("20 Dec") past the final bar.
+                .chartXScale(range: .plotDimension(endPadding: Self.lastLabelRoom))
                 .chartYAxis {
                     AxisMarks(position: .trailing, values: .automatic(desiredCount: Self.yTicks)) { _ in
                         AxisGridLine().foregroundStyle(StatsChartStyle.grid)
@@ -467,6 +330,8 @@ struct StatsWordsChart: View {
         }
     }
 
+    private static let lastLabelRoom: CGFloat = 22
+
     private var xTicks: AxisMarkValues {
         switch range {
         case .today: return .stride(by: .hour, count: Self.hoursPerTick)
@@ -483,433 +348,5 @@ struct StatsWordsChart: View {
         case .thirtyDays: return .dateTime.month(.abbreviated).day()
         case .allTime: return .dateTime.month(.abbreviated).year(.twoDigits)
         }
-    }
-}
-
-/// Words per weekday × hour: rows in the locale's weekday order, darker
-/// accent for busier hours (square-root scaled so one heavy hour doesn't
-/// wash the rest out).
-///
-///          12 AM   6 AM   12 PM   6 PM
-///     Mon  · · · · ▂ ▅ ▇ ▅ ▃ ▂ · ·
-///     Tue  · · · · ▃ ▇ █ ▅ ▂ · · ·
-struct StatsHourHeatmap: View {
-    let cells: [HistoryStore.WeekdayHourSample]
-
-    private struct Slot: Identifiable {
-        let row: Int
-        let hour: Int
-        let words: Int
-        var id: Int { row * StatsRangeDetail.hoursPerDay + hour }
-    }
-
-    private static let height: CGFloat = 170
-    private static let hourTicks = [0, 6, 12, 18, 24]
-    /// Gap between cells, in axis units.
-    private static let inset = 0.06
-    private static let floorOpacity = 0.18
-    private static let radius: CGFloat = 2
-
-    var body: some View {
-        let calendar = Calendar.current
-        let order = StatsWeekdays.order(calendar: calendar)
-        let slots = Self.slots(cells, order: order)
-        let peak = Double(max(slots.map(\.words).max() ?? 0, 1))
-        StatsChartBox(height: Self.height) {
-            Chart(slots) { slot in
-                RectangleMark(
-                    xStart: .value("Hour", Double(slot.hour) + Self.inset),
-                    xEnd: .value("Hour", Double(slot.hour + 1) - Self.inset),
-                    yStart: .value("Day", Double(slot.row) + Self.inset),
-                    yEnd: .value("Day", Double(slot.row + 1) - Self.inset))
-                    .foregroundStyle(fill(slot.words, peak: peak))
-                    .cornerRadius(Self.radius)
-            }
-            .chartXScale(domain: 0.0...Double(StatsRangeDetail.hoursPerDay))
-            .chartYScale(domain: [Double(StatsWeekdays.count), 0.0])
-            .chartXAxis {
-                AxisMarks(values: Self.hourTicks.map(Double.init)) { value in
-                    AxisValueLabel(centered: false) {
-                        Text(hourLabel(Int(value.as(Double.self) ?? 0), calendar: calendar))
-                            .font(StatsChartStyle.axisFont)
-                    }
-                }
-            }
-            .chartYAxis {
-                AxisMarks(position: .leading, values: (0..<StatsWeekdays.count).map { Double($0) + 0.5 }) { value in
-                    AxisValueLabel {
-                        let row = Int(value.as(Double.self) ?? 0)
-                        Text(StatsWeekdays.symbol(order[min(max(row, 0), order.count - 1)], calendar: calendar))
-                            .font(StatsChartStyle.axisFont)
-                    }
-                }
-            }
-        }
-    }
-
-    /// Every weekday × hour, empty cells included, rows in display order.
-    private static func slots(_ cells: [HistoryStore.WeekdayHourSample], order: [Int]) -> [Slot] {
-        var words: [Int: Int] = [:]
-        for cell in cells {
-            words[cell.weekday * StatsRangeDetail.hoursPerDay + cell.hour, default: 0] += cell.words
-        }
-        return order.enumerated().flatMap { row, weekday in
-            (0..<StatsRangeDetail.hoursPerDay).map { hour in
-                Slot(row: row, hour: hour, words: words[weekday * StatsRangeDetail.hoursPerDay + hour] ?? 0)
-            }
-        }
-    }
-
-    private func fill(_ words: Int, peak: Double) -> Color {
-        guard words > 0 else {
-            return StatsChartStyle.well
-        }
-        return VeloraBrand.accent.opacity(Self.floorOpacity + (1 - Self.floorOpacity) * (Double(words) / peak).squareRoot())
-    }
-
-    /// "6 AM" or "06" per the locale's hour cycle. The hour is set on a
-    /// fixed day (1 Jan 2001) that no time zone shifts clocks on, so a DST
-    /// day can't turn 1 into "2 AM".
-    private func hourLabel(_ hour: Int, calendar: Calendar) -> String {
-        let reference = calendar.startOfDay(for: Date(timeIntervalSinceReferenceDate: 0))
-        let date = calendar.date(
-            bySettingHour: hour % StatsRangeDetail.hoursPerDay, minute: 0, second: 0, of: reference) ?? reference
-        return date.formatted(.dateTime.hour())
-    }
-}
-
-/// Where: one fixed-height row per app with its icon and name, a bar
-/// scaled to the top app, and the share on the same line. Plain rows, not a
-/// Chart, so every row is the same height and the percentage never wraps
-/// under the bar.
-///
-///     [■] Orca      ██████████████  61%
-///     [■] Ghostty   ███             15%
-///     [■] cmux      █                7%
-struct StatsTopAppsChart: View {
-    let shares: [StatsAppShare]
-    /// App name → bundle id, for the icons.
-    let bundles: [String: String]
-
-    private static let rowHeight: CGFloat = 26
-    private static let barHeight: CGFloat = 10
-    private static let iconSide: CGFloat = 16
-    private static let nameWidth: CGFloat = 72
-    /// Fits "100%" at 11 pt.
-    private static let percentWidth: CGFloat = 32
-    private static let radius: CGFloat = 3
-
-    var body: some View {
-        let top = shares.map(\.words).max() ?? 0
-        VStack(spacing: 0) {
-            ForEach(shares, id: \.name) { share in
-                row(share, fraction: top > 0 ? CGFloat(share.words) / CGFloat(top) : 0)
-                    .frame(height: Self.rowHeight)
-            }
-        }
-    }
-
-    private func row(_ share: StatsAppShare, fraction: CGFloat) -> some View {
-        HStack(spacing: VeloraSpacing.s) {
-            appLabel(share.name)
-            GeometryReader { geometry in
-                RoundedRectangle(cornerRadius: Self.radius, style: .continuous)
-                    .fill(VeloraBrand.accent)
-                    .frame(width: max(geometry.size.width * fraction, Self.radius * 2))
-            }
-            .frame(height: Self.barHeight)
-            Text("\(share.percent)%")
-                .font(.system(size: 11))
-                .foregroundStyle(.secondary)
-                .monospacedDigit()
-                .frame(width: Self.percentWidth, alignment: .trailing)
-        }
-        .accessibilityElement(children: .ignore)
-        .accessibilityLabel("\(share.name), \(share.percent)%")
-    }
-
-    private func appLabel(_ name: String) -> some View {
-        HStack(spacing: VeloraSpacing.xs + 2) {
-            if let icon = StatsAppIcons.image(for: bundles[name]) {
-                Image(decorative: icon, scale: 2)
-                    .resizable()
-                    .frame(width: Self.iconSide, height: Self.iconSide)
-            } else {
-                RoundedRectangle(cornerRadius: 4, style: .continuous)
-                    .fill(StatsChartStyle.well)
-                    .frame(width: Self.iconSide, height: Self.iconSide)
-            }
-            Text(name)
-                .font(.system(size: 12))
-                .foregroundStyle(.primary)
-                .lineLimit(1)
-                .truncationMode(.tail)
-                .frame(width: Self.nameWidth, alignment: .leading)
-        }
-    }
-}
-
-/// End-to-end time: adaptive bins fitted to p95, solid median rule, dashed
-/// 95th-percentile rule, plus an optional Speech vs Cleanup stage breakdown.
-struct StatsLatencyChart: View {
-    let distribution: StatsLatency.AdaptiveDistribution
-    let medianMs: Int
-    let slowMs: Int
-    var averageSpeechMs: Int?
-    var averageCleanupMs: Int?
-
-    private static let height: CGFloat = 112
-    private static let overflowOpacity = 0.45
-    private static let dash: [CGFloat] = [3, 3]
-    private static let radius: CGFloat = 3
-
-    private var tickSeconds: [Double] {
-        let overflow = distribution.overflowSeconds
-        let step = overflow <= 2.0 ? 0.5 : (overflow <= 4.0 ? 1.0 : 2.0)
-        var ticks: [Double] = []
-        var value = 0.0
-        while value <= overflow + 0.001 {
-            ticks.append(value)
-            value += step
-        }
-        return ticks
-    }
-
-    var body: some View {
-        let cap = distribution.overflowSeconds
-        let binGap = Double(distribution.stepMs) / 1000.0 * 0.08
-        VStack(alignment: .leading, spacing: VeloraSpacing.m) {
-            StatsChartBox(height: Self.height) {
-                Chart {
-                    ForEach(distribution.bins) { bin in
-                        RectangleMark(
-                            xStart: .value("From", bin.startSeconds + binGap),
-                            xEnd: .value("To", bin.endSeconds - binGap),
-                            yStart: .value("Zero", 0),
-                            yEnd: .value("Dictations", bin.count))
-                            .foregroundStyle(VeloraBrand.accent.opacity(bin.isOverflow ? Self.overflowOpacity : 1))
-                            .cornerRadius(Self.radius)
-                    }
-                    RuleMark(x: .value("Median", min(Double(medianMs) / 1000, cap)))
-                        .foregroundStyle(Color.primary.opacity(0.65))
-                        .lineStyle(StrokeStyle(lineWidth: 1))
-                    RuleMark(x: .value("95th percentile", min(Double(slowMs) / 1000, cap)))
-                        .foregroundStyle(Color.secondary)
-                        .lineStyle(StrokeStyle(lineWidth: 1, dash: Self.dash))
-                }
-                .chartXScale(domain: 0.0...distribution.maxSeconds)
-                .chartXAxis {
-                    AxisMarks(values: tickSeconds) { value in
-                        AxisValueLabel {
-                            let seconds = value.as(Double.self) ?? 0
-                            Text(tickLabel(seconds, overflow: cap))
-                                .font(StatsChartStyle.axisFont)
-                        }
-                    }
-                }
-                .chartYAxis(.hidden)
-            }
-            stageBreakdown
-        }
-    }
-
-    @ViewBuilder
-    private var stageBreakdown: some View {
-        let speech = averageSpeechMs ?? 0
-        let cleanup = averageCleanupMs ?? 0
-        let total = speech + cleanup
-        if total > 0 {
-            let speechFraction = CGFloat(speech) / CGFloat(total)
-            VStack(alignment: .leading, spacing: 5) {
-                GeometryReader { geo in
-                    let w = geo.size.width
-                    HStack(spacing: 2) {
-                        if speech > 0 {
-                            RoundedRectangle(cornerRadius: 3, style: .continuous)
-                                .fill(VeloraBrand.accent)
-                                .frame(width: max(6, w * speechFraction - (cleanup > 0 ? 1 : 0)))
-                        }
-                        if cleanup > 0 {
-                            RoundedRectangle(cornerRadius: 3, style: .continuous)
-                                .fill(VeloraBrand.warm)
-                        }
-                    }
-                }
-                .frame(height: 6)
-                HStack(spacing: VeloraSpacing.m) {
-                    if speech > 0 {
-                        stageLegend(color: VeloraBrand.accent, label: "Speech \(HistoryJournal.latency(ms: speech))")
-                    }
-                    if cleanup > 0 {
-                        stageLegend(color: VeloraBrand.warm, label: "Cleanup \(HistoryJournal.latency(ms: cleanup))")
-                    }
-                    Spacer(minLength: 0)
-                    Text("Median \(HistoryJournal.latency(ms: medianMs))")
-                        .font(.system(size: 11))
-                        .foregroundStyle(.tertiary)
-                        .monospacedDigit()
-                }
-            }
-        }
-    }
-
-    private func stageLegend(color: Color, label: String) -> some View {
-        HStack(spacing: 5) {
-            Circle()
-                .fill(color)
-                .frame(width: 6, height: 6)
-            Text(label)
-                .font(.system(size: 11))
-                .foregroundStyle(.secondary)
-                .monospacedDigit()
-        }
-    }
-
-    private func tickLabel(_ seconds: Double, overflow: Double) -> String {
-        let formatted = seconds.truncatingRemainder(dividingBy: 1) == 0
-            ? "\(Int(seconds)) s"
-            : String(format: "%.1f s", seconds)
-        return seconds >= overflow - 0.001 ? formatted + "+" : formatted
-    }
-}
-
-/// One stacked bar of mode shares in accent shades, then a legend row per
-/// mode.
-///
-///     ████████████▓▓▓▓▒▒░
-///     ● Default        60%
-///     ● Terminal       20%
-struct StatsModesChart: View {
-    let shares: [StatsAppShare]
-
-    /// Accent opacity per slot, strongest first; `Other` takes the last.
-    private static let shades = [1.0, 0.6, 0.32, 0.18]
-    private static let barHeight: CGFloat = 14
-    private static let dot: CGFloat = 8
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: VeloraSpacing.s) {
-            StatsChartBox(height: Self.barHeight) {
-                Chart(shares, id: \.name) { share in
-                    BarMark(x: .value("Words", share.words), y: .value("All", "all"))
-                        .foregroundStyle(by: .value("Mode", share.name))
-                }
-                .chartForegroundStyleScale(
-                    domain: shares.map(\.name),
-                    range: shares.indices.map { VeloraBrand.accent.opacity(shade($0)) })
-                .chartLegend(.hidden)
-                .chartXAxis(.hidden)
-                .chartYAxis(.hidden)
-                .clipShape(Capsule())
-            }
-            ForEach(Array(shares.enumerated()), id: \.element.name) { index, share in
-                HStack(spacing: VeloraSpacing.s) {
-                    Circle()
-                        .fill(VeloraBrand.accent.opacity(shade(index)))
-                        .frame(width: Self.dot, height: Self.dot)
-                    Text(share.name)
-                        .font(.system(size: 12))
-                        .lineLimit(1)
-                    Spacer(minLength: VeloraSpacing.s)
-                    Text("\(share.percent)%")
-                        .font(.system(size: 11))
-                        .foregroundStyle(.secondary)
-                        .monospacedDigit()
-                }
-            }
-        }
-    }
-
-    private func shade(_ index: Int) -> Double {
-        Self.shades[min(index, Self.shades.count - 1)]
-    }
-}
-
-/// The last 12 weeks as weekday rows and week columns, darker for busier
-/// days, with the live streak cells highlighted in warm apricot.
-struct StatsActivityCalendar: View {
-    let cells: [StatsCalendarCell]
-    var currentStreak: Int = 0
-    var longestStreak: Int = 0
-
-    private static let height: CGFloat = 96
-    private static let gap = 0.08
-    private static let floorOpacity = 0.2
-    private static let radius: CGFloat = 2
-
-    private var streakDates: Set<Date> {
-        guard currentStreak > 0, !cells.isEmpty else { return [] }
-        guard let lastActiveIdx = cells.lastIndex(where: { $0.words > 0 }),
-              lastActiveIdx >= cells.count - 2
-        else { return [] }
-        var dates: Set<Date> = []
-        var idx = lastActiveIdx
-        while idx >= 0 && cells[idx].words > 0 && dates.count < currentStreak {
-            dates.insert(cells[idx].date)
-            idx -= 1
-        }
-        return dates
-    }
-
-    var body: some View {
-        let peak = Double(max(cells.map(\.words).max() ?? 0, 1))
-        let columns = (cells.map(\.column).max() ?? 0) + 1
-        let highlighted = streakDates
-        VStack(alignment: .leading, spacing: VeloraSpacing.s) {
-            StatsChartBox(height: Self.height) {
-                Chart(cells) { cell in
-                    RectangleMark(
-                        xStart: .value("Week", Double(cell.column) + Self.gap),
-                        xEnd: .value("Week", Double(cell.column + 1) - Self.gap),
-                        yStart: .value("Day", Double(cell.row) + Self.gap),
-                        yEnd: .value("Day", Double(cell.row + 1) - Self.gap))
-                        .foregroundStyle(fill(cell.words, peak: peak, inStreak: highlighted.contains(cell.date)))
-                        .cornerRadius(Self.radius)
-                }
-                .chartXScale(domain: 0.0...Double(columns))
-                .chartYScale(domain: [Double(StatsWeekdays.count), 0.0])
-                .chartXAxis(.hidden)
-                .chartYAxis(.hidden)
-            }
-            HStack(spacing: VeloraSpacing.xs) {
-                if currentStreak > 0 {
-                    HStack(spacing: 3) {
-                        Image(systemName: "flame.fill")
-                            .font(.system(size: 9.5))
-                            .foregroundStyle(VeloraBrand.warm)
-                        Text("\(currentStreak)d · Best \(longestStreak)d")
-                            .font(.system(size: 10.5))
-                            .foregroundStyle(.secondary)
-                            .monospacedDigit()
-                    }
-                } else if longestStreak > 0 {
-                    Text("Best \(longestStreak)d")
-                        .font(.system(size: 10.5))
-                        .foregroundStyle(.secondary)
-                        .monospacedDigit()
-                }
-                Spacer(minLength: 0)
-                Text("Less")
-                    .font(.system(size: 10))
-                    .foregroundStyle(.tertiary)
-                HStack(spacing: 2) {
-                    RoundedRectangle(cornerRadius: 1.5).fill(StatsChartStyle.well).frame(width: 8, height: 8)
-                    RoundedRectangle(cornerRadius: 1.5).fill(VeloraBrand.accent.opacity(0.35)).frame(width: 8, height: 8)
-                    RoundedRectangle(cornerRadius: 1.5).fill(VeloraBrand.accent.opacity(0.65)).frame(width: 8, height: 8)
-                    RoundedRectangle(cornerRadius: 1.5).fill(VeloraBrand.accent).frame(width: 8, height: 8)
-                }
-                Text("More")
-                    .font(.system(size: 10))
-                    .foregroundStyle(.tertiary)
-            }
-        }
-    }
-
-    private func fill(_ words: Int, peak: Double, inStreak: Bool) -> Color {
-        guard words > 0 else {
-            return StatsChartStyle.well
-        }
-        let opacity = Self.floorOpacity + (1 - Self.floorOpacity) * Double(words) / peak
-        return (inStreak ? VeloraBrand.warm : VeloraBrand.accent).opacity(opacity)
     }
 }

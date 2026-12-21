@@ -136,6 +136,8 @@ enum VeloraMotion {
     static let spring: Animation = .spring(response: 0.28, dampingFraction: 0.82)
     /// Larger repositioning (HUD morph, onboarding step).
     static let springSlow: Animation = .spring(response: 0.36, dampingFraction: 0.84)
+    /// The pill following a new app or mode: width, icon and label together.
+    static let modeSwitch: Animation = .spring(response: 0.30, dampingFraction: 0.84)
 }
 
 /// Obsidian Glass HUD surface & semantic waveform tokens. Replaces the flat
@@ -208,7 +210,31 @@ enum HUDGeometry {
         ofSize: 11, weight: .regular)
     static let recordingClusterWidth =
         dotDiameter + VeloraSpacing.s + waveformSize.width
-    static let recordingTimerWidth = textWidth("59:59", font: timerFont)
+    /// The timer's reserved width grows with its widest text, so a long take
+    /// widens the capsule once, at the hour, instead of clipping the digits.
+    enum TimerTier: Equatable {
+        case minutes, hours, tensOfHours
+
+        init(seconds: Int) {
+            switch max(0, seconds) {
+            case ..<3_600: self = .minutes
+            case ..<36_000: self = .hours
+            default: self = .tensOfHours
+            }
+        }
+
+        var widestText: String {
+            switch self {
+            case .minutes: return "59:59"
+            case .hours: return "9:59:59"
+            case .tensOfHours: return "99:59:59"
+            }
+        }
+    }
+
+    static func recordingTimerWidth(_ tier: TimerTier) -> CGFloat {
+        textWidth(tier.widestText, font: timerFont)
+    }
     static let meetingTimerWidth: CGFloat = 52
     static let meetingTitleWidth: CGFloat = 112
     static let meetingStopButtonSide: CGFloat = 22
@@ -234,14 +260,63 @@ enum HUDGeometry {
         - recordingClusterWidth / 2
         - VeloraSpacing.s
 
+    /// The live card's chip sits in a plate with 7 pt of padding each side,
+    /// after the footer's 14 pt inset, the 12 pt dot and the 8 pt gap.
+    static let liveChipLimit: CGFloat = 112
+    static let liveChipPadding: CGFloat = 7
+    static let liveFooterHeight: CGFloat = 38
+    static let liveChipOriginX: CGFloat = 14 + 12 + VeloraSpacing.s
+
+    /// Chevron on a chip that opens the mode strip.
+    static let chipChevronWidth: CGFloat = 8
+    static let chipChevronGap: CGFloat = 3
+    /// Core Text measures a hair under what SwiftUI lays out; without this a
+    /// name that exactly fits still loses its last letter to "…".
+    static let chipTextSlack: CGFloat = 2
+    static let siteFont = NSFont.systemFont(ofSize: 9.5, weight: .medium)
+
+    /// Room for the label inside a chip that may be `limit` wide.
+    static func chipLabelLimit(hasIcon: Bool, switchable: Bool, limit: CGFloat) -> CGFloat {
+        limit
+            - (hasIcon ? chipIconSide + VeloraSpacing.xs : 0)
+            - (switchable ? chipChevronGap + chipChevronWidth : 0)
+    }
+
+    /// The label column: the mode name, over the website when there is one,
+    /// cut to what the chip can hold.
+    static func chipLabelWidth(
+        modeName: String, siteName: String?, hasIcon: Bool, switchable: Bool,
+        limit: CGFloat = maximumChipWidth
+    ) -> CGFloat {
+        let wanted = max(
+            textWidth(modeName, font: chipFont),
+            textWidth(siteName ?? "", font: siteFont)) + chipTextSlack
+        return min(wanted, chipLabelLimit(hasIcon: hasIcon, switchable: switchable, limit: limit))
+    }
+
+    /// The whole chip: icon, label column, chevron. Never wider than `limit`.
+    static func chipWidth(
+        for context: HUDSessionContext?, limit: CGFloat = maximumChipWidth
+    ) -> CGFloat {
+        guard let context else { return 0 }
+        let hasIcon = context.appIcon != nil
+        return (hasIcon ? chipIconSide + VeloraSpacing.xs : 0)
+            + chipLabelWidth(
+                modeName: context.modeName, siteName: context.siteName, hasIcon: hasIcon,
+                switchable: context.switchable, limit: limit)
+            + (context.switchable ? chipChevronGap + chipChevronWidth : 0)
+    }
+
     /// The surface every state draws on. Its corner radius is the pill's
-    /// half-height and its corners continuous, like `Capsule()`, so any state
-    /// 56 pt tall or shorter renders pixel-identical to the capsule (SwiftUI
+    /// half-height, so any state 56 pt tall or shorter is a stadium (SwiftUI
     /// clamps the radius to half the shorter side), and the taller Proofread
-    /// card keeps the pill's round ends at its corners.
+    /// card keeps the pill's round ends at its corners. Circular, not
+    /// continuous: at a radius of half the height the continuous shape
+    /// strokes and shadows a straight edge that stands out from each end,
+    /// which drew a faint vertical line beside the pill in every state.
     static let cornerRadius: CGFloat = height / 2
     static var surface: RoundedRectangle {
-        RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+        RoundedRectangle(cornerRadius: cornerRadius, style: .circular)
     }
 
     /// Proofread diff card: the widest capsule, a status line over up to
@@ -294,14 +369,136 @@ enum HUDGeometry {
 
     /// Exact minimum width of a recording row with enough room to balance the
     /// dot + waveform cluster between the app context and timer.
-    static func controlRowWidth(chipWidth: CGFloat) -> CGFloat {
+    static func controlRowWidth(chipWidth: CGFloat, timer: TimerTier = .minutes) -> CGFloat {
         let safeChipWidth = min(max(0, chipWidth), maximumChipWidth)
         let clusterHalf = recordingClusterWidth / 2
         let leadingHalf = safeChipWidth > 0
             ? safeChipWidth + VeloraSpacing.s + clusterHalf
             : clusterHalf
-        let trailingHalf = clusterHalf + VeloraSpacing.s + recordingTimerWidth
+        let trailingHalf = clusterHalf + VeloraSpacing.s + recordingTimerWidth(timer)
         return contentInsetH * 2 + max(leadingHalf, trailingHalf) * 2
+    }
+
+    /// Widest the recording row can be and still hold every element:
+    /// chip, gap, dot and waveform, gap, timer, between the two insets.
+    static func recordingContentWidth(chipWidth: CGFloat, timer: TimerTier) -> CGFloat {
+        contentInsetH * 2
+            + min(max(0, chipWidth), maximumChipWidth)
+            + (chipWidth > 0 ? VeloraSpacing.s : 0)
+            + recordingClusterWidth
+            + VeloraSpacing.s
+            + recordingTimerWidth(timer)
+    }
+
+    // MARK: - Mode strip
+
+    static let stripHeight: CGFloat = 36
+    /// Between the strip and the capsule it belongs to.
+    static let stripGap: CGFloat = VeloraSpacing.s + VeloraSpacing.xs
+    /// The panel minus the capsule's edge padding: the strip never grows past it.
+    static let stripMaxWidth: CGFloat = 500 - panelEdgePadding * 2
+    static let stripFont = NSFont.systemFont(ofSize: 12, weight: .medium)
+    static let stripDigitFont = NSFont.systemFont(ofSize: 10, weight: .semibold)
+    static let stripChipInset: CGFloat = 10
+    static let stripSymbolSide: CGFloat = 14
+    static let stripItemGap: CGFloat = 4
+    /// A long mode name is cut here so one chip never owns the strip.
+    static let stripNameLimit: CGFloat = 132
+
+    /// The name's own box: its text, cut at the limit. The chip is exactly as
+    /// wide as the geometry says, so the paging math and the view agree.
+    static func stripNameWidth(_ item: HUDModeStrip.Item) -> CGFloat {
+        min(textWidth(item.name, font: stripFont) + chipTextSlack, stripNameLimit)
+    }
+
+    static func stripItemWidth(_ item: HUDModeStrip.Item) -> CGFloat {
+        let name = stripNameWidth(item)
+        let digit = item.digit == nil ? 0 : VeloraSpacing.xs + 14
+        return stripChipInset * 2 + stripSymbolSide + VeloraSpacing.xs + name + digit
+    }
+
+    /// The pinned title's footprint: leading pad, text, a gap before the chips.
+    static func stripTitleWidth(_ strip: HUDModeStrip) -> CGFloat {
+        strip.title.map {
+            textWidth($0, font: stripFont) + chipTextSlack + VeloraSpacing.m + VeloraSpacing.xs
+        } ?? 0
+    }
+
+    /// All chips on one row, gaps included.
+    static func stripItemsWidth(_ strip: HUDModeStrip) -> CGFloat {
+        strip.items.map(stripItemWidth).reduce(0, +)
+            + stripItemGap * CGFloat(max(0, strip.items.count - 1))
+    }
+
+    /// What the strip needs to show every mode on one row, title included.
+    static func stripContentWidth(_ strip: HUDModeStrip) -> CGFloat {
+        VeloraSpacing.s * 2 + stripTitleWidth(strip) + stripItemsWidth(strip)
+    }
+
+    /// A row that cannot show every mode pages instead of scrolling: it shows
+    /// whole chips only, with a chevron at each end that has more.
+    static func stripOverflows(_ strip: HUDModeStrip) -> Bool {
+        stripContentWidth(strip) > stripMaxWidth
+    }
+
+    static let stripHintWidth: CGFloat = 12
+
+    /// The room the visible chips get once the title and both chevrons are paid for.
+    static func stripChipsRoom(_ strip: HUDModeStrip) -> CGFloat {
+        stripMaxWidth - VeloraSpacing.s * 2 - stripTitleWidth(strip) - stripHintWidth * 2
+    }
+
+    /// The chips shown, as a range into `strip.items`: the selected one and as
+    /// many neighbours as fit, whole. Everything when the row fits.
+    static func stripVisibleRange(_ strip: HUDModeStrip) -> Range<Int> {
+        let items = strip.items
+        guard stripOverflows(strip), !items.isEmpty else { return items.indices }
+        let room = stripChipsRoom(strip)
+        let widths = items.map(stripItemWidth)
+        let anchor = strip.selectedID.flatMap { id in items.firstIndex { $0.id == id } } ?? 0
+        var lo = anchor, hi = anchor
+        var used = widths[anchor]
+        var progressed = true
+        while progressed {
+            progressed = false
+            if hi + 1 < items.count, used + stripItemGap + widths[hi + 1] <= room {
+                hi += 1; used += stripItemGap + widths[hi]; progressed = true
+            }
+            if lo > 0, used + stripItemGap + widths[lo - 1] <= room {
+                lo -= 1; used += stripItemGap + widths[lo]; progressed = true
+            }
+        }
+        return lo..<(hi + 1)
+    }
+
+    /// The strip's width: its content, up to the panel; beyond that it scrolls.
+    static func stripWidth(_ strip: HUDModeStrip) -> CGFloat {
+        min(stripContentWidth(strip), stripMaxWidth)
+    }
+
+    // MARK: - Idle pill, pointer over it
+
+    static let standbyExpandedHeight: CGFloat = standbySize.height
+    static let standbyIconSide: CGFloat = 18
+    static let standbyInset: CGFloat = 10
+    static let standbyGlyphWidth: CGFloat = 14
+    static let standbyChipLimit: CGFloat = 132
+
+    /// The idle pill widened to name the app in front and its mode, with the
+    /// waveform glyph still at the trailing end for the click that dictates.
+    static func standbyExpandedWidth(_ context: HUDSessionContext) -> CGFloat {
+        standbyInset * 2 + standbyChipWidth(context) + VeloraSpacing.s + standbyGlyphWidth
+    }
+
+    /// Icon, label, chevron: the part of the expanded pill that opens the strip.
+    static func standbyChipWidth(_ context: HUDSessionContext) -> CGFloat {
+        let hasIcon = context.appIcon != nil
+        return (hasIcon ? standbyIconSide + VeloraSpacing.xs : 0)
+            + chipLabelWidth(
+                modeName: context.modeName, siteName: nil, hasIcon: hasIcon,
+                switchable: true,
+                limit: standbyChipLimit - (hasIcon ? standbyIconSide - chipIconSide : 0))
+            + chipChevronGap + chipChevronWidth
     }
 
     static func recordingClusterCenterX(

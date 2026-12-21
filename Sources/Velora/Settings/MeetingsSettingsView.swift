@@ -5,7 +5,7 @@ import SwiftUI
 /// The Meetings pane: one card of meetings that opens a meeting's notes in
 /// place, like a System Settings detail page.
 ///
-///     Meetings            [Search…] [Start Meeting Notes…] [⋯]
+///     Meetings         [Search…] [Start Meeting Notes…] [⚙] [⋯]
 ///     ┌──────────────────────────────────────────────────────┐
 ///     │ ◉ Recording Standup          [Discard…] [Finish Notes] │  ← only while active
 ///     │   12:04 · Mic only                                     │
@@ -23,20 +23,18 @@ struct MeetingsSettingsView: View {
     @ObservedObject var processor: MeetingProcessor
     @ObservedObject private var livePreview: MeetingLivePreview
     let store: MeetingStore
-    /// Opens Settings › Advanced, where the meeting preferences live.
-    var openMeetingSettings: () -> Void = {}
 
     init(
         model: SettingsModel, coordinator: MeetingCoordinator,
-        processor: MeetingProcessor, store: MeetingStore,
-        openMeetingSettings: @escaping () -> Void = {}
+        processor: MeetingProcessor, store: MeetingStore
     ) {
         self.model = model
         self.coordinator = coordinator
         self.livePreview = coordinator.livePreview
         self.processor = processor
         self.store = store
-        self.openMeetingSettings = openMeetingSettings
+        _selectedID = State(initialValue: Self.pendingOpen)
+        Self.pendingOpen = nil
         _transcript = StateObject(wrappedValue: MeetingTranscriptLoader(store: store))
         _playback = StateObject(wrappedValue: MeetingAudioPlayback(store: store))
         _importer = StateObject(wrappedValue: MeetingRecordingImporter(store: store))
@@ -71,7 +69,7 @@ struct MeetingsSettingsView: View {
     @State private var searchLoadToken = UUID()
     @State private var exportRequestToken = UUID()
     @State private var actionError: String?
-    @State private var subtitleRecord: MeetingRecord?
+    @State private var showsPreferences = false
 
     /// The header search box, as wide as Dictionary's and History's.
     private static let searchWidth: CGFloat = 240
@@ -89,6 +87,15 @@ struct MeetingsSettingsView: View {
             return nil
         }
         return id
+    }
+
+    private static var pendingOpen: String?
+
+    /// Opens a meeting's detail page the next time the pane builds, once.
+    /// A request for a meeting the store no longer has lapses on the first
+    /// reload.
+    static func requestOpen(_ id: String) {
+        pendingOpen = id
     }
 
     // Test seam: internal so Selftest can reach it.
@@ -115,8 +122,8 @@ struct MeetingsSettingsView: View {
     private var selected: MeetingRecord? { selectedRecord }
 
     var body: some View {
-        // The preference rows live in Settings › Advanced › Meetings
-        // (`MeetingPreferenceRows`); this pane is the meeting memory only.
+        // The preferences open from the header's ⚙ (`MeetingPreferencesPopover`);
+        // this pane is the meeting memory.
         VStack(alignment: .leading, spacing: 0) {
             Group {
                 if let selected {
@@ -127,16 +134,6 @@ struct MeetingsSettingsView: View {
             }
             .padding(.bottom, VeloraSpacing.m)
 
-            if coordinator.state == .idle {
-                Toggle(L10n.text("Live meeting preview (experimental)"), isOn: $livePreview.enabled)
-                    .font(.callout)
-                    .help(L10n.text("Preview recent transcript and topics while recording. Uses local models; final notes may change."))
-                    .padding(.bottom, VeloraSpacing.m)
-            }
-            if coordinator.state.isRecording && livePreview.meetingID != nil {
-                MeetingLivePreviewView(model: livePreview)
-                    .padding(.bottom, MeetingNotesCards.sectionSpacing)
-            }
             if importer.importing {
                 HStack {
                     ProgressView(value: importer.fraction).frame(maxWidth: 160)
@@ -155,7 +152,8 @@ struct MeetingsSettingsView: View {
             if showsStatusRow {
                 MeetingStatusCard(
                     capture: coordinator.state, processing: processor.state,
-                    microphoneSilent: coordinator.microphoneSilent, coordinator: coordinator)
+                    microphoneSilent: coordinator.microphoneSilent, coordinator: coordinator,
+                    livePreview: livePreview)
                     .padding(.bottom, MeetingNotesCards.sectionSpacing)
             }
 
@@ -166,6 +164,7 @@ struct MeetingsSettingsView: View {
                     ScrollView {
                         meetingDetail(selected)
                             .padding(.bottom, VeloraSpacing.xl)
+                            .background(OverlayScrollStyle())
                     }
                 } else if isSearching {
                     searchResults
@@ -189,11 +188,6 @@ struct MeetingsSettingsView: View {
             .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .sheet(item: $subtitleRecord) { record in
-            MeetingSubtitleSheet(record: record, store: store,
-                isReady: { processor.canProcessLibraryAudio },
-                send: { processor.sendLibraryRequest($0) })
-        }
         .onAppear { reload() }
         .onDisappear { importer.cancel(); playback.stop(); exportRequestToken = UUID() }
         .onReceive(NotificationCenter.default.publisher(for: .veloraMeetingsChanged)) { _ in reload() }
@@ -217,11 +211,10 @@ struct MeetingsSettingsView: View {
                 Button("Start Meeting Notes…") { coordinator.startManual() }
                     .buttonStyle(.primaryCapsule)
             }
+            preferencesButton
             HeaderMenu(actions: Self.actionsLabel) {
                 Button("Import Recording…", action: importRecording)
                     .disabled(importer.importing)
-                Divider()
-                meetingSettingsItem
             }
         }
     }
@@ -245,8 +238,22 @@ struct MeetingsSettingsView: View {
         }
     }
 
-    private var meetingSettingsItem: some View {
-        Button("Meeting Settings…", action: openMeetingSettings)
+    /// The ⚙ that opens the four meeting preferences in place.
+    private var preferencesButton: some View {
+        Button {
+            showsPreferences.toggle()
+        } label: {
+            Image(systemName: "gearshape")
+                .font(.system(size: 12, weight: .medium))
+                .foregroundStyle(.secondary)
+        }
+        .buttonStyle(.capsule)
+        .help("Meeting settings")
+        .accessibilityLabel("Meeting settings")
+        .popover(isPresented: $showsPreferences, arrowEdge: .bottom) {
+            MeetingPreferencesPopover(model: model, coordinator: coordinator)
+                .tint(VeloraBrand.accent)
+        }
     }
 
     /// A capture, a suggestion, or background processing is under way.
@@ -289,25 +296,41 @@ struct MeetingsSettingsView: View {
     }
 
     private func meetingRow(_ record: MeetingRecord) -> some View {
-        GroupRow(label: record.title, sub: Self.rowSubtitle(record)) {
+        HStack(alignment: .center, spacing: VeloraSpacing.m) {
+            VStack(alignment: .leading, spacing: 2) {
+                Text(record.title)
+                    .font(.system(size: 13.5, weight: .semibold))
+                    .lineLimit(1)
+                Text(Self.rowSubtitle(record, includeSource: false))
+                    .font(.system(size: 12))
+                    .foregroundStyle(VeloraPanel.ink2)
+                    .lineLimit(1)
+            }
+            Spacer(minLength: 0)
             if let badge = Self.rowBadge(record) {
                 Label(badge.text, systemImage: badge.symbol)
                     .font(.caption)
-                    .foregroundStyle(badge.warns ? AnyShapeStyle(VeloraStatus.warningText) : AnyShapeStyle(.secondary))
+                    .foregroundStyle(badge.warns ? AnyShapeStyle(VeloraStatus.warningText) : AnyShapeStyle(VeloraPanel.ink2))
+            }
+            if let source = record.sourceApp, !source.isEmpty {
+                VeloraTag(source)
             }
             disclosureChevron
         }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 9)
+        .frame(minHeight: 48)
     }
 
     /// "Sep 24, 2026 at 3:00 PM · 42 min · Zoom"
-    private static func rowSubtitle(_ record: MeetingRecord) -> String {
+    private static func rowSubtitle(_ record: MeetingRecord, includeSource: Bool = true) -> String {
         var parts = [(record.isImported ? "Imported " : "")
             + record.startedAt.formatted(date: .abbreviated, time: .shortened)]
         let minutes = record.durationMs / 60_000
         if record.status != .recording && minutes > 0 {
             parts.append("\(minutes) min")
         }
-        if let source = record.sourceApp, !source.isEmpty {
+        if includeSource, let source = record.sourceApp, !source.isEmpty {
             parts.append(source)
         }
         return parts.joined(separator: " · ")
@@ -336,25 +359,15 @@ struct MeetingsSettingsView: View {
         return nil
     }
 
+    /// One Retry that picks the right step (`MeetingProcessor.enqueue` resumes
+    /// at the notes or recreates the transcript), Cancel while it runs, the
+    /// ⚙ and the ⋯ menu.
     @ViewBuilder private func detailActions(_ record: MeetingRecord) -> some View {
         let processing = processor.isPending(meetingID: record.id)
-        if selectedIsReprocessing {
-            if selectedCanRecreate && !processing {
-                Button("Retry Recreate") { processor.enqueue(meetingID: record.id) }
-                    .buttonStyle(.capsule)
-                    .help("Recreate transcript and notes again")
-            }
-        } else if selectedCanRetryNotes && !processing {
-            Button("Retry Notes") { processor.enqueue(meetingID: record.id) }
-                .buttonStyle(.capsule)
-                .help("Write the notes again")
-        } else if record.status != .ready && record.status != .recording
-            && selectedHasRecoverableAudio && !processing {
-            // A processing row no job is working on (its failure could not
-            // be saved) needs a way out too.
+        if !processing && canRetry(record) {
             Button("Retry") { processor.enqueue(meetingID: record.id) }
                 .buttonStyle(.capsule)
-                .help("Process this meeting again")
+                .help(selectedIsReprocessing ? "Recreate transcript and notes again" : "Process this meeting again")
         }
         if processing {
             Button("Cancel Processing") {
@@ -363,20 +376,14 @@ struct MeetingsSettingsView: View {
             .buttonStyle(.capsule)
             .help("Stop processing this meeting")
         }
-        MeetingRecapDraftButton(text: record.followUpText).buttonStyle(.capsule)
+        preferencesButton
         HeaderMenu(actions: Self.actionsLabel) {
             Button("Copy Notes and Transcript") { copy(recordID: record.id) }
             Button("Copy Follow-up") {
                 NSPasteboard.general.clearContents()
                 NSPasteboard.general.setString(record.followUpText, forType: .string)
             }
-            ForEach(MeetingExportFormat.allCases) { format in
-                Button("Export \(format.title)…") { export(record, format: format) }
-            }
-            if record.status != .recording {
-                Button(L10n.text("Generate subtitles…")) { subtitleRecord = record }
-                    .disabled(!selectedHasRecoverableAudio || processing)
-            }
+            Button("Export…") { export(record) }
             if record.status == .ready && selectedCanRecreate
                 && !selectedIsReprocessing && !processing {
                 Divider()
@@ -386,9 +393,17 @@ struct MeetingsSettingsView: View {
                 Divider()
                 Button("Delete Meeting…", role: .destructive) { delete(record) }
             }
-            Divider()
-            meetingSettingsItem
         }
+    }
+
+    /// Whether Retry has a step to run: a recreate that stopped, notes that
+    /// failed, or a processing or failed row with audio left to use. A
+    /// processing row no job is working on (its failure could not be saved)
+    /// needs a way out too.
+    private func canRetry(_ record: MeetingRecord) -> Bool {
+        if selectedIsReprocessing { return selectedCanRecreate }
+        if selectedCanRetryNotes { return true }
+        return record.status != .ready && record.status != .recording && selectedHasRecoverableAudio
     }
 
     /// The date line and any warnings, then the notes and transcript cards.
@@ -408,6 +423,7 @@ struct MeetingsSettingsView: View {
                             }
                             Button("Show transcript") { transcript.setExpanded(true) }
                         }
+                        .buttonStyle(.capsule)
                     }.padding(14)
                 }
             }
@@ -421,6 +437,9 @@ struct MeetingsSettingsView: View {
             if let actionError {
                 Text(actionError).font(.caption).foregroundStyle(VeloraStatus.warningText)
             }
+            if record.status == .ready && !record.followUpText.isEmpty {
+                MeetingFollowUpCard(text: record.followUpText)
+            }
             if MeetingTranscriptCard.shows(
                 status: record.status, hasTranscript: selectedHasTranscript) {
                 MeetingPlayableTranscriptCard(loader: transcript, playback: playback)
@@ -433,7 +452,7 @@ struct MeetingsSettingsView: View {
         VStack(alignment: .leading, spacing: VeloraSpacing.s) {
             Text(Self.rowSubtitle(record))
                 .font(.system(size: 12))
-                .foregroundStyle(.secondary)
+                .foregroundStyle(VeloraPanel.ink2)
 
             if record.status == .processing {
                 Label("Local transcription and notes are still processing.", systemImage: "hourglass")
@@ -690,21 +709,41 @@ struct MeetingsSettingsView: View {
         }
     }
 
-    private func export(_ record: MeetingRecord, format: MeetingExportFormat = .markdown) {
+    /// Export… saves the notes in the format picked in the save panel
+    /// (Markdown, plain text, or a timed SRT / VTT transcript).
+    private func export(_ record: MeetingRecord) {
         let token = UUID()
         exportRequestToken = token
         let store = store
-        DispatchQueue.global(qos: .userInitiated).async {
-            let text = store.record(id: record.id)?.export(format: format) ?? ""
-            DispatchQueue.main.async {
-                guard exportRequestToken == token, selectedID == record.id, !text.isEmpty else { return }
-                let panel = NSSavePanel()
-                panel.nameFieldStringValue =
-                    "\(record.title.replacingOccurrences(of: "/", with: "-")) notes.\(format.fileExtension)"
-                if format.usesCueTiming { panel.message = MeetingExportFormat.timingNotice }
-                panel.begin { response in
-                    guard response == .OK, exportRequestToken == token,
-                          selectedID == record.id, let url = panel.url else { return }
+        let title = record.title.replacingOccurrences(of: "/", with: "-")
+        let id = record.id
+        let formats = MeetingExportFormat.allCases
+        let panel = NSSavePanel()
+        let picker = NSPopUpButton(frame: .zero, pullsDown: false)
+        picker.addItems(withTitles: formats.map(\.title))
+        let accessory = NSStackView(views: [NSTextField(labelWithString: "Format:"), picker])
+        accessory.spacing = 8
+        accessory.edgeInsets = NSEdgeInsets(top: 8, left: 0, bottom: 8, right: 0)
+        panel.accessoryView = accessory
+        func chosen() -> MeetingExportFormat { formats[max(0, picker.indexOfSelectedItem)] }
+        func refresh() {
+            let format = chosen()
+            panel.nameFieldStringValue = "\(title) notes.\(format.fileExtension)"
+            panel.message = format.usesCueTiming ? MeetingExportFormat.timingNotice : ""
+        }
+        let relay = ExportFormatRelay(refresh)
+        picker.target = relay
+        picker.action = #selector(ExportFormatRelay.changed)
+        refresh()
+        panel.begin { response in
+            _ = relay
+            guard response == .OK, exportRequestToken == token, selectedID == id,
+                  let url = panel.url else { return }
+            let format = chosen()
+            DispatchQueue.global(qos: .userInitiated).async {
+                let text = store.record(id: id)?.export(format: format) ?? ""
+                DispatchQueue.main.async {
+                    guard exportRequestToken == token, selectedID == id, !text.isEmpty else { return }
                     do { try text.write(to: url, atomically: true, encoding: .utf8) }
                     catch { NSAlert(error: error).runModal() }
                 }
@@ -785,6 +824,8 @@ private struct MeetingStatusCard: View {
     let microphoneSilent: Bool
     /// Runs the buttons' actions; `capture` already carries its state.
     let coordinator: MeetingCoordinator
+    /// The recording's live passages, shown under its row.
+    @ObservedObject var livePreview: MeetingLivePreview
 
     /// The processing bar's widest; it narrows with the window.
     private static let progressWidth: CGFloat = 220
@@ -826,6 +867,10 @@ private struct MeetingStatusCard: View {
                     ) {
                         recordingActions(endDetected: endDetected)
                     }
+                }
+                if livePreview.meetingID != nil {
+                    GroupDivider()
+                    MeetingLivePreviewView(model: livePreview)
                 }
             }
         }
@@ -908,97 +953,110 @@ private struct MeetingStatusCard: View {
     }
 }
 
-// MARK: - Preferences (Settings › Advanced › Meetings)
+// MARK: - Preferences (the gear popover)
 
-/// The meeting preference rows, hosted inside the Advanced form's MEETINGS
-/// section. Calendar access is requested on the spot when the toggle turns
-/// on. Retention is reviewed separately in Advanced.
-struct MeetingPreferenceRows: View {
+/// The Meetings header's ⚙: the four meeting preferences, in place. Calendar
+/// access is requested on the spot when the toggle turns on, and a refusal
+/// shows under the switch. The notes prompt opens as a second page of the
+/// same popover. Retention follows the two global limits, and speaker
+/// separation lives in Settings.
+///
+///     ┌ Meeting settings ─────────────────────┐
+///     │ Suggest when a call starts      [on ] │
+///     │ Name from Calendar              [on ] │
+///     │ When a call ends   [Ask me ▾]         │
+///     │ Notes prompt       [Default ›]        │
+///     └───────────────────────────────────────┘
+struct MeetingPreferencesPopover: View {
     @ObservedObject var model: SettingsModel
     @ObservedObject var coordinator: MeetingCoordinator
-    @AppStorage(MeetingPolicy.leadKey) private var calendarLeadMinutes = 5
     @AppStorage(MeetingPolicy.endKey) private var meetingEndBehavior = MeetingPolicy.EndBehavior.confirmedNative.rawValue
     @State private var calendarAuth = MeetingDetector.calendarAuthorization
     @State private var calendarPermissionHint: String?
+    @State private var editingPrompt = false
 
-    static let footer = "Velora detects calls from local call apps, the microphone, and meeting pages in your browser, never saving meeting addresses, and records only after you choose Start Meeting Notes."
+    static let width: CGFloat = 380
 
     private var needsCalendarSettingsPrompt: Bool {
         calendarAuth == .denied || calendarAuth == .restricted || calendarAuth == .writeOnly
     }
 
     var body: some View {
-        SettingsToggleRow(
-            title: "Suggest recording when a call is detected",
-            isOn: $model.meetingSuggestions)
-        GroupDivider()
-        SettingsToggleRow(
-            title: "Name meetings from Calendar",
-            subtitle: calendarRowSubtitle,
-            isOn: $model.meetingCalendar)
-            .onChange(of: model.meetingCalendar) { _, enabled in
-                handleCalendarToggle(enabled)
+        Group {
+            if editingPrompt {
+                MeetingNotesPromptPage(model: model) { editingPrompt = false }
+            } else {
+                preferences
             }
-            .onAppear { refreshCalendarStatus() }
-            .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
-                refreshCalendarStatus()
-            }
-        if calendarPermissionHint != nil || (model.meetingCalendar && needsCalendarSettingsPrompt) {
-            GroupDivider()
-            GroupRow(
-                label: L10n.text("Calendar access is turned off"),
-                sub: calendarPermissionHint
-                    ?? L10n.text("Allow Full Calendar Access for Velora in System Settings, then turn this on again.")
-            ) {
-                Button(L10n.text("Open Settings")) {
-                    Permissions.openCalendarSettings()
+        }
+        .frame(width: Self.width)
+    }
+
+    private var preferences: some View {
+        VStack(alignment: .leading, spacing: VeloraSpacing.m) {
+            Text("Meeting settings")
+                .font(.system(size: 13, weight: .semibold))
+            Toggle(isOn: $model.meetingSuggestions) { fullWidthLabel("Suggest when a call starts") }
+                .help(L10n.text("Velora detects calls from call apps, the microphone and meeting pages in your browser. It records only after you choose Start Meeting Notes."))
+            VStack(alignment: .leading, spacing: VeloraSpacing.xs) {
+                Toggle(isOn: $model.meetingCalendar) { fullWidthLabel("Name from Calendar") }
+                    .onChange(of: model.meetingCalendar) { _, enabled in
+                        handleCalendarToggle(enabled)
+                    }
+                if calendarPermissionHint != nil || (model.meetingCalendar && needsCalendarSettingsPrompt) {
+                    HStack(alignment: .firstTextBaseline, spacing: VeloraSpacing.s) {
+                        Text(calendarPermissionHint
+                            ?? L10n.text("Allow Full Calendar Access for Velora in System Settings."))
+                            .font(.system(size: 11))
+                            .foregroundStyle(VeloraStatus.warningText)
+                            .fixedSize(horizontal: false, vertical: true)
+                        Spacer(minLength: 0)
+                        Button(L10n.text("Open Settings")) { Permissions.openCalendarSettings() }
+                            .buttonStyle(.capsule)
+                    }
                 }
-                .buttonStyle(.capsule)
             }
-        }
-        GroupDivider()
-        GroupRow(label: L10n.text("Calendar lead time")) {
-            CapsuleOptionMenu(
-                L10n.text("Calendar lead time"),
-                value: "\(calendarLeadMinutes) minutes",
-                selection: $calendarLeadMinutes,
-                items: [0, 5, 10, 15, 30].map { CapsuleMenuItem($0, title: "\($0) minutes") }
-            )
-        }
-        .disabled(!model.meetingCalendar)
-        .opacity(model.meetingCalendar ? 1 : 0.5)
-        GroupDivider()
-        VStack(alignment: .leading, spacing: 6) {
-            HStack(alignment: .center, spacing: VeloraSpacing.m) {
-                Text(L10n.text("When the call ends"))
-                    .font(.system(size: 13))
+            HStack {
+                Text(L10n.text("When a call ends"))
+                    .lineLimit(1)
+                    .fixedSize()
                 Spacer(minLength: VeloraSpacing.s)
                 CapsuleOptionMenu(
-                    L10n.text("When the call ends"),
+                    L10n.text("When a call ends"),
                     value: MeetingPolicy.EndBehavior(rawValue: meetingEndBehavior)?.title ?? meetingEndBehavior,
                     selection: $meetingEndBehavior,
                     items: MeetingPolicy.EndBehavior.allCases.map { CapsuleMenuItem($0.rawValue, title: $0.title) }
                 )
             }
-            Text(L10n.text("Browser and manual recordings always ask before finishing unless you choose to keep recording. Detection never starts a recording."))
-                .font(.system(size: 11))
-                .foregroundStyle(.secondary)
-                .fixedSize(horizontal: false, vertical: true)
+            HStack {
+                Text(L10n.text("Notes prompt"))
+                Spacer(minLength: VeloraSpacing.s)
+                Button {
+                    editingPrompt = true
+                } label: {
+                    HStack(spacing: VeloraSpacing.xs) {
+                        Text(MeetingNotesPromptPage.stateTitle(model.meetingNotesPrompt))
+                            .lineLimit(1)
+                        Image(systemName: "chevron.right")
+                            .font(.system(size: 9, weight: .semibold))
+                            .foregroundStyle(.secondary)
+                    }
+                }
+                .buttonStyle(.capsule)
+            }
         }
-        .padding(.horizontal, 14)
-        .padding(.vertical, VeloraSpacing.s)
-        GroupDivider()
-        SettingsToggleRow(
-            title: "Improve remote speech detection",
-            subtitle: "Skips long silences while keeping the transcript honestly labeled Me and Them. Runs on this Mac; downloads two small voice models (~46 MB) on the first meeting.",
-            isOn: $model.meetingDiarization)
+        .font(.system(size: 13))
+        .toggleStyle(.switch)
+        .padding(VeloraSpacing.l)
+        .onAppear { refreshCalendarStatus() }
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
+            refreshCalendarStatus()
+        }
     }
 
-    private var calendarRowSubtitle: String? {
-        if model.meetingCalendar && calendarAuth == .fullAccess {
-            return "Uses upcoming event titles on this Mac."
-        }
-        return nil
+    /// A toggle's label that pushes its switch to the trailing edge.
+    private func fullWidthLabel(_ title: String) -> some View {
+        Text(L10n.text(title)).frame(maxWidth: .infinity, alignment: .leading)
     }
 
     private func refreshCalendarStatus() {
@@ -1039,35 +1097,43 @@ struct MeetingPreferenceRows: View {
     }
 }
 
-/// The notes-prompt editor sheet ("Edit…" next to Notes prompt). An empty
-/// prompt means the built-in guidance, shown as the placeholder.
+/// The popover's second page: a template menu (Default first) over the
+/// prompt editor. An empty prompt means the built-in guidance, shown as the
+/// placeholder, so Default is simply the empty prompt.
 ///
-///     ┌ Notes prompt ─────────────────────┐
-///     │ ┌───────────────────────────────┐ │
-///     │ │ Create faithful meeting notes…│ │
-///     │ └───────────────────────────────┘ │
-///     │ caption           [Use Default] [Done] │
-///     └───────────────────────────────────┘
-struct MeetingNotesPromptEditor: View {
+///     ‹ Notes prompt                    [Default ▾]
+///     ┌───────────────────────────────────────────┐
+///     │ Create faithful meeting notes…            │
+///     └───────────────────────────────────────────┘
+///     Notes always come back as a summary…   [Done]
+struct MeetingNotesPromptPage: View {
     @ObservedObject var model: SettingsModel
-    @Environment(\.dismiss) private var dismiss
+    let done: () -> Void
 
-    private static let size = CGSize(width: 560, height: 380)
+    /// "Default", a template's name, or "Custom": what the button shows.
+    static func stateTitle(_ prompt: String) -> String {
+        if prompt.isEmpty { return "Default" }
+        return MeetingNotesTemplate.matching(prompt: prompt)?.title ?? "Custom"
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: VeloraSpacing.m) {
-            Text("Notes prompt")
-                .font(.headline)
             HStack {
-                Menu("Use template") {
-                    ForEach(MeetingNotesTemplate.allCases) { template in
-                        Button(template.title) { model.meetingNotesPrompt = template.prompt }
+                Text("Notes prompt")
+                    .font(.system(size: 13, weight: .semibold))
+                Spacer()
+                CapsuleOptionMenu(
+                    "Template",
+                    title: Self.stateTitle(model.meetingNotesPrompt),
+                    items: MeetingNotesTemplate.allCases.map {
+                        CapsuleMenuItem($0.rawValue, title: $0 == .general ? "Default" : $0.title)
+                    },
+                    selected: MeetingNotesTemplate.matching(prompt: model.meetingNotesPrompt)?.rawValue
+                ) { raw in
+                    if let template = MeetingNotesTemplate(rawValue: raw) {
+                        model.meetingNotesPrompt = template.prompt
                     }
                 }
-                .fixedSize()
-                Text(MeetingNotesTemplate.matching(prompt: model.meetingNotesPrompt)?.title ?? "Custom")
-                    .font(.caption).foregroundStyle(.secondary)
-                Spacer()
             }
             ZStack(alignment: .topLeading) {
                 if model.meetingNotesPrompt.isEmpty {
@@ -1076,35 +1142,31 @@ struct MeetingNotesPromptEditor: View {
                         .foregroundStyle(.tertiary)
                         .padding(.top, 8)
                         .padding(.leading, 5)
+                        .padding(.trailing, 16)
                         .allowsHitTesting(false)
                 }
                 TextEditor(text: $model.meetingNotesPrompt)
                     .font(.callout)
                     .scrollContentBackground(.hidden)
+                    .background(OverlayTextScrollStyle())
             }
-            .background(RoundedRectangle(cornerRadius: VeloraRadius.tile).fill(VeloraPanel.card))
-            .overlay(RoundedRectangle(cornerRadius: VeloraRadius.tile).strokeBorder(Color(.separatorColor)))
+            .frame(height: 170)
+            .veloraWell()
             HStack(alignment: .top) {
-                Text("Shapes the tone, focus, and structure of notes. Notes always come back as a summary, decisions, and action items, generated on this Mac.")
-                    .font(.caption)
+                Text("Notes always come back as a summary, decisions, and action items.")
+                    .font(.system(size: 11))
                     .foregroundStyle(.secondary)
-                Spacer()
-                if model.meetingNotesPrompt.isEmpty {
-                    Button("Customize") {
-                        model.meetingNotesPrompt = MeetingNotesPrompt.builtinGuidance
-                    }
-                } else {
-                    Button("Use Default") { model.meetingNotesPrompt = "" }
-                }
+                    .fixedSize(horizontal: false, vertical: true)
+                Spacer(minLength: VeloraSpacing.s)
                 Button("Done") {
                     model.flushMeetingNotesPrompt()
-                    dismiss()
+                    done()
                 }
+                .buttonStyle(.primaryCapsule)
                 .keyboardShortcut(.defaultAction)
             }
         }
-        .padding(VeloraSpacing.xl)
-        .frame(width: Self.size.width, height: Self.size.height)
+        .padding(VeloraSpacing.l)
     }
 }
 
@@ -1140,6 +1202,7 @@ struct MeetingRowList<Item: Identifiable, Row: View>: View where Item.ID == Stri
             ScrollView {
                 card(ids: ids, tabStop: tabStop)
                     .padding(.bottom, VeloraSpacing.xl)
+                    .background(OverlayScrollStyle())
             }
             // Keep the focused row on screen as Tab and the arrows move,
             // and remember it as the list's Tab stop.
@@ -1263,6 +1326,111 @@ enum MeetingListKeys {
         case .return, .space:
             return .open(id)
         default:
+            return nil
+        }
+    }
+}
+
+/// Target for the Export… panel's format popup, which re-names the file and
+/// updates the timing notice as the choice changes.
+private final class ExportFormatRelay: NSObject {
+    private let refresh: () -> Void
+
+    init(_ refresh: @escaping () -> Void) {
+        self.refresh = refresh
+    }
+
+    @objc func changed() {
+        refresh()
+    }
+}
+
+/// The follow-up message as an editable card in the notes: edit it in place,
+/// then copy. The edit is a draft; the meeting's notes are not rewritten.
+struct MeetingFollowUpCard: View {
+    let text: String
+    @State private var draft = ""
+    @State private var copied = false
+
+    var body: some View {
+        GroupCard(header: "Follow-up") {
+            VStack(alignment: .leading, spacing: VeloraSpacing.s) {
+                TextEditor(text: $draft)
+                    .font(.body)
+                    .scrollContentBackground(.hidden)
+                    .background(OverlayTextScrollStyle())
+                    .frame(minHeight: 96)
+                    .padding(6)
+                    .veloraWell()
+                    .accessibilityLabel("Follow-up message")
+                HStack {
+                    Spacer()
+                    Button(copied ? "Copied" : "Copy") {
+                        NSPasteboard.general.clearContents()
+                        NSPasteboard.general.setString(draft, forType: .string)
+                        copied = true
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 1.2) { copied = false }
+                    }
+                    .buttonStyle(.capsule)
+                }
+            }
+            .padding(14)
+        }
+        .onAppear { draft = text }
+        .onChange(of: text) { _, fresh in draft = fresh }
+    }
+}
+
+/// Overlay scrollers for a `TextEditor`: its own scroll view otherwise draws
+/// an always-visible gutter beside short text. Attach as a background of the
+/// editor; the scroll view is its sibling, so this looks beside it rather than
+/// above it (`OverlayScrollStyle` does that).
+struct OverlayTextScrollStyle: NSViewRepresentable {
+    func makeNSView(context: Context) -> NSView { Anchor() }
+    func updateNSView(_ nsView: NSView, context: Context) { (nsView as? Anchor)?.apply() }
+
+    private final class Anchor: NSView {
+        override func hitTest(_ point: NSPoint) -> NSView? { nil }
+        override func viewDidMoveToWindow() { super.viewDidMoveToWindow(); apply() }
+        override func viewDidMoveToSuperview() { super.viewDidMoveToSuperview(); apply() }
+
+        override func layout() {
+            super.layout()
+            styleSiblingScrollView()
+        }
+
+        func apply() {
+            // The editor's scroll view appears once SwiftUI has built it, and
+            // text set after that can rebuild it, so look again shortly.
+            for delay in [0.0, 0.15, 0.6] {
+                DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
+                    self?.styleSiblingScrollView()
+                }
+            }
+        }
+
+        private func styleSiblingScrollView() {
+            guard let root = window?.contentView else { return }
+            let mine = convert(bounds, to: nil)
+            guard mine.width > 1, mine.height > 1,
+                  let scroller = Self.textScrollView(in: root, matching: mine, owner: self) else { return }
+            if scroller.scrollerStyle != .overlay { scroller.scrollerStyle = .overlay }
+            scroller.autohidesScrollers = true
+        }
+
+        /// The editor's own scroll view: the text scroll view whose frame
+        /// is the one this background was laid behind.
+        private static func textScrollView(in view: NSView, matching frame: NSRect, owner: NSView) -> NSScrollView? {
+            if let scroll = view as? NSScrollView, scroll.documentView is NSTextView {
+                let theirs = scroll.convert(scroll.bounds, to: nil)
+                let overlap = theirs.intersection(frame)
+                if !overlap.isNull, overlap.width * overlap.height >= 0.8 * theirs.width * theirs.height {
+                    return scroll
+                }
+            }
+            for child in view.subviews where child !== owner {
+                if let found = textScrollView(in: child, matching: frame, owner: owner) { return found }
+            }
             return nil
         }
     }

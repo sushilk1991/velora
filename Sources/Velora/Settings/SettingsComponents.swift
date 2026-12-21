@@ -5,31 +5,9 @@ enum SettingsLayoutMetrics {
     static let sectionSpacing: CGFloat = 18
 }
 
-/// Scrollable vertical canvas for every Settings tab. Forces overlay scrollbars
-/// on its enclosing `NSScrollView` so switching between scrolling and
-/// non-scrolling tabs never shifts card columns horizontally.
-struct SettingsScrollCanvas<Content: View>: View {
-    private let content: Content
-
-    init(@ViewBuilder content: () -> Content) {
-        self.content = content()
-    }
-
-    var body: some View {
-        ScrollView(.vertical) {
-            VStack(alignment: .leading, spacing: SettingsLayoutMetrics.sectionSpacing) {
-                content
-            }
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .padding(.bottom, VeloraSpacing.xl)
-            .background(OverlayScrollStyle())
-        }
-    }
-}
-
 /// Sets `scrollerStyle = .overlay` on the enclosing `NSScrollView` so macOS
-/// "Always show scroll bars" doesn't narrow overflowing tabs by 15 pt and
-/// cause layout jumps when switching tabs.
+/// "Always show scroll bars" doesn't narrow a scrolling pane by 15 pt and
+/// shift its cards.
 struct OverlayScrollStyle: NSViewRepresentable {
     func makeNSView(context: Context) -> NSView {
         OverlayScrollAnchorView()
@@ -67,84 +45,8 @@ private final class OverlayScrollAnchorView: NSView {
     }
 }
 
-/// Two equal-width columns that stack cleanly into one column when each column
-/// would fall below `minimumColumnWidth`. Uses SwiftUI's `Layout` protocol
-/// (mirroring `HomeColumns` in `HomeView.swift`) so columns measure at their
-/// natural height inside a `ScrollView` without `GeometryReader` hacks.
-struct SettingsColumns: Layout {
-    var spacing: CGFloat = VeloraSpacing.l
-    var stackSpacing: CGFloat = SettingsLayoutMetrics.sectionSpacing
-    var minimumColumnWidth: CGFloat = 420
-
-    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
-        let width = proposal.width
-            ?? subviews.map { $0.sizeThatFits(.unspecified).width }.reduce(spacing, +)
-        let height = frames(forWidth: width, subviews: subviews).map(\.maxY).max() ?? 0
-        return CGSize(width: width, height: height)
-    }
-
-    func placeSubviews(
-        in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()
-    ) {
-        for (subview, frame) in zip(subviews, frames(forWidth: bounds.width, subviews: subviews)) {
-            subview.place(
-                at: CGPoint(x: bounds.minX + frame.minX, y: bounds.minY + frame.minY),
-                proposal: ProposedViewSize(width: frame.width, height: frame.height))
-        }
-    }
-
-    private func frames(forWidth width: CGFloat, subviews: Subviews) -> [CGRect] {
-        guard subviews.count == 2 else {
-            return stackedFrames(forWidth: width, subviews: subviews)
-        }
-        let available = max(width - spacing, 0)
-        let columnWidth = (available / 2).rounded(.down)
-        guard columnWidth >= minimumColumnWidth else {
-            return stackedFrames(forWidth: width, subviews: subviews)
-        }
-        let trailingWidth = available - columnWidth
-        let leftHeight = subviews[0].sizeThatFits(ProposedViewSize(width: columnWidth, height: nil)).height
-        let rightHeight = subviews[1].sizeThatFits(ProposedViewSize(width: trailingWidth, height: nil)).height
-        return [
-            CGRect(x: 0, y: 0, width: columnWidth, height: leftHeight),
-            CGRect(x: columnWidth + spacing, y: 0, width: trailingWidth, height: rightHeight),
-        ]
-    }
-
-    private func stackedFrames(forWidth width: CGFloat, subviews: Subviews) -> [CGRect] {
-        var y: CGFloat = 0
-        return subviews.map { subview in
-            let height = subview.sizeThatFits(ProposedViewSize(width: width, height: nil)).height
-            defer { y += height + stackSpacing }
-            return CGRect(x: 0, y: y, width: width, height: height)
-        }
-    }
-}
-
-/// Convenience pair of left/right column stacks fed into `SettingsColumns`.
-struct SettingsColumnPair<Left: View, Right: View>: View {
-    private let left: Left
-    private let right: Right
-
-    init(@ViewBuilder left: () -> Left, @ViewBuilder right: () -> Right) {
-        self.left = left()
-        self.right = right()
-    }
-
-    var body: some View {
-        SettingsColumns {
-            VStack(alignment: .leading, spacing: SettingsLayoutMetrics.sectionSpacing) {
-                left
-            }
-            VStack(alignment: .leading, spacing: SettingsLayoutMetrics.sectionSpacing) {
-                right
-            }
-        }
-    }
-}
-
 /// Toggle row built on `GroupRow`, matching Dictionary's `Learning` card
-/// (13 pt label, 11 pt sub-caption, small macOS switch, 42 pt minHeight).
+/// (small macOS switch, `GroupRow`'s label, sub-caption and height).
 struct SettingsToggleRow: View {
     @ObservedObject private var interfaceLocale = InterfaceLocale.shared
     let title: String
@@ -165,7 +67,7 @@ struct SettingsToggleRow: View {
 }
 
 /// Expandable row inside a `GroupCard` that keeps `GroupRow`'s exact 14 pt
-/// inset, 42 pt minimum height, and typography instead of SwiftUI's misaligned
+/// inset, minimum height, and typography instead of SwiftUI's misaligned
 /// default `DisclosureGroup` chrome.
 struct SettingsDisclosureRow<Content: View>: View {
     @ObservedObject private var interfaceLocale = InterfaceLocale.shared
@@ -214,15 +116,18 @@ struct CapsuleMenuItem<Value: Hashable> {
     let value: Value
     let title: String
     let isSeparatorBefore: Bool
+    /// A group header drawn above this item ("Ollama Cloud").
+    let sectionTitle: String?
 
-    init(_ value: Value, title: String, separatorBefore: Bool = false) {
+    init(_ value: Value, title: String, separatorBefore: Bool = false, sectionTitle: String? = nil) {
         self.value = value
         self.title = title
         self.isSeparatorBefore = separatorBefore
+        self.sectionTitle = sectionTitle
     }
 }
 
-/// Glass capsule chooser backed directly by an AppKit `NSView` overlay that
+/// Quiet pill chooser backed directly by an AppKit `NSView` overlay that
 /// opens `NSMenu.popUp(positioning:at:in:)` on `mouseDown`.
 ///
 /// Using an AppKit `mouseDown` responder (like `NSPopUpButton`) avoids both
@@ -286,17 +191,15 @@ struct CapsuleOptionMenu<Value: Hashable>: View {
                 .lineLimit(1)
             Image(systemName: "chevron.down")
                 .font(.system(size: Self.chevronSize, weight: .semibold))
-                .foregroundStyle(.secondary)
+                .foregroundStyle(VeloraPanel.ink2)
         }
         .font(.system(size: 12, weight: .medium))
         .padding(.horizontal, VeloraSpacing.m)
         .frame(height: Self.height)
+        // The quiet pill: the selection fill, no border (like `.capsule`).
         .background(
             Self.shape
-                .fill(Color.primary.opacity(isPressed ? 0.16 : 0.10)))
-        .overlay(
-            Self.shape
-                .strokeBorder(VeloraPanel.hairline, lineWidth: 1))
+                .fill(isPressed ? Color.primary.opacity(0.16) : VeloraPanel.selection))
         .opacity(isEnabled ? 1 : 0.4)
         .fixedSize()
         .overlay(
@@ -400,6 +303,9 @@ final class CapsuleMenuTriggerNSView<Value: Hashable>: NSView {
         for (index, item) in items.enumerated() {
             if item.isSeparatorBefore && index > 0 {
                 menu.addItem(.separator())
+            }
+            if let sectionTitle = item.sectionTitle {
+                menu.addItem(.sectionHeader(title: sectionTitle))
             }
             let menuItem = NSMenuItem(
                 title: item.title,

@@ -352,6 +352,7 @@ final class TextInserter {
         pasteboard.setString(text, forType: .string)
         pasteboard.setString("", forType: Self.transientType)
         pasteboard.setString("", forType: Self.concealedType)
+        OwnPasteboardWrites.note(pasteboard)
         return pasteboard.changeCount
     }
 
@@ -468,6 +469,7 @@ final class TextInserter {
         guard pasteboard.changeCount == expectedChangeCount else { return false }
         pasteboard.clearContents()
         if !items.isEmpty { pasteboard.writeObjects(items) }
+        OwnPasteboardWrites.note(pasteboard)
         return true
     }
 

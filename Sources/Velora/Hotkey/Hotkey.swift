@@ -353,11 +353,11 @@ extension Hotkey {
         return nil
     }
 
-    /// kVK_ANSI_1…kVK_ANSI_6 in digit order: the View menu's ⌘1…⌘6 pane
+    /// kVK_ANSI_1…kVK_ANSI_4 in digit order: the View menu's ⌘1…⌘4 pane
     /// shortcuts (`MainMenu.viewMenu`), which a global hotkey would swallow.
-    private static let paneKeyCodes: [Int64] = [18, 19, 20, 21, 23, 22]
+    private static let paneKeyCodes: [Int64] = [18, 19, 20, 21]
 
-    /// The View-menu digit (1…6) this hotkey takes as a bare ⌘ chord, else
+    /// The View-menu digit (1…4) this hotkey takes as a bare ⌘ chord, else
     /// nil. A digit, not the layout's character: AZERTY types "&" on
     /// kVK_ANSI_1, yet the menu shows the chord as ⌘1.
     var paneDigit: Int? {

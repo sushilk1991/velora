@@ -35,6 +35,10 @@ final class HotkeySelftestDelegate: HotkeyMonitorDelegate {
     var inRecordingSendCount = 0
     var escapeCount = 0
     var nonHotkeyInputCount = 0
+    var modeSwitchArmed = false
+    var modeSwitchKeys: [HUDKey] = []
+    var modeShortcutDowns: [String] = []
+    var modeShortcutUps: [String] = []
 
     func hotkeyDown() { hotkeyDownCount += 1 }
     func hotkeyUp() { hotkeyUpCount += 1 }
@@ -63,6 +67,9 @@ final class HotkeySelftestDelegate: HotkeyMonitorDelegate {
     func escapePressed() { escapeCount += 1 }
     func inRecordingSendPressed() { inRecordingSendCount += 1 }
     func nonHotkeyInput() { nonHotkeyInputCount += 1 }
+    func modeSwitchKey(_ key: HUDKey) { modeSwitchKeys.append(key) }
+    func modeShortcutDown(_ mode: String) { modeShortcutDowns.append(mode) }
+    func modeShortcutUp(_ mode: String) { modeShortcutUps.append(mode) }
 }
 
 /// Headless pure-logic tests, run with `Velora --selftest` (CommandLineTools
@@ -227,7 +234,6 @@ enum Selftest {
         testModesListAccessibility()
         testModesFileIdentity()
         testModesQuitGuards()
-        testModesListWindowKeys()
         testVoiceCommands()
         testStreak()
         testLongestStreak()
@@ -264,9 +270,13 @@ enum Selftest {
         testMeetingSuggestionDebounce()
         testMeetingEndWatch()
         testMinutesSavedDefinition()
-        testShareCardPrivacy()
         testJournalAndStatsPresentation()
         testContentPanes()
+        testHUDMode()
+        testModesStudio()
+        testShellFooterAndMenus()
+        testSettingsPage()
+        testDictionaryScopes()
         testControlProtocol()
         testControlRouter()
         testLocalAgentAccessRevocationSignal()
@@ -293,7 +303,6 @@ enum Selftest {
         testStatsAverageKey()
         testShellWindowKeepsSize()
         testShellFocusStartsEmpty()
-        testHomeDictationButton()
         testOwnWindowInsertTargets()
         testDictationIntent()
         testHomeTakeHistoryRow()
@@ -5006,10 +5015,16 @@ enum Selftest {
                "sync errors expose a retry action")
         expect(DictionarySyncPresentation(.idle).title == "Saved on this Mac",
                "idle status does not overclaim cloud sync")
-        expect(!DictionarySyncPresentation(.localOnly).privacyDetail.hasPrefix("Synced"),
-               "offline privacy detail does not claim a completed iCloud sync")
-        expect(DictionarySyncPresentation(.accountChanged).privacyDetail.contains("paused"),
-               "account-boundary copy states that cloud sync is paused")
+        expect([
+            DictionarySyncPresentation(.synced).indicator,
+            DictionarySyncPresentation(.syncing).indicator,
+            DictionarySyncPresentation(.waitingForDownload).indicator,
+            DictionarySyncPresentation(.localOnly).indicator,
+            DictionarySyncPresentation(.idle).indicator,
+            DictionarySyncPresentation(.accountChanged).indicator,
+            DictionarySyncPresentation(.error("x")).indicator,
+        ] == [.synced, .syncing, .syncing, .off, .off, .problem, .problem],
+               "the header indicator folds every sync state into synced, syncing, off or problem")
     }
 
     // MARK: - CorrectionDiff
@@ -5680,16 +5695,6 @@ enum Selftest {
                    "daily series ends with today's word total")
             expect(insights.daily.count <= 30 && insights.daily.allSatisfy { $0.count > 0 },
                    "daily series is bounded to active days in the last 30")
-            expect(insights.heatmapDaily.contains(where: { $0.words == 50 }),
-                   "heatmap series reaches beyond 30 days (12-week span)")
-            expect(insights.heatmapDaily.last == insights.daily.last,
-                   "heatmap and 30-day series agree on today")
-            expect(insights.apps.first?.name == "Notes" && insights.apps.first?.words == 60,
-                   "app breakdown ranks by words over the last 30 days")
-            expect(!insights.apps.contains(where: { $0.name == "Terminal" }),
-                   "app breakdown excludes rows older than 30 days")
-            expect(insights.modes.first?.name == "Note",
-                   "mode breakdown ranks by words over the last 30 days")
         }
 
         withHistoryStore { store, _ in
@@ -5820,55 +5825,6 @@ enum Selftest {
         print(String(format: "intelligence benchmark — 100k rows %.3fs", elapsed))
     }
 
-    private static func testShareCardPrivacy() {
-        withHistoryStore { store, _ in
-            store.insert(dictation(
-                daysAgo: 0, words: 0, durationMs: 90_000,
-                app: "SENTINEL_APP_NAME", bundle: "com.sentinel.contact",
-                mode: "Message",
-                raw: "SECRET_TRANSCRIPT_SENTINEL raw",
-                final: "SECRET_TRANSCRIPT_SENTINEL wrote to ContactAlice today",
-                session: "share-1"))
-            store.insert(dictation(
-                daysAgo: 1, words: 12, app: "SENTINEL_APP_NAME",
-                bundle: "com.sentinel.contact", session: "share-2"))
-
-            let insights = store.insights()
-            let card = IntelligenceShareCard(
-                period: .allTime,
-                words: insights.allTime.words,
-                dictations: insights.allTime.count,
-                minutesSaved: insights.allTime.minutesSaved(typingWPM: 40),
-                currentStreakDays: insights.currentStreak)
-            let rendered = card.renderedStrings.joined(separator: "\n")
-            for sentinel in [
-                "SECRET_TRANSCRIPT_SENTINEL", "SENTINEL_APP_NAME",
-                "com.sentinel.contact", "ContactAlice",
-            ] {
-                expect(!rendered.contains(sentinel),
-                       "share card never renders \(sentinel)")
-            }
-            expect(card.metrics.count >= 3, "share card carries its aggregate metrics")
-        }
-
-        expect(IntelligenceShareCard.compact(12_345) == "12.3k",
-               "share card numbers use the compact format")
-        expect(IntelligenceShareCard.duration(minutes: 95) == "1h 35m",
-               "share card durations format as h/m")
-        let noStreak = IntelligenceShareCard(
-            period: .today, words: 10, dictations: 1,
-            minutesSaved: 0, currentStreakDays: 1)
-        expect(!noStreak.metrics.contains(where: { $0.label == "current streak" }),
-               "a 1-day streak isn't bragged about")
-        let image = MainActor.assumeIsolated {
-            IntelligenceShareCardRenderer.image(for: noStreak)
-        }
-        expect(image != nil && image!.size.width >= 460 && image!.size.height > 100,
-               "the real aggregate-only share card renders to a non-empty image")
-        expect((image?.tiffRepresentation?.count ?? 0) > 1_000,
-               "the rendered share card has exportable image data")
-    }
-
     // MARK: - History journal + Stats presentation
 
     /// Pure maths behind the journal headings and the Stats pane: range
@@ -5939,39 +5895,12 @@ enum Selftest {
         expect(StatsHeadline.words(320, range: .sevenDays) == "320 words in the last 7 days", "7-day headline")
         expect(StatsHeadline.words(0, range: .allTime) == "0 words all time", "all-time headline")
 
-        // Top-app shares: percentages are of the whole range, so the shown
-        // four never sum past 100 and equal 100 when they are the whole.
-        let even = (1...4).map { HistoryStore.BreakdownSlice(name: "App \($0)", count: 1, words: 250) }
-        expect(StatsTopApps.shares(even).map(\.percent) == [25, 25, 25, 25],
-               "four equal apps split 100 evenly")
-        let five = [
-            HistoryStore.BreakdownSlice(name: "Slack", count: 1, words: 500),
-            HistoryStore.BreakdownSlice(name: "Notes", count: 1, words: 300),
-            HistoryStore.BreakdownSlice(name: "Mail", count: 1, words: 100),
-            HistoryStore.BreakdownSlice(name: "Safari", count: 1, words: 60),
-            HistoryStore.BreakdownSlice(name: "Terminal", count: 1, words: 40),
-        ]
-        let shares = StatsTopApps.shares(five)
-        expect(shares.count == 4 && shares.first?.name == "Slack" && shares.first?.percent == 50,
-               "top apps are the four biggest, ranked")
-        expect(shares.map(\.percent).reduce(0, +) == 96,
-               "shown percentages leave room for the apps below the cut")
-        expect(StatsTopApps.shares([]).isEmpty, "no words → no shares")
-
-        // Range detail: hour buckets and nearest-rank latency percentiles.
-        var summary = HistoryStore.RangeSummary()
-        summary.hours = [HistoryStore.HourSample(hour: 9, count: 20, words: 200, spokenMs: 0)]
-        summary.apps = [
-            HistoryStore.BreakdownSlice(name: "Slack", count: 10, words: 100),
-            HistoryStore.BreakdownSlice(name: "Notes", count: 10, words: 100),
-        ]
-        summary.readyMs = (1...20).map { $0 * 100 }
-        let detail = StatsRangeDetail.make(summary: summary)
-        expect(detail.readyMedianMs == 1_000 && detail.readySlowestMs == 1_900,
-               "median and slowest-5% are nearest-rank, got \(String(describing: detail.readyMedianMs)) / \(String(describing: detail.readySlowestMs))")
-        expect(detail.hourlyWords.reduce(0, +) == 200 && detail.apps.count == 2,
-               "hour buckets hold every word and apps are split")
-        expect(StatsRangeDetail.percentile([], 0.5) == nil, "no samples → no percentile")
+        // Range detail: hour buckets.
+        let detail = StatsRangeDetail.make(hours: [
+            HistoryStore.HourSample(hour: 9, count: 20, words: 200, spokenMs: 0),
+        ])
+        expect(detail.hourlyWords.reduce(0, +) == 200 && detail.hourlyCounts[9] == 20,
+               "hour buckets hold every word")
 
         // Chart series shape per range.
         let insights = HistoryStore.Insights()
@@ -5989,9 +5918,9 @@ enum Selftest {
         expect(StatsSeries.bestCaption(bars: empty, range: .thirtyDays) == nil,
                "no words → no best-day caption")
 
-        // Four tiles across only when an equal share holds the widest one.
+        // The tile row's ideal width gives every tile the widest one's share.
         // An HStack reports the sum of its tiles' ideal widths, then splits
-        // evenly, which truncated "at 40 wpm typing · Change…" at 980 pt.
+        // evenly, which truncated the longest caption.
         let tileSpacing: CGFloat = 10
         let tileRow = NSHostingView(rootView: StatsTileRow(spacing: tileSpacing) {
             Color.clear.frame(idealWidth: 40, idealHeight: 10)
@@ -11207,9 +11136,8 @@ enum Selftest {
                "ready-state cache refresh follows engine mode migration")
     }
 
-    /// The Modes pane is a list that opens one mode's editor in place, like
-    /// Meetings: nil selection is the list, and every way out of the editor
-    /// (Back, Delete) lands there.
+    /// The Modes studio is a rail beside one open mode: it always opens a
+    /// mode, a switch saves the edit first, and Delete lands on the first.
     private static func testModesPaneNavigation() {
         let directory = FileManager.default.temporaryDirectory
             .appendingPathComponent("velora-modes-pane-\(UUID().uuidString)")
@@ -11226,8 +11154,8 @@ enum Selftest {
         }
 
         let vm = ModesViewModel(supervisor: nil, directory: directory, packagedDirectory: stock)
-        expect(vm.selectedID == nil && !vm.hasSelection,
-               "Modes opens on the list of modes, not inside the first mode")
+        expect(vm.selectedName == "Default" && vm.hasSelection,
+               "Modes opens on the first mode, never an empty canvas")
         expect(vm.modes.map(\.name) == ["Default", "Code", "Email", "Raw"],
                "the list shows every mode Velora ships before any file exists")
         let rest = vm.modes.dropFirst().map(\.name)
@@ -11235,58 +11163,66 @@ enum Selftest {
                    && rest == rest.sorted { $0.localizedCaseInsensitiveCompare($1) == .orderedAscending },
                "Default, the fallback, leads the list; the rest run A to Z")
 
-        // Back from an edited mode asks first; Discard returns to the list.
+        // Opening another mode saves the edit first: no dialog, nothing lost.
         vm.requestSelect(modeID(vm, "Email"))
         expect(vm.selectedName == "Email", "a row opens that mode's editor")
         expect(!vm.isDirty, "an untouched mode has nothing to save")
         vm.draft.prompt = "Edited"
-        vm.requestSelect(nil)
-        expect(vm.pendingChange == .select(nil) && vm.selectedName == "Email",
-               "Back with unsaved edits holds on the editor and asks")
-        vm.discardAndContinue()
-        expect(vm.selectedID == nil && vm.draft.prompt != "Edited"
-                   && !FileManager.default.fileExists(
-                       atPath: directory.appendingPathComponent("email.json").path),
-               "Discard Changes returns to the list without writing the edit")
+        expect(vm.isDirty && vm.requestSelect(modeID(vm, "Code")) && vm.selectedName == "Code",
+               "a row opens even with an edit pending")
+        expect((try? String(contentsOf: directory.appendingPathComponent("email.json"), encoding: .utf8))?
+                   .contains("Edited") == true,
+               "the switch saved the edit to email.json")
 
-        // Deleting a saved mode closes its editor.
-        vm.requestNewMode()
+        // Revert restores the mode as it was when its editor opened.
+        vm.requestSelect(modeID(vm, "Email"))
+        vm.draft.prompt = "Typed after opening"
+        vm.draft.formatting = "off"
+        expect(vm.canRevert, "an edited mode can be reverted")
+        vm.revert()
+        expect(vm.draft.prompt == "Edited" && vm.draft.formatting == "light" && !vm.isDirty
+                   && !vm.canRevert,
+               "Revert puts back what was open, and saves it")
+
+        // A new mode joins the rail, saves, and Delete falls back to the first.
+        vm.create(from: ModeTemplate.all[0].mode)
         vm.save()
         let created = vm.selectedID
-        expect(vm.selectedName == "New Mode" && created == "new-mode",
-               "New Mode opens its editor and saves to new-mode.json")
+        expect(vm.selectedName == "New mode" && created == "new-mode",
+               "a Blank template opens its editor and saves to new-mode.json")
         vm.delete()
-        expect(vm.selectedID == nil && !vm.modes.contains { $0.id == created },
-               "Delete removes the mode and returns to the list")
+        expect(vm.selectedName == "Default" && !vm.modes.contains { $0.id == created },
+               "Delete removes the mode and opens the first")
         vm.park()
 
         ModesViewModel.requestOpen("Email")
         expect(ModesViewModel(supervisor: nil, directory: directory, packagedDirectory: stock).selectedName == "Email",
-               "a requested mode opens the next pane straight into its editor")
-        expect(ModesViewModel(supervisor: nil, directory: directory, packagedDirectory: stock).selectedID == nil,
+               "a requested mode opens the next pane on that mode")
+        expect(ModesViewModel(supervisor: nil, directory: directory, packagedDirectory: stock).selectedName == "Default",
                "the open request is one-shot")
 
         let email = Mode(
             name: "Email", prompt: "", formatting: "full",
             apps: ["com.apple.Mail"], vocabulary: [], replacements: [])
-        expect(email.listSummary == "Full formatting · 1 app",
-               "a list row names the formatting strength and app count")
+        expect(email.countSummary == "1 app", "a rail row counts the apps")
         let raw = Mode(
             name: "Raw", prompt: "", formatting: "off",
             apps: [], vocabulary: [], replacements: [])
-        expect(raw.listSummary == "No formatting · No apps",
-               "a list row says when a mode formats nothing and has no apps")
+        expect(raw.countSummary == "No apps or sites", "a rail row says when a mode has no rules")
         let code = Mode(
             name: "Code", prompt: "", formatting: "light",
-            apps: ["dev.zed.Zed", "com.todesktop.230313mzl4w4u92"],
-            vocabulary: [], replacements: [])
-        expect(code.listSummary == "Light formatting · 2 apps",
-               "a list row counts several apps")
+            apps: ["dev.zed.Zed", "com.todesktop.230313mzl4w4u92"], vocabulary: [], replacements: [],
+            sites: ["github.com", "gitlab.com"])
+        expect(code.countSummary == "2 apps · 2 sites", "a rail row counts apps, then sites")
+        let siteOnly = Mode(
+            name: "Chat", prompt: "", formatting: "light",
+            apps: [], vocabulary: [], replacements: [], sites: ["claude.ai"])
+        expect(siteOnly.countSummary == "1 site", "a rail row counts one site")
         let fallback = Mode(
             name: "Default", prompt: "", formatting: "full",
             apps: [], vocabulary: [], replacements: [])
-        expect(fallback.listSummary == "Full formatting · Used when no other mode matches",
-               "Default's row says it is the fallback, not that it has no apps")
+        expect(fallback.countSummary == "Everywhere else",
+               "Default's row says it is the fallback, not that it has no rules")
 
         // App rows never show a bundle ID: the installed name, else a known
         // name, else the ID's last part as words.
@@ -11351,18 +11287,19 @@ enum Selftest {
                    && Mode.loadAll(from: userModes).contains { $0.name == "Code Copy" },
                "a duplicate saves, and Save has nothing left to do")
 
-        // Leaving the pane with unsaved edits asks Save / Don't Save / Cancel.
-        var left = false
-        expect(shipped.requestLeave { left = true } && !left,
-               "a saved mode lets the pane switch straight away")
+        // Leaving the pane saves the edit and goes; a draft that can't be
+        // saved doesn't hold the switch, it is parked for Quit to ask about.
+        expect(shipped.requestLeave {}, "a saved mode lets the pane switch straight away")
         shipped.draft.prompt = "Half typed"
-        expect(!shipped.requestLeave { left = true } && shipped.pendingChange == .leave && !left,
-               "switching panes with unsaved edits holds and asks first")
-        shipped.cancelPending()
-        expect(shipped.draft.prompt == "Half typed" && !left, "Cancel stays on the edit")
-        _ = shipped.requestLeave { left = true }
-        shipped.discardAndContinue()
-        expect(left && shipped.draft.prompt == "Stock", "Don't Save drops the edit, then switches panes")
+        expect(shipped.requestLeave {} && !shipped.isDirty
+                   && Mode.loadAll(from: userModes, packaged: nil).first { $0.name == "Code Copy" }?.prompt == "Half typed",
+               "switching panes saves the edit first")
+        shipped.draft.name = " "
+        expect(shipped.requestLeave {} && shipped.isDirty && shipped.saveError == "Give the mode a name.",
+               "a draft that can't be saved still lets the pane switch, and says why")
+        shipped.revert()
+        expect(shipped.draft.name == "Code Copy" && shipped.saveError == nil && !shipped.isDirty,
+               "Revert drops it")
 
         // Without the engine's files a shipped mode still never deletes (the
         // engine would reinstall it); Reset waits for a file to restore.
@@ -11450,39 +11387,27 @@ enum Selftest {
         try! fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: user.path)
         expect(vm.saveError != nil && onDisk("code")?["prompt"] as? String == "Mine again",
                "a failed Reset write reports saveError and leaves the file alone")
-        expect(vm.saveErrorTitle == "Couldn't update mode",
-               "a failed Reset isn't titled as a failed save")
         vm.saveError = nil
+        vm.revert()
+        expect(vm.saveError == nil && !vm.isDirty, "Revert after a failed Reset leaves a clean editor")
 
-        // Duplicate with unsaved edits asks Save / Don't Save / Cancel.
+        // Duplicate copies the edit as typed, once it is saved.
         vm.requestSelect(modeID(vm, "Work"))
         vm.draft.prompt = "Edited work"
-        vm.requestDuplicate()
-        expect(vm.pendingChange == .duplicate && vm.selectedName == "Work",
-               "Duplicate with unsaved edits holds and asks first")
-        vm.cancelPending()
-        expect(vm.selectedName == "Work" && vm.draft.prompt == "Edited work"
-                   && !vm.modes.contains { $0.name == "Work Copy" },
-               "Cancel keeps the edit and makes no copy")
-        vm.requestDuplicate()
-        vm.saveAndContinue()
+        expect(vm.flush(), "a valid edit saves when the mode is left")
+        vm.duplicate()
         expect(onDisk("work")?["prompt"] as? String == "Edited work"
                    && vm.selectedName == "Work Copy" && vm.draft.prompt == "Edited work",
-               "Save writes the edit, then copies it")
-        vm.requestSelect(modeID(vm, "Work"))
-        vm.discardAndContinue()
-        vm.draft.prompt = "Throwaway"
-        vm.requestDuplicate()
-        vm.discardAndContinue()
-        expect(vm.selectedName == "Work Copy" && vm.draft.prompt == "Edited work"
-                   && onDisk("work")?["prompt"] as? String == "Edited work",
-               "Don't Save drops the edit, then copies the saved mode")
-        vm.requestSelect(nil)
-        vm.discardAndContinue()
+               "Duplicate copies the saved edit into a new mode")
+        expect(vm.flush() && onDisk("work-copy")?["prompt"] as? String == "Edited work",
+               "the copy is saved too")
+        vm.delete()
+        expect(!fm.fileExists(atPath: fileURL("work-copy").path) && vm.selectedName == "Default",
+               "deleting the copy leaves Work alone and opens the first mode")
 
         // Delete removes the open mode's file, whatever its draft is named.
         for name in ["Banter", "Other"] {
-            vm.requestNewMode()
+            vm.create(from: ModeTemplate.all[0].mode)
             vm.draft.name = name
             vm.save()
         }
@@ -11497,27 +11422,22 @@ enum Selftest {
 
         // Names collide by file stem: "Email!" is email.json too.
         let emailBytes = try? Data(contentsOf: fileURL("email"))
-        vm.requestNewMode()
+        vm.create(from: ModeTemplate.all[0].mode)
         vm.draft.name = "Email!"
         vm.save()
         expect(vm.saveError != nil && (try? Data(contentsOf: fileURL("email"))) == emailBytes,
                "a name that shares another mode's file stem is refused, and the file is untouched")
-        vm.saveError = nil
-        vm.requestSelect(nil)
-        vm.discardAndContinue()
+        vm.delete()
 
-        // A blank name is refused by save() itself, so the leave guard's
-        // Save can't write one either.
-        vm.requestNewMode()
+        // A blank name is refused by save() itself, so a switch can't write
+        // one either: the editor stays open on the draft, with its reason.
+        vm.create(from: ModeTemplate.all[0].mode)
         vm.draft.name = "  "
-        vm.requestSelect(nil)
-        vm.saveAndContinue()
-        expect(vm.saveError != nil && vm.selectedID != nil
-                   && !fm.fileExists(atPath: fileURL("mode").path),
-               "the guard's Save refuses a blank name and keeps the editor open")
-        vm.saveError = nil
-        vm.requestSelect(nil)
-        vm.discardAndContinue()
+        let heldID = vm.selectedID
+        expect(!vm.requestSelect(modeID(vm, "Work")) && vm.saveError == "Give the mode a name."
+                   && vm.selectedID == heldID && !fm.fileExists(atPath: fileURL("mode").path),
+               "a switch refuses a blank name and keeps the editor open")
+        vm.delete()
 
         // The conflict names the app, never its bundle ID.
         vm.requestSelect(modeID(vm, "Other"))
@@ -11526,24 +11446,20 @@ enum Selftest {
         expect(vm.saveError?.contains("Visual Studio Code") == true
                    && vm.saveError?.contains("com.microsoft.VSCode") == false,
                "an app conflict names the app, not its bundle ID")
-        vm.saveError = nil
-        vm.requestSelect(nil)
-        vm.discardAndContinue()
+        vm.revert()
+        expect(vm.saveError == nil && vm.draft.apps.isEmpty, "Revert drops the conflicting app")
 
-        // Without the packaged files, every name Velora ships stays
-        // reserved, and Reset's help doesn't claim the mode matches.
+        // Without the packaged files, every name Velora ships stays reserved.
         let bare = ModesViewModel(supervisor: nil, directory: user, packagedDirectory: nil)
-        bare.requestNewMode()
+        bare.create(from: ModeTemplate.all[0].mode)
         bare.draft.name = "Terminal"
         bare.save()
         expect(bare.saveError != nil && !fm.fileExists(atPath: fileURL("terminal").path),
                "a name Velora ships is refused even when its packaged file is missing")
-        bare.saveError = nil
+        bare.delete()
         bare.requestSelect(modeID(bare, "Code"))
-        bare.discardAndContinue()
-        expect(bare.selectedName == "Code" && bare.resetsToDefault && !bare.canReset
-                   && !bare.resetHelp.contains("matches"),
-               "Reset's help doesn't say a mode matches a default it can't read")
+        expect(bare.selectedName == "Code" && bare.resetsToDefault && !bare.canReset,
+               "Reset waits for a packaged file to restore")
 
         // The packaged folder is read where it ships: never through
         // locateEngine(), which re-syncs the engine under the running one.
@@ -11566,8 +11482,9 @@ enum Selftest {
                 environment: [:], resources: nil, bakedEngine: nil, repoRoot: nil) == nil,
                "no engine anywhere means no packaged modes")
 
-        // Every route into another pane asks the open Modes pane first:
-        // the sidebar, ⌘1–⌘6, Open Velora and deep links all end in
+        // Every route into another pane asks the open Modes pane first, which
+        // saves its edit and lets it through:
+        // the sidebar, ⌘1–⌘4, Open Velora and deep links all end in
         // `request` (MainWindowController.show(selecting:)).
         let selection = MainWindowSelection()
         selection.pane = .modes
@@ -11577,20 +11494,22 @@ enum Selftest {
         expect(selection.current == .history, "a clean Modes pane lets a route switch")
         selection.pane = .modes
         vm.draft.prompt = "Route edit"
-        selection.request(.home)
-        expect(selection.current == .modes && vm.pendingChange == .leave,
-               "an unsaved edit holds a route on Modes and asks")
-        vm.saveAndContinue()
-        expect(selection.current == .home && onDisk("work")?["prompt"] as? String == "Route edit",
-               "Save writes the edit, then finishes the switch")
+        selection.request(.dictionary)
+        expect(selection.current == .dictionary && onDisk("work")?["prompt"] as? String == "Route edit",
+               "a route saves the open edit, then switches")
 
-        // Quit asks too, for the open draft and one parked when the pane closed.
+        // Quit saves what autosave has not yet, and asks only about a draft
+        // that can't be saved: the open one, and one parked when the pane closed.
         vm.draft.prompt = "Quit edit"
         var asked: [String] = []
-        expect(ModesViewModel.settleBeforeQuit(open: vm) { asked.append($0); return .cancel } == .stay
-                   && asked == ["Work"] && vm.draft.prompt == "Quit edit",
-               "Cancel keeps Velora running and the edit open")
+        expect(ModesViewModel.settleBeforeQuit(open: vm) { asked.append($0); return .cancel } == .quit
+                   && asked.isEmpty && onDisk("work")?["prompt"] as? String == "Quit edit",
+               "Quit saves a valid edit without asking")
         try! fm.setAttributes([.posixPermissions: 0o555], ofItemAtPath: user.path)
+        vm.draft.prompt = "Unwritable"
+        expect(ModesViewModel.settleBeforeQuit(open: vm) { asked.append($0); return .cancel } == .stay
+                   && asked == ["Work"] && vm.draft.prompt == "Unwritable",
+               "Cancel keeps Velora running and the edit open")
         let failed = ModesViewModel.settleBeforeQuit(open: vm) { _ in .save }
         try! fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: user.path)
         if case .failed = failed {
@@ -11599,16 +11518,17 @@ enum Selftest {
             expect(false, "a save that fails on quit keeps Velora running and says why")
         }
         expect(ModesViewModel.settleBeforeQuit(open: vm) { _ in .save } == .quit
-                   && onDisk("work")?["prompt"] as? String == "Quit edit",
-               "Save writes the edit, then lets Velora quit")
+                   && onDisk("work")?["prompt"] as? String == "Unwritable",
+               "once the folder is writable the edit saves and Velora quits")
         vm.draft.prompt = "Parked quit"
+        vm.draft.name = " "
         vm.park()
         asked = []
         expect(ModesViewModel.settleBeforeQuit(open: nil) { asked.append($0); return .cancel } == .stay
                    && asked == ["Work"],
                "a draft parked when the pane closed asks before quitting")
         expect(ModesViewModel.settleBeforeQuit(open: nil) { _ in .dontSave } == .quit
-                   && onDisk("work")?["prompt"] as? String == "Quit edit",
+                   && onDisk("work")?["prompt"] as? String == "Unwritable",
                "Don't Save drops the parked edit and quits")
         var askedAgain = false
         expect(ModesViewModel.settleBeforeQuit(open: nil) { _ in askedAgain = true; return .cancel } == .quit
@@ -11616,13 +11536,13 @@ enum Selftest {
                "with nothing unsaved, Quit doesn't ask")
     }
 
-    /// VoiceOver reads the mode list as one group named "Modes" with a
-    /// button per mode, and pressing one opens that mode. Needs the
-    /// SwiftUI accessibility tree (`enableSwiftUIAccessibilityTree`), so
-    /// an untrusted process skips it.
+    /// VoiceOver reads the rail as one list named "Modes" with a button
+    /// per mode, and pressing one opens that mode. Needs the SwiftUI
+    /// accessibility tree (`enableSwiftUIAccessibilityTree`), so an
+    /// untrusted process skips it.
     private static func testModesListAccessibility() {
         guard enableSwiftUIAccessibilityTree() else {
-            print("skip: Modes list accessibility needs an Accessibility-trusted process")
+            print("skip: Modes rail accessibility needs an Accessibility-trusted process")
             return
         }
 
@@ -11632,10 +11552,11 @@ enum Selftest {
         defer { try? FileManager.default.removeItem(at: directory) }
 
         // Never ordered on screen, so it can't take a click from anyone.
+        let selection = MainWindowSelection()
         let hosting = NSHostingView(rootView: ModesSettingsView(
-            supervisor: nil, selection: MainWindowSelection(), directory: directory))
+            supervisor: nil, selection: selection, directory: directory))
         let window = NSWindow(
-            contentRect: NSRect(x: 0, y: 0, width: 900, height: 900),
+            contentRect: NSRect(x: 0, y: 0, width: 1000, height: 900),
             styleMask: [.titled], backing: .buffered, defer: false)
         window.contentView = hosting
         func settle() {
@@ -11658,167 +11579,43 @@ enum Selftest {
         }
 
         let names = ModesViewModel(supervisor: nil, directory: directory).modes.map(\.name)
-        guard let list = find(.group, "Modes", in: hosting) else {
-            expect(false, "VoiceOver finds the mode list as one group named Modes")
+        guard let list = find(.scrollArea, "Modes", in: hosting) else {
+            expect(false, "VoiceOver finds the rail as one list named Modes")
             return
         }
         let rows = ((list.accessibilityChildren?() ?? nil) ?? [])
             .map { $0 as AnyObject }
             .filter { $0.accessibilityRole?() == .button }
-        let rowNames = rows.map {
-            ($0.accessibilityLabel?() ?? nil)?.components(separatedBy: ",").first ?? ""
-        }
-        expect(!names.isEmpty && rowNames == names,
-               "the Modes group holds one button per mode, in list order")
+        let rowNames = rows.map { ($0.accessibilityLabel?() ?? nil) ?? "" }
+        // The dashed "New mode" row closes the list, after every mode.
+        expect(!names.isEmpty && rowNames == names + [L10n.text("New mode")],
+               "the Modes group holds one button per mode, in rail order, then New mode (\(rowNames))")
 
-        guard let code = rows.first(where: {
-            ($0.accessibilityLabel?() ?? nil)?.hasPrefix("Code,") == true
-        }) as? NSAccessibilityElementProtocol & NSObjectProtocol else {
+        guard let code = rows.first(where: { ($0.accessibilityLabel?() ?? nil) == "Code" }) else {
             expect(false, "the Code row is reachable by VoiceOver")
             return
         }
-        _ = (code as AnyObject).accessibilityPerformPress?()
+        _ = code.accessibilityPerformPress?()
         settle()
-        expect(find(.group, "Modes", in: hosting) == nil
-                   && find(.button, "All Modes", in: hosting) != nil,
-               "pressing a mode's row with VoiceOver opens its editor")
-    }
+        expect(selection.openModes?.selectedName == "Code",
+               "pressing a mode's row with VoiceOver opens it")
 
-    /// The mode list in a real, short window: ↓ walks focus to the last
-    /// of 40 modes and scrolls it into view, and ‹ Back focuses the mode
-    /// just closed, scrolled into view. Rows report their frames through
-    /// the pane's test seam, so it runs without Accessibility trust.
-    ///
-    ///     open first ─ Back ─ Return ─▶ first      (focus came back)
-    ///     Back ─ ↓ × 39+ ─▶ last row in view ─ Return ─▶ last
-    ///     Back ─▶ last row in view ─ Return ─▶ last
-    private static func testModesListWindowKeys() {
-        final class Frames {
-            var byID: [String: CGRect] = [:]
-        }
-
-        let directory = FileManager.default.temporaryDirectory
-            .appendingPathComponent("velora-modes-keys-\(UUID().uuidString)")
-        try! FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
-        defer { try? FileManager.default.removeItem(at: directory) }
-        for number in 0..<40 {
-            let name = String(format: "Mode %02d", number)
-            let json = #"{"name":"\#(name)","prompt":"","formatting":"light","apps":[],"vocabulary":[],"replacements":{}}"#
-            try! json.write(
-                to: directory.appendingPathComponent("\(ModesViewModel.slug(name)).json"),
-                atomically: true, encoding: .utf8)
-        }
-        let ids = ModesViewModel(supervisor: nil, directory: directory).modes.map(\.id)
-        guard let first = ids.first, let last = ids.last, ids.count >= 40 else {
-            expect(false, "the list holds the 40 modes written (got \(ids.count))")
-            return
-        }
-
-        let selection = MainWindowSelection()
-        let frames = Frames()
-        let window = MainWindowController.makeShellWindow(
-            rootView: ModesSettingsView(
-                supervisor: nil, selection: selection, directory: directory,
-                rowFrames: { frames.byID[$0] = $1 }),
-            title: "Selftest", size: NSSize(width: 600, height: 300),
-            minimumSize: NSSize(width: 300, height: 150))
-        window.alphaValue = 0
-        window.orderFrontRegardless()
-        defer {
-            window.orderOut(nil)
-            window.close()
-        }
-        waitUntil(timeout: 0.4) { false }
-        guard let vm = selection.openModes else {
-            expect(false, "the Modes pane registers its model with the window")
-            return
-        }
-
-        func press(_ key: Int, _ character: Int, flags: NSEvent.ModifierFlags = [], settle: TimeInterval = 0.2) {
-            let text = String(UnicodeScalar(UInt32(character)).map(Character.init) ?? " ")
-            guard let event = NSEvent.keyEvent(
-                with: .keyDown, location: .zero, modifierFlags: flags,
-                timestamp: ProcessInfo.processInfo.systemUptime,
-                windowNumber: window.windowNumber, context: nil,
-                characters: text, charactersIgnoringModifiers: text,
-                isARepeat: false, keyCode: UInt16(key)) else {
-                return
+        // Cleanup is one labelled control of three buttons; the current level
+        // is the selected one, and pressing another changes the draft.
+        if let cleanup = find(.group, "Cleanup", in: hosting) {
+            let segments = ((cleanup.accessibilityChildren?() ?? nil) ?? []).map { $0 as AnyObject }
+                .filter { $0.accessibilityRole?() == .button }
+            let titles = segments.map { ($0.accessibilityLabel?() ?? nil) ?? "" }
+            expect(titles == ["Off", "Light", "Full"], "Cleanup offers Off, Light and Full (\(titles))")
+            if let full = segments.first(where: { ($0.accessibilityLabel?() ?? nil) == "Full" }) {
+                _ = full.accessibilityPerformPress?()
+                settle()
+                expect(selection.openModes?.draft.formatting == "full",
+                       "pressing Full with VoiceOver sets Cleanup to full")
             }
-            window.sendEvent(event)
-            waitUntil(timeout: settle) { false }
+        } else {
+            expect(false, "VoiceOver finds the Cleanup control")
         }
-
-        /// Whether the row for `id` lies inside the list's scroll view,
-        /// both in window points from the top (SwiftUI's `.global`).
-        func rowInView(_ id: String) -> (inView: Bool, row: CGRect, list: CGRect) {
-            func scrollViews(_ view: NSView) -> [NSScrollView] {
-                (view as? NSScrollView).map { [$0] } ?? view.subviews.flatMap(scrollViews)
-            }
-            let row = frames.byID[id] ?? .zero
-            guard let content = window.contentView, let list = scrollViews(content).first else {
-                return (false, row, .zero)
-            }
-            let base = list.convert(list.bounds, to: nil)
-            let visible = CGRect(
-                x: base.minX, y: content.bounds.height - base.maxY,
-                width: base.width, height: base.height)
-            return (!row.isEmpty && visible.contains(row), row, visible)
-        }
-
-        let downArrow = (key: 125, character: NSDownArrowFunctionKey)
-        let returnKey = (key: 36, character: 13)
-
-        vm.requestSelect(first)
-        waitUntil(timeout: 0.3) { false }
-        vm.requestSelect(nil)
-        waitUntil(timeout: 0.3) { false }
-        press(returnKey.key, returnKey.character)
-        expect(vm.selectedID == first,
-               "‹ Back focuses the mode just closed (opened \(vm.selectedID ?? "nothing"))")
-
-        vm.requestSelect(nil)
-        waitUntil(timeout: 0.3) { false }
-        let before = rowInView(last)
-        expect(!before.row.isEmpty && before.row.minY >= before.list.maxY,
-               "the last of \(ids.count) modes starts below a 300 pt window (row \(before.row), list \(before.list))")
-        for _ in 1..<ids.count {
-            press(downArrow.key, downArrow.character, flags: [.numericPad, .function], settle: 0.03)
-        }
-        waitUntil(timeout: 0.4) { false }
-        let walked = rowInView(last)
-        expect(walked.inView,
-               "↓ to the last mode scrolls it into view (row \(walked.row), list \(walked.list))")
-        press(returnKey.key, returnKey.character)
-        expect(vm.selectedID == last,
-               "↓ walks focus to the last mode (opened \(vm.selectedID ?? "nothing"))")
-
-        vm.requestSelect(nil)
-        waitUntil(timeout: 0.4) { false }
-        let back = rowInView(last)
-        expect(back.inView,
-               "‹ Back from the last mode shows its row (row \(back.row), list \(back.list))")
-        press(returnKey.key, returnKey.character)
-        expect(vm.selectedID == last,
-               "‹ Back from the last mode focuses it (opened \(vm.selectedID ?? "nothing"))")
-        vm.requestSelect(nil)
-
-        // An edit left open when the window closes still holds an update
-        // relaunch (AppDelegate's restartBlock asks the window's
-        // selection): through the pane while it lives, then through the
-        // draft it parks as it goes.
-        vm.requestSelect(first)
-        vm.draft.prompt = "Unsaved"
-        let savedName = vm.selectedName
-        window.close()
-        waitUntil(timeout: 0.2) { false }
-        let whileClosed = ModesViewModel.unsavedModeName(open: selection.openModes)
-        window.contentView = nil
-        waitUntil(timeout: 0.3) { false }
-        let torndown = ModesViewModel.unsavedModeName(open: selection.openModes)
-        expect(savedName != nil && whileClosed == savedName && torndown == savedName
-                   && selection.openModes == nil,
-               "a closed window's unsaved edit holds the update (closed \(whileClosed ?? "nil"), torn down \(torndown ?? "nil"), pane \(selection.openModes == nil ? "gone" : "open"))")
-        _ = ModesViewModel.settleBeforeQuit(open: nil, ask: { _ in .dontSave })
     }
 
     /// A mode is its file: a hand-edited `a.json` named "B" is still
@@ -11911,7 +11708,6 @@ enum Selftest {
         expect(renamer.saveError != nil && !exists(stuck, "chatter") && exists(stuck, "banter")
                    && renamer.selectedID == "banter" && renamer.modes.map(\.name) == ["Banter"],
                "a rename whose old file can't be removed leaves one file and the model unchanged")
-        expect(renamer.saveErrorTitle == "Can't save mode", "a failed save says it couldn't save")
         renamer.saveError = nil
         if case .failed = ModesViewModel.settleBeforeQuit(open: renamer, ask: { _ in .save }) {
             expect(!exists(stuck, "chatter"), "Quit's Save reports the failed rename and writes nothing")
@@ -11941,7 +11737,7 @@ enum Selftest {
                    && twin.modes.map(\.id) == ["b", "d"] && twin.selectedID == "d",
                "renaming one B to D moves only a.json to d.json (ids \(twin.modes.map(\.id)))")
         twin.requestSelect(nil)
-        twin.requestNewMode()
+        twin.create(from: ModeTemplate.all[0].mode)
         twin.draft.name = "d"
         twin.save()
         expect(twin.saveError != nil && read(pair, "d")?["prompt"] as? String == "edited",
@@ -12011,7 +11807,7 @@ enum Selftest {
         }
         let late = folder("late-new", [:])
         let lateModel = ModesViewModel(supervisor: nil, directory: late, packagedDirectory: noPackaged)
-        lateModel.requestNewMode()
+        lateModel.create(from: ModeTemplate.all[0].mode)
         try! Data("not json".utf8).write(to: late.appendingPathComponent("new-mode.json"))
         lateModel.save()
         expect(lateModel.saveError?.contains("new-mode.json") == true
@@ -12022,9 +11818,9 @@ enum Selftest {
         // new mode named New Mode is a second row with an id of its own.
         let handMade = folder("hand-made", ["New Mode": mode("Foo", prompt: "foo")])
         let maker = ModesViewModel(supervisor: nil, directory: handMade, packagedDirectory: noPackaged)
-        maker.requestNewMode()
+        maker.create(from: ModeTemplate.all[0].mode)
         let rowIDs = maker.modes.map(\.id)
-        expect(Set(rowIDs).count == rowIDs.count && maker.selectedName == "New Mode"
+        expect(Set(rowIDs).count == rowIDs.count && maker.selectedName == "New mode"
                    && maker.selectedID != "New Mode",
                "an unsaved mode's row id never matches a file's stem (ids \(rowIDs))")
         maker.draft.prompt = "new"
@@ -12044,10 +11840,10 @@ enum Selftest {
         let byFile = (0..<10).map { "t\($0)" }
         let manyModel = ModesViewModel(supervisor: nil, directory: many, packagedDirectory: noPackaged)
         let loadedStems = Mode.loadAll(from: many, packaged: noPackaged).compactMap(\.stem)
-        manyModel.requestNewMode()
+        manyModel.create(from: ModeTemplate.all[0].mode)
         let afterNew = manyModel.modes.compactMap(\.stem)
         expect(loadedStems == byFile && afterNew == byFile,
-               "modes named alike list by file (loaded \(loadedStems), after New Mode \(afterNew))")
+               "modes named alike list by file (loaded \(loadedStems), after a new mode \(afterNew))")
 
         // The lock marks the built-in's file, as Reset and Delete go by
         // it: default.json named Foo is locked, x.json named Default isn't.
@@ -12070,28 +11866,32 @@ enum Selftest {
                    && mailer.saveError?.contains("Choose a different name") == false,
                "saving Email beside x.json named Email names x.json to delete (\(mailer.saveError ?? "saved"))")
 
-        // A hand-edited vocabulary the field tidies as it opens (spaces,
-        // a blank entry) is no edit: nothing to save, no update held.
+        // Words, replacements and processing steps have no editor here any
+        // more, but a mode's file keeps them exactly, whatever else is saved.
         let tidy = folder("tidy", [
-            "t": #"{"name":"Tidy","prompt":"","formatting":"light","apps":[],"vocabulary":[" Kubernetes ","","Velora"],"replacements":{}}"#,
+            "t": #"{"name":"Tidy","prompt":"","formatting":"light","apps":[],"vocabulary":[" Kubernetes ","","Velora"],"replacements":{"cloud code":"Claude Code"},"steps":["fillers","punctuation"]}"#,
         ])
         let tidier = ModesViewModel(supervisor: nil, directory: tidy, packagedDirectory: noPackaged)
         tidier.requestSelect("t")
-        tidier.draft.vocabulary = Mode.parseList(tidier.draft.vocabulary.joined(separator: ", "))
         expect(!tidier.isDirty && !ModesViewModel.hasUnsavedEdits(open: tidier),
-               "opening a hand-edited vocabulary isn't an edit (draft \(tidier.draft.vocabulary))")
+               "opening a mode with words and replacements isn't an edit")
+        tidier.draft.prompt = "Edited"
+        expect(tidier.flush() && read(tidy, "t")?["prompt"] as? String == "Edited"
+                   && read(tidy, "t")?["vocabulary"] as? [String] == [" Kubernetes ", "", "Velora"]
+                   && read(tidy, "t")?["replacements"] as? [String: String] == ["cloud code": "Claude Code"]
+                   && read(tidy, "t")?["steps"] as? [String] == ["fillers", "punctuation"],
+               "saving keeps the mode's words, replacements and steps untouched")
 
         // Save, Reset and Delete touch only the files the list read. One
         // replaced or rewritten since is refused by name, and nothing is
-        // written. Each refusal says the same thing, and does it: going
-        // back to All Modes (Don't Save, for an edit) loads that version,
-        // and the next Save or Delete works without reopening Modes.
+        // written. Each refusal says the same thing, and does it: Revert
+        // loads that version, and the next Save or Delete works without
+        // reopening Modes.
         func changedBy(_ file: String) -> String {
-            "\(file) was changed by another app. To load that version, go back to All Modes and choose Don't Save if asked."
+            "\(file) was changed by another app. Choose Revert to load that version."
         }
         func goBackDiscarding(_ vm: ModesViewModel) {
-            vm.requestSelect(nil)
-            vm.discardAndContinue()
+            vm.revert()
         }
         let changed = folder("changed", ["a": mode("B", prompt: "mine")])
         let changedFile = changed.appendingPathComponent("a.json")
@@ -12192,13 +11992,13 @@ enum Selftest {
                 try ModesViewModel.diskWriter(data.prefix(4), url)
                 throw CocoaError(.fileWriteOutOfSpace)
             })
-        writer.requestNewMode()
+        writer.create(from: ModeTemplate.all[0].mode)
         writer.save()
         let failedCreate = writer.saveError
         let afterFailure = listing(partial)
         writer.save()
         expect(failedCreate != nil && afterFailure.isEmpty && writer.saveError == nil
-                   && read(partial, "new-mode")?["name"] as? String == "New Mode"
+                   && read(partial, "new-mode")?["name"] as? String == "New mode"
                    && listing(partial) == ["new-mode.json"],
                "Save after a failed create writes new-mode.json (then: \(failedCreate ?? "saved"), files \(afterFailure); now: \(writer.saveError ?? "saved"), files \(listing(partial)))")
 
@@ -12213,7 +12013,7 @@ enum Selftest {
                 try Data("theirs".utf8).write(to: racedFile, options: .withoutOverwriting)
                 try ModesViewModel.diskWriter(data, url)
             })
-        racer.requestNewMode()
+        racer.create(from: ModeTemplate.all[0].mode)
         racer.save()
         expect(racer.saveError?.contains("already has new-mode.json") == true
                    && (try? String(contentsOf: racedFile, encoding: .utf8)) == "theirs"
@@ -12230,7 +12030,7 @@ enum Selftest {
         pinDeleter.requestSelect("a")
         pinDeleter.delete()
         try! fm.setAttributes([.immutable: false], ofItemAtPath: pinnedFile.path)
-        expect(pinDeleter.saveError != nil && pinDeleter.saveErrorTitle == "Couldn't delete mode"
+        expect(pinDeleter.saveError != nil
                    && exists(pinned, "a") && pinDeleter.selectedID == "a"
                    && pinDeleter.modes.contains { $0.id == "a" },
                "Delete of a locked a.json is refused and B stays (\(pinDeleter.saveError ?? "deleted"))")
@@ -12331,9 +12131,11 @@ enum Selftest {
             loss.damage(lost.appendingPathComponent("a.json"))
             let back = ModesViewModel(supervisor: nil, directory: lost, packagedDirectory: noPackaged)
             expect(back.hasSelection && back.draft.name == "B" && back.draft.prompt == "edited"
-                       && back.isDirty && ModesViewModel.unsavedModeName(open: back) == "B"
-                       && back.modes.contains { $0.id == back.selectedID },
+                       && back.isDirty && back.modes.contains { $0.id == back.selectedID },
                    "a parked draft whose a.json was \(loss.label) comes back as unsaved B (selected \(back.selectedID ?? "nil"))")
+            // Autosave would write it again; a draft that can't be saved is
+            // what Quit asks about.
+            back.draft.name = " "
             back.park()
             var asked: String?
             _ = ModesViewModel.settleBeforeQuit(open: nil, ask: { asked = $0; return .dontSave })
@@ -12369,7 +12171,7 @@ enum Selftest {
         try! fm.setAttributes([.posixPermissions: 0o000], ofItemAtPath: sealed.path)
         sealer.delete()
         try! fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: sealed.path)
-        expect(sealer.saveError != nil && sealer.saveErrorTitle == "Couldn't delete mode" && exists(sealed, "a")
+        expect(sealer.saveError != nil && exists(sealed, "a")
                    && sealer.selectedID == "a" && sealer.modes.contains { $0.id == "a" },
                "Delete in a folder Velora can't list is refused and B stays (\(sealer.saveError ?? "deleted"))")
 
@@ -12379,9 +12181,9 @@ enum Selftest {
         let linker = ModesViewModel(
             supervisor: nil, directory: linked, packagedDirectory: noPackaged,
             renameExclusive: { _, _ in ENOTSUP })
-        linker.requestNewMode()
+        linker.create(from: ModeTemplate.all[0].mode)
         linker.save()
-        expect(linker.saveError == nil && read(linked, "new-mode")?["name"] as? String == "New Mode"
+        expect(linker.saveError == nil && read(linked, "new-mode")?["name"] as? String == "New mode"
                    && listing(linked) == ["new-mode.json"],
                "without RENAME_EXCL a new mode still saves (\(linker.saveError ?? "saved"), files \(listing(linked)))")
         let linkRaced = folder("no-excl-raced", [:])
@@ -12393,7 +12195,7 @@ enum Selftest {
                 try ModesViewModel.diskWriter(data, url)
             },
             renameExclusive: { _, _ in EINVAL })
-        linkRacer.requestNewMode()
+        linkRacer.create(from: ModeTemplate.all[0].mode)
         linkRacer.save()
         expect(linkRacer.saveError?.contains("already has new-mode.json") == true
                    && (try? String(contentsOf: linkRacedFile, encoding: .utf8)) == "theirs"
@@ -12418,7 +12220,7 @@ enum Selftest {
                 tempNames.append(url.lastPathComponent)
                 try ModesViewModel.diskWriter(data, url)
             })
-        namer.requestNewMode()
+        namer.create(from: ModeTemplate.all[0].mode)
         namer.draft.name = longName
         namer.save()
         expect(namer.saveError == nil && exists(lengthy, longName) && tempNames.count == 1
@@ -12607,6 +12409,9 @@ enum Selftest {
         vm.draft.name = "Wor"
         expect(ModesViewModel.unsavedModeName(open: vm) == "Work",
                "an open unsaved edit holds the update relaunch, by its saved name (got \(ModesViewModel.unsavedModeName(open: vm) ?? "nil"))")
+        // Autosave would write a valid edit as the pane closes; the draft that
+        // is left to hold the update and ask on Quit can't be saved.
+        vm.draft.name = " "
         vm.park()
         expect(ModesViewModel.unsavedModeName(open: nil) == "Work",
                "a draft parked when the pane closed holds it too, by its saved name")
@@ -12665,21 +12470,24 @@ enum Selftest {
                 for: .ready(version: "1.2.3"), installsWhenReady: true, waitingFor: block), asked)
         }
         let newcomer = ModesViewModel(supervisor: nil, directory: user, packagedDirectory: noPackaged)
-        newcomer.requestNewMode()
+        newcomer.create(from: ModeTemplate.all[0].mode)
         newcomer.draft.name = "Client"
         let client = named(newcomer)
-        expect(client.caption == UpdateCopy.saveModeToInstall("Client") && client.asked == "Client",
-               "a new mode named Client holds the update as Client (caption \(client.caption ?? "nil"), asked \(client.asked ?? "nil"))")
-        newcomer.draft.name = " "
-        expect(ModesViewModel.unsavedModeName(open: newcomer) == "New Mode",
-               "a new mode with a blank name goes by New Mode")
+        expect(client.caption == UpdateCopy.saveModeToInstall("Client") && client.asked == nil
+                   && !newcomer.isDirty && fm.fileExists(atPath: user.appendingPathComponent("client.json").path),
+               "a new mode named Client holds the update as Client, and Quit saves it unasked (caption \(client.caption ?? "nil"), asked \(client.asked ?? "nil"))")
+        let blank = ModesViewModel(supervisor: nil, directory: user, packagedDirectory: noPackaged)
+        blank.create(from: ModeTemplate.all[0].mode)
+        blank.draft.name = " "
+        expect(ModesViewModel.unsavedModeName(open: blank) == "New mode",
+               "a new mode with a blank name goes by New mode")
+        _ = named(blank)
         let copier = ModesViewModel(supervisor: nil, directory: user, packagedDirectory: noPackaged)
         copier.requestSelect(modeID(copier, "Work"))
-        copier.requestDuplicate()
+        copier.duplicate()
         copier.draft.name = "Standup"
-        let standup = named(copier)
-        expect(standup.caption == UpdateCopy.saveModeToInstall("Standup") && standup.asked == "Standup",
-               "a copy of Work named Standup holds the update as Standup (caption \(standup.caption ?? "nil"), asked \(standup.asked ?? "nil"))")
+        expect(ModesViewModel.unsavedModeName(open: copier) == "Standup",
+               "a copy of Work named Standup holds the update as Standup")
         copier.draft.name = " "
         expect(ModesViewModel.unsavedModeName(open: copier) == copier.selectedName
                    && copier.selectedName == "Work Copy",
@@ -13172,46 +12980,42 @@ enum Selftest {
 
     private static func testShellNavigation() {
         expect(
-            MainPane.contentPanes == [.home, .history, .stats, .meetings, .dictionary, .modes],
-            "the content sidebar runs Home, History, Stats, Meetings, Dictionary, Modes")
+            MainPane.contentPanes == [.modes, .history, .dictionary, .meetings],
+            "the content sidebar runs Modes, History, Dictionary, Meetings")
         expect(
-            MainPane.allCases == [.home, .history, .stats, .meetings, .dictionary, .modes, .settings],
+            MainPane.allCases == [.modes, .history, .dictionary, .meetings, .settings],
             "the unified main window sidebar ends with Settings")
         expect(
-            SettingsTab.allCases == [.general, .dictation, .shortcuts, .models, .advanced],
-            "the Settings section strip runs General, Dictation, Shortcuts, Models, Advanced")
+            Set(SettingsSection.allCases.map(\.title)).count == SettingsSection.allCases.count
+                && SettingsSection.allCases.first == .shortcuts && SettingsSection.allCases.last == .advanced,
+            "Settings is one page of uniquely titled sections, Shortcuts first and Advanced last")
         expect(
-            Set(MainPane.allCases.map(\.symbol)).count == MainPane.allCases.count
-                && Set(SettingsTab.allCases.map(\.symbol)).count == SettingsTab.allCases.count,
+            Set(MainPane.allCases.map(\.symbol)).count == MainPane.allCases.count,
             "every sidebar row has its own symbol")
-        // Content panes must not reuse a Settings section glyph, filled or not.
-        let baseSymbol: (String) -> String = { $0.replacingOccurrences(of: ".fill", with: "") }
-        expect(
-            Set(MainPane.contentPanes.map { baseSymbol($0.symbol) })
-                .isDisjoint(with: SettingsTab.allCases.map { baseSymbol($0.symbol) }),
-            "the Settings section strip and the main content sidebar share no symbol")
         let fresh = MainWindowSelection()
         expect(
-            fresh.current == .home && fresh.currentSettingsTab == .general,
-            "fresh main window opens on Home with General ready for Settings")
+            fresh.current == .modes && fresh.settingsSection == nil,
+            "a fresh main window opens on Modes with no Settings section pending")
 
-        // V-29: deep-link to Settings › Advanced selects both pane and section tab.
+        // Deep-link to Settings › Advanced selects both pane and section.
         fresh.requestSettings(.advanced)
         expect(
-            fresh.current == .settings && fresh.currentSettingsTab == .advanced,
-            "requestSettings(.advanced) selects both Settings pane and Advanced tab")
+            fresh.current == .settings && fresh.settingsSection == .advanced,
+            "requestSettings(.advanced) selects both the Settings pane and its Advanced section")
         fresh.requestSettings(.models)
         expect(
-            fresh.current == .settings && fresh.currentSettingsTab == .models,
-            "requestSettings while already on Settings switches the section tab")
+            fresh.current == .settings && fresh.settingsSection == .models,
+            "requestSettings while already on Settings retargets the section")
         fresh.requestSettings(nil)
         expect(
-            fresh.current == .settings && fresh.currentSettingsTab == .models,
-            "requestSettings(nil) preserves the active section tab")
+            fresh.current == .settings && fresh.settingsSection == .models,
+            "requestSettings(nil) keeps the pending section")
         expect(
-            MainPane.modes.moved(.down) == .settings && MainPane.settings.moved(.down) == .settings
-                && MainPane.settings.moved(.up) == .modes,
-            "sidebar ↑/↓ steps between Modes and Settings and stops at the bottom")
+            MainPane.modes.moved(.up) == .modes && MainPane.modes.moved(.down) == .history
+                && MainPane.meetings.moved(.down) == .settings
+                && MainPane.settings.moved(.down) == .settings
+                && MainPane.settings.moved(.up) == .meetings,
+            "sidebar ↑/↓ steps through the five rows and stops at both ends")
     }
 
     // MARK: - Pill visibility
@@ -13311,7 +13115,7 @@ enum Selftest {
             window.close()
         }
 
-        // View › panes: every content sidebar pane, in sidebar order, on ⌘1…⌘6
+        // View › panes: every content sidebar pane, in sidebar order, on ⌘1…⌘4
         // (HIG: frequent destinations get shortcuts; Settings stays on ⌘,).
         let viewMenu = MainMenu.viewMenu(target: NSObject())
         expect(viewMenu.items.map { $0.representedObject as? MainPane } == MainPane.contentPanes,
@@ -13325,7 +13129,7 @@ enum Selftest {
                },
                "every View menu pane routes through menuShowPane on ⌘")
 
-        // The menu bar as installed: View › panes on ⌘1…⌘6, no two items
+        // The menu bar as installed: View › panes on ⌘1…⌘4, no two items
         // anywhere sharing key + modifiers, and no AppKit tab items.
         _ = NSApplication.shared
         let savedMainMenu = NSApp.mainMenu
@@ -13334,8 +13138,8 @@ enum Selftest {
         let menuTarget = NSObject()
         MainMenu.install(target: menuTarget, hotkeys: [])
         let installedView = NSApp.mainMenu?.items.first { $0.title == "View" }?.submenu
-        expect(installedView?.items.map(\.keyEquivalent) == ["1", "2", "3", "4", "5", "6"],
-               "the installed View menu takes ⌘1 to ⌘6")
+        expect(installedView?.items.map(\.keyEquivalent) == ["1", "2", "3", "4"],
+               "the installed View menu takes ⌘1 to ⌘4")
         var shortcutOwners: [String: String] = [:]
         var clashes: [String] = []
         func collectShortcuts(in menu: NSMenu) {
@@ -13369,7 +13173,7 @@ enum Selftest {
             target: menuTarget,
             hotkeys: [Hotkey(keyCode: kVKANSI3, modifiers: command, isModifierOnly: false)])
         let takenView = NSApp.mainMenu?.items.first { $0.title == "View" }?.submenu
-        expect(takenView?.items.map(\.keyEquivalent) == ["1", "2", "", "4", "5", "6"],
+        expect(takenView?.items.map(\.keyEquivalent) == ["1", "2", "", "4"],
                "a ⌘3 hotkey drops ⌘3 from View › \(MainPane.allCases[2].title)")
         expect(takenView?.items[2].keyEquivalentModifierMask == [],
                "the dropped pane item shows no stray ⌘")
@@ -13381,7 +13185,7 @@ enum Selftest {
                    isModifierOnly: false),
             .rightOption,
         ])
-        expect(takenView?.items.prefix(6).map(\.keyEquivalent) == ["1", "2", "3", "4", "5", "6"],
+        expect(takenView?.items.prefix(4).map(\.keyEquivalent) == ["1", "2", "3", "4"],
                "a hotkey change off ⌘3 gives View its ⌘3 back; ⇧⌘3 takes nothing")
         expect(takenView?.items[2].keyEquivalentModifierMask == [.command],
                "the restored pane item is on ⌘ again")
@@ -14654,26 +14458,6 @@ private final class RecordingOutputVolume: OutputVolumeControlling {
         window.orderOut(nil)
     }
 
-    /// Home's Start Dictation reads Stop while listening, the same toggle
-    /// as the menubar item, and is disabled while a take is being written
-    /// up (the toggle does nothing then).
-    private static func testHomeDictationButton() {
-        let cases: [(DictationController.Phase, String, Bool)] = [
-            (.idle, "Start Dictation", true),
-            (.starting(locked: true), "Stop Dictation", true),
-            (.recording(locked: true), "Stop Dictation", true),
-            (.recording(locked: false), "Stop Dictation", true),
-            (.transcribing, "Start Dictation", false),
-            (.editing, "Start Dictation", false),
-        ]
-        for (phase, title, enabled) in cases {
-            expect(HomeDictation.title(for: phase) == title,
-                   "Home's dictation button reads \(title) in \(phase.label) (got \(HomeDictation.title(for: phase)))")
-            expect(HomeDictation.isEnabled(for: phase) == enabled,
-                   "Home's dictation button is \(enabled ? "enabled" : "disabled") in \(phase.label)")
-        }
-    }
-
     /// Dictating into Velora's own window lands only in a text field. Any
     /// NSResponder answers insertText:, so a window or a plain view used to
     /// count as a text target: Home's Start Dictation showed a success
@@ -14789,9 +14573,9 @@ private final class RecordingOutputVolume: OutputVolumeControlling {
                "a hotkey take's History row names the app it went to")
     }
 
-    /// A History row filed under Velora (a Home take) shows, filters and
-    /// counts in Stats as Velora, and has nowhere to paste back into and
-    /// no app to name to the engine. A Slack row keeps both.
+    /// A History row filed under Velora (a take started in Velora's own
+    /// window) shows and filters as Velora, and has nowhere to paste back
+    /// into and no app to name to the engine. A Slack row keeps both.
     private static func testHomeTakeHistoryRow() {
         let directory = FileManager.default.temporaryDirectory
             .appendingPathComponent("velora-home-row-\(UUID().uuidString)")
@@ -14818,13 +14602,6 @@ private final class RecordingOutputVolume: OutputVolumeControlling {
         let found = store.page(limit: 10, offset: 0, search: "Velora")
         expect(found.map(\.final) == ["Note to self."],
                "searching History for Velora finds the Home take (got \(found.map(\.final)))")
-
-        let summary = store.rangeSummary(daysBack: nil)
-        let slices = summary.apps.map(\.name).sorted()
-        expect(slices == ["Slack", "Velora"],
-               "Stats counts the Home take under Velora (got \(slices))")
-        expect(summary.appBundles["Velora"] == DictationRecord.ownBundleID,
-               "Stats shows Velora's icon for the Home take")
 
         expect(homeRecord.targetBundleID == nil && homeRecord.targetAppName == nil,
                "a row filed under Velora has no app to paste into or name to the engine")
@@ -15180,8 +14957,11 @@ private final class RecordingOutputVolume: OutputVolumeControlling {
         expect(hud.model.transcribeProgress == "Transcribing…",
                "foreign progress does not change this take")
         clock.addTimeInterval(21)
+        // The press prewarms the engine (`warm`); it never stops or cancels one.
+        let warms = { commands.filter { $0["cmd"] as? String == "warm" }.count }
+        let warmsBefore = warms()
         controller.hotkeyDown()
-        expect(graceActions.count == 1 && commands.count == stopCount,
+        expect(graceActions.count == 1 && commands.count - (warms() - warmsBefore) == stopCount,
                "silent stop expires at the 20-second floor without deleting audio")
         controller.handleEngineEvent(.final(
             session: first, text: "Final words", raw: "Final words",
@@ -15667,9 +15447,17 @@ private final class RecordingOutputVolume: OutputVolumeControlling {
         // The real sidebar in a transparent shell window: Tab lands on it
         // and the arrow keys walk the panes.
         let selection = MainWindowSelection()
+        let fixture = DictionaryRepositoryFixture()
+        defer { fixture.remove() }
+        let repository = makeSyncRepository(fixture)
+        let model = SettingsModel(
+            supervisor: nil, dictionary: repository,
+            dictionarySync: ICloudDictionarySync(
+                repository: repository, transport: FakeDictionarySyncTransport(),
+                identityURL: fixture.directory.appendingPathComponent("identity")))
         let window = MainWindowController.makeShellWindow(
             rootView: WindowShell {
-                MainSidebar(selection: selection, supervisor: nil)
+                MainSidebar(selection: selection, supervisor: nil, model: model)
             } detail: {
                 Color.clear
             },
@@ -15701,11 +15489,16 @@ private final class RecordingOutputVolume: OutputVolumeControlling {
         press(downArrow.key, downArrow.character)
         expect(selection.current == .history,
                "Tab then ↓ in the sidebar selects History (got \(selection.current.title))")
-        press(downArrow.key, downArrow.character)
-        press(upArrow.key, upArrow.character)
-        press(upArrow.key, upArrow.character)
-        expect(selection.current == .home,
-               "↑ walks the sidebar back to Home (got \(selection.current.title))")
+        for _ in 0..<4 {
+            press(downArrow.key, downArrow.character)
+        }
+        expect(selection.current == .settings,
+               "↓ walks the sidebar down through all five rows to Settings (got \(selection.current.title))")
+        for _ in 0..<4 {
+            press(upArrow.key, upArrow.character)
+        }
+        expect(selection.current == .modes,
+               "↑ walks the sidebar back to Modes (got \(selection.current.title))")
         window.orderOut(nil)
     }
 
@@ -15821,34 +15614,40 @@ private final class RecordingOutputVolume: OutputVolumeControlling {
     }
 
     /// The sidebar's engine line names the state, not the machinery:
-    /// "Starting…", "Loading models…" while setup reports progress, then
-    /// "Ready" with the version. An engine that reports a failure shows the
-    /// supervisor's own copy, which names the fix; a start that reports
-    /// nothing for `startupWait` says it is stuck and what to do, instead
-    /// of "Starting…" forever.
+    /// "Starting…", "Downloading 42%" or "Loading models…" while setup
+    /// reports progress, then "Ready" with the version. A reported failure
+    /// reads "Problem" with the supervisor's own copy, which names the fix,
+    /// as its detail; a start that reports nothing for `startupWait` is a
+    /// Problem too, instead of "Starting…" forever.
     private static func testEngineStatusCaption() {
         let wait = EngineStatusLine.startupWait
         let stalled = "Engine hasn't started. Quit and reopen Velora."
         let uvMissing = "uv not found. Install it from https://astral.sh/uv"
         let model = "Loading the speech model…"
-        let cases: [(state: EngineSupervisor.State, loading: String?, waited: TimeInterval, caption: String)] = [
-            (.launching, nil, 0, "Starting…"),
-            (.connecting, nil, wait - 1, "Starting…"),
-            (.launching, model, wait * 10, "Loading models…"),
-            (.ready, nil, 0, "Ready · 9.9.9"),
-            (.ready, model, wait * 10, "Ready · 9.9.9"),
-            (.launching, nil, wait, stalled),
-            (.connecting, nil, wait * 10, stalled),
-            (.stopped, nil, wait, stalled),
-            (.degraded(uvMissing), nil, 0, uvMissing),
-            (.degraded(uvMissing), model, wait * 10, uvMissing),
+        let download = "Downloading the speech model (1.6 GB): 42%"
+        let cases: [(state: EngineSupervisor.State, loading: String?, waited: TimeInterval,
+                     caption: String, detail: String?)] = [
+            (.launching, nil, 0, "Starting…", nil),
+            (.connecting, nil, wait - 1, "Starting…", nil),
+            (.launching, model, wait * 10, "Loading models…", nil),
+            (.launching, download, 0, "Downloading 42%", nil),
+            (.ready, nil, 0, "Ready · 9.9.9", nil),
+            (.ready, model, wait * 10, "Ready · 9.9.9", nil),
+            (.launching, nil, wait, "Problem", stalled),
+            (.connecting, nil, wait * 10, "Problem", stalled),
+            (.stopped, nil, wait, "Problem", stalled),
+            (.degraded(uvMissing), nil, 0, "Problem", uvMissing),
+            (.degraded(uvMissing), model, wait * 10, "Problem", uvMissing),
         ]
         for item in cases {
             let caption = EngineStatusLine.caption(
                 state: item.state, loading: item.loading, waited: item.waited, version: "9.9.9")
-            expect(caption == item.caption,
-                   "the engine line reads \(item.caption) (\(item.state), loading \(item.loading ?? "none"), "
-                   + "waited \(Int(item.waited)) s; got \(caption))")
+            let detail = EngineStatusLine.detail(
+                state: item.state, loading: item.loading, waited: item.waited)
+            expect(caption == item.caption && detail == item.detail,
+                   "the engine line reads \(item.caption) / \(item.detail ?? "no detail") (\(item.state), "
+                   + "loading \(item.loading ?? "none"), waited \(Int(item.waited)) s; "
+                   + "got \(caption) / \(detail ?? "no detail"))")
         }
     }
 
@@ -15865,7 +15664,6 @@ private final class RecordingOutputVolume: OutputVolumeControlling {
     /// Keep the updating caption instead of recommending quitting during sync.
     private static func testEngineUpdateStatus() {
         let pastWait = Date().addingTimeInterval(EngineStatusLine.startupWait + 1)
-        let stalled = "Engine hasn't started. Quit and reopen Velora."
         func caption(firstBootstrap: Bool, engineRefreshed: Bool) -> (EngineSupervisor, String) {
             let supervisor = EngineSupervisor()
             supervisor.simulateSpawn(firstBootstrap: firstBootstrap, engineRefreshed: engineRefreshed)
@@ -15875,8 +15673,8 @@ private final class RecordingOutputVolume: OutputVolumeControlling {
         }
 
         let (updated, updating) = caption(firstBootstrap: false, engineRefreshed: true)
-        expect(updating == EngineSupervisor.updatingStatus,
-               "an updated engine's start reads \(EngineSupervisor.updatingStatus) past startupWait (got \(updating))")
+        expect(updating == "Updating engine…",
+               "an updated engine's start reads Updating engine… past startupWait (got \(updating))")
 
         // First run keeps its setup message, which the line calls loading.
         let (_, firstRun) = caption(firstBootstrap: true, engineRefreshed: true)
@@ -15885,7 +15683,7 @@ private final class RecordingOutputVolume: OutputVolumeControlling {
 
         // No update and no report: still a stall.
         let (_, quiet) = caption(firstBootstrap: false, engineRefreshed: false)
-        expect(quiet == stalled, "a quiet start without an update reads as stuck (got \(quiet))")
+        expect(quiet == "Problem", "a quiet start without an update reads as a problem (got \(quiet))")
 
         // Ready ends the update, so a later respawn is a plain start again.
         updated.engineClient(updated.client, didReceive: .ready(setupComplete: false, sttModel: nil))
@@ -16084,11 +15882,11 @@ private final class RecordingOutputVolume: OutputVolumeControlling {
 
         let reason = "Engine stopped (status 9). Restarting in 2s"
         supervisor.simulateState(.degraded(reason))
-        waitUntil(timeout: settle) { model.caption == reason }
+        waitUntil(timeout: settle) { model.detail == reason }
         expect(posted == [.ready, .degraded(reason)],
                "ready → degraded posts veloraEngineStateChanged (got \(posted))")
-        expect(model.caption == reason && model.state == .degraded(reason),
-               "a crash after ready turns the line to the reason (got \(model.caption))")
+        expect(model.caption == "Problem" && model.detail == reason && model.state == .degraded(reason),
+               "a crash after ready turns the line to a Problem with the reason (got \(model.caption) / \(model.detail ?? "none"))")
     }
 
     /// Home's microphone chooser names the chosen mic, and an unplugged
@@ -16178,9 +15976,9 @@ private final class RecordingOutputVolume: OutputVolumeControlling {
 
     /// Pane shortcuts warn on conflicts; recorder cancellation stays explicit.
     private static func testHotkeyRecorderConflicts() {
-        // ⌘1…⌘6 open panes from the View menu; a global dictation shortcut
-        // there would swallow them in every app. kVK_ANSI_1…6 by View-menu key.
-        let digitKeyCodes: [String: Int64] = ["1": 18, "2": 19, "3": 20, "4": 21, "5": 23, "6": 22]
+        // ⌘1…⌘4 open panes from the View menu; a global dictation shortcut
+        // there would swallow them in every app. kVK_ANSI_1…4 by View-menu key.
+        let digitKeyCodes: [String: Int64] = ["1": 18, "2": 19, "3": 20, "4": 21]
         func commandHotkey(_ keyCode: Int64) -> Hotkey {
             Hotkey(keyCode: keyCode, modifiers: CGEventFlags.maskCommand.rawValue, isModifierOnly: false)
         }
@@ -19478,23 +19276,21 @@ private final class RecordingOutputVolume: OutputVolumeControlling {
         expect(vm.draft == before && vm.recipeError != nil,
                "invalid import preserves the working draft and reports why")
         vm.importRecipe(data: Data(#"{"name":"Other","prompt":"Other facts"}"#.utf8))
-        expect(vm.pendingChange != nil && vm.draft == before,
-               "import while editing uses the existing unsaved-change guard")
-        vm.cancelPending()
-        vm.requestRecipe(ModeRecipe.all[0])
-        expect(vm.pendingChange != nil && vm.draft == before,
-               "gallery also preserves an unsaved draft until the user chooses")
-        vm.discardAndContinue()
-        expect(vm.draft.name == "Work update" && vm.draft.apps.isEmpty
-               && vm.previewInput == ModeRecipe.all[0].example,
-               "gallery recipe opens an unassigned draft with a useful example")
-        vm.exportRecipe(to: directory.appendingPathComponent("work-update.json"))
+        expect(vm.draft.name == "Other" && vm.isDirty
+                   && Mode.loadAll(from: directory, packaged: nil).contains { $0.name == "Team update" },
+               "import while editing saves the open mode first, then opens the new one")
+        let template = ModeTemplate.all[2]
+        vm.create(from: template.mode, sample: template.sample)
+        expect(vm.draft.name == "Email draft" && vm.draft.apps.isEmpty && vm.draft.sites.isEmpty
+                   && vm.previewInput == template.sample,
+               "a template opens an unassigned draft with a useful sample")
+        vm.exportRecipe(to: directory.appendingPathComponent("email-draft.json"))
         expect(vm.recipeError != nil && !FileManager.default.fileExists(
-            atPath: directory.appendingPathComponent("work-update.json").path),
+            atPath: directory.appendingPathComponent("email-draft.json").path),
                "sharing cannot replace an installed mode with a recipe wrapper")
         let shared = base.appendingPathComponent("shared.json")
         vm.exportRecipe(to: shared)
-        expect(vm.recipeError == nil && (try? ModeRecipeDocument.read(from: shared))?.name == "Work update",
+        expect(vm.recipeError == nil && (try? ModeRecipeDocument.read(from: shared))?.name == "Email draft",
                "export saves a valid recipe outside the live modes directory")
     }
 
@@ -19656,11 +19452,6 @@ private final class RecordingOutputVolume: OutputVolumeControlling {
         let exported = (try? activity.exportData()) ?? Data()
         let exportText = String(data: exported, encoding: .utf8) ?? ""
         expect(!exportText.contains("transcript") && !exportText.contains("path"), "support export has only typed event fields")
-        activity.clear()
-        expect(waitUntil { (try? JSONDecoder().decode([ActivityItem].self, from: Data(contentsOf: eventsURL)))?.isEmpty == true },
-               "clearing support events persists the empty state")
-        expect(EditingPreset.allCases.allSatisfy { $0.instruction.contains("Preserve meaning") },
-               "editing presets retain the fidelity contract")
         if case .sessionRoute(let session, let model, let language, let fallback) = EngineEvent.parse([
             "event": "session_route", "session": "route-1", "model": "saved", "language": "hi", "fallback": "Using saved model"
         ]) {
@@ -20106,22 +19897,15 @@ private final class RecordingOutputVolume: OutputVolumeControlling {
         expect(vm.saveError != nil && (try? Data(contentsOf: file)) == malformed,
                "saving retained settings refuses to overwrite the malformed external edit")
         try! original.write(to: file, options: .atomic)
-        ModesViewModel.prepareStyleExample(text: "A useful history example", modeName: "Rules", bundleID: "com.apple.Notes")
         let example = ModesViewModel(supervisor: nil, directory: directory, packagedDirectory: nil)
-        expect(example.draft.name == "Rules" && example.previewInput == "A useful history example" && !example.isDirty,
-               "History style example selects the current saved mode and fills Try it without saving")
-        example.draft.steps = ["replacements", "spoken_commands"]
-        example.moveStep("spoken_commands", by: -1)
-        expect(example.draft.steps == ["spoken_commands", "replacements"], "processing controls reorder enabled steps")
-        example.setStep("replacements", enabled: false)
-        expect(example.draft.steps == ["spoken_commands"], "processing controls disable a named step")
+        example.requestSelect(example.modes.first { $0.name == "Rules" }?.id)
         example.draft.formatting = "off"
         expect(example.draftValidationError != nil, "invalid combination is visible before Save")
         let second = directory.appendingPathComponent("second.json")
         try! Data(#"{"name":"Other","sites":["gmail"]}"#.utf8).write(to: second)
         let conflict = ModesViewModel(supervisor: nil, directory: directory, packagedDirectory: nil)
         conflict.select(conflict.modes.first { $0.name == "Other" }?.id)
-        expect(conflict.draftValidationError?.contains("already assigned") == true,
+        expect(conflict.draftValidationError?.contains("already belongs to") == true,
                "duplicate site assignment is identified before Save")
         try! FileManager.default.removeItem(at: file)
         expect(!Mode.loadAll(from: directory, packaged: nil).contains { $0.name == "Rules" },

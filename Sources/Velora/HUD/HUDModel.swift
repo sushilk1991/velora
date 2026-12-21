@@ -61,6 +61,9 @@ enum HUDState: Equatable {
         symbol: String,
         message: String,
         appName: String?)
+    /// "Always use <Mode> in <App>?" after the same override twice. ↵ says
+    /// yes, Esc no; the controller consumes both keys only while this shows.
+    case ruleOffer(mode: String, appName: String, bundleID: String)
 
     var isHidden: Bool {
         if case .hidden = self { return true }
@@ -79,7 +82,7 @@ enum HUDState: Equatable {
     var usesNativeMouseControls: Bool {
         switch self {
         case .error, .meetingSuggestion, .meeting, .meetingEnd, .meetingFailure,
-             .actionResult:
+             .actionResult, .ruleOffer:
             return true
         default: return false
         }
@@ -106,48 +109,154 @@ enum HUDEdge: String, Codable {
     }
 }
 
-/// The context chip shown at the pill's leading edge while listening: the
-/// frontmost app's actual icon plus the client-side detected mode name
-/// (`ModeCategory`) — makes Velora's app-awareness visible.
+/// The context chip shown at the pill's leading edge: the frontmost app's
+/// actual icon, the mode that app will get, and in a browser the website that
+/// chose it. While the chip is `switchable` it is a button that opens the mode
+/// strip.
 struct HUDSessionContext: Equatable {
     let appIcon: NSImage?
+    /// The app's bundle id: what a change of app is told apart by.
+    let appID: String?
     let modeName: String
+    /// The website a rule matched ("claude.ai"), shown under the mode name.
+    let siteName: String?
     let livePreview: Bool
     let autoSend: Bool
     let autoSendGuarded: Bool
     let sendShortcutLabel: String?
+    let switchable: Bool
 
     init(
         appIcon: NSImage?,
+        appID: String? = nil,
         modeName: String,
+        siteName: String? = nil,
         livePreview: Bool = false,
         autoSend: Bool = false,
         autoSendGuarded: Bool = false,
-        sendShortcutLabel: String? = nil
+        sendShortcutLabel: String? = nil,
+        switchable: Bool = false
     ) {
-        if let source = appIcon, let normalized = source.copy() as? NSImage {
-            normalized.size = NSSize(
+        var normalized: NSImage?
+        if let source = appIcon, let copy = source.copy() as? NSImage {
+            copy.size = NSSize(
                 width: HUDGeometry.chipIconSide,
                 height: HUDGeometry.chipIconSide)
-            self.appIcon = normalized
-        } else {
-            self.appIcon = nil
+            normalized = copy
         }
+        self.init(
+            normalizedIcon: normalized, appID: appID, modeName: modeName, siteName: siteName,
+            livePreview: livePreview, autoSend: autoSend, autoSendGuarded: autoSendGuarded,
+            sendShortcutLabel: sendShortcutLabel, switchable: switchable)
+    }
+
+    /// For an icon that is already the chip's size, so a change of mode or a
+    /// lock never copies the image again (the release path calls it).
+    private init(
+        normalizedIcon: NSImage?, appID: String?, modeName: String, siteName: String?,
+        livePreview: Bool, autoSend: Bool, autoSendGuarded: Bool,
+        sendShortcutLabel: String?, switchable: Bool
+    ) {
+        appIcon = normalizedIcon
+        self.appID = appID
         self.modeName = modeName
+        self.siteName = siteName
         self.livePreview = livePreview
         self.autoSend = autoSend
         self.autoSendGuarded = autoSendGuarded
         self.sendShortcutLabel = sendShortcutLabel
+        self.switchable = switchable
+    }
+
+    /// The same session with another mode in the chip (a language suffix, a
+    /// pick on the strip, an app switch). Everything else carries over.
+    func with(
+        modeName: String? = nil, siteName: String?? = nil, switchable: Bool? = nil
+    ) -> HUDSessionContext {
+        HUDSessionContext(
+            normalizedIcon: appIcon, appID: appID,
+            modeName: modeName ?? self.modeName,
+            siteName: siteName ?? self.siteName,
+            livePreview: livePreview, autoSend: autoSend,
+            autoSendGuarded: autoSendGuarded, sendShortcutLabel: sendShortcutLabel,
+            switchable: switchable ?? self.switchable)
     }
 
     static func == (lhs: HUDSessionContext, rhs: HUDSessionContext) -> Bool {
         lhs.appIcon === rhs.appIcon
+            && lhs.appID == rhs.appID
             && lhs.modeName == rhs.modeName
+            && lhs.siteName == rhs.siteName
             && lhs.livePreview == rhs.livePreview
             && lhs.autoSend == rhs.autoSend
             && lhs.autoSendGuarded == rhs.autoSendGuarded
             && lhs.sendShortcutLabel == rhs.sendShortcutLabel
+            && lhs.switchable == rhs.switchable
     }
+}
+
+/// Which context reached the writing model for this dictation. Each badge on
+/// the live card is lit only when it was captured AND the mode has it on;
+/// after `final` the engine's `context_used` is the truth.
+struct HUDContextBadges: Equatable {
+    var app = false
+    var selection = false
+    var clipboard = false
+
+    init(app: Bool = false, selection: Bool = false, clipboard: Bool = false) {
+        self.app = app
+        self.selection = selection
+        self.clipboard = clipboard
+    }
+
+    /// What was captured at start, narrowed by what the mode asks for.
+    init(captured: Set<String>, app modeApp: Bool, selection modeSelection: Bool,
+         clipboard modeClipboard: Bool) {
+        self.init(
+            app: modeApp && captured.contains("app"),
+            selection: modeSelection && captured.contains("selection"),
+            clipboard: modeClipboard && captured.contains("clipboard"))
+    }
+
+    init(contextUsed: [String]) {
+        self.init(
+            app: contextUsed.contains("app"),
+            selection: contextUsed.contains("selection"),
+            clipboard: contextUsed.contains("clipboard"))
+    }
+}
+
+/// The strip of modes beside the pill: pick one for this dictation, or retry
+/// the last one in another.
+struct HUDModeStrip: Equatable {
+    struct Item: Equatable, Identifiable {
+        let id: String
+        let name: String
+        let symbol: String
+        /// 1...9, the digit that jumps here; nil past nine modes.
+        let digit: Int?
+    }
+
+    enum Kind: Equatable {
+        case choose
+        case retry
+    }
+
+    var kind: Kind
+    var items: [Item]
+    var selectedID: String?
+
+    init(kind: Kind, modes: [ModeChoice], selectedName: String?) {
+        self.kind = kind
+        items = modes.enumerated().map { index, mode in
+            // Digits are keys of the recording strip only; Retry is clicked.
+            Item(id: mode.id, name: mode.name, symbol: mode.symbol,
+                 digit: kind == .choose && index < 9 ? index + 1 : nil)
+        }
+        selectedID = selectedName?.lowercased()
+    }
+
+    var title: String? { kind == .retry ? "Retry in…" : nil }
 }
 
 /// Observable state driving the HUD view. Main-actor only.
@@ -161,10 +270,27 @@ final class HUDModel: ObservableObject {
         didSet { resetElapsedTimer() }
     }
     @Published private(set) var displayedElapsedSeconds = 0
+    var timerTier: HUDGeometry.TimerTier { .init(seconds: displayedElapsedSeconds) }
     private var elapsedTimer: Timer?
     /// Context chip contents for the active session (nil until a session
     /// begins; the chip is simply absent then).
     @Published var sessionContext: HUDSessionContext?
+    /// What the idle pill shows when the pointer is over it: the app in front
+    /// and the mode it will get. Kept current by the controller.
+    @Published var standbyContext: HUDSessionContext?
+    /// True while the pointer is over the idle pill, which widens to show
+    /// `standbyContext`. Driven by the panel's mouse tracking so the hit area
+    /// grows with it.
+    @Published var pointerOverStandby = false {
+        didSet {
+            if oldValue != pointerOverStandby { onPointerOverStandby?(pointerOverStandby) }
+        }
+    }
+    var onPointerOverStandby: ((Bool) -> Void)?
+    @Published var contextBadges = HUDContextBadges()
+    @Published var strip: HUDModeStrip?
+    /// Whether the strip sits above the pill; below it near the top of a screen.
+    @Published var stripAbove = true
     /// Provisional text shown only for opaque Stream targets. It never enters
     /// the target field until the authoritative final is ready.
     @Published var liveTranscript = ""
@@ -199,6 +325,14 @@ final class HUDModel: ObservableObject {
     /// TimelineView; publishing per audio buffer would churn SwiftUI).
     let levels = WaveformLevelStore()
 
+    /// The chip on the pill was clicked: open or close the mode strip.
+    var onChipTap: (() -> Void)?
+    /// A mode on the strip was chosen (`HUDModeStrip.Item.id`).
+    var onStripPick: ((String) -> Void)?
+    /// The pointer entered or left the strip, so it can stay open while read.
+    var onStripHover: ((Bool) -> Void)?
+    /// The rule offer's two answers.
+    var onRuleOffer: ((Bool) -> Void)?
     /// Invoked by the error-state action button.
     var onRetry: (() -> Void)?
     /// Invoked by the stop control in the persistent meeting capsule.
@@ -226,6 +360,7 @@ final class HUDModel: ObservableObject {
         transcribeProgress = "Transcribing…"
         showsMultiStepProgress = false
         activeInputBadge = nil
+        contextBadges = HUDContextBadges()
         inRecordingSendPendingCount = 0
         clearInRecordingSendFlash()
     }

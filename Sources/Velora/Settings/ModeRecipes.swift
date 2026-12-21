@@ -1,8 +1,69 @@
 import CoreFoundation
 import Foundation
 
-/// Starting points, not a second kind of saved workflow. Choosing one creates
-/// an ordinary unsaved mode, with no app assignments.
+/// The six starting points under Modes › + New mode. Each sets how the mode
+/// writes (kind, cleanup, tone, switches, a short prompt) and none sets where
+/// it runs: the new mode has no apps or sites.
+struct ModeTemplate: Identifiable {
+    let id: String
+    let title: String
+    let symbol: String
+    let summary: String
+    /// Something you might say, put in the Test card for a first Run.
+    let sample: String
+    let mode: Mode
+
+    private static func make(
+        _ name: String, kind: String, formatting: String, tone: String = "neutral",
+        options: [String: Bool] = [:], prompt: String
+    ) -> Mode {
+        Mode(name: name, prompt: prompt, formatting: formatting, apps: [], vocabulary: [], replacements: [],
+             kind: kind, tone: tone, options: options)
+    }
+
+    static let all: [ModeTemplate] = [
+        ModeTemplate(
+            id: "blank", title: "Blank", symbol: "slider.horizontal.3",
+            summary: "Light cleanup, your own instructions.",
+            sample: "so um I think we should meet on thursday maybe in the afternoon",
+            mode: make("New mode", kind: "custom", formatting: "light",
+                       prompt: "Fix punctuation and remove fillers. Keep my wording.")),
+        ModeTemplate(
+            id: "note", title: "Note", symbol: "note.text",
+            summary: "Clear notes with short paragraphs and bullets.",
+            sample: "ideas for onboarding start with the shortcut practice then show the model download and mention the accessibility permission",
+            mode: make("Quick note", kind: "note", formatting: "full",
+                       prompt: "Write clear notes. Use short paragraphs, and bullets when I list items. Keep every fact, name and number.")),
+        ModeTemplate(
+            id: "email", title: "Email", symbol: "envelope",
+            summary: "Polished, polite, ready to send.",
+            sample: "hi sam thanks for the deck can we move our call to thursday afternoon let me know what works",
+            mode: make("Email draft", kind: "email", formatting: "full", tone: "formal",
+                       prompt: "Write as a clear, polite email. Keep my meaning and details. Add no greeting or sign-off unless I say one.")),
+        ModeTemplate(
+            id: "work-chat", title: "Work chat", symbol: "bubble.left",
+            summary: "Short and direct for Slack or Teams.",
+            sample: "hey can you take a look at the pull request when you get a chance I think the tests are flaky",
+            mode: make("Work chat", kind: "message", formatting: "light",
+                       prompt: "Write as a short workplace chat message. Direct and friendly. No greeting or sign-off unless I say one.")),
+        ModeTemplate(
+            id: "texting", title: "Texting", symbol: "message",
+            summary: "Casual, relaxed punctuation.",
+            sample: "running ten minutes late grab me a coffee if you can",
+            mode: make("Texting", kind: "message", formatting: "light", tone: "casual",
+                       prompt: "Write as a casual text message. Short sentences, relaxed punctuation. Keep my words.")),
+        ModeTemplate(
+            id: "prompt", title: "Prompt / Agent", symbol: "sparkles",
+            summary: "Dictate prompts for an AI agent.",
+            sample: "refactor the settings view to use the new design tokens and add a test that covers dark mode",
+            mode: make("Prompt", kind: "agent", formatting: "full",
+                       options: ["instruction": true, "exact_identifiers": true],
+                       prompt: "The speaker is dictating a prompt for an AI agent. Keep every requirement, name and detail, and add none. Use short paragraphs.")),
+    ]
+}
+
+/// Scaffolds the local control API hands out (`velora modes init --recipe`,
+/// `LocalWorkflowService`). Not shown in the Modes pane.
 struct ModeRecipe: Identifiable {
     let id: String
     let name: String

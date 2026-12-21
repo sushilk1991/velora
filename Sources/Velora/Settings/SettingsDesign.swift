@@ -32,27 +32,46 @@ enum VeloraPanel {
     /// Ink raised (#2c2927) / paper sunk (#f3f1ee): wells, code, inset fields.
     static let raisedColor = dynamic(dark: srgb(44, 41, 39), light: srgb(243, 241, 238))
 
-    /// Glass sidebar fill, white 7 % on dark / white 55 % on light. Always
+    /// Glass sidebar fill, white 6 % on dark / white 62 % on light. Always
     /// drawn under the material so the sidebar survives the snapshot pipeline.
     static let sidebarColor = dynamic(
-        dark: NSColor.white.withAlphaComponent(0.07),
-        light: NSColor.white.withAlphaComponent(0.55))
-    /// Sidebar border, white 10 % / white 80 %.
+        dark: NSColor.white.withAlphaComponent(0.06),
+        light: NSColor.white.withAlphaComponent(0.62))
+    /// Sidebar border, white 10 % / white 90 %.
     static let sidebarLineColor = dynamic(
         dark: NSColor.white.withAlphaComponent(0.10),
-        light: NSColor.white.withAlphaComponent(0.80))
+        light: NSColor.white.withAlphaComponent(0.90))
     /// Sidebar inner top highlight, white 14 % / white 90 %.
     static let sidebarHighlightColor = dynamic(
         dark: NSColor.white.withAlphaComponent(0.14),
         light: NSColor.white.withAlphaComponent(0.90))
-    /// Selected sidebar row, white 14 % on dark / ink 9 % on light.
+    /// Selected sidebar row, hover and quiet button fill: white 13 % on dark /
+    /// ink 8.5 % on light.
     static let sidebarSelectionColor = dynamic(
-        dark: NSColor.white.withAlphaComponent(0.14),
-        light: srgb(29, 26, 24, alpha: 0.09))
-    /// Hairline for card borders and dividers, white 10 % / ink 10 %.
+        dark: NSColor.white.withAlphaComponent(0.13),
+        light: srgb(29, 26, 24, alpha: 0.085))
+    /// Hairline for card borders and dividers, white 10 % / ink 11 %.
     static let hairlineColor = dynamic(
         dark: NSColor.white.withAlphaComponent(0.10),
-        light: srgb(29, 26, 24, alpha: 0.10))
+        light: srgb(29, 26, 24, alpha: 0.11))
+    /// The stronger hairline: field borders, dashed "add" outlines. 18 %.
+    static let hairlineStrongColor = dynamic(
+        dark: NSColor.white.withAlphaComponent(0.18),
+        light: srgb(29, 26, 24, alpha: 0.18))
+    /// Secondary ink (#c2bbb5 / #56514d): card headers, sub-captions.
+    static let ink2Color = dynamic(dark: srgb(194, 187, 181), light: srgb(86, 81, 77))
+    /// Muted ink (#9c958f / #716b66): hints, placeholders.
+    static let ink3Color = dynamic(dark: srgb(156, 149, 143), light: srgb(113, 107, 102))
+    /// Accent wash, sky 14 % on dark / sky-deep 10 % on light: selected rows
+    /// and cards, accent tags.
+    static let accentSoftColor = dynamic(
+        dark: srgb(77, 172, 246, alpha: 0.14),
+        light: srgb(15, 116, 197, alpha: 0.10))
+    /// Warm tag text (#e78a45 / #b3591d) and its wash.
+    static let warmInkColor = dynamic(dark: srgb(231, 138, 69), light: srgb(179, 89, 29))
+    static let warmSoftColor = dynamic(
+        dark: srgb(231, 138, 69, alpha: 0.14),
+        light: srgb(192, 99, 37, alpha: 0.10))
     /// Text on an accent-filled control: ink on dark (sky is light), white
     /// on light (sky-deep is dark).
     static let onAccentColor = dynamic(dark: srgb(22, 19, 17), light: .white)
@@ -71,6 +90,14 @@ enum VeloraPanel {
     static let sidebarHighlight = Color(nsColor: sidebarHighlightColor)
     static let sidebarSelection = Color(nsColor: sidebarSelectionColor)
     static let hairline = Color(nsColor: hairlineColor)
+    static let hairlineStrong = Color(nsColor: hairlineStrongColor)
+    /// Hover, quiet buttons and keycaps share the sidebar's selection fill.
+    static let selection = Color(nsColor: sidebarSelectionColor)
+    static let ink2 = Color(nsColor: ink2Color)
+    static let ink3 = Color(nsColor: ink3Color)
+    static let accentSoft = Color(nsColor: accentSoftColor)
+    static let warmInk = Color(nsColor: warmInkColor)
+    static let warmSoft = Color(nsColor: warmSoftColor)
     static let onAccent = Color(nsColor: onAccentColor)
     static let groupFill = Color(nsColor: groupFillColor)
 }
@@ -86,7 +113,8 @@ enum VeloraRadius {
     static let window: CGFloat = 18   // cosmetic only; AppKit owns the corners
 }
 
-/// Colored gradient icon tile — the sidebar's tile idiom, reusable at any size.
+/// Coloured icon tile with a white symbol: 22 pt in the sidebar (radius 6),
+/// 26 pt in the Modes rail (radius 7), 34 pt in a mode's header (radius 9).
 struct IconTile: View {
     let symbol: String
     let color: Color
@@ -94,13 +122,226 @@ struct IconTile: View {
 
     var body: some View {
         Image(systemName: symbol)
-            .font(.system(size: side * 0.48, weight: .semibold))
+            .font(.system(size: (side * 0.55).rounded(), weight: .semibold))
             .foregroundStyle(.white)
             .frame(width: side, height: side)
             .background(
-                RoundedRectangle(cornerRadius: side * 0.26, style: .continuous)
-                    .fill(color.gradient))
+                RoundedRectangle(cornerRadius: (side * 0.27).rounded(), style: .continuous)
+                    .fill(color))
             .accessibilityHidden(true)
+    }
+}
+
+/// The tile colours of the sidebar panes and the built-in modes. A custom
+/// mode takes `custom`.
+enum VeloraTileColor {
+    private static func hex(_ value: UInt32) -> Color {
+        Color(
+            .sRGB,
+            red: Double((value >> 16) & 0xFF) / 255,
+            green: Double((value >> 8) & 0xFF) / 255,
+            blue: Double(value & 0xFF) / 255)
+    }
+
+    static let modes = hex(0x0F74C5)
+    static let history = hex(0x8E4EC6)
+    static let dictionary = hex(0x30A46C)
+    static let meetings = hex(0xE5484D)
+    static let settings = hex(0x6F6E77)
+
+    static let custom = hex(0x0B6E8A)
+
+    /// A built-in mode's colour by its name, `custom` for anything else.
+    static func mode(named name: String) -> Color {
+        switch name.lowercased() {
+        case "default": return hex(0x0F74C5)
+        case "agent": return hex(0x7C3AED)
+        case "code": return hex(0x16A34A)
+        case "email": return hex(0xD97706)
+        case "message": return hex(0xE5484D)
+        case "note": return hex(0x0B6E8A)
+        case "raw": return hex(0x6F6E77)
+        // Zinc 800 disappears on the ink canvas; dark takes zinc 600.
+        case "terminal":
+            return Color(nsColor: NSColor(name: nil) { appearance in
+                appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+                    ? NSColor(srgbRed: 82 / 255, green: 82 / 255, blue: 91 / 255, alpha: 1)
+                    : NSColor(srgbRed: 39 / 255, green: 39 / 255, blue: 42 / 255, alpha: 1)
+            })
+        default: return custom
+        }
+    }
+}
+
+/// A small key hint ("⌘1"): 11 pt semibold on the selection fill with a
+/// hairline border, 20 pt tall.
+struct Kbd: View {
+    let text: String
+
+    init(_ text: String) {
+        self.text = text
+    }
+
+    var body: some View {
+        Text(text)
+            .font(.system(size: 11, weight: .semibold))
+            .foregroundStyle(VeloraPanel.ink2)
+            .lineLimit(1)
+            .fixedSize()
+            .padding(.horizontal, 5)
+            .frame(minWidth: 20, minHeight: 20, maxHeight: 20)
+            .background(
+                RoundedRectangle(cornerRadius: VeloraRadius.control, style: .continuous)
+                    .fill(VeloraPanel.selection))
+            .overlay(
+                RoundedRectangle(cornerRadius: VeloraRadius.control, style: .continuous)
+                    .strokeBorder(VeloraPanel.hairline, lineWidth: 1))
+            .accessibilityHidden(true)
+    }
+}
+
+/// A small capital tag: accent ("BUILT-IN", a History row's mode) or warm
+/// (a mode's kind, "EXPERIMENTAL"). 18 pt tall, 10.5 pt bold.
+struct VeloraTag: View {
+    enum Tone {
+        case accent
+        case warm
+    }
+
+    let text: String
+    var tone = Tone.accent
+
+    init(_ text: String, tone: Tone = .accent) {
+        self.text = text
+        self.tone = tone
+    }
+
+    var body: some View {
+        Text(text)
+            .font(.system(size: 10.5, weight: .bold))
+            .tracking(0.3)
+            .textCase(.uppercase)
+            .lineLimit(1)
+            .fixedSize()
+            .foregroundStyle(tone == .accent ? VeloraBrand.accent : VeloraPanel.warmInk)
+            .padding(.horizontal, 6)
+            .frame(height: 18)
+            .background(
+                RoundedRectangle(cornerRadius: 5, style: .continuous)
+                    .fill(tone == .accent ? VeloraPanel.accentSoft : VeloraPanel.warmSoft))
+    }
+}
+
+/// The app's segmented control: a raised track with a hairline border, the
+/// selected segment a `card` pill with a soft shadow. Use it wherever a
+/// segmented `Picker` was (a native one cannot take the track and greys its
+/// selection in an inactive window).
+///
+///     ╭─────────────────────────╮
+///     │  Off  ┃ Light ┃  Full   │   24 pt segments in a 28 pt track
+///     ╰─────────────────────────╯
+///
+///     VeloraSegmented("Cleanup", selection: $level, options: [
+///         (.off, "Off"), (.light, "Light"), (.full, "Full"),
+///     ])
+struct VeloraSegmented<Value: Hashable>: View {
+    typealias Option = (value: Value, title: String)
+
+    private let label: String
+    @Binding private var selection: Value
+    private let options: [Option]
+
+    @Environment(\.isEnabled) private var isEnabled
+
+    /// `label` names the control for VoiceOver; it is not drawn.
+    init(_ label: String, selection: Binding<Value>, options: [Option]) {
+        self.label = label
+        self._selection = selection
+        self.options = options
+    }
+
+    private static var segmentShape: RoundedRectangle {
+        RoundedRectangle(cornerRadius: 7, style: .continuous)
+    }
+
+    var body: some View {
+        HStack(spacing: 0) {
+            ForEach(Array(options.enumerated()), id: \.offset) { _, option in
+                segment(option)
+            }
+        }
+        .padding(2)
+        .veloraWell(radius: 9)
+        .fixedSize()
+        .opacity(isEnabled ? 1 : 0.45)
+        .focusable()
+        .onMoveCommand { direction in
+            switch direction {
+            case .left: step(-1)
+            case .right: step(1)
+            default: break
+            }
+        }
+        .accessibilityElement(children: .contain)
+        .accessibilityLabel(label)
+    }
+
+    private func segment(_ option: Option) -> some View {
+        let selected = option.value == selection
+        return Button {
+            selection = option.value
+        } label: {
+            Text(option.title)
+                .font(.system(size: 12.5, weight: selected ? .semibold : .regular))
+                .foregroundStyle(selected ? AnyShapeStyle(.primary) : AnyShapeStyle(VeloraPanel.ink2))
+                .lineLimit(1)
+                .padding(.horizontal, 11)
+                .frame(height: 24)
+                .background {
+                    if selected {
+                        Self.segmentShape
+                            .fill(VeloraPanel.card)
+                            .shadow(color: .black.opacity(0.12), radius: 1, y: 1)
+                    }
+                }
+                .contentShape(Self.segmentShape)
+        }
+        .buttonStyle(.plain)
+        .accessibilityAddTraits(selected ? [.isSelected] : [])
+    }
+
+    private func step(_ delta: Int) {
+        guard let index = options.firstIndex(where: { $0.value == selection }) else {
+            return
+        }
+        let next = index + delta
+        if options.indices.contains(next) {
+            selection = options[next].value
+        }
+    }
+}
+
+extension View {
+    /// The raised well a field, an editor, a chip or a preview box sits in on
+    /// a card: `raised` fill with a hairline border.
+    func veloraWell(radius: CGFloat = VeloraRadius.tile) -> some View {
+        background(
+            RoundedRectangle(cornerRadius: radius, style: .continuous)
+                .fill(VeloraPanel.raised))
+        .overlay(
+            RoundedRectangle(cornerRadius: radius, style: .continuous)
+                .strokeBorder(VeloraPanel.hairline, lineWidth: 1))
+    }
+
+    /// A card surface for content that is not a `GroupCard`: `card` fill with
+    /// a hairline border, radius 12.
+    func veloraCard(radius: CGFloat = VeloraRadius.card) -> some View {
+        background(
+            RoundedRectangle(cornerRadius: radius, style: .continuous)
+                .fill(VeloraPanel.card))
+        .overlay(
+            RoundedRectangle(cornerRadius: radius, style: .continuous)
+                .strokeBorder(VeloraPanel.hairline, lineWidth: 1))
     }
 }
 
@@ -139,10 +380,10 @@ struct KeycapsLabel: View {
                     .frame(minWidth: 24, minHeight: 24)
                     .background(
                         RoundedRectangle(cornerRadius: VeloraRadius.control, style: .continuous)
-                            .fill(Color.primary.opacity(0.06)))
+                            .fill(VeloraPanel.card))
                     .overlay(
                         RoundedRectangle(cornerRadius: VeloraRadius.control, style: .continuous)
-                            .strokeBorder(Color(nsColor: .separatorColor), lineWidth: 1))
+                            .strokeBorder(VeloraPanel.hairline, lineWidth: 1))
             }
         }
         // Primary even as a Form row's value, which LabeledContent greys:
@@ -157,7 +398,7 @@ struct KeycapsLabel: View {
 struct CardDivider: View {
     var body: some View {
         Rectangle()
-            .fill(Color(nsColor: .separatorColor).opacity(0.6))
+            .fill(VeloraPanel.hairline)
             .frame(height: 1)
     }
 }
@@ -214,7 +455,7 @@ enum WindowShellMetrics {
 }
 
 /// The one chrome both shell windows compose: glass sidebar on the left,
-/// padded detail column on the right, glow + canvas behind. Callers put a
+/// padded detail column on the right, on the plain canvas. Callers put a
 /// `PaneHeader` at the top of `detail` so the title baseline is identical
 /// by construction, not by copying padding numbers.
 struct WindowShell<Sidebar: View, Detail: View>: View {
@@ -240,8 +481,8 @@ struct WindowShell<Sidebar: View, Detail: View>: View {
                 .padding(.bottom, WindowShellMetrics.detailBottom)
                 .padding(.leading, WindowShellMetrics.detailColumnLeading)
         }
-        .background(WindowGlow())
         .background(VeloraPanel.canvas)
+        .tint(VeloraBrand.accent)
         .ignoresSafeArea()
     }
 }
@@ -400,18 +641,19 @@ private struct SidebarGlass: ViewModifier {
     }
 }
 
-/// One sidebar entry, Finder/Notes style: a monochrome SF Symbol (accent
-/// when selected, secondary otherwise) and a 13 pt title on a 32 pt row.
-/// `trailing` is for a hint such as the "⌘," keycap.
+/// One sidebar entry: a 22 pt coloured `IconTile` when `tint` is set (a
+/// monochrome SF Symbol otherwise) and a 13 pt title on a 32 pt row.
+/// `trailing` is for a hint such as the "⌘1" `Kbd`.
 ///
 ///     ┌──────────────────────────┐ 32 pt, radius 9
-///     │ ◎  General          ⌘,   │
+///     │ ▣  Modes            ⌘1   │
 ///     └──────────────────────────┘
 struct SidebarRow<Trailing: View>: View {
     let symbol: String
     let title: String
     let selected: Bool
     var focus = SidebarFocus.inactive
+    var tint: Color?
     @ViewBuilder var trailing: Trailing
 
     /// The selected row on the accent fill reads in on-accent ink.
@@ -430,16 +672,26 @@ struct SidebarRow<Trailing: View>: View {
     var body: some View {
         SidebarRowFrame(selected: selected, focus: focus) {
             HStack(spacing: VeloraSpacing.s) {
-                Image(systemName: symbol)
-                    .font(.system(size: WindowShellMetrics.symbolSize, weight: .medium))
-                    .foregroundStyle(symbolStyle)
-                    .frame(
-                        width: WindowShellMetrics.symbolWell,
-                        height: WindowShellMetrics.symbolWell)
-                    .accessibilityHidden(true)
+                if let tint {
+                    IconTile(symbol: symbol, color: tint, side: WindowShellMetrics.symbolWell)
+                } else {
+                    Image(systemName: symbol)
+                        .font(.system(size: WindowShellMetrics.symbolSize, weight: .medium))
+                        .foregroundStyle(symbolStyle)
+                        .frame(
+                            width: WindowShellMetrics.symbolWell,
+                            height: WindowShellMetrics.symbolWell)
+                        .accessibilityHidden(true)
+                }
+                // The label colour by appearance, like the fill under it.
+                // `.primary` here follows the glass's own reading of its
+                // backdrop, which drew dark titles on the dark sidebar.
                 Text(title)
-                    .font(.system(size: 13, weight: selected ? .medium : .regular))
-                    .foregroundStyle(onAccentFill ? AnyShapeStyle(VeloraPanel.onAccent) : AnyShapeStyle(.primary))
+                    .font(.system(size: 13, weight: selected ? .semibold : .regular))
+                    .foregroundStyle(
+                        onAccentFill
+                            ? AnyShapeStyle(VeloraPanel.onAccent)
+                            : AnyShapeStyle(Color(nsColor: .labelColor)))
                     .lineLimit(1)
                 Spacer(minLength: 0)
                 trailing
@@ -452,8 +704,13 @@ struct SidebarRow<Trailing: View>: View {
 }
 
 extension SidebarRow where Trailing == EmptyView {
-    init(symbol: String, title: String, selected: Bool, focus: SidebarFocus = .inactive) {
-        self.init(symbol: symbol, title: title, selected: selected, focus: focus) { EmptyView() }
+    init(
+        symbol: String, title: String, selected: Bool, focus: SidebarFocus = .inactive,
+        tint: Color? = nil
+    ) {
+        self.init(symbol: symbol, title: title, selected: selected, focus: focus, tint: tint) {
+            EmptyView()
+        }
     }
 }
 
@@ -472,15 +729,24 @@ enum SidebarFocus {
     }
 }
 
-/// A pane's 22 pt bold title with tightened tracking.
+/// A pane's title: 24 pt regular serif (New York) with tightened tracking.
+/// `size` is 22 for the Modes rail.
 struct PaneTitle: View {
     let title: String
+    var size: CGFloat = 24
 
     var body: some View {
         Text(title)
-            .font(.system(size: 22, weight: .bold))
-            .tracking(-0.4)
+            .font(VeloraFont.serif(size))
+            .tracking(-0.25)
             .lineLimit(1)
+    }
+}
+
+/// The editorial serif (the system serif, New York) every heading uses.
+enum VeloraFont {
+    static func serif(_ size: CGFloat) -> Font {
+        .system(size: size, weight: .regular, design: .serif)
     }
 }
 
@@ -540,16 +806,15 @@ struct SerifHeadline: View {
     }
 }
 
-/// The Tahoe grouped card for use outside a `Form`, drawn like a grouped
-/// Form's section so both windows share one card: an optional sentence-case
-/// header above (with an optional trailing link or caption), a radius-12
-/// card on the `groupFill` holding `GroupRow`s separated by `GroupDivider`s,
-/// and an optional footer below.
+/// The app's card: `card` fill with a 1 pt hairline border, radius 12. The
+/// optional header sits inside the card's top edge in small capitals, with
+/// an optional link or hint on its trailing edge; rows are `GroupRow`s
+/// separated by `GroupDivider`s; an optional footer sits below the card.
 ///
-///     Section               Link   13 pt semibold · 12 pt link or caption
 ///     ┌───────────────────────────┐
+///     │ SECTION              hint │  11.5 pt semibold caps · 12 pt hint
 ///     │ Label            [toggle] │  GroupRow
-///     │   ├────────────────────┤  │  GroupDivider (inset 14 both sides)
+///     │───────────────────────────│  GroupDivider
 ///     │ Label            [popup]  │
 ///     └───────────────────────────┘
 ///     Footer note.                  caption secondary (SettingsFooter)
@@ -586,42 +851,61 @@ struct GroupCard<Content: View>: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: VeloraSpacing.s) {
-            if let header {
-                HStack(alignment: .firstTextBaseline) {
-                    Text(header)
-                        .font(.system(size: 13, weight: .semibold))
-                    if let headerLink {
-                        Spacer(minLength: VeloraSpacing.s)
-                        Button(headerLink.title, action: headerLink.action)
-                            .buttonStyle(.plain)
-                            .font(.system(size: 12))
-                            .foregroundStyle(VeloraBrand.link)
-                            .modifier(HeaderLinkAccessibility(named: headerLinkAccessibility))
-                    }
-                    if let headerCaption {
-                        Spacer(minLength: VeloraSpacing.s)
-                        Text(headerCaption)
-                            .font(.system(size: 12))
-                            .foregroundStyle(.secondary)
-                            .monospacedDigit()
-                            .lineLimit(1)
-                    }
-                }
-                .padding(.horizontal, Self.labelInset)
-            }
             VStack(alignment: .leading, spacing: 0) {
+                if let header {
+                    HStack(alignment: .firstTextBaseline) {
+                        CardHeaderLabel(header)
+                        if let headerLink {
+                            Spacer(minLength: VeloraSpacing.s)
+                            Button(headerLink.title, action: headerLink.action)
+                                .buttonStyle(.plain)
+                                .font(.system(size: 12))
+                                .foregroundStyle(VeloraBrand.accent)
+                                .modifier(HeaderLinkAccessibility(named: headerLinkAccessibility))
+                        }
+                        if let headerCaption {
+                            Spacer(minLength: VeloraSpacing.s)
+                            Text(headerCaption)
+                                .font(.system(size: 12))
+                                .foregroundStyle(VeloraPanel.ink3)
+                                .monospacedDigit()
+                                .lineLimit(1)
+                        }
+                    }
+                    .padding(.top, 12)
+                    .padding(.horizontal, Self.labelInset)
+                    .padding(.bottom, 4)
+                }
                 content
             }
             .frame(maxWidth: .infinity, alignment: .leading)
-            .background(
-                RoundedRectangle(cornerRadius: VeloraRadius.card, style: .continuous)
-                    .fill(VeloraPanel.groupFill))
+            .veloraCard()
             if let footer {
                 SettingsFooter(footer)
                     .fixedSize(horizontal: false, vertical: true)
                     .padding(.horizontal, Self.labelInset)
             }
         }
+    }
+}
+
+/// A card's header label: 11.5 pt semibold capitals in secondary ink. The
+/// string stays in its own case for VoiceOver and search.
+struct CardHeaderLabel: View {
+    let title: String
+
+    init(_ title: String) {
+        self.title = title
+    }
+
+    var body: some View {
+        Text(title)
+            .font(.system(size: 11.5, weight: .semibold))
+            .tracking(0.4)
+            .textCase(.uppercase)
+            .foregroundStyle(VeloraPanel.ink2)
+            .lineLimit(1)
+            .accessibilityAddTraits(.isHeader)
     }
 }
 
@@ -641,35 +925,32 @@ private struct HeaderLinkAccessibility: ViewModifier {
     }
 }
 
-/// Hairline between two `GroupRow`s, inset 14 pt from the leading edge so
-/// it aligns with the row labels, and 14 pt from the trailing edge so it
-/// stops short of the card's edge the way a grouped Form's separator does.
+/// Hairline between two `GroupRow`s, across the card's full width.
 struct GroupDivider: View {
     var body: some View {
         CardDivider()
-            .padding(.horizontal, 14)
     }
 }
 
-/// One row of a `GroupCard`: 13 pt label with an optional 11 pt secondary
-/// sub-caption, and a trailing control. At least 42 pt tall.
+/// One row of a `GroupCard`: 13 pt medium label with an optional 12 pt
+/// secondary sub-caption, and a trailing control. At least 44 pt tall.
 struct GroupRow<Trailing: View>: View {
     let label: String
     var sub: String?
     @ViewBuilder var trailing: Trailing
 
-    private static var minHeight: CGFloat { 42 }
+    private static var minHeight: CGFloat { 44 }
     private static var inset: CGFloat { 14 }
 
     var body: some View {
         HStack(alignment: .center, spacing: VeloraSpacing.m) {
             VStack(alignment: .leading, spacing: 2) {
                 Text(label)
-                    .font(.system(size: 13))
+                    .font(.system(size: 13, weight: .medium))
                 if let sub {
                     Text(sub)
-                        .font(.system(size: 11))
-                        .foregroundStyle(.secondary)
+                        .font(.system(size: 12))
+                        .foregroundStyle(VeloraPanel.ink2)
                         .fixedSize(horizontal: false, vertical: true)
                 }
             }
@@ -688,14 +969,13 @@ extension GroupRow where Trailing == EmptyView {
     }
 }
 
-/// 28 pt glass capsule: `primary` at 10 % (16 % pressed), hairline border,
-/// 12 pt label. Dims when disabled, like `PrimaryCapsuleButtonStyle` (Modes'
+/// 28 pt quiet capsule on the selection fill (darker when pressed), 12 pt
+/// label. Dims when disabled, like `PrimaryCapsuleButtonStyle` (Modes'
 /// Delete is disabled on a built-in mode).
 struct CapsuleButtonStyle: ButtonStyle {
     @Environment(\.isEnabled) private var isEnabled
 
     private static var height: CGFloat { 28 }
-    private static var fillOpacity: Double { 0.10 }
     private static var pressedOpacity: Double { 0.16 }
     private static var disabledOpacity: Double { 0.4 }
 
@@ -715,11 +995,8 @@ struct CapsuleButtonStyle: ButtonStyle {
             .frame(height: Self.height)
             .background(
                 Self.shape
-                    .fill(Color.primary.opacity(
-                        configuration.isPressed ? Self.pressedOpacity : Self.fillOpacity)))
-            .overlay(
-                Self.shape
-                    .strokeBorder(VeloraPanel.hairline, lineWidth: 1))
+                    .fill(configuration.isPressed
+                        ? Color.primary.opacity(Self.pressedOpacity) : VeloraPanel.selection))
             .opacity(isEnabled ? 1 : Self.disabledOpacity)
             .contentShape(Self.shape)
     }

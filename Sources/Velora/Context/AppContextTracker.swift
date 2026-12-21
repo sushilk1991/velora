@@ -41,6 +41,9 @@ enum ActivationHistory {
 final class AppContextTracker {
     private var observer: NSObjectProtocol?
     private(set) var frontmost: NSRunningApplication?
+    /// Called on the main queue each time another app (never Velora) becomes
+    /// the frontmost one. The HUD's mode chip follows it.
+    var onActivate: ((NSRunningApplication) -> Void)?
 
     func start() {
         frontmost = NSWorkspace.shared.frontmostApplication
@@ -57,8 +60,9 @@ final class AppContextTracker {
             }
             // Ignore activations of Velora itself (settings/onboarding windows)
             // so context reflects the app the user will paste into.
-            if app?.processIdentifier != ProcessInfo.processInfo.processIdentifier {
+            if let app, app.processIdentifier != ProcessInfo.processInfo.processIdentifier {
                 self?.frontmost = app
+                self?.onActivate?(app)
             }
         }
     }

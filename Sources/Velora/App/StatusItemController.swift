@@ -5,14 +5,13 @@ import Foundation
 protocol StatusItemControllerDelegate: AnyObject {
     func statusItemToggleDictation()
     func statusItemReformatLast(mode: String)
-    func statusItemTransformSelection(_ preset: EditingPreset)
     func statusItemPasteLastRaw()
     func statusItemTranscribeFile()
     func statusItemCancelTranscription()
     func statusItemStartMeeting()
     func statusItemStopMeeting()
     func statusItemDiscardMeeting()
-    /// Opens the main window on Home.
+    /// Opens the main window.
     func statusItemOpenMain()
     func statusItemOpenSettings()
     func statusItemCheckPermissions()
@@ -22,7 +21,7 @@ protocol StatusItemControllerDelegate: AnyObject {
 /// The menubar presence (design brief §3): template SF Symbol that swaps per
 /// state, and a minimal menu — Start Dictation, Start Meeting Notes…, Open
 /// Velora, Reformat Last as, Transcribe Audio File…, Show Pill, Settings…,
-/// Check for Updates…, Check Permissions… (degraded only), Quit.
+/// one update line, Check Permissions… (degraded only), Quit.
 final class StatusItemController: NSObject, NSMenuDelegate {
     enum IconState {
         case idle, recording, transcribing, error
@@ -183,17 +182,6 @@ final class StatusItemController: NSObject, NSMenuDelegate {
         open.target = self
         menu.addItem(open)
 
-        let transforms = NSMenuItem(title: L10n.text("Edit selected text"), action: nil, keyEquivalent: "")
-        let transformMenu = NSMenu()
-        for preset in EditingPreset.allCases {
-            let item = NSMenuItem(title: preset.title, action: #selector(transformSelection(_:)), keyEquivalent: "")
-            item.target = self
-            item.representedObject = preset.rawValue
-            transformMenu.addItem(item)
-        }
-        transforms.submenu = transformMenu
-        menu.addItem(transforms)
-
         let recents = history.recent(limit: 1)
 
         // "Reformat Last as…" — re-run the most recent dictation's cleanup in a
@@ -272,13 +260,6 @@ final class StatusItemController: NSObject, NSMenuDelegate {
         menu.addItem(settings)
 
         addUpdateItems(to: menu)
-
-        let checkForUpdates = NSMenuItem(
-            title: L10n.text("Check for Updates…"),
-            action: #selector(checkForUpdates),
-            keyEquivalent: "")
-        checkForUpdates.target = self
-        menu.addItem(checkForUpdates)
 
         if degradedReason != nil || permissionsMissing {
             let check = NSMenuItem(
@@ -411,9 +392,10 @@ final class StatusItemController: NSObject, NSMenuDelegate {
 
     /// One menu line reflecting the updater's state, in the shared
     /// `UpdateCopy` vocabulary: an offer to update in place, live progress,
-    /// or a restart button once a verified build is staged. Falls back to
-    /// the releases page when in-place installs are impossible (dev builds,
-    /// unwritable /Applications, …).
+    /// a restart button once a verified build is staged, or "Check for
+    /// Updates…" when there is nothing newer. Falls back to the releases page
+    /// when in-place installs are impossible (dev builds, unwritable
+    /// /Applications, …).
     private func addUpdateItems(to menu: NSMenu) {
         func add(_ title: String, action: Selector?, represented: Any? = nil,
                  toolTip: String? = nil) {
@@ -448,6 +430,8 @@ final class StatusItemController: NSObject, NSMenuDelegate {
                         represented: URL(
                             string: "https://github.com/\(UpdateChecker.repoSlug)/releases/latest"),
                         toolTip: reason)
+                } else {
+                    add("Check for Updates…", action: #selector(checkForUpdates))
                 }
                 return
             }
@@ -501,11 +485,6 @@ final class StatusItemController: NSObject, NSMenuDelegate {
     @objc private func reformatLast(_ sender: NSMenuItem) {
         guard let mode = sender.representedObject as? String else { return }
         delegate?.statusItemReformatLast(mode: mode)
-    }
-
-    @objc private func transformSelection(_ item: NSMenuItem) {
-        guard let value = item.representedObject as? String, let preset = EditingPreset(rawValue: value) else { return }
-        delegate?.statusItemTransformSelection(preset)
     }
 
     @objc private func pasteLastRaw() {

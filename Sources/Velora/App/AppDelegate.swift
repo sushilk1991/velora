@@ -174,8 +174,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     /// Settings forms must agree without a notification round-trip.
     private var settingsModel: SettingsModel?
     private var mainController: MainWindowController?
-    /// The dictation phase for Home's Start/Stop button.
-    private let dictationActivity = DictationActivity()
     private var aboutController: AboutWindowController?
     private var meetingNotesController: MeetingNotesWindowController?
     private var onboardingController: OnboardingWindowController?
@@ -709,7 +707,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             recents: { [weak self] in self?.history.recent(limit: 10) ?? [] },
             toggleDictation: { [weak self] in self?.dictation.toggleFromMenu() },
             stopMeeting: { [weak self] in self?.meetingCoordinator.stopRecording() },
-            openMain: { [weak self] in self?.showMain(selecting: .home) },
+            openMain: { [weak self] in self?.showMain() },
             fixRecent: { [weak self] record in
                 HistoryViewModel.requestReveal(record.id)
                 self?.showMain(selecting: .history)
@@ -1102,9 +1100,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         return model
     }
 
-    /// The one "Velora" window (Home, History, Stats, Meetings, Dictionary,
-    /// Modes, Settings). Deep links from the menubar/HUD pick the pane and tab.
-    private func showMain(selecting pane: MainPane? = nil, settingsTab: SettingsTab? = nil) {
+    /// The one "Velora" window (Modes, History, Dictionary, Meetings,
+    /// Settings). Deep links from the menubar/HUD pick the pane and tab.
+    /// With no pane it opens on Modes, or stays where it was.
+    private func showMain(selecting pane: MainPane? = nil, settingsSection: SettingsSection? = nil) {
         if mainController == nil {
             mainController = MainWindowController(
                 model: sharedSettingsModel(),
@@ -1114,22 +1113,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 meetingCoordinator: meetingCoordinator,
                 meetingProcessor: meetingProcessor,
                 actions: MainWindowActions(
-                    toggleDictation: { [weak self] in self?.dictation.toggleFromHome() },
-                    startMeeting: { [weak self] in self?.meetingCoordinator.startManual() },
-                    openSettings: { [weak self] tab in self?.showSettings(selecting: tab) },
-                    openMeetingNotes: { [weak self] id in self?.showMeetingNotes(meetingID: id) },
-                    openMeetingSettings: { [weak self] in self?.showSettings(selecting: .advanced) },
                     openSetupAssistant: { [weak self] in
                         guard let self else { return }
                         self.showOnboarding(startingAt: self.firstMissingPermissionStep)
-                    },
-                    dictation: dictationActivity))
+                    }))
         }
-        mainController?.show(selecting: pane, settingsTab: settingsTab)
+        mainController?.show(selecting: pane, settingsSection: settingsSection)
     }
 
-    private func showSettings(selecting tab: SettingsTab? = nil) {
-        showMain(selecting: .settings, settingsTab: tab)
+    private func showSettings(selecting section: SettingsSection? = nil) {
+        showMain(selecting: .settings, settingsSection: section)
     }
 
     private func showAbout() {
@@ -1158,10 +1151,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     @objc func menuOpenMain() {
-        showMain(selecting: .home)
+        showMain()
     }
 
-    /// View › Home … Modes (⌘1–⌘6): each item carries its `MainPane`.
+    /// View › Modes … Meetings (⌘1–⌘4): each item carries its `MainPane`.
     @objc func menuShowPane(_ sender: NSMenuItem) {
         guard let pane = sender.representedObject as? MainPane else { return }
         showMain(selecting: pane)
@@ -1248,7 +1241,6 @@ extension AppDelegate: EngineSupervisorDelegate {
 
 extension AppDelegate: DictationControllerDelegate {
     func dictationController(_ controller: DictationController, didChangePhase phase: DictationController.Phase) {
-        dictationActivity.phase = phase
         switch phase {
         case .idle:
             statusController.setIconState(.idle)
@@ -1269,10 +1261,6 @@ extension AppDelegate: StatusItemControllerDelegate {
 
     func statusItemPasteLastRaw() {
         dictation.pasteLastRawOriginal()
-    }
-
-    func statusItemTransformSelection(_ preset: EditingPreset) {
-        dictation.performEditingPreset(preset)
     }
 
     func statusItemReformatLast(mode: String) {
@@ -1300,14 +1288,14 @@ extension AppDelegate: StatusItemControllerDelegate {
     }
 
     func statusItemOpenMain() {
-        showMain(selecting: .home)
+        showMain()
     }
 
-    /// The menubar check runs through Settings › General, the one surface
-    /// with a status line: "up to date" and failures land in its caption,
-    /// and a newer release opens the update window from there.
+    /// The menubar check shows its progress in the sidebar's updater line
+    /// ("Checking…", then "Up to date" or the update), and a newer release
+    /// opens the update window from the model.
     func statusItemCheckForUpdates() {
-        showSettings(selecting: .general)
+        showMain()
         sharedSettingsModel().checkForUpdatesNow()
     }
 

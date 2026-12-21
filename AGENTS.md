@@ -26,7 +26,7 @@ Mic, Accessibility, and Input Monitoring attach to `build/Velora.app`, not `.bui
 - Keep TCC grants across rebuilds: sign with this team's Developer ID, or the `Velora Dev Signing` identity from `scripts/make-signing-cert.sh`, and run `build/Velora.app`. Ad-hoc codesign reties Mic / Accessibility / Input Monitoring to a new cdhash every binary.
 - Package without shipping a version: `./scripts/make-app.sh release none`. `make app` bumps `VERSION` (patch default). Never reuse a shipped version; bump levels are in `scripts/bump-version.sh`.
 - Ship a built-in mode change to existing installs: add the old parsed JSON to `_BUILTIN_MODE_SUPERSEDED` and bump `_BUILTIN_MODES_REV` in `engine/src/velora_engine/config.py`. Files under `engine/src/velora_engine/modes_builtin/` do not overwrite `~/.velora/modes/`.
-- Keep STT on-device, and cleanup on-device by default (`docs/SPEC.md`). Ollama/CLI cleanup is opt-in, labelled, and falls back to local. Engine tests that construct STT set `VELORA_FAKE_STT=1` (`engine/tests/conftest.py`).
+- Keep STT on-device; cleanup too unless the user opts out (`docs/SPEC.md`). Engine tests that construct STT set `VELORA_FAKE_STT=1` (`engine/tests/conftest.py`).
 - Put Mac logic tests in `Sources/Velora/Selftest/Selftest.swift` and run them with `--selftest`. The DMG build compiles `Selftest/` out (`VELORA_DISTRIBUTION`), so production code must not reference it.
 - Land finished work on `main` of `sushilk1991/velora` in the same round. Unmerged branches have sat on shipped features.
 
@@ -40,7 +40,7 @@ Mic, Accessibility, and Input Monitoring attach to `build/Velora.app`, not `.bui
 
 ## Maintaining this file
 
-Keep this file for knowledge useful to almost every future agent session in this project.
+Keep this file for knowledge useful to almost every future session.
 Do not repeat what the codebase already shows; point to the authoritative file or command instead.
 Prefer rewriting or pruning existing entries over appending new ones.
 When updating this file, preserve this bar for all agents and keep entries concise.

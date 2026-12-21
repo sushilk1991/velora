@@ -24,9 +24,43 @@ enum SecondaryHotkeyRole: String, CaseIterable {
     var label: String { rawValue }
 }
 
+/// The keys that move along the mode strip, and only while a dictation key is
+/// held during a recording. Nothing else on the HUD takes a key: Tab, the
+/// digits, ↵ and Esc belong to the app in front at every other moment.
+enum HUDKey: Hashable {
+    case tab(reverse: Bool)
+    case digit(Int)
+
+    static let tabKeyCode: Int64 = 48
+    /// Top-row digits 1...9, by key code.
+    static let digitKeyCodes: [Int64: Int] = [
+        18: 1, 19: 2, 20: 3, 21: 4, 23: 5, 22: 6, 26: 7, 28: 8, 25: 9,
+    ]
+
+    /// The key `keyCode` is, with `shift` as it was held. Nil for every other key.
+    init?(keyCode: Int64, shift: Bool = false) {
+        if keyCode == Self.tabKeyCode {
+            self = .tab(reverse: shift)
+        } else if let digit = Self.digitKeyCodes[keyCode] {
+            self = .digit(digit)
+        } else {
+            return nil
+        }
+    }
+}
+
 protocol HotkeyMonitorDelegate: AnyObject {
     func hotkeyDown()
     func hotkeyUp()
+    /// A mode's own shortcut went down or up: hold-to-talk that starts the
+    /// recording in that mode.
+    func modeShortcutDown(_ mode: String)
+    func modeShortcutUp(_ mode: String)
+    /// True while a recording that may change mode is in progress.
+    var modeSwitchArmed: Bool { get }
+    /// Tab or a digit pressed while the dictation key is physically held
+    /// during such a recording. The monitor has already consumed it.
+    func modeSwitchKey(_ key: HUDKey)
     func secondaryHotkeyDown(_ role: SecondaryHotkeyRole)
     func secondaryHotkeyUp(_ role: SecondaryHotkeyRole)
     func escapePressed()
@@ -35,10 +69,17 @@ protocol HotkeyMonitorDelegate: AnyObject {
     /// A real user keystroke or click happened between dictations. Callers use
     /// this to discard any AX-opaque insertion boundary they had to remember.
     func nonHotkeyInput()
+    /// A real key went down that no hotkey or HUD key claimed.
+    func nonHotkeyKeyDown()
 }
 
 extension HotkeyMonitorDelegate {
     func inRecordingSendPressed() {}
+    func modeShortcutDown(_ mode: String) {}
+    func modeShortcutUp(_ mode: String) {}
+    var modeSwitchArmed: Bool { false }
+    func modeSwitchKey(_ key: HUDKey) {}
+    func nonHotkeyKeyDown() {}
 }
 
 /// Whether physical input since an action lease can be attributed away from
@@ -380,6 +421,28 @@ final class HotkeyMonitor {
         }
     }
 
+    /// Every mode that has a shortcut. A shortcut equal to one of Velora's own
+    /// hotkeys never matches: the global one wins.
+    var modeShortcuts: [(hotkey: Hotkey, mode: String)] = [] {
+        didSet {
+            // A shortcut held while the modes reload keeps its hold only if
+            // it still exists; otherwise the take it started is released now,
+            // not left waiting for a key-up that would be passed on.
+            guard let latched = modeShortcutLatched,
+                  !modeShortcuts.contains(where: {
+                      $0.hotkey.keyCode == latched.keyCode && $0.mode == latched.mode })
+            else { return }
+            modeShortcutLatched = nil
+            emit { $0.modeShortcutUp(latched.mode) }
+        }
+    }
+    /// The mode whose shortcut key is held down right now.
+    private var modeShortcutLatched: (keyCode: Int64, mode: String)?
+    /// HUD keys (Tab, digits, ↵, Esc) consumed on key-down, so their
+    /// autorepeat and key-up are swallowed with them and the app never sees
+    /// half a keystroke.
+    private var hudKeysLatched = Set<Int64>()
+
     private(set) var inRecordingSendActive = false
     private var activeHoldModifierMask: UInt64 = 0
     private var sendWhileRecordingLatched = false
@@ -401,6 +464,7 @@ final class HotkeyMonitor {
     private var runLoopSource: CFRunLoopSource?
     private var globalMonitor: Any?
     private var recorderObserver: NSObjectProtocol?
+    private var modesObserver: NSObjectProtocol?
     private var modifierIsDown = false
     /// Tracks an active combo press so keyUp matches even after the user
     /// releases the modifiers first.
@@ -424,6 +488,12 @@ final class HotkeyMonitor {
         guard eventTap == nil, globalMonitor == nil else { return }
         if !startEventTap() {
             startGlobalMonitor()
+        }
+        if modesObserver == nil {
+            modesObserver = NotificationCenter.default.addObserver(
+                forName: .veloraModesChanged, object: nil, queue: .main
+            ) { [weak self] _ in self?.reloadModeShortcuts() }
+            reloadModeShortcuts()
         }
         if recorderObserver == nil {
             recorderObserver = NotificationCenter.default.addObserver(
@@ -456,6 +526,10 @@ final class HotkeyMonitor {
             NotificationCenter.default.removeObserver(observer)
             recorderObserver = nil
         }
+        if let observer = modesObserver {
+            NotificationCenter.default.removeObserver(observer)
+            modesObserver = nil
+        }
         canSuppressComboEvents = false
         usingEventTap = false
         UserInputActivity.clearPressed()
@@ -482,7 +556,14 @@ final class HotkeyMonitor {
     /// eventual release sees "no change" and never emits `hotkeyUp`, stranding
     /// the recording (and the engine's `final` is then dropped downstream).
     /// Query the live modifier flags instead so the latch always matches reality.
-    private func resetLatchedState(preservePhysicallyHeldCombos: Bool = false) {
+    func resetLatchedState(preservePhysicallyHeldCombos: Bool = false) {
+        // A key-up lost while the tap was off must not leave a latch that
+        // eats the next press of that key or stops a hold-to-talk take.
+        if let latched = modeShortcutLatched, !Self.keyState(latched.keyCode) {
+            modeShortcutLatched = nil
+            emit { $0.modeShortcutUp(latched.mode) }
+        }
+        hudKeysLatched = hudKeysLatched.filter { Self.keyState($0) }
         if hotkey.isModifierOnly, let mask = Hotkey.modifierMask(forKeyCode: hotkey.keyCode) {
             let live = CGEventSource.flagsState(.combinedSessionState)
             modifierIsDown = live.rawValue & mask.rawValue != 0
@@ -664,6 +745,12 @@ final class HotkeyMonitor {
             return false
         case .keyDown:
             let isRepeat = event.getIntegerValueField(.keyboardEventAutorepeat) != 0
+            // Before the press is counted as input: a key the HUD answers is
+            // not something the app in front ever sees.
+            if !isVeloraEvent, canSuppressComboEvents,
+               interceptHUDKey(keyCode: keyCode, flags: flags, isRepeat: isRepeat) {
+                return true
+            }
             let generation = isVeloraEvent
                 || isLatchedComboRepeat(keyCode: keyCode, isRepeat: isRepeat)
                 ? nil : UserInputActivity.keyPressed(keyCode)
@@ -674,7 +761,7 @@ final class HotkeyMonitor {
                 keyCode: keyCode, flags: flags, isRepeat: isRepeat,
                 invalidateContinuation: !isVeloraEvent,
                 comboCanBeSuppressed: canSuppressComboEvents,
-                recordedGeneration: generation)
+                recordedGeneration: generation, hudKeysHandled: true)
         case .keyUp:
             if !isVeloraEvent {
                 let generation = UserInputActivity.keyReleased(keyCode)
@@ -831,7 +918,7 @@ final class HotkeyMonitor {
 
     // MARK: - Shared event interpretation
 
-    private func handleFlagsChanged(keyCode: Int64, flags: UInt64) {
+    func handleFlagsChanged(keyCode: Int64, flags: UInt64) {
         guard !suspended else { return }
         if hotkey.isModifierOnly,
            keyCode == hotkey.keyCode,
@@ -876,6 +963,9 @@ final class HotkeyMonitor {
     /// clipboard-captured edit with "Selection changed".
     func isLatchedComboRepeat(keyCode: Int64, isRepeat: Bool) -> Bool {
         guard isRepeat else { return false }
+        if hudKeysLatched.contains(keyCode) || modeShortcutLatched?.keyCode == keyCode {
+            return true
+        }
         if !hotkey.isModifierOnly, keyCode == hotkey.keyCode, comboIsDown {
             return true
         }
@@ -897,8 +987,13 @@ final class HotkeyMonitor {
         keyCode: Int64, flags: UInt64, isRepeat: Bool,
         invalidateContinuation: Bool = true,
         comboCanBeSuppressed: Bool = true,
-        recordedGeneration: UInt64? = nil
+        recordedGeneration: UInt64? = nil,
+        hudKeysHandled: Bool = false
     ) -> Bool {
+        if !hudKeysHandled, comboCanBeSuppressed,
+           interceptHUDKey(keyCode: keyCode, flags: flags, isRepeat: isRepeat) {
+            return true
+        }
         if keyCode == Self.escKeyCode {
             if !suspended {
                 emit { $0.escapePressed() }
@@ -921,6 +1016,7 @@ final class HotkeyMonitor {
         }
         // First matching role wins, so one chord never triggers two features.
         let matchedRole = SecondaryHotkeyRole.allCases.first(where: comboMatches)
+        let matchedModeShortcut = modeShortcut(matching: keyCode, flags: flags)
         let sendWhileRecordingMatches: Bool = {
             guard inRecordingSendActive,
                   let sendKey = sendWhileRecordingHotkey,
@@ -931,7 +1027,9 @@ final class HotkeyMonitor {
             let requiredFlags = (sendKey.modifiers & Hotkey.strictModifierMask) & ~activeHoldModifierMask
             return effectiveFlags == requiredFlags
         }()
-        if !comboCanBeSuppressed, hotkeyComboMatches || matchedRole != nil || sendWhileRecordingMatches {
+        if !comboCanBeSuppressed,
+           hotkeyComboMatches || matchedRole != nil || sendWhileRecordingMatches
+            || matchedModeShortcut != nil {
             if !isRepeat {
                 NSLog(
                     "Velora: combo hotkey ignored — filtering event tap unavailable")
@@ -956,6 +1054,15 @@ final class HotkeyMonitor {
            keyCode == sendKey.keyCode {
             return true
         }
+        if let latched = modeShortcutLatched, latched.keyCode == keyCode {
+            // Autorepeat of a held shortcut stays ours. A fresh press of a
+            // key still marked held means its key-up was missed: end that
+            // hold, and let this press stand on its own merits (a plain
+            // letter with other modifiers is the app's).
+            if isRepeat { return true }
+            modeShortcutLatched = nil
+            emit { $0.modeShortcutUp(latched.mode) }
+        }
         if hotkeyComboMatches {
             if !isRepeat, !comboIsDown {
                 comboIsDown = true
@@ -978,6 +1085,16 @@ final class HotkeyMonitor {
             }
             return secondaryComboIsDown[matchedRole] ?? false
         }
+        if let matchedModeShortcut {
+            if !isRepeat, modeShortcutLatched == nil {
+                modeShortcutLatched = (keyCode, matchedModeShortcut.mode)
+                NSLog(
+                    "Velora: mode shortcut matched %@ (keyCode=%lld flags=0x%llx)",
+                    matchedModeShortcut.mode, keyCode, flags)
+                emit { $0.modeShortcutDown(matchedModeShortcut.mode) }
+            }
+            return modeShortcutLatched?.keyCode == keyCode
+        }
         if sendWhileRecordingMatches, let sendKey = sendWhileRecordingHotkey {
             if !isRepeat, !sendWhileRecordingLatched {
                 sendWhileRecordingLatched = true
@@ -996,7 +1113,10 @@ final class HotkeyMonitor {
                 }
                 Self.noteTargetProcess(frontPID, generation: generation)
             }
-            if !isRepeat { emit { $0.nonHotkeyInput() } }
+            if !isRepeat {
+                emit { $0.nonHotkeyInput() }
+                emit { $0.nonHotkeyKeyDown() }
+            }
         }
         return false
     }
@@ -1023,6 +1143,92 @@ final class HotkeyMonitor {
            !sendKey.isModifierOnly,
            keyCode == sendKey.keyCode {
             sendWhileRecordingLatched = false
+            return true
+        }
+        if let latched = modeShortcutLatched, latched.keyCode == keyCode {
+            modeShortcutLatched = nil
+            emit { $0.modeShortcutUp(latched.mode) }
+            return true
+        }
+        if hudKeysLatched.remove(keyCode) != nil {
+            return true
+        }
+        return false
+    }
+
+    // MARK: - Mode keys
+
+    /// Re-reads every mode's shortcut from the mode files.
+    private func reloadModeShortcuts() {
+        ModeRuleStore.shared.reload()
+        modeShortcuts = ModeRuleStore.shared.shortcutHotkeys
+    }
+
+    /// The mode shortcut `keyCode` + `flags` is, unless it is one of Velora's
+    /// own hotkeys (those win) or a shortcut already counted for a earlier mode.
+    private func modeShortcut(
+        matching keyCode: Int64, flags: UInt64
+    ) -> (hotkey: Hotkey, mode: String)? {
+        guard !modeShortcuts.isEmpty else { return nil }
+        let global = [hotkey, sendWhileRecordingHotkey].compactMap { $0 }
+            + SecondaryHotkeyRole.allCases.compactMap { secondaryHotkeys[$0] }
+        return modeShortcuts.first { candidate in
+            !candidate.hotkey.isModifierOnly
+                && keyCode == candidate.hotkey.keyCode
+                && flags & Hotkey.strictModifierMask
+                    == candidate.hotkey.modifiers & Hotkey.strictModifierMask
+                && !global.contains(candidate.hotkey)
+        }
+    }
+
+    /// The modifier bits of the dictation key that is physically down right
+    /// now, or nil when none is. The key of a hold-to-talk recording: the main
+    /// hotkey, the second dictation hotkey, or a mode's own shortcut.
+    private var heldDictationKeyModifiers: UInt64? {
+        if modifierIsDown || comboIsDown {
+            return hotkey.modifiers & Hotkey.strictModifierMask
+        }
+        if let second = secondaryHotkeys[.alternateDictation], second != hotkey,
+           secondaryModifierIsDown[.alternateDictation] == true
+            || secondaryComboIsDown[.alternateDictation] == true {
+            return second.modifiers & Hotkey.strictModifierMask
+        }
+        if let latched = modeShortcutLatched {
+            let shortcut = modeShortcuts.first { $0.mode == latched.mode }
+            return (shortcut?.hotkey.modifiers ?? 0) & Hotkey.strictModifierMask
+        }
+        return nil
+    }
+
+    /// Moves the mode strip before the app in front can see the key.
+    ///
+    ///   dictation key held, take can switch ─▶ Tab / ⇧Tab / 1–9 move the mode
+    ///   anything else ───────────────────────▶ the app's, untouched
+    ///
+    /// Tab and the digits are consumed ONLY in the first case: hands-free
+    /// (locked) recording leaves them alone, and so does every moment after a
+    /// dictation. Returns true when the key was consumed.
+    private func interceptHUDKey(keyCode: Int64, flags: UInt64, isRepeat: Bool) -> Bool {
+        guard !suspended, let delegate else { return false }
+        if isRepeat { return hudKeysLatched.contains(keyCode) }
+        // A fresh press of a key still latched: its key-up was missed.
+        hudKeysLatched.remove(keyCode)
+        let shift = CGEventFlags.maskShift.rawValue
+        let held = heldDictationKeyModifiers
+        // Modifiers beyond the ones the dictation key itself is made of.
+        let extra = flags & Hotkey.strictModifierMask & ~(held ?? 0)
+        guard let key = HUDKey(keyCode: keyCode, shift: extra & shift != 0) else { return false }
+
+        if held != nil, delegate.modeSwitchArmed {
+            switch key {
+            case .tab:
+                // Shift is the reverse; any other extra modifier is a real chord.
+                guard extra & ~shift == 0 else { return false }
+            case .digit:
+                guard extra == 0 else { return false }
+            }
+            hudKeysLatched.insert(keyCode)
+            emit { $0.modeSwitchKey(key) }
             return true
         }
         return false

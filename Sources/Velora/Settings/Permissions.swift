@@ -4,6 +4,18 @@ import AVFoundation
 import Foundation
 import IOKit.hid
 
+/// What the Settings permissions card lists: the four grants a user can fix.
+enum PermissionKind: String, CaseIterable, Identifiable {
+    case microphone, accessibility, inputMonitoring, systemAudio
+    var id: String { rawValue }
+}
+
+/// `onUse` is a grant macOS lets an app ask for only when it starts using it
+/// and offers no public way to read first (System Audio Recording).
+enum PermissionStatus: Equatable {
+    case granted, needed, denied, onUse
+}
+
 /// TCC permission checks and System Settings deep links.
 ///
 /// Velora needs three grants:
@@ -104,6 +116,55 @@ enum Permissions {
     static func openAutomationSettings() {
         openSettings("x-apple.systempreferences:com.apple.preference.security?Privacy_Automation")
     }
+
+    // MARK: - Settings card
+
+    /// One permission row's live state, in the order the Settings card lists
+    /// them. Microphone and Input Monitoring tell "not asked yet" from
+    /// "refused"; Accessibility does not, so it is only ever Granted or Needed.
+    static func status(of kind: PermissionKind) -> PermissionStatus {
+        switch kind {
+        case .microphone:
+            switch AVCaptureDevice.authorizationStatus(for: .audio) {
+            case .authorized: return .granted
+            case .denied, .restricted: return .denied
+            default: return .needed
+            }
+        case .accessibility:
+            return accessibilityGranted ? .granted : .needed
+        case .inputMonitoring:
+            switch IOHIDCheckAccess(kIOHIDRequestTypeListenEvent) {
+            case kIOHIDAccessTypeGranted: return .granted
+            case kIOHIDAccessTypeDenied: return .denied
+            default: return .needed
+            }
+        case .systemAudio:
+            return .onUse
+        }
+    }
+
+    /// The Grant action: the system prompt for this permission.
+    static func grant(_ kind: PermissionKind, completion: @escaping () -> Void) {
+        switch kind {
+        case .microphone: requestMicrophone { _ in completion() }
+        case .accessibility: promptAccessibility(); completion()
+        case .inputMonitoring: requestInputMonitoring(); completion()
+        case .systemAudio: completion()  // asked when a meeting starts; see PermissionStatus.onUse
+        }
+    }
+
+    static func openSettings(for kind: PermissionKind) {
+        switch kind {
+        case .microphone: openMicrophoneSettings()
+        case .accessibility: openAccessibilitySettings()
+        case .inputMonitoring: openInputMonitoringSettings()
+        case .systemAudio: openScreenRecordingSettings()
+        }
+    }
+
+    /// True for a bare `swift build` binary: macOS ties its grants to the
+    /// app that launched it, not to Velora.
+    static var isDevelopmentBuild: Bool { Bundle.main.bundleURL.pathExtension != "app" }
 
     private static func openSettings(_ urlString: String) {
         guard let url = URL(string: urlString) else { return }

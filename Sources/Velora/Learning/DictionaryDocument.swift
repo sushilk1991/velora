@@ -57,6 +57,29 @@ struct DictionaryValue: Codable, Equatable, Hashable {
     }
 }
 
+/// Where an entry applies: everywhere (no mode), or only in one mode. The
+/// engine keys its per-mode tables by the lowercased mode name, so that key
+/// is the scope's identity; the name as typed is kept for display.
+enum DictionaryScope {
+    static let maximumNameLength = 240
+
+    /// The key the engine's `mode_vocabulary` / `mode_replacements` use.
+    static func key(_ name: String) -> String {
+        name.trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased(with: Locale(identifier: "en_US_POSIX"))
+    }
+
+    /// A mode name fit to scope an entry: trimmed, nonempty, no control
+    /// characters, at most a mode file's own name limit.
+    static func validated(_ name: String) throws -> String {
+        let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, trimmed.unicodeScalars.count <= maximumNameLength,
+              !trimmed.unicodeScalars.contains(where: { CharacterSet.controlCharacters.contains($0) })
+        else { throw DictionaryValidationError.invalidEntry }
+        return trimmed
+    }
+}
+
 enum DictionaryEntryKind: String, Codable, CaseIterable {
     case manualTerm = "manual_term"
     case manualReplacement = "manual_replacement"
@@ -77,6 +100,9 @@ struct DictionaryEntry: Codable, Equatable, Identifiable {
     let kind: DictionaryEntryKind
     let writeAs: String
     let heardAs: String?
+    /// The mode this entry is limited to, as typed; nil applies everywhere.
+    /// Only added words and rules can be scoped.
+    let mode: String?
     let epoch: Int
     let revision: Int
     let generation: Int
@@ -85,6 +111,9 @@ struct DictionaryEntry: Codable, Equatable, Identifiable {
     let deleted: Bool
 
     var id: String { logicalKey }
+
+    /// The lowercased mode name the engine keys this entry's table by.
+    var scopeKey: String? { mode.map(DictionaryScope.key) }
 
     var namespace: DictionaryNamespace {
         switch kind {
@@ -99,6 +128,7 @@ struct DictionaryEntry: Codable, Equatable, Identifiable {
         case kind
         case writeAs = "write_as"
         case heardAs = "heard_as"
+        case mode
         case epoch
         case revision
         case generation
@@ -112,6 +142,7 @@ struct DictionaryEntry: Codable, Equatable, Identifiable {
         kind: DictionaryEntryKind,
         writeAs: String,
         heardAs: String?,
+        mode: String?,
         epoch: Int,
         revision: Int,
         generation: Int,
@@ -121,15 +152,21 @@ struct DictionaryEntry: Codable, Equatable, Identifiable {
     ) throws {
         let written = try DictionaryValue(writeAs)
         let heard = try heardAs.map(DictionaryValue.init)
+        let scope = try mode.map(DictionaryScope.validated)
         guard !deviceID.isEmpty, epoch >= 0, revision >= 0, generation >= 0 else {
             throw DictionaryValidationError.invalidEntry
         }
-        let expectedKey = Self.makeLogicalKey(kind: kind, writeAs: written, heardAs: heard)
+        if scope != nil, kind != .manualTerm, kind != .manualReplacement {
+            throw DictionaryValidationError.invalidEntry
+        }
+        let expectedKey = Self.makeLogicalKey(
+            kind: kind, writeAs: written, heardAs: heard, scopeKey: scope.map(DictionaryScope.key))
         guard expectedKey == logicalKey else { throw DictionaryValidationError.invalidEntry }
         self.logicalKey = logicalKey
         self.kind = kind
         self.writeAs = written.text
         self.heardAs = heard?.text
+        self.mode = scope
         self.epoch = epoch
         self.revision = revision
         self.generation = generation
@@ -141,6 +178,7 @@ struct DictionaryEntry: Codable, Equatable, Identifiable {
     static func manual(
         writeAs: String,
         heardAs: String? = nil,
+        mode: String? = nil,
         deviceID: String,
         at date: Date,
         epoch: Int = 0,
@@ -150,11 +188,14 @@ struct DictionaryEntry: Codable, Equatable, Identifiable {
         let written = try DictionaryValue(writeAs)
         let heard = try heardAs.map(DictionaryValue.init)
         let kind: DictionaryEntryKind = heard == nil ? .manualTerm : .manualReplacement
+        let scope = try mode.map(DictionaryScope.validated)
         return try DictionaryEntry(
-            logicalKey: makeLogicalKey(kind: kind, writeAs: written, heardAs: heard),
+            logicalKey: makeLogicalKey(
+                kind: kind, writeAs: written, heardAs: heard, scopeKey: scope.map(DictionaryScope.key)),
             kind: kind,
             writeAs: written.text,
             heardAs: heard?.text,
+            mode: scope,
             epoch: epoch,
             revision: revision,
             generation: generation,
@@ -177,10 +218,11 @@ struct DictionaryEntry: Codable, Equatable, Identifiable {
         let heard = try DictionaryValue(wrong)
         let kind: DictionaryEntryKind = soft ? .learnedSoft : .learnedHard
         return try DictionaryEntry(
-            logicalKey: makeLogicalKey(kind: kind, writeAs: written, heardAs: heard),
+            logicalKey: makeLogicalKey(kind: kind, writeAs: written, heardAs: heard, scopeKey: nil),
             kind: kind,
             writeAs: written.text,
             heardAs: heard.text,
+            mode: nil,
             epoch: epoch,
             revision: revision,
             generation: generation,
@@ -201,10 +243,11 @@ struct DictionaryEntry: Codable, Equatable, Identifiable {
         let written = try DictionaryValue(term)
         let kind: DictionaryEntryKind = banned ? .autoBan : .autoTerm
         return try DictionaryEntry(
-            logicalKey: makeLogicalKey(kind: kind, writeAs: written, heardAs: nil),
+            logicalKey: makeLogicalKey(kind: kind, writeAs: written, heardAs: nil, scopeKey: nil),
             kind: kind,
             writeAs: written.text,
             heardAs: nil,
+            mode: nil,
             epoch: epoch,
             revision: revision,
             generation: generation,
@@ -219,6 +262,7 @@ struct DictionaryEntry: Codable, Equatable, Identifiable {
             kind: kind,
             writeAs: writeAs,
             heardAs: heardAs,
+            mode: mode,
             epoch: epoch,
             revision: revision + 1,
             generation: generation,
@@ -230,13 +274,15 @@ struct DictionaryEntry: Codable, Equatable, Identifiable {
     func readding(writeAs: String, deviceID: String, at date: Date) throws -> DictionaryEntry {
         let written = try DictionaryValue(writeAs)
         let expected = Self.makeLogicalKey(
-            kind: kind, writeAs: written, heardAs: try heardAs.map(DictionaryValue.init))
+            kind: kind, writeAs: written, heardAs: try heardAs.map(DictionaryValue.init),
+            scopeKey: scopeKey)
         guard expected == logicalKey else { throw DictionaryValidationError.logicalKeyChanged }
         return try DictionaryEntry(
             logicalKey: logicalKey,
             kind: kind,
             writeAs: written.text,
             heardAs: heardAs,
+            mode: mode,
             epoch: epoch + 1,
             revision: 1,
             generation: generation,
@@ -248,13 +294,15 @@ struct DictionaryEntry: Codable, Equatable, Identifiable {
     func revising(writeAs: String, deviceID: String, at date: Date) throws -> DictionaryEntry {
         let written = try DictionaryValue(writeAs)
         let expected = Self.makeLogicalKey(
-            kind: kind, writeAs: written, heardAs: try heardAs.map(DictionaryValue.init))
+            kind: kind, writeAs: written, heardAs: try heardAs.map(DictionaryValue.init),
+            scopeKey: scopeKey)
         guard expected == logicalKey else { throw DictionaryValidationError.logicalKeyChanged }
         return try DictionaryEntry(
             logicalKey: logicalKey,
             kind: kind,
             writeAs: written.text,
             heardAs: heardAs,
+            mode: mode,
             epoch: epoch,
             revision: revision + 1,
             generation: generation,
@@ -269,6 +317,7 @@ struct DictionaryEntry: Codable, Equatable, Identifiable {
             kind: kind,
             writeAs: writeAs,
             heardAs: heardAs,
+            mode: mode,
             epoch: epoch,
             revision: revision,
             generation: generation,
@@ -284,6 +333,7 @@ struct DictionaryEntry: Codable, Equatable, Identifiable {
             kind: values.decode(DictionaryEntryKind.self, forKey: .kind),
             writeAs: values.decode(String.self, forKey: .writeAs),
             heardAs: values.decodeIfPresent(String.self, forKey: .heardAs),
+            mode: values.decodeIfPresent(String.self, forKey: .mode),
             epoch: values.decode(Int.self, forKey: .epoch),
             revision: values.decode(Int.self, forKey: .revision),
             generation: values.decode(Int.self, forKey: .generation),
@@ -292,10 +342,13 @@ struct DictionaryEntry: Codable, Equatable, Identifiable {
             deleted: values.decode(Bool.self, forKey: .deleted))
     }
 
+    /// Global entries keep the original `kind:match` key. A scoped entry adds
+    /// `@scope`, so the same phrase can live once everywhere and once per mode.
     private static func makeLogicalKey(
         kind: DictionaryEntryKind,
         writeAs: DictionaryValue,
-        heardAs: DictionaryValue?
+        heardAs: DictionaryValue?,
+        scopeKey: String?
     ) -> String {
         let matchValue: String
         switch kind {
@@ -304,7 +357,8 @@ struct DictionaryEntry: Codable, Equatable, Identifiable {
         case .manualTerm, .autoTerm, .autoBan:
             matchValue = writeAs.normalized
         }
-        return "\(kind.rawValue):\(matchValue)"
+        guard let scopeKey else { return "\(kind.rawValue):\(matchValue)" }
+        return "\(kind.rawValue)@\(scopeKey):\(matchValue)"
     }
 }
 
@@ -320,6 +374,11 @@ struct DictionaryDocument: Codable, Equatable {
     private enum CodingKeys: String, CodingKey {
         case schemaVersion = "schema_version"
         case entries
+        /// Mode-scoped entries. A separate key, not more `entries`: a Velora
+        /// from before scopes validates every element of `entries` and rejects
+        /// the whole document on one it does not know, but ignores a key it
+        /// does not read. It then simply does not see these entries.
+        case scopedEntries = "scoped_entries"
         case clearGenerations = "clear_generations"
         case clearModifiedAt = "clear_modified_at"
     }
@@ -425,7 +484,9 @@ struct DictionaryDocument: Codable, Equatable {
     init(from decoder: Decoder) throws {
         let values = try decoder.container(keyedBy: CodingKeys.self)
         schemaVersion = try values.decode(Int.self, forKey: .schemaVersion)
-        entries = Self.collapsed(try values.decode([DictionaryEntry].self, forKey: .entries))
+        let scoped = try values.decodeIfPresent([DictionaryEntry].self, forKey: .scopedEntries) ?? []
+        guard scoped.allSatisfy({ $0.mode != nil }) else { throw DictionaryValidationError.invalidEntry }
+        entries = Self.collapsed(try values.decode([DictionaryEntry].self, forKey: .entries) + scoped)
         let wireGenerations = try values.decodeIfPresent(
             [String: Int].self, forKey: .clearGenerations) ?? [:]
         let decodedGenerations: [DictionaryNamespace: Int] = Dictionary(
@@ -446,7 +507,10 @@ struct DictionaryDocument: Codable, Equatable {
     func encode(to encoder: Encoder) throws {
         var values = encoder.container(keyedBy: CodingKeys.self)
         try values.encode(schemaVersion, forKey: .schemaVersion)
-        try values.encode(entries.sorted { $0.logicalKey < $1.logicalKey }, forKey: .entries)
+        let sorted = entries.sorted { $0.logicalKey < $1.logicalKey }
+        try values.encode(sorted.filter { $0.mode == nil }, forKey: .entries)
+        let scoped = sorted.filter { $0.mode != nil }
+        if !scoped.isEmpty { try values.encode(scoped, forKey: .scopedEntries) }
         try values.encode(Dictionary(uniqueKeysWithValues: clearGenerations.map {
             ($0.key.rawValue, $0.value)
         }), forKey: .clearGenerations)

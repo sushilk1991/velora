@@ -697,12 +697,21 @@ final class DictationController: NSObject {
     /// duplicate `final` re-inserting text now that the phase guard is loose.
     private var consumedSessionID: String?
     private var sessionContext: AppContext?
+    /// Mode picks, the Retry window, the rule offer, and what the take captured.
+    private var modeSwitch = ModeSwitchState()
+    #if !VELORA_DISTRIBUTION
+    /// Selftest: sees the mode a Retry was asked for.
+    var selftestRetryRequested: ((String) -> Void)?
+    #endif
+    private let ruleLedger = RuleOfferLedger()
+    private let clipboardWatcher = ClipboardChangeWatcher()
+    private var standbyRead = 0
+    private var modesObserver: NSObjectProtocol?
     /// Captured by `startRecording`; the final reads this, never the apps
     /// in front at the time.
     private var sessionIntent = DictationIntent(delivery: .frontApp, startedInVelora: false)
     private var sessionDeliveryPreference: DictationDelivery = .pasteAndKeep
     private var sessionShowsLiveWords = false
-    private var activeEditingPreset: EditingPreset?
     /// The delivery Retry replays: the last start asked for, set before the
     /// refusals that offer Retry. `sessionIntent` is set only once a take
     /// passes them, so a refused Home start would otherwise retry into the
@@ -926,6 +935,7 @@ final class DictationController: NSObject {
             self?.resumeTranscribeWatchdog()
         }
         hud.model.onRetry = { [weak self] in self?.retryFromError() }
+        wireModeSwitching()
         hud.model.onActionTargetOpen = { [weak self] id in
             self?.openActionTarget(id: id)
         }
@@ -945,6 +955,7 @@ final class DictationController: NSObject {
     }
 
     deinit {
+        if let modesObserver { NotificationCenter.default.removeObserver(modesObserver) }
         glossarySession.cancel()
         if let externalInsertionObserver {
             NotificationCenter.default.removeObserver(externalInsertionObserver)
@@ -993,23 +1004,6 @@ final class DictationController: NSObject {
         case .transcribing, .editing:
             break
         }
-    }
-
-    /// Home's "Start/Stop Dictation": stops and cancels like the menubar
-    /// item, but a take it starts is clipboard-only (`DictationIntent`), as
-    /// its tooltip says. A take it stops ends with Velora in front on
-    /// purpose, so one started in another app is copied without the "Focus
-    /// changed" warning.
-    func toggleFromHome() {
-        guard phase == .idle else {
-            if isRecording {
-                sessionIntent.stoppedInVelora = true
-            }
-            toggleFromMenu()
-            return
-        }
-
-        startRecording(locked: true, delivery: .clipboardOnly)
     }
 
     // MARK: - Action Mode
@@ -1536,7 +1530,6 @@ final class DictationController: NSObject {
     /// never pasted text. Scope safety is structural: only the captured
     /// selection can ever be replaced, and only in its origin app.
     func beginEditSession(locked: Bool) {
-        activeEditingPreset = nil
         guard phase == .idle else { return }
         guard config.voiceEdit else { return }
         guard !secureInputActive() else {
@@ -1574,40 +1567,9 @@ final class DictationController: NSObject {
             locked: locked)
     }
 
-    /// Explicit transformations reuse Voice Edit's exact-selection replacement.
-    /// No microphone is opened for a preset.
-    func performEditingPreset(_ preset: EditingPreset) {
-        guard !terminating, phase == .idle, pendingEdit == nil, sublimeCaptureID == nil,
-              sublimeApplyID == nil, streamCancellation == nil,
-              actionsStorage?.isRunning != true else {
-            showNotice(symbol: "hourglass", message: "Velora is busy")
-            return
-        }
-        guard supervisor.isReady, !secureInputActive() else {
-            showError("Writing engine or selection is unavailable")
-            return
-        }
-        let generation = UserInputActivity.selectionSnapshot()
-        let app = NSWorkspace.shared.frontmostApplication ?? contextTracker.frontmost
-        guard let selection = ScreenContext.selectedText(of: app),
-              selection.text.unicodeScalars.count <= Self.maximumEditScalars else {
-            showError("Select editable text first")
-            errorRetryAction = { [weak self] in self?.performEditingPreset(preset) }
-            return
-        }
-        activeEditingPreset = preset
-        hud.model.recordingStart = nil
-        hud.model.levels.reset()
-        hud.model.beginSession(context: HUDSessionContext(appIcon: app?.icon, modeName: preset.title))
-        hud.transition(to: .transcribing)
-        sendEditCommand(selection: selection, bundleID: app?.bundleIdentifier,
-            instruction: preset.instruction, kind: .voiceEdit, inputGeneration: generation)
-    }
-
     /// Proofreads the exact current selection in one step. This path never
     /// starts audio capture or invokes the speech model.
     private func beginProofreadSession() {
-        activeEditingPreset = nil
         guard config.proofreadEnabled, !terminating else { return }
         guard !StreamInteractionGate.selectionEditIsBusy(
             phaseIsIdle: phase == .idle,
@@ -2547,8 +2509,7 @@ final class DictationController: NSObject {
                 }
             },
             voiceEdit: { [weak self] in
-                if let preset = self?.activeEditingPreset { self?.performEditingPreset(preset) }
-                else { self?.beginEditSession(locked: true) }
+                self?.beginEditSession(locked: true)
             },
             proofread: { [weak self] in
                 self?.beginProofreadSession()
@@ -2558,14 +2519,15 @@ final class DictationController: NSObject {
     // MARK: - Recording lifecycle
 
     @discardableResult
-    private func startRecording(
+    func startRecording(
         locked: Bool, explicitMode: String? = nil, external: Bool = false,
         hudLabel: String? = nil, streamTyping: Bool = false,
         livePreview: Bool = false,
         autoSend: Bool = false,
         targetAppOverride: NSRunningApplication? = nil,
         contextPolicy: RecordingContextPolicy = .ordinary,
-        delivery: DictationIntent.Delivery = .frontApp
+        delivery: DictationIntent.Delivery = .frontApp,
+        modeOverride: String? = nil
     ) -> Bool {
         guard !terminating, phase == .idle else { return false }
         let ordinaryTake = !external && !streamTyping && hudLabel == nil && explicitMode == nil
@@ -2634,6 +2596,12 @@ final class DictationController: NSObject {
         // after the coordinator verifies the pause.
         playback.apply(playbackPlan())
 
+        // A new take owns the pill: the strip, the rule offer and the Retry
+        // window belong to the one before it.
+        dismissModeSurfaces()
+        let pickedBeforeStart = modeSwitch.pendingPick
+        modeSwitch.pendingPick = nil
+
         sessionID = UUID().uuidString
         stopTiming = nil
         protectedLateFinalSessionID = nil
@@ -2690,15 +2658,22 @@ final class DictationController: NSObject {
             : AppContext(
                 bundleID: targetApp?.bundleIdentifier,
                 appName: targetApp?.localizedName)
+        var pageURL: URL?
         if !external {
             enriched.entities = Self.recordingEntities(policy: contextPolicy) {
-                ScreenContext.entities(
+                let read = ScreenContext.entitiesAndURL(
                     for: targetApp,
                     category: ModeCategory.category(
                         forBundleID: enriched.bundleID))
+                pageURL = read.url
+                return read.entities
             }
         }
         sessionContext = enriched
+        let modeStart = beginModeSwitching(
+            ordinary: ordinaryTake, bundleID: enriched.bundleID, entities: enriched.entities,
+            pageURL: pageURL, targetApp: targetApp,
+            pick: modeOverride ?? pickedBeforeStart)
         if !enriched.entities.isEmpty {
             // Log only types/count — never the values (subject lines, names,
             // page titles are private and would persist in the unified log).
@@ -2722,17 +2697,22 @@ final class DictationController: NSObject {
         }()
         hud.model.beginSession(context: HUDSessionContext(
             appIcon: targetApp?.icon,
+            appID: enriched.bundleID,
             modeName: hudLabel ?? explicitMode
+                ?? modeStart.chipName
                 ?? ModeApplicationIndex.shared.modeName(forBundleID: sessionContext?.bundleID)
                 ?? ModeCategory.displayName(
                     forBundleID: sessionContext?.bundleID,
                     // Detected web app (Gmail, Notion…): the chip mirrors the
                     // engine's site→mode refinement instead of saying "Browser".
                     siteSlug: enriched.entities.first { $0.type == "site" }?.value),
+            siteName: hudLabel == nil && explicitMode == nil ? modeStart.siteName : nil,
             livePreview: livePreview || sessionShowsLiveWords,
             autoSend: autoSend,
             autoSendGuarded: autoSendGuarded,
-            sendShortcutLabel: inRecordingSendLabel))
+            sendShortcutLabel: inRecordingSendLabel,
+            switchable: ordinaryTake))
+        hud.model.contextBadges = modeStart.badges
 
         NSLog(
             "Velora: engine start session=%@ target=%@",
@@ -2745,6 +2725,14 @@ final class DictationController: NSObject {
         if let explicitMode {
             var payload = startCommand["context"] as? [String: Any] ?? [:]
             payload["mode"] = explicitMode
+            startCommand["context"] = payload
+        }
+        if !modeStart.payload.isEmpty || modeSwitch.override != nil {
+            var payload = startCommand["context"] as? [String: Any] ?? [:]
+            for (key, value) in modeStart.payload { payload[key] = value }
+            // A pick made before the take (the idle pill, a mode's shortcut)
+            // is explicit from the first chunk, so streaming cleanup runs in it.
+            if let pick = modeSwitch.override { payload["mode"] = pick }
             startCommand["context"] = payload
         }
         if ordinaryTake, let route = KeyboardLanguageRouting.context(config: config) {
@@ -2888,7 +2876,13 @@ final class DictationController: NSObject {
         if !glossary.isEmpty {
             stopCmd["entities"] = glossary.map { $0.payload }
         }
+        // A mode picked during the take: the engine cleans the whole take in
+        // it. Only this dictation; the next resolves on its own.
+        if let pick = modeSwitch.override {
+            stopCmd["mode"] = pick
+        }
         let stoppedSession = sessionID
+        lockModeChip()
         hud.transition(to: .transcribing)
         phase = .transcribing
         capture.stop { [weak self] in
@@ -3216,12 +3210,12 @@ final class DictationController: NSObject {
             guard session == sessionID, phase != .idle, session != cancelledSessionID else { return }
             let previous = hud.model.sessionContext
             hud.model.routeStatus = fallback ?? "Speech language: " + language
-            hud.model.sessionContext = HUDSessionContext(appIcon: previous?.appIcon,
-                modeName: fallback == nil ? (previous?.modeName ?? "Default") + " · " + String(language.prefix(12)) : "Model fallback",
-                livePreview: previous?.livePreview ?? false,
-                autoSend: previous?.autoSend ?? false,
-                autoSendGuarded: previous?.autoSendGuarded ?? false,
-                sendShortcutLabel: previous?.sendShortcutLabel)
+            modeSwitch.routeFallback = fallback != nil
+            modeSwitch.routeSuffix = fallback == nil ? " · " + String(language.prefix(12)) : nil
+            if let previous {
+                hud.model.sessionContext = previous.with(
+                    modeName: routedChipName(base: modeSwitch.effective ?? previous.modeName))
+            }
             if fallback != nil { ActivityStore.shared.record(.modelFallback) }
 
         case .partial(let session, let text, let confirmed, let tentative):
@@ -3275,7 +3269,7 @@ final class DictationController: NSObject {
         case .final(
             let session, let text, let raw, let mode, let cleanupMs,
             let cleanupWallMs, let cleanupApplied, let totalMs, let audio,
-            let autoStopped, let gapCount, let gapSeconds, _
+            let autoStopped, let gapCount, let gapSeconds, let contextUsed
         ):
             if let idx = inFlightSendSegments.firstIndex(where: { $0.session == session }) {
                 let segment = inFlightSendSegments.remove(at: idx)
@@ -3307,6 +3301,9 @@ final class DictationController: NSObject {
                 return
             }
             logStopStage(.finalReceived, session: session)
+            // The engine says which context it actually used; trust it over
+            // the guess made at the start of the take.
+            hud.model.contextBadges = HUDContextBadges(contextUsed: contextUsed)
             failedWindowCount = gapCount
             failedWindowS = gapSeconds
             if graceSessionID == session {
@@ -3483,6 +3480,11 @@ final class DictationController: NSObject {
                     id: id, raw: raw, text: text, mode: mode,
                     sttMs: sttMs, cleanupMs: cleanupMs,
                     cleanupApplied: cleanupApplied, cleanupWallMs: cleanupWallMs)
+            } else if let id, modeSwitch.pendingRetry?.historyID == id {
+                applyRetryResult(
+                    id: id, raw: raw, text: text, mode: mode,
+                    sttMs: sttMs, cleanupMs: cleanupMs,
+                    cleanupApplied: cleanupApplied, cleanupWallMs: cleanupWallMs)
             }
 
         case .reprocessFailed(let id, let error, _):
@@ -3490,6 +3492,11 @@ final class DictationController: NSObject {
                 showNotice(
                     symbol: "waveform.badge.exclamationmark",
                     message: "Audio saved. Retry in History")
+                break
+            }
+            if let id, modeSwitch.pendingRetry?.historyID == id {
+                modeSwitch.pendingRetry = nil
+                showError("Retry failed: \(error)")
                 break
             }
             guard let id, pendingReformat?.id == id else { break }
@@ -3761,6 +3768,10 @@ final class DictationController: NSObject {
         if isAutoSendSession {
             autoSendSession = nil
         }
+        // What this take was dictated in, read before anything can end it.
+        let pickedMode = modeSwitch.override
+        let modeAutoSends = ordinaryDictationSession == sessionID
+            && ModeRuleStore.shared.choice(named: mode)?.autoSend == true
 
         if let request = externalRequest, request.session == sessionID {
             let durationMs = recordingDurationMs ?? elapsedRecordingMs
@@ -4030,7 +4041,7 @@ final class DictationController: NSObject {
 
         let session = sessionID
         let autoSendDecision = AutoSendPolicy.decide(
-            requested: isAutoSendSession,
+            requested: isAutoSendSession || modeAutoSends,
             deliveryMode: sessionDeliveryPreference,
             targetBundleID: context?.bundleID,
             targetAppName: context?.appName,
@@ -4063,6 +4074,9 @@ final class DictationController: NSObject {
 
             switch autoSendDecision {
             case .skipped:
+                self.noteVerifiedInsertion(
+                    text: text, session: session, context: context,
+                    mode: mode, pickedMode: pickedMode, hasAudio: audio != nil)
                 if self.failedWindowCount > 0 {
                     self.showNotice(
                         symbol: "exclamationmark.triangle.fill",
@@ -4093,6 +4107,7 @@ final class DictationController: NSObject {
                 DispatchQueue.main.asyncAfter(deadline: .now() + settle) { [weak self] in
                     guard let self else { return }
                     let safeToSend = UserInputActivity.selectionSnapshot() == generationBeforeSettle
+                        && !self.secureInputActive()
                         && TextInserter.deliveryAllowed(
                             targetBundleID: context?.bundleID,
                             targetElement: expectedTargetElement)
@@ -4659,6 +4674,7 @@ final class DictationController: NSObject {
             guard let self, self.hud.model.state == .inserted else { return }
             self.hud.model.recordingStart = nil
             self.hud.transition(to: .hidden(.success))
+            self.presentRuleOfferIfDue()
             self.flushDeferredLearnedToastIfPossible()
         }
     }
@@ -4670,6 +4686,9 @@ extension DictationController: HotkeyMonitorDelegate {
     func nonHotkeyInput() {
         inserter.resetContinuationContext()
         clearSublimeCapture()
+        // A click outside the HUD ends the Retry window; one on the strip or
+        // the pill is how it is answered.
+        if !hud.pointerIsOverHUD { endRetryWindow() }
         // Sublime validates the exact view, selection, text, and buffer revision
         // when applying. Do not discard that stronger identity here: a click on
         // Velora's non-activating HUD is also observed as global mouse input.
@@ -4678,7 +4697,7 @@ extension DictationController: HotkeyMonitorDelegate {
     /// V-02: fire-and-forget prewarm on key-down (capped at 1/s) so a
     /// hibernated writing model wakes and warms its prefix while the user speaks.
     private func sendPrewarmIfNeeded() {
-        guard supervisor.state == .ready,
+        guard supervisor.isReady,
               prewarmThrottle.shouldSend(at: ProcessInfo.processInfo.systemUptime)
         else { return }
         let frontmost = contextTracker.frontmost ?? NSWorkspace.shared.frontmostApplication
@@ -4736,6 +4755,12 @@ extension DictationController: HotkeyMonitorDelegate {
 
     func hotkeyUp() {
         guard config.hotkeyMode == .hold else { return }
+        releaseHeldKey()
+    }
+
+    /// The hold-to-talk release: a long hold ends the take, a short tap locks
+    /// it on. Shared by the main hotkey and a mode's own shortcut.
+    private func releaseHeldKey() {
         let heldFor = hotkeyDownAt.map { -$0.timeIntervalSinceNow } ?? 0
         if case .starting(locked: false) = phase {
             if heldFor >= Self.tapThreshold {
@@ -4754,6 +4779,49 @@ extension DictationController: HotkeyMonitorDelegate {
             NSLog("Velora: tap (%.0f ms) — recording locked on", heldFor * 1000)
             phase = .recording(locked: true)
         }
+    }
+
+    // MARK: Mode keys (delegate)
+
+    func modeShortcutDown(_ mode: String) {
+        guard sublimeApplyID == nil else { return }
+        if phase == .transcribing { resetIfStuckTranscribing() }
+        switch phase {
+        case .idle:
+            guard let shortcut = ModeRuleStore.shared.shortcutHotkeys
+                .first(where: { $0.mode.caseInsensitiveCompare(mode) == .orderedSame })
+            else { return }
+            hotkeyDownAt = Date()
+            activeRecordingHoldModifierMask = shortcut.hotkey.modifiers & Hotkey.strictModifierMask
+            sendPrewarmIfNeeded()
+            startRecording(locked: false, modeOverride: mode)
+        case .recording(locked: true):
+            stopAndTranscribe()
+        case .starting(locked: true):
+            cancel()
+        default:
+            break
+        }
+    }
+
+    func modeShortcutUp(_ mode: String) {
+        releaseHeldKey()
+    }
+
+    var modeSwitchArmed: Bool { isModeSwitchEligible }
+
+    func modeSwitchKey(_ key: HUDKey) {
+        guard isModeSwitchEligible,
+              let target = ModeSwitchKeys.target(
+                for: key, order: ModeRuleStore.shared.switchOrder, current: modeSwitch.effective)
+        else { return }
+        chooseMode(target.name)
+    }
+
+    /// Any key-down ends the Retry window and closes its strip; the key
+    /// reaches the app untouched.
+    func nonHotkeyKeyDown() {
+        endRetryWindow()
     }
 
     func secondaryHotkeyDown(_ role: SecondaryHotkeyRole) {
@@ -5512,3 +5580,497 @@ extension DictationController: HotkeyMonitorDelegate {
         }
     }
 }
+
+// MARK: - Mode switching (0.44)
+
+/// What `startRecording` takes from the mode decision: the chip's words, the
+/// badges, and the fields added to `start.context`.
+struct ModeStartResult {
+    var chipName: String?
+    var siteName: String?
+    var badges: HUDContextBadges
+    var payload: [String: String]
+}
+
+extension DictationController {
+    /// A take of ordinary dictation that can still change mode.
+    fileprivate var isModeSwitchEligible: Bool {
+        switch phase {
+        case .starting, .recording: break
+        default: return false
+        }
+        return ordinaryDictationSession == sessionID
+            && actionSession == nil && editSession == nil && streamSession == nil
+            && externalRequest == nil
+    }
+
+    fileprivate func wireModeSwitching() {
+        hud.model.onChipTap = { [weak self] in self?.chipTapped() }
+        hud.model.onStripPick = { [weak self] id in self?.stripPicked(id) }
+        hud.model.onStripHover = { [weak self] over in self?.modeSwitch.stripHovered = over }
+        hud.model.onRuleOffer = { [weak self] accepted in self?.answerRuleOffer(accepted) }
+        hud.model.onPointerOverStandby = { [weak self] over in self?.pointerOverStandbyChanged(over) }
+        // An app switch moves the chip by the app's rule. The page behind a
+        // browser is read only once the pointer is on the pill (below), so
+        // switching to Chrome costs no Apple Event.
+        contextTracker.onActivate = { [weak self] app in
+            if let window = self?.modeSwitch.retry, window.bundleID != app.bundleIdentifier {
+                self?.endRetryWindow()
+            }
+            self?.refreshStandbyChip(readPage: false)
+        }
+        modesObserver = NotificationCenter.default.addObserver(
+            forName: .veloraModesChanged, object: nil, queue: .main
+        ) { [weak self] _ in
+            ModeRuleStore.shared.reload()
+            self?.syncClipboardWatcher()
+            self?.refreshStandbyChip(readPage: false)
+        }
+        syncClipboardWatcher()
+    }
+
+    /// The pasteboard is watched only while some mode asks for the clipboard.
+    fileprivate func syncClipboardWatcher() {
+        clipboardWatcher.setRunning(ModeRuleStore.shared.modes.contains { $0.contextClipboard })
+    }
+
+    // MARK: Start of a take
+
+    /// Resolves the mode this take gets, applies a pick made beforehand, and
+    /// reads the context that mode asks for.
+    fileprivate func beginModeSwitching(
+        ordinary: Bool, bundleID: String?, entities: [ContextEntity], pageURL: URL?,
+        targetApp: NSRunningApplication?, pick: String?
+    ) -> ModeStartResult {
+        let rules = ModeRuleStore.shared
+        let slug = entities.first { $0.type == "site" }?.value
+        let resolution = rules.resolve(
+            bundleID: bundleID, siteSlug: slug, url: pageURL?.absoluteString)
+        modeSwitch.endTake()
+        modeSwitch.autoMode = resolution?.mode.name
+        modeSwitch.autoSite = resolution?.source == .site
+            ? ModeRules.siteDisplayName(url: pageURL?.absoluteString, slug: slug) : nil
+        // A pick of the mode the app would get anyway is no pick.
+        if ordinary, let pick, let choice = rules.choice(named: pick),
+           choice.name.caseInsensitiveCompare(resolution?.mode.name ?? "") != .orderedSame {
+            modeSwitch.override = choice.name
+        }
+        let effective = rules.choice(named: modeSwitch.override) ?? resolution?.mode
+        let capture = ordinary
+            ? DictationContextCapture.capture(
+                mode: effective, pageURL: pageURL,
+                selection: { ScreenContext.selectedText(of: targetApp)?.text },
+                watcher: clipboardWatcher)
+            : DictationContextCapture.Capture(url: pageURL?.absoluteString)
+        var captured = capture.captured
+        if bundleID != nil { captured.insert("app") }
+        modeSwitch.captured = captured
+        return ModeStartResult(
+            chipName: effective?.name,
+            siteName: modeSwitch.override == nil ? modeSwitch.autoSite : nil,
+            badges: HUDContextBadges(
+                captured: captured, app: effective?.contextActiveApp ?? true,
+                selection: effective?.contextSelection ?? false,
+                clipboard: effective?.contextClipboard ?? false),
+            payload: capture.payload)
+    }
+
+    fileprivate func routedChipName(base: String) -> String {
+        modeSwitch.routeFallback ? "Model fallback" : base + (modeSwitch.routeSuffix ?? "")
+    }
+
+    /// A new take owns the pill: the strip, the offer and the Retry window
+    /// belong to the take before it.
+    fileprivate func dismissModeSurfaces() {
+        modeSwitch.stripClose?.cancel()
+        modeSwitch.stripClose = nil
+        modeSwitch.stripHovered = false
+        hud.setStrip(nil)
+        modeSwitch.retry = nil
+        modeSwitch.offer = nil
+    }
+
+    /// The chip stops being a button once the take is on its way to the engine.
+    fileprivate func lockModeChip() {
+        modeSwitch.stripClose?.cancel()
+        modeSwitch.stripClose = nil
+        hud.setStrip(nil)
+        if let context = hud.model.sessionContext, context.switchable {
+            hud.model.sessionContext = context.with(switchable: false)
+        }
+    }
+
+    // MARK: Strip
+
+    fileprivate func scheduleStripClose(after seconds: TimeInterval) {
+        modeSwitch.stripClose?.cancel()
+        let work = DispatchWorkItem { [weak self] in
+            guard let self else { return }
+            // A pointer resting on the strip is still choosing.
+            if self.modeSwitch.stripHovered {
+                self.scheduleStripClose(after: 0.8)
+                return
+            }
+            self.closeStrip()
+        }
+        modeSwitch.stripClose = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + seconds, execute: work)
+    }
+
+    fileprivate func closeStrip() {
+        modeSwitch.stripClose?.cancel()
+        modeSwitch.stripClose = nil
+        modeSwitch.stripHovered = false
+        hud.setStrip(nil)
+        // A pill that was only up for the strip goes with it.
+        if hud.model.state == .standby, !AppConfig.shared.hudAlwaysVisible {
+            hud.transition(to: .hidden(.cancel))
+        }
+    }
+
+    private func showChooseStrip(selected: String?, closeAfter seconds: TimeInterval) {
+        hud.setStrip(HUDModeStrip(
+            kind: .choose, modes: ModeRuleStore.shared.switchOrder, selectedName: selected))
+        scheduleStripClose(after: seconds)
+    }
+
+    fileprivate func chipTapped() {
+        if hud.model.strip != nil {
+            closeStrip()
+        } else if isModeSwitchEligible {
+            showChooseStrip(selected: modeSwitch.effective, closeAfter: 4)
+        } else if phase == .idle, let context = hud.model.standbyContext {
+            showChooseStrip(selected: context.modeName, closeAfter: 4)
+        }
+    }
+
+    fileprivate func stripPicked(_ id: String) {
+        guard let choice = ModeRuleStore.shared.choice(named: id) else { return }
+        if hud.model.strip?.kind == .retry {
+            retryLast(inMode: choice.name)
+        } else if isModeSwitchEligible {
+            chooseMode(choice.name)
+        } else if phase == .idle {
+            // Picked on the idle pill: the next dictation takes it.
+            let isAuto = choice.name.caseInsensitiveCompare(modeSwitch.autoMode ?? "") == .orderedSame
+            modeSwitch.pendingPick = isAuto ? nil : choice.name
+            refreshStandbyChip()
+            showChooseStrip(selected: choice.name, closeAfter: 1.4)
+        }
+    }
+
+    /// Switches this take's mode and lets the strip show it for a moment.
+    fileprivate func chooseMode(_ name: String) {
+        guard isModeSwitchEligible, let choice = ModeRuleStore.shared.choice(named: name) else { return }
+        let isAuto = choice.name.caseInsensitiveCompare(modeSwitch.autoMode ?? "") == .orderedSame
+        modeSwitch.override = isAuto ? nil : choice.name
+        if let previous = hud.model.sessionContext {
+            let site: String? = modeSwitch.override == nil ? modeSwitch.autoSite : nil
+            hud.model.sessionContext = previous.with(
+                modeName: routedChipName(base: choice.name), siteName: .some(site))
+        }
+        hud.model.contextBadges = HUDContextBadges(
+            captured: modeSwitch.captured, app: choice.contextActiveApp,
+            selection: choice.contextSelection, clipboard: choice.contextClipboard)
+        showChooseStrip(selected: choice.name, closeAfter: 1.4)
+    }
+
+    // MARK: Idle pill
+
+    fileprivate func pointerOverStandbyChanged(_ over: Bool) {
+        if over {
+            refreshStandbyChip()
+            offerRetryOnHover()
+        } else {
+            closeRetryStripOnLeave()
+        }
+    }
+
+    /// Hovering the pill within the Retry window opens "Retry in…". Keys never
+    /// do: Tab and the digits stay the app's.
+    fileprivate func offerRetryOnHover() {
+        guard let window = modeSwitch.retry,
+              UserInputActivity.selectionSnapshot() == window.inputBaseline
+        else { return }
+        openRetryStrip()
+    }
+
+    fileprivate func closeRetryStripOnLeave() {
+        if hud.model.strip?.kind == .retry { closeStrip() }
+    }
+
+    /// Points the idle pill's chip at the app in front and the mode it gets.
+    fileprivate func refreshStandbyChip(readPage: Bool = true, rereadBrowser: Bool = true) {
+        guard phase == .idle else { return }
+        let me = ProcessInfo.processInfo.processIdentifier
+        guard let app = contextTracker.frontmost
+                ?? NSWorkspace.shared.frontmostApplication.flatMap({
+                    $0.processIdentifier == me ? nil : $0 }),
+              app.processIdentifier != me
+        else { return }
+        standbyRead += 1
+        let token = standbyRead
+        applyStandbyChip(app: app, url: nil)
+        // A browser's page is read off the main thread, and again once its
+        // Apple Event has had time to answer.
+        guard readPage, ModeCategory.category(forBundleID: app.bundleIdentifier) == .browser
+        else { return }
+        contextQueue.async { [weak self] in
+            let url = ScreenContext.pageURL(of: app, deep: false)
+            DispatchQueue.main.async {
+                guard let self, token == self.standbyRead, self.phase == .idle else { return }
+                self.applyStandbyChip(app: app, url: url)
+                if rereadBrowser, BrowserPage.usesAppleScript(app.bundleIdentifier) {
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.8) { [weak self] in
+                        guard let self, token == self.standbyRead else { return }
+                        self.refreshStandbyChip(rereadBrowser: false)
+                    }
+                }
+            }
+        }
+    }
+
+    private func applyStandbyChip(app: NSRunningApplication, url: URL?) {
+        let rules = ModeRuleStore.shared
+        let slug = ScreenContext.siteSlug(forHost: url?.host)
+        let auto = rules.resolve(
+            bundleID: app.bundleIdentifier, siteSlug: slug, url: url?.absoluteString)
+        modeSwitch.autoMode = auto?.mode.name
+        modeSwitch.autoSite = auto?.source == .site
+            ? ModeRules.siteDisplayName(url: url?.absoluteString, slug: slug) : nil
+        // A pick that no longer names a mode is dropped, not shown.
+        if let pick = modeSwitch.pendingPick, rules.choice(named: pick) == nil {
+            modeSwitch.pendingPick = nil
+        }
+        let shown = rules.choice(named: modeSwitch.pendingPick) ?? auto?.mode
+        guard let shown else {
+            hud.model.standbyContext = nil
+            return
+        }
+        let site = modeSwitch.pendingPick == nil ? modeSwitch.autoSite : nil
+        if let current = hud.model.standbyContext, current.appID == app.bundleIdentifier,
+           current.modeName == shown.name, current.siteName == site {
+            return
+        }
+        hud.model.standbyContext = HUDSessionContext(
+            appIcon: app.icon, appID: app.bundleIdentifier, modeName: shown.name,
+            siteName: site, switchable: true)
+    }
+
+    // MARK: After the insertion
+
+    /// Called when text was verifiably inserted and nothing else was asked
+    /// of it: counts a pick toward a rule, and opens the Retry window.
+    fileprivate func noteVerifiedInsertion(
+        text: String, session: String, context: AppContext?, mode: String?,
+        pickedMode: String?, hasAudio: Bool
+    ) {
+        guard ordinaryDictationSession == session else { return }
+        let rules = ModeRuleStore.shared
+        modeSwitch.offer = nil
+        // An app rule on a browser would send every site to that mode, so the
+        // offer is for other apps only.
+        if let pickedMode, let bundleID = context?.bundleID,
+           ModeCategory.category(forBundleID: bundleID) != .browser,
+           let choice = rules.choice(named: pickedMode), choice.stem != nil,
+           ruleLedger.recordOverride(bundleID: bundleID, mode: choice.name) {
+            modeSwitch.offer = RuleOffer(
+                bundleID: bundleID, appName: context?.appName ?? bundleID, mode: choice.name)
+        }
+        let inserted = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard hasAudio, !inserted.isEmpty, rules.modes.count > 1 else { return }
+        // The field the text went into, read now, for the replacement later.
+        let front = NSWorkspace.shared.frontmostApplication
+        let element = front?.bundleIdentifier != nil
+            && front?.bundleIdentifier == context?.bundleID
+            ? ScreenContext.focusedElement(of: front) : nil
+        modeSwitch.retry = RetryWindow(
+            session: session, bundleID: context?.bundleID, appName: context?.appName,
+            inserted: inserted, mode: mode ?? modeSwitch.effective,
+            expires: now().addingTimeInterval(RetryWindow.duration),
+            inputBaseline: UserInputActivity.selectionSnapshot(), element: element)
+        DispatchQueue.main.asyncAfter(deadline: .now() + RetryWindow.duration + 0.05) { [weak self] in
+            self?.expireRetry(session: session)
+        }
+    }
+
+    private func expireRetry(session: String) {
+        guard modeSwitch.retry?.session == session else { return }
+        endRetryWindow()
+    }
+
+    /// Ends the window now and takes its strip down.
+    fileprivate func endRetryWindow() {
+        guard modeSwitch.retry != nil else { return }
+        modeSwitch.retry = nil
+        if hud.model.strip?.kind == .retry { closeStrip() }
+    }
+
+    /// Opens "Retry in…" on the pill.
+    private func openRetryStrip() {
+        guard phase == .idle, let window = modeSwitch.retry, window.isOpen(at: now()),
+              hud.canShow, hud.model.strip == nil,
+              RetryWindow.canCarryStrip(over: hud.model.state)
+        else { return }
+        // Hidden or still showing "Inserted": the pill comes up to carry the strip.
+        if hud.model.state != .standby {
+            hud.transition(to: .standby)
+        }
+        guard hud.model.state == .standby else { return }
+        hud.setStrip(HUDModeStrip(
+            kind: .retry, modes: ModeRuleStore.shared.switchOrder, selectedName: window.mode))
+    }
+
+    /// Runs the take that was just inserted again in another mode.
+    fileprivate func retryLast(inMode name: String) {
+        guard phase == .idle, let window = modeSwitch.retry, window.isOpen(at: now()),
+              modeSwitch.pendingRetry == nil, supervisor.isReady
+        else { return }
+        #if !VELORA_DISTRIBUTION
+        selftestRetryRequested?(name)
+        #endif
+        closeStrip()
+        guard let record = history.recent(limit: 1).first, record.sessionID == window.session,
+              let audio = record.audioPath,
+              let audioURL = AppConfig.archivedAudioURL(name: audio),
+              FileManager.default.fileExists(atPath: audioURL.path)
+        else {
+            showNotice(symbol: "exclamationmark.triangle", message: "Audio wasn't saved. Can't retry")
+            return
+        }
+        modeSwitch.pendingRetry = PendingRetry(historyID: record.id, window: window, mode: name)
+        modeSwitch.retry = nil
+        // Whatever the old text taught the learning loop is not the user's edit.
+        consumePendingLearning()
+        let requestID = UUID().uuidString
+        if StorageRetention.shared.isConfigured {
+            StorageRetention.shared.protectClip(audio, owner: requestID)
+        }
+        var cmd: [String: Any] = [
+            "cmd": "reprocess", "audio": audio, "id": record.id, "mode": name,
+            "request_id": requestID,
+        ]
+        if let bundleID = record.targetBundleID { cmd["bundle_id"] = bundleID }
+        if let appName = record.targetAppName { cmd["app_name"] = appName }
+        supervisor.send(cmd)
+        showNotice(symbol: "arrow.triangle.2.circlepath", message: "Retrying in \(name)…")
+    }
+
+    /// The retried text replaces the inserted text only if the field still
+    /// holds exactly that, once; otherwise it is copied and the notice says so.
+    fileprivate func applyRetryResult(
+        id: Int64, raw: String, text: String, mode: String?,
+        sttMs: Int, cleanupMs: Int, cleanupApplied: Bool, cleanupWallMs: Int?
+    ) {
+        guard let pending = modeSwitch.pendingRetry, pending.historyID == id else { return }
+        modeSwitch.pendingRetry = nil
+        history.updateAfterReprocess(
+            id: id, raw: raw, final: text, mode: mode ?? pending.mode,
+            sttMs: sttMs, cleanupMs: cleanupMs, cleanupApplied: cleanupApplied,
+            cleanupWallMs: cleanupWallMs)
+        guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            showNotice(symbol: "exclamationmark.triangle", message: "Retry returned nothing")
+            return
+        }
+        let window = pending.window
+        let copied = {
+            self.inserter.copyToClipboard(text)
+            self.showNotice(
+                symbol: "doc.on.clipboard.fill", message: "Retried in \(pending.mode). Copied")
+        }
+        let front = NSWorkspace.shared.frontmostApplication
+        guard Permissions.accessibilityGranted, TextInserter.canPostEvents, !secureInputActive(),
+              let bundleID = window.bundleID, front?.bundleIdentifier == bundleID,
+              let element = window.element, let focused = ScreenContext.focusedElement(of: front)
+        else {
+            copied()
+            return
+        }
+        let verdict = InsertedSpan.verdict(
+            targetBundleID: bundleID, frontBundleID: front?.bundleIdentifier,
+            sameField: CFEqual(element, focused),
+            fieldValue: ScreenContext.stringValue(of: focused), inserted: window.inserted)
+        guard case .replace(let range) = verdict, InsertedSpan.select(range, in: element) else {
+            copied()
+            return
+        }
+        // Still exactly the inserted text, selected, in the same field: also
+        // true again at the instant of the paste.
+        let selectionHolds = { () -> Bool in
+            let latest = NSWorkspace.shared.frontmostApplication
+            guard latest?.bundleIdentifier == bundleID,
+                  let selected = ScreenContext.selectedText(of: latest)
+            else { return false }
+            return selected.text == window.inserted && CFEqual(selected.element, element)
+        }
+        ScreenContext.settle(until: selectionHolds) { [weak self] selected in
+            guard let self else { return }
+            guard selected else {
+                copied()
+                return
+            }
+            self.inserter.copyToClipboard(text)
+            if self.inserter.insertViaPasteboard(
+                text, targetBundleID: bundleID, targetElement: element,
+                additionalDeliveryCheck: selectionHolds) {
+                self.inserter.restoreClipboardAfterSuccessfulDelivery()
+                self.showNotice(
+                    symbol: "arrow.triangle.2.circlepath",
+                    message: "Replaced with the \(pending.mode) version")
+            } else {
+                self.showNotice(
+                    symbol: "doc.on.clipboard.fill", message: "Retried in \(pending.mode). Copied")
+            }
+        }
+    }
+
+    // MARK: Rule offer
+
+    fileprivate func presentRuleOfferIfDue() {
+        guard let offer = modeSwitch.offer, phase == .idle, hud.model.state.isAvailable else { return }
+        hud.transition(to: .ruleOffer(
+            mode: offer.mode, appName: offer.appName, bundleID: offer.bundleID))
+        // No answer is not a no: the offer just goes away. Only its two
+        // buttons answer; no key is taken.
+        DispatchQueue.main.asyncAfter(deadline: .now() + 7) { [weak self] in
+            guard let self, self.modeSwitch.offer == offer,
+                  case .ruleOffer = self.hud.model.state else { return }
+            self.modeSwitch.offer = nil
+            self.hud.transition(to: .hidden(.success))
+        }
+    }
+
+    fileprivate func answerRuleOffer(_ accepted: Bool) {
+        guard let offer = modeSwitch.offer, case .ruleOffer = hud.model.state else { return }
+        modeSwitch.offer = nil
+        guard accepted else {
+            ruleLedger.recordDeclined(bundleID: offer.bundleID, mode: offer.mode)
+            hud.transition(to: .hidden(.success))
+            return
+        }
+        guard ModeRuleWriter.assign(
+            bundleID: offer.bundleID, toMode: offer.mode, in: AppConfig.modesDirectory)
+        else {
+            // A mode file that isn't ours to rewrite is left exactly as it was.
+            hud.transition(to: .hidden(.success))
+            return
+        }
+        ruleLedger.recordAccepted(bundleID: offer.bundleID)
+        supervisor.send(["cmd": "reload_config"])
+        NotificationCenter.default.post(name: .veloraModesChanged, object: nil)
+        showNotice(symbol: "checkmark.circle.fill", message: "\(offer.mode) in \(offer.appName) from now on")
+    }
+}
+
+#if !VELORA_DISTRIBUTION
+extension DictationController {
+    /// Selftest seams: a Retry window as an insertion would leave one, the
+    /// pointer entering and leaving the pill (without the page read a real
+    /// hover starts), and a view of what is left.
+    func selftestArmRetry(_ window: RetryWindow) { modeSwitch.retry = window }
+    var selftestRetry: RetryWindow? { modeSwitch.retry }
+    func selftestHover(_ over: Bool) {
+        if over { offerRetryOnHover() } else { closeRetryStripOnLeave() }
+    }
+}
+#endif

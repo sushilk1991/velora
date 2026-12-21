@@ -5,9 +5,9 @@ import AppKit
 import Foundation
 import SwiftUI
 
-/// Home, Stats, History, Dictionary and Modes: the store queries behind the
-/// Swift Charts Stats pane and the content-pane fixes (locale times, the
-/// Reprocess mode list, the Home → History hand-off, Modes drafts, promoting
+/// Stats, History, Dictionary and Modes: the store queries behind History's
+/// stats strip and Stats sheet, and the content-pane fixes (locale times,
+/// the Retry mode list, the menu → History hand-off, Modes drafts, promoting
 /// auto-learned words).
 extension Selftest {
 
@@ -16,9 +16,8 @@ extension Selftest {
     static func testContentPanes() {
         testStatsWindowComparisons()
         testStatsMonthlySeries()
-        testStatsWeekdayHourGrid()
-        testHomeWeekSummary()
-        testStatsRangeSummary()
+        testStatsWeekStrip()
+        testStatsHourSamples()
         testStatsPresentationMaths()
         testStatsHoursAcrossDST()
         testHistoryLocaleTimes()
@@ -34,7 +33,6 @@ extension Selftest {
         testDictionarySavedRowID()
         testDictionaryFilterMemo()
         testDictionaryPromotedRow()
-        testDictionaryOpenAction()
         testDictionaryListWindowKeys()
         testDictionaryListClick()
         testDictionaryListRemove()
@@ -116,8 +114,6 @@ extension Selftest {
                    "previous 7 days are days 7–13 back, got \(insights.previousWeek.words)")
             expect(insights.previousMonth.words == 1_000,
                    "previous 30 days are days 30–59 back, got \(insights.previousMonth.words)")
-            expect(insights.activeDayCount == 7,
-                   "active days count every distinct day, got \(insights.activeDayCount)")
             let key = DateFormatter()
             key.locale = Locale(identifier: "en_US_POSIX")
             key.dateFormat = "yyyy-MM-dd"
@@ -153,89 +149,55 @@ extension Selftest {
         }
     }
 
-    /// The heatmap buckets words by local weekday and hour, bounded by range.
-    private static func testStatsWeekdayHourGrid() {
-        withContentStore { store in
-            let morning = localTime(daysAgo: 2, hour: 9)
-            store.insert(contentRecord(at: morning, words: 10))
-            store.insert(contentRecord(at: morning.addingTimeInterval(600), words: 5))
-            store.insert(contentRecord(at: localTime(daysAgo: 2, hour: 21), words: 7))
-            store.insert(contentRecord(at: localTime(daysAgo: 10, hour: 9), words: 100))
-
-            let weekday = Calendar.current.component(.weekday, from: morning)
-            let week = store.weekdayHourWords(daysBack: 6)
-            expect(week.first { $0.weekday == weekday && $0.hour == 9 }?.words == 15,
-                   "one weekday × hour cell sums its rows, got \(week)")
-            expect(week.first { $0.weekday == weekday && $0.hour == 21 }?.words == 7,
-                   "evening rows land in their own hour")
-            expect(week.reduce(0) { $0 + $1.words } == 22,
-                   "a 7-day grid leaves out older rows")
-            let all = store.weekdayHourWords(daysBack: nil)
-            expect(all.reduce(0) { $0 + $1.words } == 122, "all time covers every row")
-            expect(all.allSatisfy { (1...7).contains($0.weekday) && (0..<24).contains($0.hour) },
-                   "weekdays are 1–7 (Sunday first) and hours 0–23")
-        }
-    }
-
-    /// Home's "Last 7 days" card reads only the 7-day window and its days.
-    private static func testHomeWeekSummary() {
+    /// History's stats strip reads only the 7-day window, and shows words,
+    /// speaking pace and time saved from it.
+    private static func testStatsWeekStrip() {
         withContentStore { store in
             store.insert(contentRecord(at: daysAgo(0), words: 4, durationMs: 2_000))
             store.insert(contentRecord(at: daysAgo(3), words: 6, durationMs: 3_000))
             store.insert(contentRecord(at: daysAgo(10), words: 50))
 
-            let summary = store.weekSummary()
-            expect(summary.week.words == 10 && summary.week.count == 2 && summary.week.spokenMs == 5_000,
-                   "week summary covers the last 7 days, got \(summary.week.words)")
-            expect(summary.daily.count == 2 && summary.daily.last?.words == 4,
-                   "week summary lists its active days, today last")
-            expect(HomeWeek.bars(summary.daily, now: Date()).count == 7,
-                   "the Home card always draws seven days")
+            let week = store.weekStats()
+            expect(week.words == 10 && week.count == 2 && week.spokenMs == 5_000,
+                   "the strip's window covers the last 7 days, got \(week.words)")
+
+            let figures = StatsStripFigures.make(week: week, typingWPM: 40)
+            expect(figures.words == "10 words", "the strip counts words, got \(figures.words)")
+            expect(figures.pace == "—", "under a minute of speech has no pace, got \(figures.pace)")
+
+            let busy = HistoryStore.WindowStats(count: 5, words: 1_200, spokenMs: 10 * 60_000)
+            let busyFigures = StatsStripFigures.make(week: busy, typingWPM: 40)
+            expect(busyFigures.pace == "120 wpm", "pace is words per speaking minute, got \(busyFigures.pace)")
+            expect(busyFigures.saved == "20 m saved",
+                   "time saved is typing time minus speaking time, got \(busyFigures.saved)")
+            let empty = StatsStripFigures.make(week: HistoryStore.WindowStats(), typingWPM: 40)
+            expect(empty.words == "0 words" && empty.saved == "0 m saved",
+                   "an empty week reads zeros, got \(empty)")
         }
     }
 
-    /// A range's apps, modes, hours and ready times come from SQL over
-    /// every row in the window. There is no scan cap, so all time reaches
-    /// the oldest row, the same population as the headline.
-    private static func testStatsRangeSummary() {
+    /// Today's chart reads per-hour words, dictations and speaking time from
+    /// SQL over every row in the window.
+    private static func testStatsHourSamples() {
         withContentStore { store in
-            var old = contentRecord(at: localTime(daysAgo: 400, hour: 9), words: 30, app: "Mail", mode: "email")
-            old.finalizationMs = 3_000
-            store.insert(old)
-            var morning = contentRecord(
-                at: localTime(daysAgo: 1, hour: 9), words: 10, durationMs: 2_000,
-                app: "Slack", mode: "", bundle: "com.old.slack")
-            morning.finalizationMs = 800
-            store.insert(morning)
-            var evening = contentRecord(
-                at: localTime(daysAgo: 0, hour: 21), words: 5, durationMs: 1_000,
-                app: "Slack", mode: "message", bundle: "com.new.slack")
-            evening.finalizationMs = 1_200
-            store.insert(evening)
-            store.insert(contentRecord(at: localTime(daysAgo: 0, hour: 22), words: 7, app: "", mode: "message", bundle: ""))
+            store.insert(contentRecord(at: localTime(daysAgo: 400, hour: 9), words: 30))
+            store.insert(contentRecord(at: localTime(daysAgo: 1, hour: 9), words: 10, durationMs: 2_000))
+            store.insert(contentRecord(at: localTime(daysAgo: 0, hour: 21), words: 5, durationMs: 1_000))
+            store.insert(contentRecord(at: localTime(daysAgo: 0, hour: 22), words: 7))
 
-            let month = store.rangeSummary(daysBack: 29)
-            expect(month.apps.map(\.name) == ["Slack", "Unknown app"] && month.apps.first?.words == 15,
-                   "30-day apps skip older rows and name blank apps, got \(month.apps)")
-            expect(month.appBundles["Slack"] == "com.new.slack",
-                   "an app's icon comes from its newest bundle id, got \(month.appBundles)")
-            expect(month.readyMs == [800, 1_200],
-                   "ready times ascend and skip rows without one, got \(month.readyMs)")
-            expect(month.hours.first { $0.hour == 21 }?.words == 5
-                    && month.hours.first { $0.hour == 9 }?.spokenMs == 2_000,
-                   "hours bucket by local wall-clock hour, got \(month.hours)")
+            let month = store.hourSamples(daysBack: 29)
+            expect(month.first { $0.hour == 21 }?.words == 5
+                    && month.first { $0.hour == 9 }?.spokenMs == 2_000
+                    && month.first { $0.hour == 9 }?.words == 10,
+                   "hours bucket by local wall-clock hour and skip older rows, got \(month)")
 
-            let detail = StatsRangeDetail.make(summary: month)
-            expect(detail.modes.map(\.name) == ["Message", "Default"] && detail.modes.first?.words == 12,
-                   "modes fold to display names, most words first, got \(detail.modes)")
+            let detail = StatsRangeDetail.make(hours: month)
             expect(detail.hourlyWords[21] == 5 && detail.hourlyCounts[22] == 1,
                    "hour samples fill the 24 buckets")
-            expect(detail.readyMedianMs == 800 && detail.readySlowestMs == 1_200,
-                   "percentiles read the SQL ready times")
 
-            let all = store.rangeSummary(daysBack: nil)
-            expect(all.apps.contains { $0.name == "Mail" } && all.readyMs == [800, 1_200, 3_000],
-                   "all time covers the oldest row, got \(all.apps) / \(all.readyMs)")
+            let all = store.hourSamples(daysBack: nil)
+            expect(all.first { $0.hour == 9 }?.words == 40,
+                   "all time reaches the oldest row, got \(all)")
         }
     }
 
@@ -291,60 +253,10 @@ extension Selftest {
                "all time names its best month")
         expect(StatsSeries.average(months) == 37.5, "average spans every bar, empty ones included")
 
-        // Ready-in histogram: 1 s bins with a 10 s+ overflow.
-        let bins = StatsLatency.bins([400, 900, 1_500, 2_200, 12_000, 30_000])
-        expect(bins.count == StatsLatency.binCount && bins.map(\.count).reduce(0, +) == 6,
-               "every sample lands in one bin")
-        expect(bins[0].count == 2 && bins[1].count == 1 && bins.last?.count == 2,
-               "sub-second, 1–2 s and 10 s+ bins, got \(bins.map(\.count))")
-
-        // Modes: the top three by words, the rest folded into Other.
-        let modeShares = StatsModes.shares([
-            HistoryStore.BreakdownSlice(name: "Default", count: 1, words: 600),
-            HistoryStore.BreakdownSlice(name: "Terminal", count: 1, words: 200),
-            HistoryStore.BreakdownSlice(name: "Message", count: 1, words: 100),
-            HistoryStore.BreakdownSlice(name: "Email", count: 1, words: 60),
-            HistoryStore.BreakdownSlice(name: "Note", count: 1, words: 40),
-        ])
-        expect(modeShares.map(\.name) == ["Default", "Terminal", "Message", "Other"],
-               "modes fold the tail into Other, got \(modeShares.map(\.name))")
-        expect(modeShares.map(\.percent) == [60, 20, 10, 10], "mode shares are of all words")
-
-        // Calendar: twelve weekday-aligned columns ending today.
-        let daily = [HistoryStore.DaySample(day: "2026-09-08", count: 1, words: 9)]
-        let cells = StatsCalendar.cells(daily: daily, now: now, calendar: calendar)
-        expect(cells.count == HistoryStore.heatmapDays, "one cell per day of the 12 weeks")
-        expect(cells.last?.words == 9 && cells.last?.row == 1,
-               "today is the last cell, on Tuesday's row when weeks start Monday")
-        expect(Set(cells.map(\.column)).count == 13 && cells.first?.row == 2,
-               "84 days starting on a Wednesday span 13 week columns")
-        expect(StatsWeekdays.order(calendar: calendar).first == 2,
-               "heatmap rows start on the locale's first weekday")
-
-        // Active days read against the range length (all time: since the first day).
-        insights.activeDayCount = 63
+        // The three kept range labels.
+        expect(StatsRange.allCases.map(\.title) == ["Today", "7 Days", "30 Days", "All Time"],
+               "the Stats sheet's range picker reads Today, 7 Days, 30 Days, All Time")
         insights.firstDay = "2026-06-11"
-        insights.daily = (0..<5).map { HistoryStore.DaySample(day: "2026-09-0\($0 + 1)", count: 1, words: 1) }
-        expect(StatsActivity.activeDays(range: .thirtyDays, insights: insights, now: now, calendar: calendar)
-                == StatsActivity.Days(active: 5, total: 30),
-               "30-day active days count the daily series")
-        expect(StatsActivity.activeDays(range: .allTime, insights: insights, now: now, calendar: calendar)
-                == StatsActivity.Days(active: 63, total: 90),
-               "all-time active days run from the first day, inclusive")
-
-        // Shares use largest-remainder rounding, so they total exactly 100
-        // (plain rounding gives 335/335/330 → 34 + 34 + 33 = 101).
-        let thirds = [335, 335, 330].enumerated().map {
-            HistoryStore.BreakdownSlice(name: "M\($0.offset)", count: 1, words: $0.element)
-        }
-        let modeThirds = StatsModes.shares(thirds).map(\.percent)
-        expect(modeThirds == [34, 33, 33], "mode shares total 100, got \(modeThirds)")
-        let appThirds = StatsTopApps.shares(thirds).map(\.percent)
-        expect(appThirds.reduce(0, +) == 100, "app shares total 100, got \(appThirds)")
-        let sevenths = (0..<7).map { HistoryStore.BreakdownSlice(name: "M\($0)", count: 1, words: 1) }
-        let modeSevenths = StatsModes.shares(sevenths).map(\.percent)
-        expect(modeSevenths.reduce(0, +) == 100 && modeSevenths.last == 57,
-               "top three plus Other total 100 with repeating sevenths, got \(modeSevenths)")
 
         // All time draws at most 24 months; a longer history says so.
         var long = HistoryStore.Insights()
@@ -358,20 +270,6 @@ extension Selftest {
         expect(StatsSeries.title(range: .sevenDays, insights: long, now: now, calendar: calendar) == "Words per day",
                "day ranges chart words per day")
 
-        // The Active days tile's dot strip: one flag per day, oldest first,
-        // today last. Today and 7 days draw a week; 30 days and all time
-        // draw the last 30 days (the daily series holds 84 days, too many
-        // dots for a tile).
-        let week = StatsActivity.strip(range: .sevenDays, insights: insights, now: now, calendar: calendar)
-        expect(week == [true, true, true, true, false, false, false],
-               "7-day strip runs Sep 2 through today, got \(week)")
-        expect(StatsActivity.strip(range: .today, insights: insights, now: now, calendar: calendar) == week,
-               "the Streak tile draws the same week")
-        let month = StatsActivity.strip(range: .thirtyDays, insights: insights, now: now, calendar: calendar)
-        expect(month.count == 30 && month.filter { $0 }.count == 5 && month.suffix(3) == [false, false, false],
-               "30-day strip holds 30 days with the 5 active ones, got \(month)")
-        expect(StatsActivity.strip(range: .allTime, insights: insights, now: now, calendar: calendar) == month,
-               "all time draws the last 30 days")
     }
 
     /// Today's hour bars follow SQLite's wall-clock %H buckets. On the
@@ -451,7 +349,8 @@ extension Selftest {
 
     // MARK: - Modes
 
-    /// Switching modes or adding one never drops unsaved edits silently.
+    /// Switching modes or adding one saves the edit first: nothing is dropped
+    /// silently, and nothing is asked.
     private static func testModesDraftGuard() {
         withTempDirectory { dir in
             let vm = ModesViewModel(supervisor: nil, directory: dir)
@@ -459,34 +358,17 @@ extension Selftest {
             vm.draft.prompt = "Edited prompt"
             expect(vm.isDirty, "an edited draft is dirty")
 
-            vm.requestSelect("message")
-            expect(vm.selectedID == "email" && vm.draft.prompt == "Edited prompt",
-                   "switching with unsaved edits keeps the draft")
-            expect(vm.pendingChange == .select("message"), "the switch waits for a decision")
-
-            vm.saveAndContinue()
-            expect(vm.selectedID == "message" && vm.pendingChange == nil,
-                   "saving completes the switch")
+            expect(vm.requestSelect("message") && vm.selectedID == "message",
+                   "switching with an edit saves it and moves on")
             let reread = ModesViewModel(supervisor: nil, directory: dir)
             expect(reread.modes.first { $0.name == "Email" }?.prompt == "Edited prompt",
-                   "save-and-continue wrote the edit")
+                   "the switch wrote the edit")
 
-            vm.draft.prompt = "Throwaway"
-            vm.requestNewMode()
-            expect(vm.pendingChange == .newMode && vm.draft.prompt == "Throwaway",
-                   "New Mode waits too")
-            vm.discardAndContinue()
-            expect(vm.selectedName?.hasPrefix("New Mode") == true,
-                   "discarding completes the pending New Mode")
-            expect(vm.modes.first { $0.name == "Message" }?.prompt != "Throwaway",
-                   "discarded edits are gone")
-
-            vm.requestSelect("email")
-            expect(vm.pendingChange == .select("email"),
-                   "an unsaved new mode also asks before it is dropped")
-            vm.discardAndContinue()
-            expect(!vm.modes.contains { $0.name.hasPrefix("New Mode") },
-                   "discarding an unsaved new mode removes it")
+            vm.create(from: ModeTemplate.all[0].mode)
+            expect(vm.selectedName == "New mode" && vm.isDirty, "a new mode opens as an unsaved row")
+            expect(vm.requestSelect("email") && vm.selectedID == "email",
+                   "leaving a new mode saves it")
+            expect(vm.modes.contains { $0.name == "New mode" }, "the new mode kept its row")
 
             vm.draft.prompt = "Parked edit"
             vm.park()
@@ -504,7 +386,7 @@ extension Selftest {
             expect(!vm.canDelete, "a protected built-in can't be deleted")
             vm.select("email")
             expect(!vm.canDelete, "a mode Velora ships resets instead of deleting")
-            vm.newMode()
+            vm.create(from: ModeTemplate.all[0].mode)
             vm.save()
             expect(vm.canDelete, "a mode you made can be deleted")
         }
@@ -534,15 +416,15 @@ extension Selftest {
                "the old source name still finds auto-learned words")
     }
 
-    /// The ⋯ menu forgets learned words in bulk, in the rows' own terms:
-    /// each confirmation repeats its rows' caption, the items read as
-    /// menu commands, and no copy promises more than the remove does
-    /// (bans are capped, so a forgotten word can come back).
+    /// "Forget learned…" offers the two kinds of learned word, named as the
+    /// rows' captions name them; added words go one at a time.
     private static func testDictionaryBulkForgetCopy() {
         typealias Logic = DictionarySettingsLogic
         expect(Logic.BulkForget.allCases.map(\.source) == [.learned, .automatic],
                "only learned words are forgotten in bulk; added words go one at a time")
-
+        expect(Logic.BulkForget.allCases.map(Logic.bulkForgetTitle)
+               == ["Corrections from your edits", "Words found in your dictations"],
+               "the forget choices read as the rows' own origins")
     }
 
     /// When the rows change (⌫, the ⋯ menu, a context menu, Make Permanent,
@@ -686,6 +568,7 @@ extension Selftest {
         /// The window state the list sees. The tests never make their
         /// window key, so the host hands the list this one instead.
         @Published var windowState: ControlActiveState = .key
+        var scopes = DictionaryScopes()
         var opened: [DictionaryRow.ID] = []
         var frames: [DictionaryRow.ID: CGRect] = [:]
 
@@ -720,11 +603,12 @@ extension Selftest {
                         DictionaryEntryList(
                             label: "Entries",
                             rows: rows,
+                            scopes: probe.scopes,
                             selection: $probe.selection,
                             reveal: $probe.reveal,
                             onOpen: { probe.opened.append($0.id) },
                             onEdit: { _ in },
-                            onPromote: { _ in },
+                            onMove: { _, _ in },
                             onDelete: { probe.pending = $0 },
                             rowFrame: { id, frame in probe.frames[id] = frame })
                     }
@@ -1275,12 +1159,15 @@ extension Selftest {
                 source: .added, isSoftCorrection: false, modifiedAt: Date()),
             DictionaryRow(
                 id: "b", writeAs: "Sushil Kumar", heardAs: "social kumar",
-                source: .learned, isSoftCorrection: false, modifiedAt: Date()),
+                source: .added, isSoftCorrection: false, modifiedAt: Date(), mode: "Agent"),
             DictionaryRow(
                 id: "c", writeAs: "Velora", heardAs: nil,
-                source: .automatic, isSoftCorrection: false, modifiedAt: Date()),
+                source: .added, isSoftCorrection: false, modifiedAt: Date()),
         ]
         let probe = DictionaryListProbe(rows: rows)
+        probe.scopes = DictionaryScopes(modes: [
+            Mode(name: "Agent", prompt: "", formatting: "full", apps: [], vocabulary: [], replacements: []),
+        ])
         probe.selection = "b"
         // Never ordered on screen, so it can't take a click from anyone.
         let hosting = NSHostingView(rootView: DictionaryListHost(probe: probe))
@@ -1352,11 +1239,12 @@ extension Selftest {
             return
         }
         func caption(_ row: DictionaryRow) -> String {
-            let origin = DictionarySettingsLogic.sourceLabel(row)
-            return row.heardAs.map { "When Velora hears “\($0)” · \(origin)" } ?? origin
+            [row.heardAs.map { "When Velora hears “\($0)”" }, row.mode.map { "Only in \($0)" }]
+                .compactMap { $0 }.joined(separator: " · ")
         }
         let expected = rows.flatMap { row -> [String] in
-            let actions = (row.source == .added ? ["Edit", "Remove"] : ["Make Permanent", "Forget"]).sorted()
+            let move = row.mode == nil ? "Move to Agent" : "Move to Everywhere"
+            let actions = ["Edit", move, "Remove"].sorted()
             let selected = row.id == probe.selection ? " selected" : ""
             return [
                 "AXButton \(row.writeAs) = \(caption(row))\(selected) \(actions)",
@@ -1496,24 +1384,6 @@ extension Selftest {
             expect(DictionarySettingsLogic.promotedRowID(draft, in: after) == existing.id && neighbour != existing.id,
                    "Make Permanent selects the added word already there, not the auto row's neighbour \(neighbour ?? "nil")")
         }
-    }
-
-    /// A row's default action (Return, a double-click, VoiceOver's press,
-    /// Voice Control's "Click") changes nothing without a confirm step: it
-    /// opens the editor. Making an auto-learned word permanent forgets the
-    /// auto copy, which bans the miner from it, so a stray Return mustn't.
-    private static func testDictionaryOpenAction() {
-        func row(_ source: DictionarySource) -> DictionaryRow {
-            DictionaryRow(
-                id: source.rawValue, writeAs: "Kubectl", heardAs: nil,
-                source: source, isSoftCorrection: false, modifiedAt: Date())
-        }
-        expect(DictionarySettingsLogic.openAction(for: row(.added)) == .edit,
-               "opening an added word edits it")
-        expect(DictionarySettingsLogic.openAction(for: row(.learned)) == .confirmPromotion,
-               "opening a learned correction asks to confirm it in Make Permanent")
-        expect(DictionarySettingsLogic.openAction(for: row(.automatic)) == .confirmPromotion,
-               "opening an auto-learned word asks to confirm it in Make Permanent, not promote it at once")
     }
 }
 #endif

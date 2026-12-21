@@ -23,15 +23,65 @@ struct DictionaryDraft: Equatable {
 }
 
 enum DictionarySettingsLogic {
+    /// Which entries the pane lists: those that apply everywhere, those
+    /// limited to one mode (by its lowercased name), or all of them.
+    enum ScopeFilter: Hashable {
+        case everywhere
+        case mode(String)
+        case all
+
+        var modeKey: String? {
+            if case .mode(let key) = self { return key }
+            return nil
+        }
+    }
+
     static func filtered(_ rows: [DictionaryRow], query: String) -> [DictionaryRow] {
         let needle = query.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !needle.isEmpty else { return rows }
         return rows.filter { row in
             row.writeAs.localizedCaseInsensitiveContains(needle)
                 || (row.heardAs?.localizedCaseInsensitiveContains(needle) ?? false)
+                || (row.mode?.localizedCaseInsensitiveContains(needle) ?? false)
                 || row.source.rawValue.localizedCaseInsensitiveContains(needle)
                 || sourceLabel(row).localizedCaseInsensitiveContains(needle)
         }
+    }
+
+    static func scoped(_ rows: [DictionaryRow], to filter: ScopeFilter) -> [DictionaryRow] {
+        switch filter {
+        case .all: return rows
+        case .everywhere: return rows.filter { $0.mode == nil }
+        case .mode(let key): return rows.filter { $0.mode.map(DictionaryScope.key) == key }
+        }
+    }
+
+    /// A row's caption: the phrase it replaces, then where it came from when
+    /// Velora learned it. Words you added say nothing about their origin.
+    ///
+    ///     When Velora hears “social kumar” · From your edit     (learned)
+    ///     When Velora hears “cube control”                      (added)
+    ///     Found in your dictations                              (auto word)
+    static func caption(_ row: DictionaryRow) -> String? {
+        let origin = row.source == .added ? nil : sourceLabel(row)
+        let heard = row.heardAs.map { "When Velora hears “\($0)”" }
+        let parts = [heard, origin].compactMap { $0 }
+        return parts.isEmpty ? nil : parts.joined(separator: " · ")
+    }
+
+    /// The test's "after" line with what the Dictionary changed highlighted.
+    static func highlighted(_ report: DictionaryTester.Report) -> AttributedString {
+        var text = AttributedString()
+        for segment in TextDiff.words(from: report.before, to: report.after).segments
+        where segment.kind != .removed {
+            var piece = AttributedString(segment.text)
+            if segment.kind == .added {
+                piece.backgroundColor = VeloraBrand.accent.opacity(0.2)
+                piece.font = .system(size: 13, weight: .semibold)
+            }
+            text += piece
+        }
+        return text
     }
 
     /// What a key does on the list's selection, as in a native entry list
@@ -219,40 +269,28 @@ enum DictionarySettingsLogic {
         }?.id
     }
 
-    /// What a row's default action does: Return, a double-click, VoiceOver's
-    /// press or Voice Control's "Click <word>". Each opens the editor, so
-    /// none changes the dictionary without a confirm step: an added word
-    /// to edit, a learned correction or an auto-learned word to confirm in
-    /// Make Permanent. Promoting an auto-learned word forgets its auto copy,
-    /// which bans the miner from it; a stray Return mustn't do that.
-    enum OpenAction: Equatable {
-        case edit
-        case confirmPromotion
-    }
-
-    static func openAction(for row: DictionaryRow) -> OpenAction {
-        row.source == .added ? .edit : .confirmPromotion
-    }
-
-    /// `filtered(_:query:)` for the pane, run again only when the rows or
-    /// the query change. The pane's body runs on every selection change,
-    /// so on every arrow key, and with a query set each run makes up to
-    /// four localized searches per row, 8,000 at the 2,000-row cap. The
-    /// memo also hands back the same array while nothing changed, so the
-    /// list's `onChange(of: rows)` compares two arrays that share storage,
-    /// which is O(1), instead of walking 2,000 rows. The memo's own check
-    /// is O(1) for the same reason: the model hands out the same array
-    /// until it publishes new rows.
+    /// `scoped` then `filtered` for the pane's entries (added words only),
+    /// run again only when the rows, the query or the scope change. The
+    /// pane's body runs on every selection change, so on every arrow key,
+    /// and with a query set each run makes up to four localized searches
+    /// per row, 8,000 at the 2,000-row cap. The memo also hands back the
+    /// same array while nothing changed, so the list's `onChange(of: rows)`
+    /// compares two arrays that share storage, which is O(1), instead of
+    /// walking 2,000 rows. The memo's own check is O(1) for the same reason:
+    /// the model hands out the same array until it publishes new rows.
     final class FilterMemo {
-        private var input: (rows: [DictionaryRow], query: String)?
+        private var input: (rows: [DictionaryRow], query: String, filter: ScopeFilter)?
         private var output: [DictionaryRow] = []
 
-        func rows(_ rows: [DictionaryRow], query: String) -> [DictionaryRow] {
-            if let input, input.query == query, input.rows == rows {
+        func rows(
+            _ rows: [DictionaryRow], query: String, filter: ScopeFilter = .all
+        ) -> [DictionaryRow] {
+            if let input, input.query == query, input.filter == filter, input.rows == rows {
                 return output
             }
-            output = DictionarySettingsLogic.filtered(rows, query: query)
-            input = (rows, query)
+            output = DictionarySettingsLogic.filtered(
+                scoped(rows.filter { $0.source == .added }, to: filter), query: query)
+            input = (rows, query, filter)
             return output
         }
     }
@@ -273,7 +311,7 @@ enum DictionarySettingsLogic {
         }
     }
 
-    /// What the ⋯ menu forgets in bulk: the words Velora learned. Added
+    /// What "Forget learned…" can forget: the words Velora learned. Added
     /// words are removed one at a time, so they have no bulk item.
     enum BulkForget: CaseIterable {
         case learned
@@ -287,35 +325,17 @@ enum DictionarySettingsLogic {
         }
     }
 
-    /// The ⋯ menu's bulk forget item and its confirmation, named in the
-    /// rows' own terms so the menu says what the captions say.
-    ///
-    ///     Forget Words Found in Dictations…  →  Forget all words found in your dictations?
-    ///     Forget Corrections from Edits…     →  Forget all corrections from your edits?
-    static func bulkForgetItem(_ kind: BulkForget) -> String {
-        switch kind {
-        case .learned: return "Forget Corrections from Edits…"
-        case .automatic: return "Forget Words Found in Dictations…"
-        }
-    }
-
+    /// The choices in the "Forget learned…" dialog, named as the rows' own
+    /// captions are.
     static func bulkForgetTitle(_ kind: BulkForget) -> String {
         switch kind {
-        case .learned: return "Forget all corrections from your edits?"
-        case .automatic: return "Forget all words found in your dictations?"
+        case .learned: return "Corrections from your edits"
+        case .automatic: return "Words found in your dictations"
         }
     }
 
-    static func bulkForgetMessage(_ kind: BulkForget) -> String {
-        switch kind {
-        case .learned: return "Velora will remove these corrections from every synced Mac."
-        case .automatic: return "Velora will remove these words from your dictionary."
-        }
-    }
-
-    /// "Make Permanent" on an auto-learned word: add `draft` as the user's
-    /// own entry (the word as found, from a menu; as confirmed, from the
-    /// editor), then forget the auto copy, which also bans the miner from
+    /// "Keep" on an auto-learned word: add `draft` as the user's own entry
+    /// (the word as found), then forget the auto copy, which also bans the miner from
     /// learning it again. Adding first means a failed step never loses the
     /// word; an identical added entry already there is kept as is.
     static func promoteAutomatic(
@@ -333,161 +353,295 @@ enum DictionarySettingsLogic {
     }
 }
 
+/// How the pane shows iCloud sync: four states, one line each.
+///
+///     ☁ Synced   ·   ⟳ Syncing…   ·   ☁⃠ Off   ·   ⚠ Problem
 struct DictionarySyncPresentation: Equatable {
+    enum Indicator: String, Equatable {
+        case synced = "Synced"
+        case syncing = "Syncing…"
+        case off = "Off"
+        case problem = "Problem"
+    }
+
+    let indicator: Indicator
+    /// The sentence the indicator's popover opens with.
     let title: String
     let symbol: String
     let isWarning: Bool
     let isWorking: Bool
     let canRetry: Bool
     let needsAccountDecision: Bool
-    let privacyDetail: String
 
     init(_ status: DictionarySyncStatus) {
         switch status {
         case .idle:
+            indicator = .off
             title = "Saved on this Mac"
             symbol = "icloud"
             isWarning = false
             isWorking = false
             canRetry = false
             needsAccountDecision = false
-            privacyDetail = "Syncs through iCloud Drive when it’s available. No audio, transcripts, or history are included."
         case .syncing:
+            indicator = .syncing
             title = "Syncing…"
             symbol = "icloud"
             isWarning = false
             isWorking = true
             canRetry = false
             needsAccountDecision = false
-            privacyDetail = "Sync uses your iCloud Drive. No audio, transcripts, or history are included."
         case .synced:
+            indicator = .synced
             title = "Synced with iCloud"
             symbol = "checkmark.icloud"
             isWarning = false
             isWorking = false
             canRetry = false
             needsAccountDecision = false
-            privacyDetail = "Synced privately through your iCloud Drive. No audio, transcripts, or history are included."
         case .localOnly:
+            indicator = .off
             title = "Saved on this Mac. iCloud Drive is unavailable"
             symbol = "icloud.slash"
-            isWarning = true
+            isWarning = false
             isWorking = false
             canRetry = true
             needsAccountDecision = false
-            privacyDetail = "Your local dictionary remains active. No audio, transcripts, or history are included."
         case .waitingForDownload:
+            indicator = .syncing
             title = "Waiting for iCloud download…"
             symbol = "icloud.and.arrow.down"
             isWarning = false
             isWorking = true
             canRetry = false
             needsAccountDecision = false
-            privacyDetail = "Waiting for your iCloud Drive copy. Your local dictionary remains active."
         case .accountChanged:
+            indicator = .problem
             title = "Apple Account changed. Choose what to keep"
             symbol = "person.crop.circle.badge.exclamationmark"
             isWarning = true
             isWorking = false
             canRetry = false
             needsAccountDecision = true
-            privacyDetail = "Sync is paused. No dictionary data crosses Apple Accounts until you choose."
         case .error(let message):
+            indicator = .problem
             title = message
             symbol = "exclamationmark.icloud"
             isWarning = true
             isWorking = false
             canRetry = true
             needsAccountDecision = false
-            privacyDetail = "Your local dictionary remains active. No audio, transcripts, or history are included."
         }
     }
 }
 
+/// The modes a word or rule can be limited to, and how an entry's scope
+/// reads: the mode's icon and name, or a quiet "removed" when no mode has
+/// that name any more.
+struct DictionaryScopes: Equatable {
+    struct Item: Equatable, Identifiable {
+        /// The lowercased mode name: the scope's identity.
+        let key: String
+        let name: String
+        let symbol: String
+        var id: String { key }
+    }
+
+    struct Display: Equatable {
+        let name: String
+        let symbol: String
+        /// No mode has this name: the entry is inactive until it is moved
+        /// or removed.
+        let removed: Bool
+    }
+
+    private(set) var items: [Item] = []
+
+    init(modes: [Mode] = []) {
+        var seen: Set<String> = []
+        for mode in modes {
+            let key = DictionaryScope.key(mode.name)
+            guard !key.isEmpty, seen.insert(key).inserted else { continue }
+            items.append(Item(key: key, name: mode.name, symbol: mode.symbol))
+        }
+    }
+
+    func item(forKey key: String) -> Item? { items.first { $0.key == key } }
+
+    func display(for row: DictionaryRow) -> Display? {
+        guard let mode = row.mode else { return nil }
+        if let item = item(forKey: DictionaryScope.key(mode)) {
+            return Display(name: item.name, symbol: item.symbol, removed: false)
+        }
+        return Display(name: mode, symbol: "square.dashed", removed: true)
+    }
+
+    /// Where `row` can go: everywhere, or any mode, except where it is.
+    func moveTargets(for row: DictionaryRow) -> [(key: String?, title: String, symbol: String)] {
+        let current = row.mode.map(DictionaryScope.key)
+        var targets: [(key: String?, title: String, symbol: String)] = []
+        if current != nil { targets.append((nil, "Everywhere", "globe")) }
+        for item in items where item.key != current {
+            targets.append((item.key, item.name, item.symbol))
+        }
+        return targets
+    }
+}
+
+/// The Dictionary: Words (what Velora should spell, and what it should
+/// write instead of what it hears) and Snippets, with a live test of what the
+/// engine does to a sentence.
+///
+///     Dictionary                       ☁ Synced  [Search]  [+ Add]  ⋯
+///     [ Words | Snippets ]
+///     (Everywhere) (Agent) (Message) …  (All)
+///     ┌ Test Dictionary ─────────────────────────────────────────┐
+///     ├ Learned (review) ─────────────────────────────────────────┤
+///     └ Entries ──────────────────────────────────────────────────┘
 struct DictionarySettingsView: View {
     @ObservedObject var model: SettingsModel
+    @StateObject private var tester: DictionaryTester
     @State private var query = ""
+    @State private var section: Page = .words
+    @State private var filter: DictionarySettingsLogic.ScopeFilter
+    @State private var scopes = DictionaryScopes()
     @State private var editor: EditorContext?
     @State private var pendingDelete: DictionaryRow?
     @State private var confirmation: ConfirmationRoute?
     @State private var operationError: String?
+    @State private var showsSyncDetail = false
+    @State private var showsAllReview = false
+    @State private var newSnippetRequests = 0
     /// The selected entry: clicked, arrowed to, or just saved in the
     /// editor. The list keeps it as a native table does.
     @State private var selectedRowID: DictionaryRow.ID?
     /// Set with `selectedRowID` when a save selects its entry, so the list
     /// scrolls to it once whether or not it has focus.
     @State private var revealsSelection = false
-    /// Keeps `filteredRows` between bodies (see `FilterMemo`).
+    /// Keeps the filtered entries between bodies (see `FilterMemo`).
     @State private var filterMemo = DictionarySettingsLogic.FilterMemo()
+
+    enum Page: String, CaseIterable, Identifiable {
+        case words = "Words"
+        case snippets = "Snippets"
+        var id: String { rawValue }
+    }
+
+    init(
+        model: SettingsModel,
+        tester: DictionaryTester = DictionaryTester(),
+        filter: DictionarySettingsLogic.ScopeFilter = .all,
+        section: Page = .words
+    ) {
+        self.model = model
+        _tester = StateObject(wrappedValue: tester)
+        _filter = State(initialValue: filter)
+        _section = State(initialValue: section)
+    }
 
     private struct EditorContext: Identifiable {
         let id = UUID()
         let row: DictionaryRow?
-        let promotesLearned: Bool
     }
 
     private enum ConfirmationRoute: Equatable {
-        case bulkDelete(DictionarySettingsLogic.BulkForget)
+        case forgetLearned
         case accountReview
         case accountOverwrite(DictionaryAccountDecision)
     }
 
-    private var filteredRows: [DictionaryRow] {
-        filterMemo.rows(model.dictionaryRows, query: query)
+    /// Words and rules the user added, in the chosen scope, matching the search.
+    private var entryRows: [DictionaryRow] {
+        filterMemo.rows(model.dictionaryRows, query: query, filter: filter)
+    }
+
+    /// What Velora learned, still to keep or forget. Learned words apply
+    /// everywhere, so a mode's own filter hides them.
+    private var reviewRows: [DictionaryRow] {
+        guard filter.modeKey == nil else { return [] }
+        return DictionarySettingsLogic.filtered(
+            model.dictionaryRows.filter { $0.source != .added }, query: query)
     }
 
     /// The header search box, as wide as History's.
-    private static let searchWidth: CGFloat = 240
+    private static let searchWidth: CGFloat = 190
 
     var body: some View {
-        VStack(spacing: 0) {
-            // Search, Add and the actions menu sit in the title row, like
-            // every other pane's controls.
-            PaneHeader(title: MainPane.dictionary.title) {
-                SettingsSearchBox(
-                    prompt: "Search names and terms", query: $query,
-                    accessibilityLabel: "Search Dictionary")
-                    .frame(width: Self.searchWidth)
+        VStack(alignment: .leading, spacing: 0) {
+            // One row, centred: title, the Words | Snippets switch, then the
+            // sync state, search, Add and the menu on the right.
+            HStack(alignment: .center, spacing: VeloraSpacing.m) {
+                PaneTitle(title: MainPane.dictionary.title)
+                VeloraSegmented(
+                    "Dictionary section", selection: $section,
+                    options: Page.allCases.map { ($0, $0.rawValue) })
+                Spacer(minLength: VeloraSpacing.s)
+                syncIndicator
+                    .layoutPriority(-1)
+                if section == .words {
+                    SettingsSearchBox(
+                        prompt: "Search", query: $query,
+                        accessibilityLabel: "Search Dictionary")
+                        .frame(width: Self.searchWidth)
+                }
                 Button {
-                    editor = EditorContext(row: nil, promotesLearned: false)
+                    switch section {
+                    case .words: editor = EditorContext(row: nil)
+                    case .snippets: newSnippetRequests += 1
+                    }
                 } label: {
                     Label("Add", systemImage: "plus")
                 }
                 .buttonStyle(.primaryCapsule)
                 .keyboardShortcut("n", modifiers: .command)
-                .help("Add a word or heard-as correction")
+                .help(section == .words ? "Add a word or heard-as correction" : "Add a snippet")
                 dictionaryMenu
             }
-            .padding(.bottom, VeloraSpacing.m)
+            .frame(height: WindowShellMetrics.titleHeight)
+            .padding(.bottom, VeloraSpacing.s)
 
-            // A failed add, promote or forget stays in view however far the
-            // list is scrolled.
-            if let operationError {
-                operationErrorBanner(operationError)
+            if section == .words {
+                scopeBar
+                    .padding(.bottom, VeloraSpacing.s)
+            }
+
+            // A failed add, a forget, an import: one banner, in view however
+            // far the list is scrolled.
+            if let banner = operationError ?? model.dictionaryTransferResult {
+                statusBanner(banner, isError: operationError != nil)
                     .padding(.bottom, VeloraSpacing.s)
             }
 
             ScrollView {
                 VStack(alignment: .leading, spacing: DictionaryMetrics.sectionSpacing) {
-                    learningCard
-                    SnippetSettingsCard()
-                    entriesCard
+                    switch section {
+                    case .words:
+                        testerCard
+                        reviewCard
+                        entriesCard
+                    case .snippets:
+                        SnippetSettingsCard(newRequests: newSnippetRequests)
+                    }
                 }
                 .padding(.bottom, VeloraSpacing.xl)
+                // Inside the content, where it can find the enclosing
+                // scroll view: no scroll-bar track at idle, and "Always show
+                // scroll bars" must not narrow the cards.
+                .background(OverlayScrollStyle())
             }
-
-            // Sync state, the Apple Account review and the last import or
-            // export result stay in view however far the list is scrolled.
-            syncFooter
-                .padding(.horizontal, DictionaryMetrics.rowInset)
-                .padding(.top, VeloraSpacing.s)
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .onAppear(perform: reloadModes)
+        .onReceive(NotificationCenter.default.publisher(for: .veloraModesChanged)) { _ in
+            reloadModes()
+        }
+        .onChange(of: filter) { _, new in
+            if let key = new.modeKey { tester.mode = scopes.item(forKey: key)?.name }
+        }
         .sheet(item: $editor) { context in
             DictionaryEditorSheet(
-                model: model,
-                editing: context.row,
-                promotesLearned: context.promotesLearned
+                model: model, editing: context.row, scopes: scopes,
+                defaultScope: filter.modeKey.flatMap { scopes.item(forKey: $0) }
             ) { saved in
                 select(saved)
             }
@@ -513,16 +667,66 @@ struct DictionarySettingsView: View {
         }
     }
 
+    private func reloadModes() {
+        scopes = DictionaryScopes(modes: Mode.loadAll(from: AppConfig.modesDirectory))
+    }
+
+    // MARK: Header
+
+    /// Sync as one word in the header; the sentence, Retry and Review live in
+    /// its popover.
+    private var syncIndicator: some View {
+        let presentation = DictionarySyncPresentation(model.dictionarySyncStatus)
+        return Button {
+            showsSyncDetail.toggle()
+        } label: {
+            HStack(spacing: DictionaryMetrics.syncGap) {
+                if presentation.isWorking {
+                    ProgressView().controlSize(.mini)
+                } else {
+                    Image(systemName: presentation.symbol)
+                        .accessibilityHidden(true)
+                }
+                Text(presentation.indicator.rawValue)
+            }
+            .font(.system(size: 12))
+            .lineLimit(1)
+            .foregroundStyle(presentation.isWarning
+                ? AnyShapeStyle(VeloraStatus.warningText) : AnyShapeStyle(VeloraPanel.ink2))
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .help(presentation.title)
+        .accessibilityLabel("iCloud sync")
+        .accessibilityValue(presentation.title)
+        .popover(isPresented: $showsSyncDetail, arrowEdge: .bottom) {
+            VStack(alignment: .leading, spacing: VeloraSpacing.s) {
+                Text(presentation.title)
+                    .font(.system(size: 12))
+                    .fixedSize(horizontal: false, vertical: true)
+                if presentation.needsAccountDecision {
+                    Button("Review…") {
+                        showsSyncDetail = false
+                        confirmation = .accountReview
+                    }
+                    .buttonStyle(.capsule)
+                } else if presentation.canRetry {
+                    Button("Retry") {
+                        showsSyncDetail = false
+                        model.retryDictionarySync()
+                    }
+                    .buttonStyle(.capsule)
+                }
+            }
+            .padding(VeloraSpacing.m)
+            .frame(width: 260, alignment: .leading)
+        }
+    }
+
     /// The shared header actions menu beside Add, like Meetings'; it
     /// brings its own ellipsis capsule, tooltip and VoiceOver label.
     private var dictionaryMenu: some View {
         HeaderMenu(actions: "Dictionary actions") {
-            if model.dictionaryFolderIsAvailable {
-                Button("Show in Finder", systemImage: "folder") {
-                    model.openDictionaryFolder()
-                }
-                Divider()
-            }
             Button("Import Dictionary…", systemImage: "square.and.arrow.down") {
                 model.importDictionary()
             }
@@ -530,24 +734,339 @@ struct DictionarySettingsView: View {
                 model.exportDictionary()
             }
             .disabled(model.dictionaryRows.isEmpty)
-
             if model.dictionaryRows.contains(where: { $0.source != .added }) {
                 Divider()
-                Button(DictionarySettingsLogic.bulkForgetItem(.learned), systemImage: "trash") {
-                    confirmation = .bulkDelete(.learned)
+                Button("Forget learned…", systemImage: "trash") {
+                    confirmation = .forgetLearned
                 }
-                .disabled(!model.dictionaryRows.contains { $0.source == .learned })
-                Button(DictionarySettingsLogic.bulkForgetItem(.automatic), systemImage: "trash") {
-                    confirmation = .bulkDelete(.automatic)
-                }
-                .disabled(!model.dictionaryRows.contains { $0.source == .automatic })
             }
         }
     }
 
+    // MARK: Scope filter
+
+    /// Everywhere · one item per mode · All.
+    private var scopeBar: some View {
+        // Wraps to a second line when the modes outgrow the pane.
+        ChipFlow(spacing: 6) {
+            scopeChip(.everywhere, title: "Everywhere", symbol: "globe")
+            ForEach(scopes.items) { item in
+                scopeChip(.mode(item.key), title: item.name, symbol: item.symbol)
+            }
+            scopeChip(.all, title: "All", symbol: nil)
+        }
+        .accessibilityElement(children: .contain)
+        .accessibilityLabel("Show entries for")
+    }
+
+    private func scopeChip(
+        _ value: DictionarySettingsLogic.ScopeFilter, title: String, symbol: String?
+    ) -> some View {
+        let selected = filter == value
+        return Button {
+            filter = value
+        } label: {
+            HStack(spacing: DictionaryMetrics.syncGap) {
+                if let symbol {
+                    Image(systemName: symbol)
+                        .font(.system(size: 11))
+                        .accessibilityHidden(true)
+                }
+                Text(title).lineLimit(1)
+            }
+            .font(.system(size: 12, weight: selected ? .semibold : .regular))
+            .foregroundStyle(selected ? VeloraBrand.accent : VeloraPanel.ink2)
+            .padding(.horizontal, VeloraSpacing.m)
+            .frame(height: DictionaryMetrics.chipHeight)
+            .background(
+                RoundedRectangle(cornerRadius: DictionaryMetrics.chipHeight / 2, style: .circular)
+                    .fill(selected ? VeloraPanel.accentSoft : VeloraPanel.selection))
+            .contentShape(Capsule())
+        }
+        .buttonStyle(.plain)
+        .accessibilityAddTraits(selected ? [.isSelected] : [])
+    }
+
+    // MARK: Test Dictionary
+
+    private var testerCard: some View {
+        GroupCard(header: "Test Dictionary") {
+            HStack(spacing: VeloraSpacing.s) {
+                TextField("Type what Velora might hear…", text: $tester.text)
+                    .textFieldStyle(.plain)
+                    .font(.system(size: 13))
+                    .padding(.horizontal, VeloraSpacing.m)
+                    .frame(height: DictionaryMetrics.testerFieldHeight)
+                    .veloraWell(radius: DictionaryMetrics.wellRadius)
+                    .accessibilityLabel("Test Dictionary")
+                CapsuleOptionMenu(
+                    "Test in",
+                    title: tester.mode.flatMap { name in
+                        scopes.item(forKey: DictionaryScope.key(name))?.name ?? name
+                    } ?? "Everywhere",
+                    systemImage: tester.mode.flatMap {
+                        scopes.item(forKey: DictionaryScope.key($0))?.symbol
+                    } ?? "globe",
+                    items: [CapsuleMenuItem("", title: "Everywhere")]
+                        + scopes.items.map { CapsuleMenuItem($0.name, title: $0.name) },
+                    selected: tester.mode ?? ""
+                ) { tester.mode = $0.isEmpty ? nil : $0 }
+            }
+            .padding(.horizontal, DictionaryMetrics.rowInset)
+            .padding(.top, VeloraSpacing.xs)
+            .padding(.bottom, VeloraSpacing.m)
+            testerResult
+        }
+    }
+
+    @ViewBuilder private var testerResult: some View {
+        switch tester.state {
+        case .idle:
+            EmptyView()
+        case .unavailable:
+            GroupDivider()
+            testerNote("The speech engine isn't running yet. Try again in a moment.")
+        case .refused(let message):
+            GroupDivider()
+            testerNote(message)
+        case .report(let report):
+            GroupDivider()
+            VStack(alignment: .leading, spacing: VeloraSpacing.s) {
+                testerLine("Heard", text: Text(report.before).foregroundColor(VeloraPanel.ink2))
+                testerLine(
+                    "Written",
+                    text: Text(DictionarySettingsLogic.highlighted(report)))
+                if report.rules.isEmpty {
+                    Text("No rule applied.")
+                        .font(.system(size: 12))
+                        .foregroundStyle(VeloraPanel.ink2)
+                } else {
+                    VStack(alignment: .leading, spacing: VeloraSpacing.xs) {
+                        ForEach(Array(report.rules.enumerated()), id: \.offset) { _, rule in
+                            HStack(spacing: VeloraSpacing.s) {
+                                Text("“\(rule.heard)” → “\(rule.written)”")
+                                    .font(.system(size: 12))
+                                    .lineLimit(1)
+                                ScopeTag(display: ruleScope(rule.scope))
+                                Spacer(minLength: 0)
+                            }
+                        }
+                    }
+                }
+            }
+            .padding(.horizontal, DictionaryMetrics.rowInset)
+            .padding(.vertical, VeloraSpacing.m)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .accessibilityElement(children: .combine)
+        }
+    }
+
+    private func testerNote(_ text: String) -> some View {
+        Text(text)
+            .font(.system(size: 12))
+            .foregroundStyle(VeloraPanel.ink2)
+            .padding(.horizontal, DictionaryMetrics.rowInset)
+            .padding(.vertical, VeloraSpacing.m)
+            .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    private func testerLine(_ label: String, text: Text) -> some View {
+        HStack(alignment: .firstTextBaseline, spacing: VeloraSpacing.m) {
+            Text(label)
+                .font(.system(size: 12))
+                .foregroundStyle(VeloraPanel.ink2)
+                .frame(width: DictionaryMetrics.testerLabelWidth, alignment: .leading)
+            text
+                .font(.system(size: 13))
+                .fixedSize(horizontal: false, vertical: true)
+            Spacer(minLength: 0)
+        }
+    }
+
+    /// A fired rule's scope as its tag: "global" is Everywhere, "learned"
+    /// stays a word, anything else is a mode's lowercased name.
+    private func ruleScope(_ scope: String) -> DictionaryScopes.Display {
+        switch scope {
+        case "global": return .init(name: "Everywhere", symbol: "globe", removed: false)
+        case "learned": return .init(name: "Learned", symbol: "pencil.line", removed: false)
+        default:
+            if let item = scopes.item(forKey: scope) {
+                return .init(name: item.name, symbol: item.symbol, removed: false)
+            }
+            return .init(name: scope, symbol: "square.dashed", removed: false)
+        }
+    }
+
+    // MARK: Learned
+
+    /// What Velora learned on its own: keep it as your own entry, or forget
+    /// it. One switch turns both learners on and off.
+    private var reviewCard: some View {
+        let rows = reviewRows
+        let shown = showsAllReview ? rows : Array(rows.prefix(DictionaryMetrics.reviewRows))
+        return GroupCard(
+            header: "Learned",
+            headerLink: rows.count > DictionaryMetrics.reviewRows
+                ? (title: showsAllReview ? "Show fewer" : "Show all \(rows.count)",
+                   action: { showsAllReview.toggle() })
+                : nil
+        ) {
+            GroupRow(
+                label: "Learn automatically",
+                sub: "Fixes you make and names you keep saying are added here for review."
+            ) {
+                Toggle("Learn automatically", isOn: learnAutomatically)
+                    .toggleStyle(.switch)
+                    .labelsHidden()
+                    .controlSize(.small)
+            }
+            ForEach(shown) { row in
+                GroupDivider()
+                ReviewRow(
+                    row: row,
+                    onKeep: { keep(row) },
+                    onForget: { forget(row) })
+            }
+        }
+    }
+
+    private var learnAutomatically: Binding<Bool> {
+        Binding(
+            get: { model.learnFromEdits || model.vocabMining },
+            set: {
+                model.learnFromEdits = $0
+                model.vocabMining = $0
+            })
+    }
+
+    /// Keep: the word or correction becomes the user's own entry. A learned
+    /// correction keeps the spelling and phrase it was learned with; an
+    /// auto-learned word moves to the added words, which also stops the
+    /// miner re-adding it.
+    private func keep(_ row: DictionaryRow) {
+        do {
+            if row.source == .automatic {
+                try DictionarySettingsLogic.promoteAutomatic(
+                    row, as: DictionaryDraft(writeAs: row.writeAs, heardAs: nil),
+                    rows: model.dictionaryRows,
+                    add: { try model.addDictionaryEntry(writeAs: $0.writeAs, heardAs: $0.heardAs) },
+                    remove: { try model.removeDictionaryEntry($0) })
+            } else if let heard = row.heardAs {
+                try model.promoteLearnedEntry(row, writeAs: row.writeAs, heardAs: heard)
+            }
+            operationError = nil
+        } catch {
+            operationError = error.localizedDescription
+        }
+    }
+
+    private func forget(_ row: DictionaryRow) {
+        do {
+            try model.removeDictionaryEntry(row)
+            operationError = nil
+        } catch {
+            operationError = error.localizedDescription
+        }
+    }
+
+    // MARK: Entries
+
+    /// The list's name for VoiceOver; the card's own header says "Entries".
+    private static let entriesTitle = "Dictionary entries"
+
+    /// Every added word and rule in the scope as a row.
+    private var entriesCard: some View {
+        GroupCard(header: "Entries", headerCaption: entriesCount) {
+            entries
+        }
+    }
+
+    private var entriesCount: String? {
+        let count = entryRows.count
+        return count == 0 ? nil : "\(count)"
+    }
+
+    @ViewBuilder private var entries: some View {
+        let rows = entryRows
+        if !model.dictionaryRows.contains(where: { $0.source == .added }) {
+            // The Dictionary symbol (DESIGN.md §7). Adding is the header's
+            // one primary, so the empty state points at it.
+            ContentUnavailableView {
+                Label("Teach Velora your words", systemImage: "character.book.closed")
+            } description: {
+                Text("Use Add for names, product terms, acronyms, or a phrase Velora often mishears.")
+            }
+            .padding(.vertical, VeloraSpacing.xl)
+        } else if rows.isEmpty {
+            if query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                ContentUnavailableView(
+                    "Nothing in this scope", systemImage: "character.book.closed",
+                    description: Text("Use Add, or pick All to see every entry."))
+                    .padding(.vertical, VeloraSpacing.xl)
+            } else {
+                ContentUnavailableView.search(text: query)
+                    .padding(.vertical, VeloraSpacing.xl)
+            }
+        } else {
+            DictionaryEntryList(
+                label: Self.entriesTitle, rows: rows, scopes: scopes,
+                selection: $selectedRowID, reveal: $revealsSelection,
+                onOpen: { editor = EditorContext(row: $0) },
+                onEdit: { editor = EditorContext(row: $0) },
+                onMove: move,
+                onDelete: { pendingDelete = $0 })
+        }
+    }
+
+    /// An error or a result, with a dismiss button.
+    private func statusBanner(_ message: String, isError: Bool) -> some View {
+        HStack(spacing: VeloraSpacing.xs) {
+            Image(systemName: isError ? "exclamationmark.triangle.fill" : "checkmark.circle.fill")
+                .foregroundStyle(isError ? VeloraStatus.danger : VeloraStatus.success)
+                .accessibilityHidden(true)
+            Text(message)
+                .foregroundStyle(.primary)
+                .lineLimit(2)
+            Spacer(minLength: VeloraSpacing.s)
+            Button {
+                operationError = nil
+                model.dictionaryTransferResult = nil
+            } label: {
+                Image(systemName: "xmark")
+            }
+            .buttonStyle(.borderless)
+            .accessibilityLabel("Dismiss message")
+        }
+        .font(.caption)
+        .padding(.horizontal, DictionaryMetrics.rowInset)
+    }
+
+    /// Selects an entry just saved and scrolls it into view.
+    private func select(_ id: DictionaryRow.ID) {
+        selectedRowID = id
+        revealsSelection = true
+    }
+
+    /// Moves an entry to `key`'s mode, or everywhere (nil).
+    private func move(_ row: DictionaryRow, to key: String?) {
+        do {
+            let name = try key.map { key -> String in
+                guard let item = scopes.item(forKey: key) else { throw DictionaryValidationError.invalidEntry }
+                return item.name
+            }
+            try model.dictionary.update(
+                id: row.id, writeAs: row.writeAs, heardAs: row.heardAs, mode: name)
+            operationError = nil
+        } catch {
+            operationError = error.localizedDescription
+        }
+    }
+
+    // MARK: Confirmations
+
     private var confirmationTitle: String {
         switch confirmation {
-        case .bulkDelete(let kind): return DictionarySettingsLogic.bulkForgetTitle(kind)
+        case .forgetLearned: return "Forget learned words?"
         case .accountReview: return "Your Apple Account changed"
         case .accountOverwrite(.keepLocal): return "Replace the iCloud dictionary?"
         case .accountOverwrite(.useCloud): return "Replace this Mac’s dictionary?"
@@ -558,8 +1077,8 @@ struct DictionarySettingsView: View {
 
     private var confirmationMessage: String {
         switch confirmation {
-        case .bulkDelete(let kind):
-            return DictionarySettingsLogic.bulkForgetMessage(kind)
+        case .forgetLearned:
+            return "Velora removes them from every synced Mac. Words you added stay."
         case .accountReview:
             return "Merge keeps both dictionaries. Choosing either single copy replaces the other; nothing crosses Apple Accounts until you confirm."
         case .accountOverwrite(.keepLocal):
@@ -574,15 +1093,20 @@ struct DictionarySettingsView: View {
 
     @ViewBuilder private var confirmationActions: some View {
         switch confirmation {
-        case .bulkDelete(let kind):
-            Button("Forget All", role: .destructive) {
-                do {
-                    try model.clearDictionaryEntries(kind.source)
-                    operationError = nil
-                } catch {
-                    operationError = error.localizedDescription
+        case .forgetLearned:
+            ForEach(DictionarySettingsLogic.BulkForget.allCases, id: \.self) { kind in
+                Button(
+                    DictionarySettingsLogic.bulkForgetTitle(kind), role: .destructive
+                ) {
+                    do {
+                        try model.clearDictionaryEntries(kind.source)
+                        operationError = nil
+                    } catch {
+                        operationError = error.localizedDescription
+                    }
+                    confirmation = nil
                 }
-                confirmation = nil
+                .disabled(!model.dictionaryRows.contains { $0.source == kind.source })
             }
             Button("Cancel", role: .cancel) { confirmation = nil }
         case .accountReview:
@@ -612,199 +1136,70 @@ struct DictionarySettingsView: View {
         confirmation = nil
         DispatchQueue.main.async { confirmation = .accountOverwrite(decision) }
     }
+}
 
-    // MARK: Cards
+/// A learned correction or an auto-learned word, to keep or forget.
+///
+///     ✎  Sushil Kumar                          [ Keep ]  Forget
+///        When Velora hears “social kumar” · From your edit
+private struct ReviewRow: View {
+    let row: DictionaryRow
+    let onKeep: () -> Void
+    let onForget: () -> Void
 
-    /// The two switches that grow this dictionary, each with what it does
-    /// spelled out beneath it rather than in a tooltip.
-    ///
-    ///     Learning
-    ///     ┌─────────────────────────────────────────────┐
-    ///     │ Learn from your edits                  [on] │
-    ///     │ When you correct a misheard word …          │
-    ///     │   ├─────────────────────────────────────┤   │
-    ///     │ Discover new words while idle          [on] │
-    ///     │ Velora spots recurring names and jargon …   │
-    ///     └─────────────────────────────────────────────┘
-    private var learningCard: some View {
-        GroupCard(header: "Learning") {
-            learningRow(
-                "Learn from your edits",
-                sub: "When you correct a misheard word right after Velora inserts it, the fix is saved here.",
-                isOn: $model.learnFromEdits)
-            GroupDivider()
-            learningRow(
-                "Discover new words while idle",
-                sub: "Velora spots recurring names and jargon in your dictations and adds confirmed terms here.",
-                isOn: $model.vocabMining)
-        }
-    }
-
-    private func learningRow(_ title: String, sub: String, isOn: Binding<Bool>) -> some View {
-        GroupRow(label: title, sub: sub) {
-            Toggle(title, isOn: isOn)
-                .toggleStyle(.switch)
-                .labelsHidden()
-                .controlSize(.small)
-        }
-    }
-
-    /// The Entries card's title, which also names the list for VoiceOver.
-    private static let entriesTitle = "Entries"
-
-    /// Every word and correction as a row. The sync status sits under the
-    /// scroll view instead (`syncFooter`), so it never scrolls away.
-    private var entriesCard: some View {
-        // The title as `GroupCard(header:)` draws it, but hidden from
-        // VoiceOver: the list carries the same name, and hearing "Entries"
-        // twice in a row says nothing more.
-        VStack(alignment: .leading, spacing: VeloraSpacing.s) {
-            // Copied from GroupCard's header style (SettingsDesign.swift).
-            Text(Self.entriesTitle)
-                .font(.system(size: 13, weight: .semibold))
-                .padding(.horizontal, DictionaryMetrics.rowInset)
-                .accessibilityHidden(true)
-            GroupCard {
-                entries
+    var body: some View {
+        DictionaryRowLayout(title: row.writeAs, caption: DictionarySettingsLogic.caption(row)) {
+            HStack(spacing: VeloraSpacing.m) {
+                Button("Keep", action: onKeep)
+                    .buttonStyle(.capsule)
+                    .accessibilityLabel("Keep \(row.writeAs)")
+                Button("Forget", action: onForget)
+                    .buttonStyle(.plain)
+                    .font(.system(size: 12, weight: .medium))
+                    .foregroundStyle(VeloraBrand.accent)
+                    .accessibilityLabel("Forget \(row.writeAs)")
             }
         }
     }
+}
 
-    @ViewBuilder private var entries: some View {
-        let rows = filteredRows
-        if model.dictionaryRows.isEmpty {
-            // The Dictionary symbol (DESIGN.md §7), and a glass capsule:
-            // the header's Add stays the pane's one primary.
-            ContentUnavailableView {
-                Label("Teach Velora your words", systemImage: "character.book.closed")
-            } description: {
-                Text("Add names, product terms, acronyms, or a phrase Velora often mishears.")
-            } actions: {
-                Button("Add Word") {
-                    editor = EditorContext(row: nil, promotesLearned: false)
-                }
-                .buttonStyle(.capsule)
-            }
-            .padding(.vertical, VeloraSpacing.xl)
-        } else if rows.isEmpty {
-            ContentUnavailableView.search(text: query)
-                .padding(.vertical, VeloraSpacing.xl)
-        } else {
-            DictionaryEntryList(
-                label: Self.entriesTitle, rows: rows,
-                selection: $selectedRowID, reveal: $revealsSelection,
-                onOpen: open,
-                onEdit: { editor = EditorContext(row: $0, promotesLearned: false) },
-                onPromote: promote,
-                onDelete: { pendingDelete = $0 })
-        }
-    }
+/// The row the Dictionary and Snippets lists share: the word in 13.5 pt semibold over a 12 pt ink2
+/// caption on the left, a trailing control, 9 pt above and below.
+struct DictionaryRowLayout<Trailing: View>: View {
+    let title: String
+    let caption: String?
+    @ViewBuilder var trailing: Trailing
 
-    /// Sync state with its one action as a link, then what sync carries
-    /// and the last import or export result.
-    ///
-    ///     ☁ Saved on this Mac. iCloud Drive is unavailable  Retry
-    ///     Your local dictionary remains active. No audio, …
-    private var syncFooter: some View {
-        let presentation = DictionarySyncPresentation(model.dictionarySyncStatus)
-        return VStack(alignment: .leading, spacing: VeloraSpacing.xs) {
-            HStack(spacing: VeloraSpacing.xs) {
-                if presentation.isWorking {
-                    ProgressView().controlSize(.mini)
-                } else {
-                    Image(systemName: presentation.symbol)
-                        .foregroundStyle(presentation.isWarning ? AnyShapeStyle(VeloraStatus.warning) : AnyShapeStyle(.secondary))
-                        .accessibilityHidden(true)
-                }
-                Text(presentation.title)
-                    .foregroundStyle(presentation.isWarning ? .primary : .secondary)
-                    .lineLimit(2)
-                if presentation.needsAccountDecision {
-                    footerLink("Review…") { confirmation = .accountReview }
-                } else if presentation.canRetry {
-                    footerLink("Retry") { model.retryDictionarySync() }
+    var body: some View {
+        HStack(alignment: .center, spacing: VeloraSpacing.m) {
+            VStack(alignment: .leading, spacing: 2) {
+                Text(title)
+                    .font(.system(size: 13.5, weight: .semibold))
+                    .lineLimit(1)
+                if let caption {
+                    Text(caption)
+                        .font(.system(size: 12))
+                        .foregroundStyle(VeloraPanel.ink2)
+                        .lineLimit(1)
                 }
             }
-            .font(.caption)
-            SettingsFooter(presentation.privacyDetail)
-            if let result = model.dictionaryTransferResult {
-                SettingsFooter(result)
-            }
-        }
-    }
-
-    /// An action inside the footer's sentence, drawn as a link like
-    /// History's "Delete All…".
-    private func footerLink(_ title: String, action: @escaping () -> Void) -> some View {
-        Button(title, action: action)
-            .buttonStyle(.plain)
-            .foregroundStyle(VeloraBrand.link)
-    }
-
-    /// A failed add, promote or forget, with a dismiss button.
-    private func operationErrorBanner(_ message: String) -> some View {
-        HStack(spacing: VeloraSpacing.xs) {
-            Image(systemName: "exclamationmark.triangle.fill")
-                .foregroundStyle(VeloraStatus.danger)
-                .accessibilityHidden(true)
-            Text(message)
-                .foregroundStyle(.primary)
-                .lineLimit(2)
             Spacer(minLength: VeloraSpacing.s)
-            Button {
-                operationError = nil
-            } label: {
-                Image(systemName: "xmark")
-            }
-            .buttonStyle(.borderless)
-            .accessibilityLabel("Dismiss dictionary error")
+            trailing
         }
-        .font(.caption)
         .padding(.horizontal, DictionaryMetrics.rowInset)
+        .padding(.vertical, DictionaryMetrics.rowPadding)
+        .frame(maxWidth: .infinity, minHeight: DictionaryMetrics.rowHeight, alignment: .leading)
     }
+}
 
-    /// A row's default action, for Return, a double-click and VoiceOver's
-    /// or Voice Control's press: edit an added word, confirm a learned or
-    /// auto-learned one in Make Permanent (see `openAction`).
-    private func open(_ row: DictionaryRow) {
-        switch DictionarySettingsLogic.openAction(for: row) {
-        case .edit:
-            editor = EditorContext(row: row, promotesLearned: false)
-        case .confirmPromotion:
-            editor = EditorContext(row: row, promotesLearned: true)
-        }
-    }
+/// The tag naming where a rule applies: accent for a mode, warm once the mode
+/// is gone. An entry for Everywhere has no display, so it carries no tag.
+private struct ScopeTag: View {
+    let display: DictionaryScopes.Display?
 
-    /// Selects an entry just saved and scrolls it into view, as the editor
-    /// and Make Permanent do.
-    private func select(_ id: DictionaryRow.ID) {
-        selectedRowID = id
-        revealsSelection = true
-    }
-
-    /// Make Permanent from a row's menus or VoiceOver's actions: a learned
-    /// correction opens the editor to confirm its spelling; an auto-learned
-    /// word, whose item says what it does, moves straight to the added
-    /// words.
-    private func promote(_ row: DictionaryRow) {
-        guard row.source == .automatic else {
-            editor = EditorContext(row: row, promotesLearned: true)
-            return
-        }
-        let draft = DictionaryDraft(writeAs: row.writeAs, heardAs: nil)
-        do {
-            try DictionarySettingsLogic.promoteAutomatic(
-                row, as: draft, rows: model.dictionaryRows,
-                add: { try model.addDictionaryEntry(writeAs: $0.writeAs, heardAs: $0.heardAs) },
-                remove: { try model.removeDictionaryEntry($0) })
-            // Select the added word, as the editor's Make Permanent does:
-            // the one just added, or the one already there.
-            if let promoted = DictionarySettingsLogic.promotedRowID(draft, in: model.dictionaryRows) {
-                select(promoted)
-            }
-            operationError = nil
-        } catch {
-            operationError = error.localizedDescription
+    var body: some View {
+        if let display {
+            VeloraTag(display.name, tone: display.removed ? .warm : .accent)
         }
     }
 }
@@ -843,14 +1238,12 @@ struct DictionaryDeleteConfirmation: ViewModifier {
 }
 
 /// Card geometry, matched to Home's and Modes' rows.
-private enum DictionaryMetrics {
+enum DictionaryMetrics {
     /// Body spacing between cards, as on Home and Stats.
     static let sectionSpacing: CGFloat = 18
     /// Leading and trailing inset of a row inside a `GroupCard` (`GroupRow`'s),
     /// which is also where the card's footer text starts.
     static let rowInset: CGFloat = 14
-    /// Width of the leading symbol well on a row.
-    static let iconWell: CGFloat = 22
     /// A focused row's accent tint, inset from the card's edges like a
     /// selected row in an inset list.
     static let focusTint: Double = 0.14
@@ -863,6 +1256,20 @@ private enum DictionaryMetrics {
     static let actionsSize: CGFloat = 24
     /// The ⋯ symbol's size: SwiftUI's default body size on macOS.
     static let actionsSymbolSize: CGFloat = 13
+    /// A scope chip and a row's scope tag.
+    static let chipHeight: CGFloat = 28
+    static let rowPadding: CGFloat = 9
+    /// The Add / Edit sheet's height; its width is 440.
+    static let sheetHeight: CGFloat = 320
+    static let rowHeight: CGFloat = 54
+    /// Gap between a small symbol and its word (4 pt, `VeloraSpacing.xs`).
+    static let syncGap: CGFloat = 4
+    static let testerFieldHeight: CGFloat = 32
+    /// Radius of a field well (`veloraWell`'s default, written out).
+    static let wellRadius: CGFloat = 8
+    static let testerLabelWidth: CGFloat = 52
+    /// Learned words shown before "Show all".
+    static let reviewRows = 4
 }
 
 /// How a row shows the list's selection: the focus mark while the list
@@ -882,19 +1289,20 @@ enum DictionaryRowState {
 ///     Tab ──▶ ┌ Kubectl       ┐ ◀─ the selection while listed, else the first row
 ///             │▐Sushil Kumar ▌│  ↑ ↓ Home End Page Up/Down select, scroll into view,
 ///             │               │  move VoiceOver
-///             └ Velora        ┘  ⌫ ⌦ remove, confirmed · ⏎ open
+///             └ Velora        ┘  ⌫ ⌦ remove, confirmed · ⏎ edit
 struct DictionaryEntryList: View {
     /// The list's name for VoiceOver: the card's title, which VoiceOver
     /// skips so it isn't read twice.
     let label: String
     let rows: [DictionaryRow]
+    let scopes: DictionaryScopes
     @Binding var selection: DictionaryRow.ID?
     /// Set to scroll the selection into view once, with or without focus,
     /// as after a save in the editor. The list clears it.
     @Binding var reveal: Bool
     let onOpen: (DictionaryRow) -> Void
     let onEdit: (DictionaryRow) -> Void
-    let onPromote: (DictionaryRow) -> Void
+    let onMove: (DictionaryRow, String?) -> Void
     let onDelete: (DictionaryRow) -> Void
     /// Test seam: each built row's window frame, and nil once the lazy
     /// stack drops the row. The app passes none, so its rows carry no
@@ -932,10 +1340,10 @@ struct DictionaryEntryList: View {
                             GroupDivider()
                         }
                         DictionarySettingsRow(
-                            row: item, state: state(of: item.id), spokenRow: $spokenRow,
+                            row: item, scopes: scopes, state: state(of: item.id), spokenRow: $spokenRow,
                             onOpen: { onOpen(item) },
                             onEdit: { onEdit(item) },
-                            onPromote: { onPromote(item) },
+                            onMove: { onMove(item, $0) },
                             onDelete: { onDelete(item) })
                             // A click selects the row and focuses the list
                             // at once, without waiting out a double-click.
@@ -1104,23 +1512,26 @@ private struct DictionaryRowFrameReport: ViewModifier {
 
 /// One entry. VoiceOver and Voice Control see exactly two elements:
 ///
-///     ┌───────────────────────────────────────────────┐
-///     │ ◎  Kubectl                                 ⋯  │
-///     │    Found in your dictations                   │
-///     └───────────────────────────────────────────────┘
-///      └─ the row: a button named for the word, its  └─ "Actions for Kubectl"
+///     ┌───────────────────────────────────────────────────┐
+///     │ Kubectl                              AGENT   ⋯  │
+///     │    When Velora hears “cube control”               │
+///     └───────────────────────────────────────────────────┘
+///      └─ the row: a button named for the word, its      └─ "Actions for Kubectl"
 ///         caption as value, every ⋯ action on it
 private struct DictionarySettingsRow: View {
     let row: DictionaryRow
+    let scopes: DictionaryScopes
     let state: DictionaryRowState
     /// The list's VoiceOver focus, which lands on this row at its id.
     let spokenRow: AccessibilityFocusState<DictionaryRow.ID?>.Binding
     let onOpen: () -> Void
     let onEdit: () -> Void
-    let onPromote: () -> Void
+    let onMove: (String?) -> Void
     let onDelete: () -> Void
 
     @State private var isHovered = false
+
+    private var scope: DictionaryScopes.Display? { scopes.display(for: row) }
 
     /// The ⋯ button shows on the hovered or focused row only, so a long
     /// list isn't a column of identical buttons; right-click and the row's
@@ -1130,36 +1541,31 @@ private struct DictionarySettingsRow: View {
     }
 
     var body: some View {
-        // A `GroupRow` behind a symbol well, as on Home and Modes: the
-        // symbol takes the row's leading inset. The trailing slot keeps the
-        // ⋯ button's room; the button sits over it (below), outside the
-        // row's accessibility element.
-        HStack(spacing: VeloraSpacing.m) {
-            Image(systemName: sourceSymbol)
-                .font(.system(size: 15, weight: .medium))
-                .foregroundStyle(sourceColor)
-                .frame(width: DictionaryMetrics.iconWell)
-                .accessibilityHidden(true)
-            GroupRow(label: row.writeAs, sub: caption) {
+        // The trailing slot keeps the ⋯ button's room; the button sits over
+        // it (below), outside the row's accessibility element.
+        DictionaryRowLayout(title: row.writeAs, caption: caption) {
+            HStack(spacing: VeloraSpacing.s) {
+                ScopeTag(display: scope)
                 Color.clear
                     .frame(width: DictionaryMetrics.actionsSize, height: DictionaryMetrics.actionsSize)
             }
-            .padding(.leading, -DictionaryMetrics.rowInset)
         }
-        .padding(.leading, DictionaryMetrics.rowInset)
+        .opacity(scope?.removed == true ? 0.6 : 1)
         // One button per row for VoiceOver and Voice Control: the word,
         // then its caption, pressed as Return opens it, with every ⋯
         // action, so none hides behind the hover-only button. Its texts
         // are read through it, never on their own.
         .accessibilityElement(children: .ignore)
         .accessibilityLabel(row.writeAs)
-        .accessibilityValue(caption)
+        .accessibilityValue(accessibilityCaption)
         .accessibilityAddTraits(state == .plain ? .isButton : [.isButton, .isSelected])
         .accessibilityAction(.default, onOpen)
         .accessibilityActions {
-            if row.source == .added { Button("Edit", action: onEdit) }
-            if promoteTitle != nil { Button("Make Permanent", action: onPromote) }
-            Button(deleteTitle, action: onDelete)
+            Button("Edit", action: onEdit)
+            ForEach(Array(scopes.moveTargets(for: row).enumerated()), id: \.offset) { _, target in
+                Button("Move to \(target.title)") { onMove(target.key) }
+            }
+            Button("Remove", action: onDelete)
         }
         .accessibilityFocused(spokenRow, equals: row.id)
         // Hidden, the ⋯ button keeps its slot but takes no clicks (they
@@ -1179,12 +1585,28 @@ private struct DictionarySettingsRow: View {
         // The whole row takes the double-click, blank space included.
         .contentShape(Rectangle())
         .onHover { isHovered = $0 }
-        .contextMenu {
-            if row.source == .added { Button("Edit…", action: onEdit) }
-            if let promoteTitle { Button(promoteTitle, action: onPromote) }
-            Button(deleteTitle, role: .destructive, action: onDelete)
-        }
+        // Right-click shows the ⋯ menu itself, not a second one to keep.
+        .contextMenu { ForEach(Array(menuItems.enumerated()), id: \.offset) { _, item in menuEntry(item) } }
         .onTapGesture(count: 2, perform: onOpen)
+    }
+
+    /// One ⋯ item as a context-menu entry: a button, or a submenu of buttons.
+    @ViewBuilder private func menuEntry(_ item: DictionaryRowActions.Item) -> some View {
+        if item.children.isEmpty {
+            menuButton(item)
+        } else {
+            Menu {
+                ForEach(Array(item.children.enumerated()), id: \.offset) { _, child in menuButton(child) }
+            } label: {
+                Label(item.title, systemImage: item.symbol ?? "circle")
+            }
+        }
+    }
+
+    private func menuButton(_ item: DictionaryRowActions.Item) -> some View {
+        Button(role: item.isDestructive ? .destructive : nil, action: item.action) {
+            Label(item.title, systemImage: item.symbol ?? "circle")
+        }
     }
 
     /// The selection, inset from the card like a selected row in an inset
@@ -1208,59 +1630,33 @@ private struct DictionarySettingsRow: View {
         }
     }
 
-    /// The ⋯ menu: Edit… or Make Permanent, then Remove or Forget.
+    /// The ⋯ menu: Edit…, Move to (everywhere or a mode), then Remove.
     private var menuItems: [DictionaryRowActions.Item] {
-        var items: [DictionaryRowActions.Item] = []
-        if row.source == .added {
-            items.append(.init(title: "Edit…", symbol: "pencil", action: onEdit))
-        } else if let promoteTitle {
-            items.append(.init(title: promoteTitle, symbol: "pin", action: onPromote))
+        var items: [DictionaryRowActions.Item] = [
+            .init(title: "Edit…", symbol: "pencil", action: onEdit),
+        ]
+        let targets = scopes.moveTargets(for: row)
+        if !targets.isEmpty {
+            items.append(.init(
+                title: "Move to", symbol: "arrow.right.circle",
+                children: targets.map { target in
+                    .init(title: target.title, symbol: target.symbol, action: { onMove(target.key) })
+                }))
         }
-        items.append(.init(title: deleteTitle, symbol: "trash", action: onDelete))
+        items.append(.init(title: "Remove", symbol: "trash", isDestructive: true, action: onDelete))
         return items
     }
 
-    /// "Remove" for entries the user added, "Forget" for learned ones.
-    private var deleteTitle: String {
-        row.source == .added ? "Remove" : "Forget"
+    /// "When Velora hears “social kumar”", and a quiet note when the mode
+    /// this entry is limited to no longer exists.
+    private var caption: String? {
+        let text = DictionarySettingsLogic.caption(row)
+        guard scope?.removed == true else { return text }
+        return [text, "Mode removed, inactive"].compactMap { $0 }.joined(separator: " · ")
     }
 
-    /// A learned correction opens the editor ("…"); an auto-learned word
-    /// becomes an added word at once.
-    private var promoteTitle: String? {
-        switch row.source {
-        case .added: return nil
-        case .learned: return "Make Permanent…"
-        case .automatic: return "Make Permanent"
-        }
-    }
-
-    private var sourceSymbol: String {
-        switch row.source {
-        case .added: return "person.crop.circle.badge.plus"
-        // Not Voice Edit's wand or Action Mode's sparkles (DESIGN.md §7).
-        case .learned: return "pencil.line"
-        case .automatic: return "text.magnifyingglass"
-        }
-    }
-
-    private var sourceColor: Color {
-        switch row.source {
-        case .added: return VeloraBrand.accent
-        // Apricot is kept for "learned" moments (DESIGN.md, Brand v2).
-        case .learned: return VeloraBrand.warm
-        case .automatic: return .secondary
-        }
-    }
-
-    /// "When Velora hears “social kumar” · From your edit", or just the
-    /// origin for a word with no heard-as rule.
-    private var caption: String {
-        let origin = DictionarySettingsLogic.sourceLabel(row)
-        guard let heard = row.heardAs else {
-            return origin
-        }
-        return "When Velora hears “\(heard)” · \(origin)"
+    private var accessibilityCaption: String {
+        [caption, scope.map { "Only in \($0.name)" }].compactMap { $0 }.joined(separator: " · ")
     }
 }
 
@@ -1273,8 +1669,19 @@ private struct DictionarySettingsRow: View {
 private struct DictionaryRowActions: NSViewRepresentable {
     struct Item {
         let title: String
-        let symbol: String
-        let action: () -> Void
+        let symbol: String?
+        var children: [Item] = []
+        var isDestructive = false
+        var action: () -> Void = {}
+
+        /// The actions under this item, depth first; a plain item is its own.
+        var actions: [() -> Void] {
+            children.isEmpty ? [action] : children.flatMap(\.actions)
+        }
+
+        var titles: [String] {
+            [title] + children.flatMap(\.titles)
+        }
     }
 
     let label: String
@@ -1295,11 +1702,11 @@ private struct DictionaryRowActions: NSViewRepresentable {
 
     func updateNSView(_ button: NSPopUpButton, context: Context) {
         let coordinator = context.coordinator
-        coordinator.items = items
+        coordinator.actions = items.flatMap(\.actions)
 
         // Rebuild the menu only when what it shows changes: SwiftUI updates
         // the button on every hover, and the menu may be open then.
-        let shown = [label] + items.map(\.title)
+        let shown = [label] + items.flatMap(\.titles)
         guard coordinator.shown != shown else {
             return
         }
@@ -1320,223 +1727,215 @@ private struct DictionaryRowActions: NSViewRepresentable {
         face.image = NSImage(systemSymbolName: "ellipsis.circle", accessibilityDescription: label)?
             .withSymbolConfiguration(symbolSize)
         menu.addItem(face)
-        for (index, item) in items.enumerated() {
-            let entry = NSMenuItem(title: item.title, action: #selector(Coordinator.run(_:)), keyEquivalent: "")
-            entry.image = NSImage(systemSymbolName: item.symbol, accessibilityDescription: nil)
-            entry.target = target
-            entry.tag = index
-            menu.addItem(entry)
+        var tag = 0
+        for item in items {
+            menu.addItem(entry(for: item, tag: &tag, target: target))
         }
         return menu
+    }
+
+    /// One menu item; a plain item's tag indexes the coordinator's actions,
+    /// in the order `Item.actions` lists them.
+    private func entry(for item: Item, tag: inout Int, target: Coordinator) -> NSMenuItem {
+        let entry = NSMenuItem(title: item.title, action: nil, keyEquivalent: "")
+        entry.image = item.symbol.flatMap { NSImage(systemSymbolName: $0, accessibilityDescription: nil) }
+        guard !item.children.isEmpty else {
+            entry.action = #selector(Coordinator.run(_:))
+            entry.target = target
+            entry.tag = tag
+            tag += 1
+            return entry
+        }
+        let submenu = NSMenu()
+        for child in item.children {
+            submenu.addItem(self.entry(for: child, tag: &tag, target: target))
+        }
+        entry.submenu = submenu
+        return entry
     }
 
     /// Runs a menu item's action. The actions are refreshed on every update
     /// while the menu is kept, so an item always acts on the current row.
     final class Coordinator: NSObject {
-        fileprivate var items: [Item] = []
+        fileprivate var actions: [() -> Void] = []
         fileprivate var shown: [String] = []
 
         @objc fileprivate func run(_ sender: NSMenuItem) {
-            guard items.indices.contains(sender.tag) else {
+            guard actions.indices.contains(sender.tag) else {
                 return
             }
-            items[sender.tag].action()
+            actions[sender.tag]()
         }
     }
 }
 
-private enum DictionaryEditorError: LocalizedError {
-    case missingHeardAs
-
-    var errorDescription: String? {
-        "Enter what Velora currently hears before making this correction permanent."
-    }
-}
-
-private struct DictionaryEditorSheet: View {
+// Test seam: internal so the snapshot harness can render the sheet.
+/// Add or edit one word or rule, and choose where it applies.
+struct DictionaryEditorSheet: View {
     @ObservedObject var model: SettingsModel
     let editing: DictionaryRow?
-    let promotesLearned: Bool
+    let scopes: DictionaryScopes
+    /// Where a new entry starts: the mode the pane is filtered to.
+    let defaultScope: DictionaryScopes.Item?
     /// Selects the saved entry in the list.
     let onSave: (DictionaryRow.ID) -> Void
     @Environment(\.dismiss) private var dismiss
     @FocusState private var focusedField: Field?
     @State private var writeAs: String
     @State private var heardAs: String
-    @State private var includesHeardAs: Bool
-    @State private var heardAsExpanded: Bool
+    /// The lowercased mode name, or "" for everywhere.
+    @State private var scopeKey: String
     @State private var errorMessage: String?
 
     private enum Field { case writeAs, heardAs }
 
     init(
-        model: SettingsModel, editing: DictionaryRow?, promotesLearned: Bool,
+        model: SettingsModel, editing: DictionaryRow?, scopes: DictionaryScopes,
+        defaultScope: DictionaryScopes.Item?,
         onSave: @escaping (DictionaryRow.ID) -> Void
     ) {
         self.model = model
         self.editing = editing
-        self.promotesLearned = promotesLearned
+        self.scopes = scopes
+        self.defaultScope = defaultScope
         self.onSave = onSave
         _writeAs = State(initialValue: editing?.writeAs ?? "")
         _heardAs = State(initialValue: editing?.heardAs ?? "")
-        _includesHeardAs = State(initialValue: editing?.heardAs != nil)
-        _heardAsExpanded = State(initialValue: editing?.heardAs != nil)
+        _scopeKey = State(initialValue: editing?.mode.map(DictionaryScope.key) ?? defaultScope?.key ?? "")
     }
 
     private var draft: DictionaryDraft {
-        DictionaryDraft(writeAs: writeAs, heardAs: includesHeardAs ? heardAs : nil)
+        DictionaryDraft(writeAs: writeAs, heardAs: heardAs)
     }
 
-    /// Make Permanent on an auto-learned word, opened from its row: the
-    /// word has no heard-as rule to require, and saving it forgets the
-    /// auto copy (see `promoteAutomatic`).
-    private var promotesAutomatic: Bool {
-        promotesLearned && editing?.source == .automatic
+    /// Every mode, plus the one this entry already belongs to when no mode
+    /// has that name any more, so editing it keeps its scope.
+    private var choices: [(key: String, title: String, symbol: String)] {
+        var list: [(key: String, title: String, symbol: String)] = [("", "Everywhere", "globe")]
+        list += scopes.items.map { ($0.key, "Only in \($0.name)", $0.symbol) }
+        if let mode = editing?.mode, scopes.item(forKey: DictionaryScope.key(mode)) == nil {
+            list.append((DictionaryScope.key(mode), "Only in \(mode) (removed)", "square.dashed"))
+        }
+        return list
     }
 
     var body: some View {
-        VStack(spacing: 0) {
-            HStack {
-                Text(sheetTitle)
-                    .font(.headline)
-                Spacer()
-            }
-            .padding(VeloraSpacing.m)
+        VStack(alignment: .leading, spacing: VeloraSpacing.m) {
+            Text(editing == nil ? "Add to Dictionary" : "Edit Dictionary Entry")
+                .font(VeloraFont.serif(20))
+                .tracking(-0.2)
 
-            Divider()
-
-            Form {
-                Section {
-                    TextField("Write as", text: $writeAs, prompt: Text("Sushil Kumar"))
+            GroupCard {
+                fieldRow("Write as") {
+                    TextField("", text: $writeAs, prompt: Text("Sushil Kumar"))
                         .focused($focusedField, equals: .writeAs)
                         .onSubmit(save)
-                } footer: {
-                    Text("The exact spelling Velora should type.")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
+                        .accessibilityLabel("Write as")
                 }
-
-                Section {
-                    DisclosureGroup(isExpanded: $heardAsExpanded) {
-                        TextField(
-                            "When Velora hears", text: $heardAs,
-                            prompt: Text("social kumar"))
-                            .focused($focusedField, equals: .heardAs)
-                            .padding(.top, 6)
-                        if editing?.heardAs != nil && !promotesLearned && includesHeardAs {
-                            Button("Remove heard-as correction", role: .destructive) {
-                                includesHeardAs = false
-                                heardAs = ""
-                                heardAsExpanded = false
-                            }
-                            .controlSize(.small)
-                            .padding(.top, 4)
-                        }
-                    } label: {
-                        Text(includesHeardAs
-                             ? "Heard-as correction"
-                             : "Add a heard-as correction")
-                    }
-                    if let warning = draft.riskWarning {
-                        Label(warning, systemImage: "exclamationmark.triangle.fill")
-                            .font(.caption)
-                            .foregroundStyle(VeloraStatus.warningText)
-                    }
-                } footer: {
-                    Text(heardAsHelp)
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
+                GroupDivider()
+                fieldRow("When Velora hears") {
+                    TextField("", text: $heardAs, prompt: Text("Optional, e.g. social kumar"))
+                        .focused($focusedField, equals: .heardAs)
+                        .onSubmit(save)
+                        .accessibilityLabel("When Velora hears")
                 }
-
-                if let errorMessage {
-                    // Only the symbol is red, as in the pane's error banner:
-                    // systemRed text is under 4.5:1 on a light sheet.
-                    Section {
-                        Label {
-                            Text(errorMessage)
-                                .foregroundStyle(.primary)
-                        } icon: {
-                            Image(systemName: "exclamationmark.triangle.fill")
-                                .foregroundStyle(VeloraStatus.danger)
-                        }
-                        .font(.callout)
-                    }
+                GroupDivider()
+                GroupRow(label: "Use") {
+                    CapsuleOptionMenu(
+                        "Use",
+                        title: currentChoice.title,
+                        systemImage: currentChoice.symbol,
+                        items: choices.map { CapsuleMenuItem($0.key, title: $0.title) },
+                        selected: scopeKey
+                    ) { scopeKey = $0 }
                 }
             }
-            .formStyle(.grouped)
 
-            Divider()
+            if let warning = draft.riskWarning {
+                Label(warning, systemImage: "exclamationmark.triangle.fill")
+                    .font(.system(size: 12))
+                    .foregroundStyle(VeloraStatus.warningText)
+            }
+            if let errorMessage {
+                // Only the symbol is red, as in the pane's banner:
+                // systemRed text is under 4.5:1 on a light sheet.
+                Label {
+                    Text(errorMessage)
+                        .foregroundStyle(.primary)
+                } icon: {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .foregroundStyle(VeloraStatus.danger)
+                }
+                .font(.system(size: 12))
+            }
 
-            HStack {
+            Spacer(minLength: 0)
+
+            HStack(spacing: VeloraSpacing.s) {
                 Spacer()
                 Button("Cancel", role: .cancel) { dismiss() }
+                    .buttonStyle(.capsule)
                     .keyboardShortcut(.cancelAction)
-                Button(saveButtonTitle) { save() }
-                    .buttonStyle(.borderedProminent)
+                Button(editing == nil ? "Add" : "Save") { save() }
+                    .buttonStyle(.primaryCapsule)
                     .keyboardShortcut(.defaultAction)
                     .disabled(writeAs.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
             }
-            .padding(VeloraSpacing.m)
         }
-        .frame(width: 440, height: heardAsExpanded ? 410 : 330)
+        .padding(VeloraSpacing.l)
+        .frame(width: 440, height: DictionaryMetrics.sheetHeight)
+        .background(VeloraPanel.canvas)
+        .tint(VeloraBrand.accent)
         .onAppear { focusedField = .writeAs }
-        .onChange(of: heardAsExpanded) { _, expanded in
-            guard expanded else { return }
-            includesHeardAs = true
-            DispatchQueue.main.async { focusedField = .heardAs }
-        }
         .onChange(of: writeAs) { _, _ in errorMessage = nil }
         .onChange(of: heardAs) { _, _ in errorMessage = nil }
     }
 
-    private var sheetTitle: String {
-        if promotesAutomatic { return "Make Word Permanent" }
-        if promotesLearned { return "Make Correction Permanent" }
-        return editing == nil ? "Add to Dictionary" : "Edit Dictionary Entry"
+    /// A label over a field in a well, with a card row's inset.
+    private func fieldRow<Field: View>(_ label: String, @ViewBuilder field: () -> Field) -> some View {
+        VStack(alignment: .leading, spacing: VeloraSpacing.xs) {
+            Text(label)
+                .font(.system(size: 12))
+                .foregroundStyle(VeloraPanel.ink2)
+                .accessibilityHidden(true)
+            field()
+                .textFieldStyle(.plain)
+                .font(.system(size: 13))
+                .padding(.horizontal, VeloraSpacing.s)
+                .frame(height: DictionaryMetrics.testerFieldHeight)
+                .veloraWell(radius: DictionaryMetrics.wellRadius)
+        }
+        .padding(.horizontal, DictionaryMetrics.rowInset)
+        .padding(.vertical, VeloraSpacing.s)
     }
 
-    private var saveButtonTitle: String {
-        if promotesLearned { return "Make Permanent" }
-        return editing == nil ? "Add" : "Save"
+    private var currentChoice: (key: String, title: String, symbol: String) {
+        choices.first { $0.key == scopeKey } ?? choices[0]
     }
 
-    private var heardAsHelp: String {
-        if promotesAutomatic {
-            return "Optional. The word becomes one you added, and Velora stops listing it as found in your dictations."
-        }
-        if promotesLearned {
-            return "This creates an explicit rule that replaces every exact word-boundary match and removes the learned version."
-        }
-        return "Optional. Use this only for a recurring mishearing; collapsing this section hides an existing rule but does not remove it."
+    /// The scope's name as stored: the mode's own spelling.
+    private var scopeName: String? {
+        guard !scopeKey.isEmpty else { return nil }
+        if let item = scopes.item(forKey: scopeKey) { return item.name }
+        if let mode = editing?.mode, DictionaryScope.key(mode) == scopeKey { return mode }
+        return nil
     }
 
     private func save() {
         do {
             let valid = try draft.validated()
             let before = model.dictionaryRows
-            if promotesAutomatic, let editing {
-                try DictionarySettingsLogic.promoteAutomatic(
-                    editing, as: valid, rows: before,
-                    add: { try model.addDictionaryEntry(writeAs: $0.writeAs, heardAs: $0.heardAs) },
-                    remove: { try model.removeDictionaryEntry($0) })
-            } else if promotesLearned, let editing, let heardAs = valid.heardAs {
-                try model.promoteLearnedEntry(
-                    editing, writeAs: valid.writeAs, heardAs: heardAs)
-            } else if promotesLearned {
-                throw DictionaryEditorError.missingHeardAs
-            } else if let editing {
-                try model.updateDictionaryEntry(
-                    editing, writeAs: valid.writeAs, heardAs: valid.heardAs)
+            if let editing {
+                try model.dictionary.update(
+                    id: editing.id, writeAs: valid.writeAs, heardAs: valid.heardAs, mode: scopeName)
             } else {
-                try model.addDictionaryEntry(writeAs: valid.writeAs, heardAs: valid.heardAs)
+                _ = try model.dictionary.add(
+                    writeAs: valid.writeAs, heardAs: valid.heardAs, mode: scopeName)
             }
             // The model's rows are already updated. Select the saved entry:
-            // new (an add, a changed key, a promotion) or moved to the top;
-            // for an auto-learned word already added, the one kept.
+            // new (an add, a changed key) or moved to the top.
             let after = model.dictionaryRows
-            let saved = DictionarySettingsLogic.savedRowID(editing: editing?.id, before: before, after: after)
-                ?? DictionarySettingsLogic.promotedRowID(valid, in: after)
-            if let saved {
+            if let saved = DictionarySettingsLogic.savedRowID(editing: editing?.id, before: before, after: after) {
                 onSave(saved)
             }
             dismiss()

@@ -354,6 +354,7 @@ struct MeetingNotesCards: View {
     @ViewBuilder private func sourceLink(_ text: String) -> some View {
         if let source = sourceFor?(text), let onShowSource {
             Button("Related passage") { onShowSource(source) }
+                .buttonStyle(.capsule).controlSize(.small)
                 .font(.caption).help("Review the related exact transcript passage")
         }
     }

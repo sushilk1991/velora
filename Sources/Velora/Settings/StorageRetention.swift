@@ -327,6 +327,8 @@ final class StorageRetention {
     }
 }
 
+/// Dictation retention menus and the cleanup preview. The meeting limits keep
+/// their stored values and still apply; they have no controls here.
 struct RetentionSettingsView: View {
     @ObservedObject var model: SettingsModel
     @State private var policy = TranscriptRetentionPolicy()
@@ -341,10 +343,6 @@ struct RetentionSettingsView: View {
             retentionRow("Keep dictation text", value: $policy.dictationDays, forever: true, choices: [7, 30, 90, 180, 365])
             GroupDivider()
             retentionRow("Keep dictation audio", value: $dictationAudioDays, forever: false, choices: [7, 30, 90, 180, 365])
-            GroupDivider()
-            retentionRow("Keep meetings and notes", value: $policy.meetingDays, forever: true, choices: [30, 90, 180, 365])
-            GroupDivider()
-            retentionRow("Keep meeting audio", value: $meetingAudioDays, forever: false, choices: [7, 30, 90, 365])
             GroupDivider()
             GroupRow(
                 label: "Clean up expired items",
@@ -400,6 +398,7 @@ struct RetentionSettingsView: View {
                     }.keyboardShortcut(.defaultAction)
                 }
             }.padding(24).frame(width: 470)
+                .tint(VeloraBrand.accent)  // a sheet is its own hierarchy
         }
     }
 
@@ -414,5 +413,45 @@ struct RetentionSettingsView: View {
         return GroupRow(label: title) {
             CapsuleOptionMenu(title, value: label, selection: value, items: items)
         }
+    }
+}
+
+/// Settings' Privacy & storage card: whether dictation audio is kept, how
+/// long text and audio are kept, and the cleanup preview.
+struct PrivacyStorageCard: View {
+    @ObservedObject private var interfaceLocale = InterfaceLocale.shared
+    @ObservedObject var model: SettingsModel
+    @State private var archiveSize: String = "\u{2026}"
+
+    var body: some View {
+        GroupCard(header: L10n.text("Privacy & storage")) {
+            SettingsToggleRow(
+                title: "Keep audio recordings",
+                subtitle: archiveSize == "\u{2026}"
+                    ? "Saves clips on this Mac so you can replay them."
+                    : "\(archiveSize) on disk. Your voice never leaves this Mac.",
+                isOn: $model.saveAudio)
+            GroupDivider()
+            RetentionSettingsView(model: model)
+        }
+        .task(id: model.saveAudio) { archiveSize = await Self.archiveSizeDescription() }
+    }
+
+    /// Sums the archived-clip directory size off the main thread.
+    private static func archiveSizeDescription() async -> String {
+        let path = AppConfig.audioDirectory.path
+        return await Task.detached(priority: .utility) { () -> String in
+            let fm = FileManager.default
+            guard fm.fileExists(atPath: path),
+                  let files = fm.enumerator(atPath: path)
+            else { return "Nothing" }
+            var total: Int64 = 0
+            while let file = files.nextObject() as? String {
+                let attrs = try? fm.attributesOfItem(atPath: path + "/" + file)
+                total += (attrs?[.size] as? Int64) ?? 0
+            }
+            return total == 0 ? "Nothing"
+                : ByteCountFormatter.string(fromByteCount: total, countStyle: .file)
+        }.value
     }
 }

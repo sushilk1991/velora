@@ -6,27 +6,6 @@ import SwiftUI
 /// Support events deliberately have no free-text, transcript, or path field.
 enum ActivityKind: String, Codable {
     case engineRestart, engineUnavailable, modelFallback, deliveryBlocked, formattingFailed, meetingIssue
-
-    var title: String {
-        switch self {
-        case .engineRestart: return "Speech engine restarted"
-        case .engineUnavailable: return "Speech engine unavailable"
-        case .modelFallback: return "Keyboard route used the saved model"
-        case .deliveryBlocked: return "Text copied instead of inserted"
-        case .formattingFailed: return "Writing preview did not finish"
-        case .meetingIssue: return "Meeting processing needs attention"
-        }
-    }
-    var detail: String {
-        switch self {
-        case .engineRestart: return "Velora reconnects automatically. An interrupted take can be reviewed in History."
-        case .engineUnavailable: return "Check model setup and engine status in Settings."
-        case .modelFallback: return "The requested language or installed model was unavailable. Check keyboard mappings in Dictation settings."
-        case .deliveryBlocked: return "Your result is available on the clipboard and in History. Check focus and Accessibility permission."
-        case .formattingFailed: return "The original text is unchanged. Try again when the engine is ready."
-        case .meetingIssue: return "Open Meetings to review the issue and retry the retained recording."
-        }
-    }
 }
 
 struct ActivityItem: Codable, Identifiable, Equatable {
@@ -64,8 +43,6 @@ final class ActivityStore: ObservableObject {
         persist()
     }
 
-    func clear() { items = []; persist() }
-
     func exportData() throws -> Data {
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
@@ -87,40 +64,28 @@ final class ActivityStore: ObservableObject {
     }
 }
 
-struct ActivityView: View {
+/// Saves the support events as a file. The result shows on the button itself.
+struct ExportDiagnosticsButton: View {
     @ObservedObject var store: ActivityStore = .shared
-    @State private var message: String?
+    @State private var result: String?
+
     var body: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            Text("Recent support events").font(.headline)
-            Text("This list contains event types and times. It does not include your words, recordings, app names, or screen context.")
-                .font(.caption).foregroundStyle(.secondary)
-            if store.items.isEmpty { Text("No support events recorded.").foregroundStyle(.secondary) }
-            ForEach(store.items.prefix(12)) { item in
-                VStack(alignment: .leading, spacing: 3) {
-                    HStack {
-                        Text(item.kind.title).fontWeight(.medium)
-                        Spacer()
-                        Text(item.date, style: .relative).foregroundStyle(.secondary)
-                    }
-                    Text(item.kind.detail).font(.caption).foregroundStyle(.secondary)
-                }
-            }
-            HStack {
-                Button("Export support events…", action: export)
-                Button("Clear", role: .destructive) { store.clear() }.disabled(store.items.isEmpty)
-            }
-            if let message { Text(message).font(.caption).foregroundStyle(.secondary) }
-        }
+        Button(L10n.text(result ?? "Export diagnostics\u{2026}"), action: export)
+            .buttonStyle(.capsule)
     }
 
     private func export() {
         let panel = NSSavePanel()
-        panel.nameFieldStringValue = "Velora support events.json"
+        panel.nameFieldStringValue = "Velora diagnostics.json"
         panel.begin { response in
             guard response == .OK, let url = panel.url else { return }
-            do { try store.exportData().write(to: url, options: .atomic); message = "Support events exported." }
-            catch { message = "The support events could not be saved." }
+            do {
+                try store.exportData().write(to: url, options: .atomic)
+                result = "Exported"
+            } catch {
+                result = "Couldn\u{2019}t save"
+            }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 4) { result = nil }
         }
     }
 }

@@ -53,9 +53,9 @@ final class HistoryViewModel: ObservableObject {
     private var playGeneration = 0
     /// Summary scans race the user's edits; only the newest scan may land.
     private var summaryGeneration = 0
-    /// An entry another pane asked to open (Home's Recent rows). The pane
-    /// rebuilds this model on every visit, so the request is static and
-    /// one-shot.
+    /// An entry another surface asked to open (the pill's recent rows, the
+    /// menu's Reformat Last as…). The pane rebuilds this model on every
+    /// visit, so the request is static and one-shot.
     private static var pendingReveal: Int64?
     private static var pendingReformat: (Int64, String)?
 
@@ -152,8 +152,7 @@ final class HistoryViewModel: ObservableObject {
         }
     }
 
-    /// Reloads the first page for the current search term. (Usage stats moved
-    /// to the Stats tab — History is purely the transcript list now.)
+    /// Reloads the first page for the current search term.
     func reload() {
         if let playing, let url = AppConfig.archivedAudioURL(name: playing),
            !FileManager.default.fileExists(atPath: url.path) { stopPlayback() }
@@ -260,11 +259,13 @@ final class HistoryViewModel: ObservableObject {
 
     // MARK: - Row actions
 
-    func copy(_ record: DictationRecord) {
-        guard !record.final.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
+    /// Copies the text the open entry shows: the saved text, or what was
+    /// heard while "As heard" is open.
+    func copy(_ text: String) {
+        guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
         let pb = NSPasteboard.general
         pb.clearContents()
-        pb.setString(record.final, forType: .string)
+        pb.setString(text, forType: .string)
     }
 
     /// Puts the text back on the clipboard and pastes it into the app it came
@@ -482,8 +483,14 @@ enum HistoryJournal {
     /// "Default · 33 words · 15.8 s". A row with no text says so instead,
     /// since its numbers would describe nothing. Latency stays in Stats.
     static func entryMeta(_ record: DictationRecord) -> String {
+        guard hasTranscript(record) else { return entryDetail(record) }
+        return [modeName(record.mode), entryDetail(record)].joined(separator: " · ")
+    }
+
+    /// "33 words · 15.8 s", the part of `entryMeta` after the mode tag.
+    static func entryDetail(_ record: DictationRecord) -> String {
         guard hasTranscript(record) else { return "Needs reprocessing" }
-        var parts: [String] = [modeName(record.mode), plural(wordCount(record.final), "word")]
+        var parts: [String] = [plural(wordCount(record.final), "word")]
         if record.durationMs > 0 {
             parts.append(String(format: "%.1f s", Double(record.durationMs) / 1000))
         }
@@ -761,7 +768,6 @@ struct HistoryHeaderControls: View {
 ///     Yesterday.    …
 struct HistorySettingsView: View {
     @ObservedObject var model: SettingsModel
-    private let onEditStyle: () -> Void
     @StateObject private var vm: HistoryViewModel
     @State private var showClearConfirm = false
 
@@ -771,17 +777,9 @@ struct HistorySettingsView: View {
     private static let daySpacing: CGFloat = 24
     private static let entrySpacing: CGFloat = 8
 
-    init(model: SettingsModel, history: HistoryStore, supervisor: EngineSupervisor?,
-         onEditStyle: @escaping () -> Void = {}) {
-        self.onEditStyle = onEditStyle
-        self.model = model
-        _vm = StateObject(wrappedValue: HistoryViewModel(history: history, supervisor: supervisor))
-    }
-
     /// Shell entry point: the window owns one view model shared with
     /// `HistoryHeaderControls`.
-    init(model: SettingsModel, viewModel: HistoryViewModel, onEditStyle: @escaping () -> Void = {}) {
-        self.onEditStyle = onEditStyle
+    init(model: SettingsModel, viewModel: HistoryViewModel) {
         self.model = model
         _vm = StateObject(wrappedValue: viewModel)
     }
@@ -865,52 +863,50 @@ struct HistorySettingsView: View {
 
     private func daySection(_ day: JournalDay) -> some View {
         VStack(alignment: .leading, spacing: Self.entrySpacing) {
-            HStack(alignment: .firstTextBaseline, spacing: VeloraSpacing.m) {
-                dayHeading(day.label)
+            HStack(alignment: .firstTextBaseline, spacing: VeloraSpacing.s) {
+                Text(day.label)
+                    .font(.system(size: 13, weight: .semibold))
+                    .accessibilityAddTraits(.isHeader)
                 Text(day.meta)
                     .font(.system(size: 12))
-                    .foregroundStyle(.tertiary)
+                    .foregroundStyle(VeloraPanel.ink2)
                     .monospacedDigit()
             }
-            ForEach(day.records, id: \.id) { record in
-                JournalEntry(
-                    record: record,
-                    expanded: vm.expandedID == record.id,
-                    isPlaying: record.audioPath != nil && vm.playing == record.audioPath,
-                    isReprocessing: vm.inFlight.contains(record.id),
-                    reprocessFailed: vm.failed.contains(record.id),
-                    hasAudio: vm.canPlay(record),
-                    sttModels: model.sttEngineModels,
-                    onToggle: { toggle(record) },
-                    onCopy: { vm.copy(record) },
-                    onPaste: { vm.pasteAgain(record) },
-                    onEdit: { snapshot, text, completion in vm.saveEdit(snapshot, newText: text, completion: completion) },
-                    onUndo: { vm.undoEdit(record) },
-                    onFormat: { snapshot, mode, completion in vm.formatText(snapshot, mode: mode, completion: completion) },
-                    onCancelFormat: vm.cancelFormat,
-                    onEditStyle: onEditStyle,
-                    dictionary: model.dictionary,
-                    onReprocess: { stt, mode in vm.reprocess(record, sttModel: stt, mode: mode) },
-                    onPlay: { vm.togglePlayback(record) },
-                    onDelete: { vm.delete(record) },
-                    modeNames: vm.modeNames)
-                .id("\(record.id)-\(vm.expandedID == record.id)")
-                .onAppear {
-                    if record.id == vm.visibleRecords.last?.id { vm.loadMore() }
+            .padding(.horizontal, 2)
+            // One card per day; rows divide on hairlines, edge to edge.
+            VStack(alignment: .leading, spacing: 0) {
+                ForEach(Array(day.records.enumerated()), id: \.element.id) { index, record in
+                    if index > 0 {
+                        GroupDivider()
+                    }
+                    JournalEntry(
+                        record: record,
+                        expanded: vm.expandedID == record.id,
+                        isPlaying: record.audioPath != nil && vm.playing == record.audioPath,
+                        isReprocessing: vm.inFlight.contains(record.id),
+                        reprocessFailed: vm.failed.contains(record.id),
+                        hasAudio: vm.canPlay(record),
+                        sttModels: model.sttEngineModels,
+                        onToggle: { toggle(record) },
+                        onCopy: { vm.copy($0) },
+                        onPaste: { vm.pasteAgain(record) },
+                        onEdit: { snapshot, text, completion in vm.saveEdit(snapshot, newText: text, completion: completion) },
+                        onUndo: { vm.undoEdit(record) },
+                        onFormat: { snapshot, mode, completion in vm.formatText(snapshot, mode: mode, completion: completion) },
+                        onCancelFormat: vm.cancelFormat,
+                        dictionary: model.dictionary,
+                        onReprocess: { stt, mode in vm.reprocess(record, sttModel: stt, mode: mode) },
+                        onPlay: { vm.togglePlayback(record) },
+                        onDelete: { vm.delete(record) },
+                        modeNames: vm.modeNames)
+                        .id("\(record.id)-\(vm.expandedID == record.id)")
+                        .onAppear {
+                            if record.id == vm.visibleRecords.last?.id { vm.loadMore() }
+                        }
                 }
             }
-        }
-    }
-
-    /// Only "Today" is the pane's serif sentence; older days are plain
-    /// section headings, so a long journal isn't a column of headlines.
-    @ViewBuilder
-    private func dayHeading(_ label: String) -> some View {
-        if label == HistoryJournal.todayLabel {
-            SerifHeadline(label)
-        } else {
-            Text(label)
-                .font(.system(size: 15, weight: .semibold))
+            .clipShape(RoundedRectangle(cornerRadius: VeloraRadius.card, style: .continuous))
+            .veloraCard()
         }
     }
 
@@ -965,20 +961,61 @@ struct HistorySettingsView: View {
 
 // MARK: - Journal entry
 
-/// One dictation in the journal. Collapsed: a 64 pt time gutter beside the
-/// app line and the final text (three lines at most), with a hover fill so
-/// the click-to-expand is discoverable. Expanded (one at a time): a raised card with the full text,
-/// an "As heard" disclosure for the raw transcript, and the action capsules.
+/// "Save as example for <mode>": the dictation's raw transcript and final
+/// text become one example in the mode it used, through the Modes pane's own
+/// stamp-guarded save.
+enum HistoryExample: Equatable {
+    case saved(mode: String)
+    case failed(String)
+
+    /// Nil when the dictation names no mode or has no text to learn from.
+    static func save(_ record: DictationRecord, in directory: URL = AppConfig.modesDirectory) -> HistoryExample? {
+        guard let mode = exampleMode(record) else { return nil }
+        switch ModesViewModel.appendExample(
+            said: record.raw, wanted: record.final, toMode: mode, in: directory) {
+        case .success: return .saved(mode: mode)
+        case .failure(let error): return .failed(error.localizedDescription)
+        }
+    }
+
+    /// The mode the menu item names, when the entry can offer it.
+    static func exampleMode(_ record: DictationRecord) -> String? {
+        guard let mode = record.mode, !mode.isEmpty,
+              !record.raw.isEmpty, !record.final.isEmpty else { return nil }
+        return mode
+    }
+
+    var message: String {
+        switch self {
+        case .saved(let mode): return "Saved as an example for \(mode)."
+        case .failed(let reason): return reason
+        }
+    }
+}
+
+/// What the open entry's inline "Retry in mode" is doing.
+enum HistoryRetry: Equatable {
+    case idle
+    case working(mode: String)
+    case result(mode: String, text: String)
+    case failed(String)
+}
+
+/// One dictation in the journal, a row of its day's card. Collapsed: the
+/// app's real icon, the bold app name, the mode as a tag, the counts, the
+/// time, and two lines of the final text, with a hover fill so the click to
+/// expand is discoverable. Expanded (one at a time): the full text, an "As
+/// heard" disclosure and the action pills, inside the same card. Fix edits
+/// the text in place; Retry in mode formats the saved words and offers Keep
+/// or Undo. Clicking the header collapses it.
 ///
-///     13:21 │ ▣ Slack  Default · 33 words · 15.8 s
-///           │ Final text …
-///
-///     ┌────────────────────────────────────────────┐ raised, radius 12
-///     │ 13:21  ▣ Slack  Default · 33 words · 15.8 s │
-///     │ Full final text …                          │
-///     │ ▸ As heard                                 │  toggles the raw text
-///     │ (Copy)(Insert Again)(Edit)(Reprocess)(Play)   (🗑) │
-///     └────────────────────────────────────────────┘
+///     ▣ Slack  [DEFAULT] 33 words · 15.8 s                13:21
+///     Final text, two lines at most …
+///     ───────────────────────────────────────────────────────
+///     ▣ Notes  [NOTE] 120 words · 48.0 s                  13:04
+///     Full final text …
+///     ▸ As heard
+///     (Copy) (Retry in mode ▾) (Fix) (Play) (⋯)               (🗑)
 private struct JournalEntry: View {
     let record: DictationRecord
     let expanded: Bool
@@ -988,26 +1025,25 @@ private struct JournalEntry: View {
     let hasAudio: Bool
     let sttModels: [EngineModel]
     let onToggle: () -> Void
-    let onCopy: () -> Void
+    let onCopy: (String) -> Void
     let onPaste: () -> Void
     let onEdit: (DictationRecord, String, @escaping (Bool) -> Void) -> Void
     let onUndo: () -> Void
     let onFormat: (DictationRecord, String, @escaping (Result<TextFormattingResult, TextFormattingFailure>) -> Void) -> String?
     let onCancelFormat: (String) -> Void
-    let onEditStyle: () -> Void
     let dictionary: DictionaryRepository
     let onReprocess: (_ sttModel: String?, _ mode: String?) -> Void
     let onPlay: () -> Void
     let onDelete: () -> Void
-    /// Every mode the Modes pane lists (Reprocess › Mode).
+    /// Every mode the Modes pane lists (Retry in mode).
     let modeNames: [String]
 
     @State private var copied = false
     @State private var editing = false
     @State private var editSnapshot: DictationRecord?
-    @State private var reformatting = false
-    @State private var reformatModeOverride: String?
-    @State private var reformatSnapshot: DictationRecord?
+    @State private var retry = HistoryRetry.idle
+    @State private var retryRequestID: String?
+    @State private var retryGeneration = 0
     @State private var rememberedSpellings: [DictionaryEntry] = []
     @State private var spellingMessage: String?
     @State private var editDraft = ""
@@ -1015,25 +1051,33 @@ private struct JournalEntry: View {
     @State private var editSaving = false
     @State private var hovering = false
     @State private var showsRaw = false
+    @State private var exampleResult: HistoryExample?
     @State private var confirmingDelete = false
 
-    private static let iconSide: CGFloat = 28
+    private static let iconSide: CGFloat = 20
     private static let textSize: CGFloat = 14
     private static let expandedTextSize: CGFloat = 14.5
     private static let codeTextSize: CGFloat = 12.5
     /// Extra leading that lifts the system font's ~1.2 line height to the
     /// journal's 1.45 (14 pt → about 3.5 pt between lines).
     private static let extraLeadingRatio: CGFloat = 0.28
-    private static let hoverFill = 0.055
+    private static let hoverOpacity = 0.6
     private static let rawTextSize: CGFloat = 12.5
     private static let rawRuleWidth: CGFloat = 2
     private static let copiedFlash: TimeInterval = 1.2
 
-    /// Collapsed rows show this many lines; the expanded card shows all.
-    private static let collapsedLines = 3
+    /// Collapsed rows show this many lines; the open row shows all.
+    private static let collapsedLines = 2
 
     private var isCode: Bool { HistoryJournal.isCodeMode(record.mode) }
     private var hasTranscript: Bool { HistoryJournal.hasTranscript(record) }
+
+    /// The words the card shows: a retry's result while one waits for Keep,
+    /// else the saved text.
+    private var shownText: String {
+        if case .result(_, let text) = retry { return text }
+        return record.final
+    }
 
     var body: some View {
         Group {
@@ -1043,61 +1087,44 @@ private struct JournalEntry: View {
                 collapsedRow
             }
         }
-        .sheet(isPresented: $editing) { editSheet }
-        .sheet(isPresented: $reformatting) {
-            HistoryReformatSheet(record: reformatSnapshot ?? record, modeNames: modeNames, initialMode: reformatModeOverride,
-                format: onFormat, cancel: onCancelFormat,
-                save: { snapshot, text, completion in onEdit(snapshot, text, completion) })
-        }
         .onReceive(NotificationCenter.default.publisher(for: .veloraHistoryRevealRequested)) { _ in
-            if expanded, let mode = HistoryViewModel.consumeReformat(record.id) {
-                reformatModeOverride = mode
-                reformatSnapshot = record
-                reformatting = true
-            }
+            startRequestedRetry()
         }
-        .onChange(of: expanded) { isExpanded in
-            if isExpanded, let mode = HistoryViewModel.consumeReformat(record.id) {
-                reformatModeOverride = mode
-                reformatSnapshot = record
-                reformatting = true
-            }
+        .onChange(of: expanded) { _, isExpanded in
+            if isExpanded { startRequestedRetry() }
         }
-        .onAppear {
-            if expanded, let mode = HistoryViewModel.consumeReformat(record.id) {
-                reformatModeOverride = mode
-                reformatSnapshot = record
-                reformatting = true
-            }
-        }
+        .onAppear { startRequestedRetry() }
+        .onDisappear { cancelRetry() }
     }
 
     // MARK: Collapsed
 
-    private var collapsedRow: some View {
-        HStack(alignment: .top, spacing: VeloraSpacing.m) {
+    /// The row's first line: the real app icon, the bold app name, the mode
+    /// as a tag, the counts, and the time on the trailing edge.
+    private var entryHeader: some View {
+        HStack(alignment: .center, spacing: VeloraSpacing.s) {
             AppIconView(bundleID: record.bundleID, appName: record.appName, side: Self.iconSide)
-                .padding(.top, 1)
-            VStack(alignment: .leading, spacing: 4) {
-                HStack(alignment: .firstTextBaseline, spacing: VeloraSpacing.s) {
-                    appHeader
-                    Spacer(minLength: VeloraSpacing.s)
-                    timeLabel
-                }
-                transcript(size: Self.textSize, lineLimit: Self.collapsedLines, selectable: false)
-                if let gap = HistoryJournal.gapNote(record) {
-                    Text(gap)
-                        .font(.caption)
-                        .foregroundStyle(VeloraStatus.warningText)
-                }
+            appHeader
+            Spacer(minLength: VeloraSpacing.s)
+            timeLabel
+        }
+    }
+
+    private var collapsedRow: some View {
+        VStack(alignment: .leading, spacing: 5) {
+            entryHeader
+            transcript(record.final, size: Self.textSize, lineLimit: Self.collapsedLines, selectable: false)
+            if let gap = HistoryJournal.gapNote(record) {
+                Text(gap)
+                    .font(.caption)
+                    .foregroundStyle(VeloraStatus.warningText)
             }
         }
         .padding(.horizontal, 14)
-        .padding(.vertical, 12)
-        .background(
-            RoundedRectangle(cornerRadius: VeloraRadius.card, style: .continuous)
-                .fill(hovering ? Color.primary.opacity(Self.hoverFill) : VeloraPanel.groupFill))
-        .contentShape(RoundedRectangle(cornerRadius: VeloraRadius.card, style: .continuous))
+        .padding(.vertical, 11)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(hovering ? VeloraPanel.selection.opacity(Self.hoverOpacity) : Color.clear)
+        .contentShape(Rectangle())
         .onHover { hovering = $0 }
         .onTapGesture(perform: onToggle)
         .accessibilityElement(children: .combine)
@@ -1107,63 +1134,45 @@ private struct JournalEntry: View {
 
     // MARK: Expanded
 
+    /// The open row stays inside its day's card: the same header, the full
+    /// text and the action pills, with no card of its own.
     private var expandedCard: some View {
-        VStack(alignment: .leading, spacing: VeloraSpacing.m) {
-            HStack(alignment: .center, spacing: VeloraSpacing.m) {
-                AppIconView(bundleID: record.bundleID, appName: record.appName, side: Self.iconSide)
-                appHeader
-                Spacer(minLength: VeloraSpacing.s)
-                timeLabel
-                Button(action: onToggle) {
-                    Image(systemName: "chevron.up")
-                        .font(.system(size: 11, weight: .semibold))
-                        .foregroundStyle(.secondary)
-                        .frame(width: 24, height: 24)
-                        .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
-                .help("Collapse")
-                .accessibilityLabel("Collapse")
-            }
-            .contentShape(Rectangle())
-            .onTapGesture(perform: onToggle)
+        VStack(alignment: .leading, spacing: VeloraSpacing.s + 2) {
+            // The open row's header is the way back: a click collapses.
+            entryHeader
+                .contentShape(Rectangle())
+                .onTapGesture(perform: onToggle)
+                .accessibilityAddTraits(.isButton)
+                .accessibilityHint("Collapses the dictation")
 
-            transcript(size: Self.expandedTextSize, lineLimit: nil, selectable: true)
-                .padding(.leading, Self.iconSide + VeloraSpacing.m)
+            if editing {
+                editor
+            } else {
+                transcript(shownText, size: Self.expandedTextSize, lineLimit: nil, selectable: true)
+            }
 
             if let gap = HistoryJournal.gapNote(record) {
                 Label(gap, systemImage: "exclamationmark.triangle.fill")
                     .font(.caption)
                     .foregroundStyle(VeloraStatus.warningText)
-                    .padding(.leading, Self.iconSide + VeloraSpacing.m)
             }
 
-            if HistoryJournal.hasDistinctRaw(record) {
+            if HistoryJournal.hasDistinctRaw(record) && !editing {
                 rawDisclosure
-                    .padding(.leading, Self.iconSide + VeloraSpacing.m)
             }
 
             if reprocessFailed {
                 Label("Reprocess failed. Try again.", systemImage: "exclamationmark.triangle.fill")
                     .font(.caption)
                     .foregroundStyle(VeloraStatus.warningText)
-                    .padding(.leading, Self.iconSide + VeloraSpacing.m)
             }
 
-            GroupDivider()
-                .padding(.horizontal, -14)
-
-            toolbar
-                .padding(.leading, Self.iconSide + VeloraSpacing.m)
+            actionBar
+                .padding(.top, 2)
         }
         .padding(.horizontal, 14)
-        .padding(.vertical, 14)
-        .background(
-            RoundedRectangle(cornerRadius: VeloraRadius.card, style: .continuous)
-                .fill(VeloraPanel.raised))
-        .overlay(
-            RoundedRectangle(cornerRadius: VeloraRadius.card, style: .continuous)
-                .strokeBorder(VeloraPanel.hairline, lineWidth: 1))
+        .padding(.vertical, 12)
+        .frame(maxWidth: .infinity, alignment: .leading)
     }
 
     /// "▸ As heard" toggles the pre-cleanup transcript under the final text.
@@ -1208,29 +1217,35 @@ private struct JournalEntry: View {
 
     private var timeLabel: some View {
         Text(HistoryJournal.time(record.timestamp))
-            .font(.system(size: 11.5))
+            .font(.system(size: 12))
             .monospacedDigit()
-            .foregroundStyle(.tertiary)
+            .foregroundStyle(VeloraPanel.ink2)
             .lineLimit(1)
     }
 
     private var appHeader: some View {
-        HStack(alignment: .firstTextBaseline, spacing: VeloraSpacing.s) {
+        HStack(alignment: .center, spacing: VeloraSpacing.s) {
             Text(record.appName ?? "Unknown app")
-                .font(.system(size: 13, weight: .semibold))
+                .font(.system(size: 13, weight: .bold))
                 .lineLimit(1)
-            Text(HistoryJournal.entryMeta(record))
-                .font(.system(size: 11.5))
-                .foregroundStyle(.secondary)
+            if hasTranscript {
+                VeloraTag(HistoryJournal.modeName(record.mode))
+            }
+            Text(HistoryJournal.entryDetail(record))
+                .font(.system(size: 12))
+                .foregroundStyle(VeloraPanel.ink2)
                 .monospacedDigit()
                 .lineLimit(1)
         }
+        .accessibilityElement(children: .combine)
+        .accessibilityLabel(
+            "\(record.appName ?? "Unknown app"), \(HistoryJournal.entryMeta(record))")
     }
 
     @ViewBuilder
-    private func transcript(size: CGFloat, lineLimit: Int?, selectable: Bool) -> some View {
+    private func transcript(_ text: String, size: CGFloat, lineLimit: Int?, selectable: Bool) -> some View {
         let pointSize = isCode ? Self.codeTextSize : size
-        let text = Text(hasTranscript ? record.final : "No transcript. Re-transcribe the saved audio.")
+        let shown = Text(hasTranscript ? text : "No transcript. Re-transcribe the saved audio.")
             .font(.system(size: pointSize, design: isCode ? .monospaced : .default))
             .lineSpacing(pointSize * Self.extraLeadingRatio)
             .foregroundStyle(hasTranscript ? .primary : .secondary)
@@ -1239,121 +1254,255 @@ private struct JournalEntry: View {
             .fixedSize(horizontal: false, vertical: true)
             .frame(maxWidth: .infinity, alignment: .leading)
         if selectable {
-            text.textSelection(.enabled)
+            shown.textSelection(.enabled)
         } else {
-            text
+            shown
         }
     }
 
-    // MARK: Toolbar
+    // MARK: Actions
+
+    /// The capsules for what the card is doing: the usual set, a retry in
+    /// flight or waiting on Keep, or the Fix editor's Cancel and Save.
+    @ViewBuilder
+    private var actionBar: some View {
+        if editing {
+            editBar
+        } else {
+            switch retry {
+            case .idle, .failed:
+                toolbar
+            case .working(let mode):
+                HStack(spacing: VeloraSpacing.s) {
+                    ProgressView().controlSize(.small)
+                    Text("Retrying in \(mode)…")
+                        .font(.system(size: 12, weight: .medium))
+                        .foregroundStyle(.secondary)
+                    Spacer(minLength: 0)
+                    Button("Cancel", action: cancelRetry)
+                        .buttonStyle(.capsule)
+                }
+            case .result(let mode, _):
+                HStack(spacing: VeloraSpacing.s) {
+                    Text("Retried in \(mode)")
+                        .font(.system(size: 12, weight: .medium))
+                        .foregroundStyle(.secondary)
+                    Spacer(minLength: 0)
+                    Button("Undo") { retry = .idle }
+                        .buttonStyle(.capsule)
+                    Button(editSaving ? "Saving…" : "Keep", action: keepRetry)
+                        .buttonStyle(.primaryCapsule)
+                        .disabled(editSaving)
+                }
+            }
+        }
+    }
 
     private var toolbar: some View {
-        HStack(spacing: VeloraSpacing.s) {
-            if hasTranscript {
-                Button(copied ? "Copied" : "Copy") {
-                    onCopy()
-                    copied = true
-                    DispatchQueue.main.asyncAfter(deadline: .now() + Self.copiedFlash) { copied = false }
-                }
-                .buttonStyle(.capsule)
-
-                if !modeNames.isEmpty {
-                    CapsuleOptionMenu(
-                        "Change Mode",
-                        title: "Change Mode",
-                        items: modeNames.map { CapsuleMenuItem($0, title: $0) },
-                        selected: record.mode
-                    ) { mode in
-                        reformatModeOverride = mode
-                        reformatSnapshot = record
-                        reformatting = true
-                    }
+        VStack(alignment: .leading, spacing: VeloraSpacing.s) {
+            if case .failed(let message) = retry {
+                Label(message, systemImage: "exclamationmark.triangle.fill")
+                    .font(.caption)
+                    .foregroundStyle(VeloraStatus.warningText)
+            }
+            if let exampleResult {
+                if case .failed = exampleResult {
+                    Label(exampleResult.message, systemImage: "exclamationmark.triangle.fill")
+                        .font(.caption)
+                        .foregroundStyle(VeloraStatus.warningText)
+                } else {
+                    Text(exampleResult.message).font(.caption).foregroundStyle(.secondary)
                 }
             }
-
-            if hasAudio {
-                retranscribeMenu
-                Button(isPlaying ? "Stop" : "Play", action: onPlay)
+            HStack(spacing: VeloraSpacing.s) {
+                if hasTranscript {
+                    Button(copied ? "Copied" : (showsRaw ? "Copy as heard" : "Copy")) {
+                        onCopy(showsRaw && HistoryJournal.hasDistinctRaw(record) ? record.raw : record.final)
+                        copied = true
+                        DispatchQueue.main.asyncAfter(deadline: .now() + Self.copiedFlash) { copied = false }
+                    }
                     .buttonStyle(.capsule)
-            }
 
-            if hasTranscript {
-                Button("Edit") {
-                    editSnapshot = record
-                    editDraft = record.final
-                    editError = nil
-                    spellingMessage = nil
-                    rememberedSpellings = []
-                    editing = true
+                    if !modeNames.isEmpty {
+                        CapsuleOptionMenu(
+                            "Retry in mode",
+                            title: "Retry in mode",
+                            items: modeNames.map { CapsuleMenuItem($0, title: $0) },
+                            selected: record.mode
+                        ) { mode in
+                            startRetry(mode: mode)
+                        }
+                    }
+
+                    Button("Fix") { beginFix() }
+                        .buttonStyle(.capsule)
                 }
-                .buttonStyle(.capsule)
 
-                HeaderMenu(actions: "More actions") {
-                    Button("Insert Again", action: onPaste)
-                    Button("Copy As Heard") {
-                        let pb = NSPasteboard.general
-                        pb.clearContents()
-                        pb.setString(record.raw.isEmpty ? record.final : record.raw, forType: .string)
-                    }
-                    if record.previousFinal != nil {
-                        Button("Undo Last Correction", action: onUndo)
-                    }
-                    Divider()
-                    Button("Adjust App Style in Modes…") {
-                        ModesViewModel.prepareStyleExample(
-                            text: record.raw.isEmpty ? record.final : record.raw,
-                            modeName: record.mode, bundleID: record.targetBundleID)
-                        onEditStyle()
-                    }
+                if hasAudio {
+                    Button(isPlaying ? "Stop" : "Play", action: onPlay)
+                        .buttonStyle(.capsule)
                 }
-            }
 
-            Spacer(minLength: 0)
+                if isReprocessing {
+                    HStack(spacing: VeloraSpacing.xs) {
+                        ProgressView().controlSize(.mini)
+                        Text("Re-transcribing…")
+                            .font(.system(size: 12, weight: .medium))
+                            .foregroundStyle(.secondary)
+                    }
+                    .padding(.horizontal, VeloraSpacing.s)
+                    .frame(height: 28)
+                } else if hasTranscript || hasAudio {
+                    moreMenu
+                }
 
-            Button {
-                confirmingDelete = true
-            } label: {
-                Image(systemName: "trash")
-                    .font(.system(size: 12, weight: .medium))
-                    .foregroundStyle(.secondary)
-            }
-            .buttonStyle(.capsule)
-            .help("Delete this transcript permanently")
-            .accessibilityLabel("Delete")
-            .confirmationDialog("Delete this dictation?", isPresented: $confirmingDelete) {
-                Button("Delete", role: .destructive, action: onDelete)
-                Button("Cancel", role: .cancel) {}
-            } message: {
-                Text("The transcript and its saved audio are deleted from this Mac. This can't be undone.")
-            }
-        }
-    }
+                Spacer(minLength: 0)
 
-    private var retranscribeMenu: some View {
-        let modelItems: [CapsuleMenuItem<String>] = if sttModels.isEmpty {
-            [CapsuleMenuItem("__current__", title: "Current Speech Model")]
-        } else {
-            sttModels.map { CapsuleMenuItem($0.id, title: $0.displayName) }
-        }
-        return Group {
-            if isReprocessing {
-                HStack(spacing: VeloraSpacing.xs) {
-                    ProgressView().controlSize(.mini)
-                    Text("Re-transcribing…")
+                Button {
+                    confirmingDelete = true
+                } label: {
+                    Image(systemName: "trash")
                         .font(.system(size: 12, weight: .medium))
                         .foregroundStyle(.secondary)
                 }
-                .padding(.horizontal, VeloraSpacing.m)
-                .frame(height: 28)
-            } else {
-                CapsuleOptionMenu(
-                    "Re-transcribe",
-                    title: "Re-transcribe",
-                    items: modelItems
-                ) { modelID in
-                    onReprocess(modelID == "__current__" ? nil : modelID, nil)
+                .buttonStyle(.capsule)
+                .help("Delete this transcript permanently")
+                .accessibilityLabel("Delete")
+                .confirmationDialog("Delete this dictation?", isPresented: $confirmingDelete) {
+                    Button("Delete", role: .destructive, action: onDelete)
+                    Button("Cancel", role: .cancel) {}
+                } message: {
+                    Text("The transcript and its saved audio are deleted from this Mac. This can't be undone.")
                 }
             }
+        }
+    }
+
+    /// Insert Again, Re-transcribe with another speech model, Save as example
+    /// for the entry's mode, and Undo Last Correction while the text has one
+    /// to undo.
+    private var moreMenu: some View {
+        HeaderMenu(actions: "More actions") {
+            if hasTranscript {
+                Button("Insert Again", action: onPaste)
+            }
+            if hasAudio {
+                Menu("Re-transcribe") {
+                    if sttModels.isEmpty {
+                        Button("Current Speech Model") { onReprocess(nil, nil) }
+                    } else {
+                        ForEach(sttModels, id: \.id) { model in
+                            Button(model.displayName) { onReprocess(model.id, nil) }
+                        }
+                    }
+                }
+            }
+            if let mode = HistoryExample.exampleMode(record) {
+                Button(String(format: L10n.text("Save as example for %@"), mode)) {
+                    exampleResult = HistoryExample.save(record)
+                }
+            }
+            if record.previousFinal != nil {
+                Button("Undo Last Correction", action: onUndo)
+            }
+        }
+    }
+
+    // MARK: Retry in mode
+
+    /// A mode the menu asked for (Reformat Last as…): the next expanded
+    /// entry with that request retries in it at once.
+    private func startRequestedRetry() {
+        guard expanded, let mode = HistoryViewModel.consumeReformat(record.id) else { return }
+        startRetry(mode: mode)
+    }
+
+    private func startRetry(mode: String) {
+        cancelRetry()
+        retryGeneration += 1
+        let expected = retryGeneration
+        retry = .working(mode: mode)
+        retryRequestID = onFormat(record, mode) { outcome in
+            guard retryGeneration == expected else { return }
+            retryRequestID = nil
+            switch outcome {
+            case .success(let value):
+                retry = .result(mode: mode, text: value.text)
+            case .failure(let error):
+                retry = .failed(error.localizedDescription)
+            }
+        }
+    }
+
+    private func cancelRetry() {
+        retryGeneration += 1
+        if let retryRequestID { onCancelFormat(retryRequestID) }
+        retryRequestID = nil
+        if case .working = retry { retry = .idle }
+    }
+
+    /// Keep saves the retry's text as the dictation's text, the way a Fix
+    /// does, so Undo Last Correction can bring the old words back.
+    private func keepRetry() {
+        guard case .result(_, let text) = retry, !editSaving else { return }
+        editSaving = true
+        onEdit(record, text) { saved in
+            editSaving = false
+            retry = saved ? .idle : .failed("This result changed or was deleted. Reopen the latest one to retry.")
+        }
+    }
+
+    // MARK: Fix
+
+    private func beginFix() {
+        retry = .idle
+        editSnapshot = record
+        editDraft = record.final
+        editError = nil
+        spellingMessage = nil
+        rememberedSpellings = []
+        editing = true
+    }
+
+    private var editor: some View {
+        VStack(alignment: .leading, spacing: VeloraSpacing.s) {
+            TextEditor(text: $editDraft)
+                .disabled(editSaving)
+                .font(.system(size: Self.expandedTextSize))
+                .scrollContentBackground(.hidden)
+                .padding(VeloraSpacing.s)
+                .veloraWell()
+                .frame(minHeight: 110)
+            if let editError {
+                Text(editError).font(.caption).foregroundStyle(VeloraStatus.warningText)
+            }
+            spellingSuggestions
+        }
+    }
+
+    private var editBar: some View {
+        HStack(spacing: VeloraSpacing.s) {
+            Spacer(minLength: 0)
+            Button("Cancel") { editing = false }
+                .buttonStyle(.capsule)
+                .keyboardShortcut(.cancelAction)
+                .disabled(editSaving)
+            Button(editSaving ? "Saving…" : "Save") {
+                guard !editSaving else { return }
+                editSaving = true
+                onEdit(editSnapshot ?? record, editDraft) { saved in
+                    editSaving = false
+                    if saved {
+                        editError = nil
+                        editing = false
+                    } else {
+                        editError = "This result may have changed or been deleted. Your draft is still here; copy it or reopen the latest result."
+                    }
+                }
+            }
+            .buttonStyle(.primaryCapsule)
+            .keyboardShortcut(.defaultAction)
+            .disabled(editSaving || editDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
         }
     }
 
@@ -1383,149 +1532,6 @@ private struct JournalEntry: View {
                         }.buttonStyle(.link)
                     }
                 }
-            }
-        }
-    }
-
-    // MARK: Edit sheet
-
-    private var editSheet: some View {
-        VStack(alignment: .leading, spacing: VeloraSpacing.m) {
-            Text("Fix this result")
-                .font(.headline)
-            Text("Save changes to this result. Remembering a spelling is a separate choice.")
-                .font(.caption).foregroundStyle(.secondary)
-            DisclosureGroup("As heard") {
-                Text((editSnapshot ?? record).raw).font(.caption).textSelection(.enabled)
-                    .frame(maxHeight: 80, alignment: .topLeading)
-            }
-            if let editError {
-                Text(editError).font(.caption).foregroundStyle(.red)
-            }
-            TextEditor(text: $editDraft)
-                .disabled(editSaving)
-                .font(.body)
-                .scrollContentBackground(.hidden)
-                .padding(VeloraSpacing.s)
-                .background(
-                    RoundedRectangle(cornerRadius: VeloraRadius.tile, style: .continuous)
-                        .fill(VeloraPanel.card))
-                .overlay(
-                    RoundedRectangle(cornerRadius: VeloraRadius.tile, style: .continuous)
-                        .strokeBorder(Color(.separatorColor)))
-                .frame(minHeight: 160)
-            spellingSuggestions
-            HStack {
-                Spacer()
-                Button("Cancel") { editing = false }
-                    .keyboardShortcut(.cancelAction)
-                    .disabled(editSaving)
-                Button(editSaving ? "Saving…" : "Save") {
-                    guard !editSaving else { return }
-                    editSaving = true
-                    onEdit(editSnapshot ?? record, editDraft) { saved in
-                        editSaving = false
-                        if saved {
-                            editError = nil
-                            editing = false
-                        } else {
-                            editError = "This result may have changed or been deleted. Your draft is still here; copy it or reopen the latest result."
-                        }
-                    }
-                }
-                .disabled(editSaving)
-                .buttonStyle(.borderedProminent)
-                .keyboardShortcut(.defaultAction)
-                .disabled(editDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-            }
-        }
-        .padding(VeloraSpacing.xl)
-        .frame(width: 560, height: 560)
-        .interactiveDismissDisabled(editSaving)
-    }
-}
-
-// MARK: - Home pane: recent list
-
-/// Compact newest-first rows for the Home pane. Reads `history.recent`
-/// (synchronous, tiny) each time it appears. A click opens the row in
-/// History.
-///
-///     ▣  Slack                              3 min ago
-///        Default · 33 words · 15.8 s
-///        Final text clamped to two lines …
-struct HistoryRecentList: View {
-    let history: HistoryStore
-    let limit: Int
-    let onOpen: (DictationRecord) -> Void
-
-    @State private var records: [DictationRecord] = []
-    @State private var hoveredID: Int64?
-
-    private static let iconSide: CGFloat = 28
-    /// The hover fill bleeds this far past the row so text stays aligned.
-    private static let rowBleed: CGFloat = 6
-    private static let rowRadius: CGFloat = 8
-    private static let hoverFill = 0.05
-
-    var body: some View {
-        Group {
-            if records.isEmpty {
-                Text("Your dictations show up here.")
-                    .font(.system(size: 13))
-                    .foregroundStyle(.secondary)
-            } else {
-                VStack(alignment: .leading, spacing: VeloraSpacing.m) {
-                    ForEach(records, id: \.id) { record in
-                        row(record)
-                            .padding(Self.rowBleed)
-                            .background(
-                                RoundedRectangle(cornerRadius: Self.rowRadius, style: .continuous)
-                                    .fill(Color.primary.opacity(hoveredID == record.id ? Self.hoverFill : 0)))
-                            .contentShape(Rectangle())
-                            .padding(-Self.rowBleed)
-                            .onHover { inside in
-                                if inside {
-                                    hoveredID = record.id
-                                } else if hoveredID == record.id {
-                                    hoveredID = nil
-                                }
-                            }
-                            .onTapGesture { onOpen(record) }
-                            .accessibilityAddTraits(.isButton)
-                            .accessibilityHint("Opens the dictation in History")
-                    }
-                }
-            }
-        }
-        .onAppear { records = history.recent(limit: limit) }
-    }
-
-    private func row(_ record: DictationRecord) -> some View {
-        let isCode = HistoryJournal.isCodeMode(record.mode)
-        return HStack(alignment: .top, spacing: VeloraSpacing.s + 2) {
-            AppIconView(bundleID: record.bundleID, appName: record.appName, side: Self.iconSide)
-            VStack(alignment: .leading, spacing: 2) {
-                HStack(alignment: .firstTextBaseline) {
-                    Text(record.appName ?? "Unknown app")
-                        .font(.system(size: 12, weight: .semibold))
-                        .lineLimit(1)
-                    Spacer(minLength: VeloraSpacing.s)
-                    Text(HistoryJournal.relativeFormatter.localizedString(
-                        for: record.timestamp, relativeTo: Date()))
-                        .font(.system(size: 11))
-                        .foregroundStyle(.tertiary)
-                        .monospacedDigit()
-                }
-                Text(HistoryJournal.entryMeta(record))
-                    .font(.system(size: 11))
-                    .foregroundStyle(.tertiary)
-                    .lineLimit(1)
-                Text(record.final)
-                    .font(.system(size: isCode ? 12 : 13, design: isCode ? .monospaced : .default))
-                    .lineLimit(2)
-                    .fixedSize(horizontal: false, vertical: true)
-                    .frame(maxWidth: .infinity, alignment: .leading)
             }
         }
     }

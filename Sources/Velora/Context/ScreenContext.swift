@@ -1958,12 +1958,24 @@ enum ScreenContext {
         category: ModeCategory?,
         deepURL: Bool = false
     ) -> [ContextEntity] {
-        guard let app, app.processIdentifier > 0 else { return [] }
+        entitiesAndURL(for: app, category: category, deepURL: deepURL).entities
+    }
+
+    /// `entities`, plus the page URL it read on the way (browsers only), so
+    /// the mode a website rule picks costs no second read.
+    static func entitiesAndURL(
+        for app: NSRunningApplication?,
+        category: ModeCategory?,
+        deepURL: Bool = false
+    ) -> (entities: [ContextEntity], url: URL?) {
+        guard let app, app.processIdentifier > 0 else { return ([], nil) }
         // URL first: for Apple-Events browsers this also warms the tab-title
         // cache the fallback below reads.
         var slugFromURL: String?
+        var url: URL?
         if category == .browser {
-            slugFromURL = siteSlug(forHost: pageURL(of: app, deep: deepURL)?.host)
+            url = pageURL(of: app, deep: deepURL)
+            slugFromURL = siteSlug(forHost: url?.host)
         }
         var title = focusedWindowTitle(pid: app.processIdentifier)
         if title == nil, category == .browser {
@@ -1980,7 +1992,7 @@ enum ScreenContext {
             result.removeAll { $0.type == "site" }
             result.insert(ContextEntity(type: "site", value: slug), at: 0)
         }
-        return Array(result.prefix(maxEntities))
+        return (Array(result.prefix(maxEntities)), url)
     }
 
     /// Pin an available window immediately; a newly activated app can precede

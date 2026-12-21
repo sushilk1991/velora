@@ -259,6 +259,10 @@ final class AppConfig {
     struct ManualDictionarySnapshot: Codable, Equatable {
         var vocabulary: [String]
         var replacements: [String: String]
+        /// Mode-scoped words and rules, keyed by the lowercased mode name
+        /// (the engine's `mode_vocabulary` / `mode_replacements`).
+        var modeVocabulary: [String: [String]] = [:]
+        var modeReplacements: [String: [String: String]] = [:]
     }
 
     private let defaults: UserDefaults
@@ -1434,6 +1438,13 @@ final class AppConfig {
         set { updateSettings { $0.engine.cleanupEnabled = newValue }; writeEngineConfig() }
     }
 
+    /// The mode a dictation falls back to when no rule matches (Modes ›
+    /// Set as default). The engine reads `default_mode` from config.json.
+    var defaultModeName: String {
+        get { readSetting(\.engine.defaultMode) }
+        set { updateSettings { $0.engine.defaultMode = newValue }; writeEngineConfig() }
+    }
+
     /// Whether the engine archives each dictation's audio clip under
     /// `~/.velora/audio` (enables History → Reprocess). Default on.
     var saveAudio: Bool {
@@ -1741,39 +1752,79 @@ final class AppConfig {
         guard let data = try? Data(contentsOf: url),
               let payload = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
         else { return ManualDictionarySnapshot(vocabulary: [], replacements: [:]) }
-        let vocabulary = validatedTerms((payload["vocabulary"] as? [String]) ?? [])
-        var replacements: [String: String] = [:]
-        for (rawHeard, rawWritten) in (payload["replacements"] as? [String: String]) ?? [:] {
-            guard let heard = try? DictionaryValue(rawHeard),
-                  let written = try? DictionaryValue(rawWritten) else { continue }
-            replacements[heard.normalized] = written.text
+        var snapshot = ManualDictionarySnapshot(
+            vocabulary: validatedTerms((payload["vocabulary"] as? [String]) ?? []),
+            replacements: validatedRules((payload["replacements"] as? [String: String]) ?? [:]))
+        for (mode, terms) in (payload["mode_vocabulary"] as? [String: [String]]) ?? [:] {
+            let scoped = validatedTerms(terms)
+            if !scoped.isEmpty { snapshot.modeVocabulary[mode] = scoped }
         }
-        return ManualDictionarySnapshot(vocabulary: vocabulary, replacements: replacements)
+        for (mode, rules) in (payload["mode_replacements"] as? [String: [String: String]]) ?? [:] {
+            let scoped = validatedRules(rules)
+            if !scoped.isEmpty { snapshot.modeReplacements[mode] = scoped }
+        }
+        return snapshot
     }
 
-    /// Atomically replaces only manual vocabulary/replacements, preserving
-    /// every engine/app setting and unknown future key in config.json.
+    /// Atomically replaces only manual vocabulary/replacements and their
+    /// mode-scoped tables, preserving every engine/app setting and unknown
+    /// future key in config.json. A mode whose words and rules are all gone
+    /// loses its key.
     @discardableResult
     static func applyManualDictionary(
         _ snapshot: ManualDictionarySnapshot,
         at url: URL = configFileURL
     ) -> Bool {
-        var vocabulary: [String] = []
-        var seen: Set<String> = []
-        for rawTerm in snapshot.vocabulary {
-            guard let term = try? DictionaryValue(rawTerm) else { return false }
-            if seen.insert(term.normalized).inserted { vocabulary.append(term.text) }
+        guard let vocabulary = strictTerms(snapshot.vocabulary),
+              let replacements = strictRules(snapshot.replacements) else { return false }
+        var modeVocabulary: [String: [String]] = [:]
+        for (mode, terms) in snapshot.modeVocabulary {
+            let key = DictionaryScope.key(mode)
+            guard !key.isEmpty, let scoped = strictTerms(terms) else { return false }
+            if !scoped.isEmpty { modeVocabulary[key] = scoped }
         }
-        var replacements: [String: String] = [:]
-        for (rawHeard, rawWritten) in snapshot.replacements {
-            guard let heard = try? DictionaryValue(rawHeard),
-                  let written = try? DictionaryValue(rawWritten) else { return false }
-            replacements[heard.normalized] = written.text
+        var modeReplacements: [String: [String: String]] = [:]
+        for (mode, rules) in snapshot.modeReplacements {
+            let key = DictionaryScope.key(mode)
+            guard !key.isEmpty, let scoped = strictRules(rules) else { return false }
+            if !scoped.isEmpty { modeReplacements[key] = scoped }
         }
         return updateEngineConfig(at: url) { payload in
             payload["vocabulary"] = vocabulary
             payload["replacements"] = replacements
+            payload["mode_vocabulary"] = modeVocabulary
+            payload["mode_replacements"] = modeReplacements
         }
+    }
+
+    private static func strictTerms(_ terms: [String]) -> [String]? {
+        var result: [String] = []
+        var seen: Set<String> = []
+        for rawTerm in terms {
+            guard let term = try? DictionaryValue(rawTerm) else { return nil }
+            if seen.insert(term.normalized).inserted { result.append(term.text) }
+        }
+        return result
+    }
+
+    private static func strictRules(_ rules: [String: String]) -> [String: String]? {
+        var result: [String: String] = [:]
+        for (rawHeard, rawWritten) in rules {
+            guard let heard = try? DictionaryValue(rawHeard),
+                  let written = try? DictionaryValue(rawWritten) else { return nil }
+            result[heard.normalized] = written.text
+        }
+        return result
+    }
+
+    private static func validatedRules(_ rules: [String: String]) -> [String: String] {
+        var result: [String: String] = [:]
+        for (rawHeard, rawWritten) in rules {
+            guard let heard = try? DictionaryValue(rawHeard),
+                  let written = try? DictionaryValue(rawWritten) else { continue }
+            result[heard.normalized] = written.text
+        }
+        return result
     }
 
     /// Ensures `~/.velora` exists (socket home, config, history) with owner-only

@@ -171,7 +171,7 @@ enum MainMenu {
     /// `target` is the AppDelegate providing the @objc actions; standard
     /// selectors (close, copy, minimize…) stay nil-targeted so the responder
     /// chain resolves them. `hotkeys` are the global ones in force, whose
-    /// ⌘1…⌘6 the View menu leaves out (`setPaneKeys`).
+    /// ⌘1…⌘4 the View menu leaves out (`setPaneKeys`).
     static func install(target: AnyObject, hotkeys: [Hotkey]) {
         // Velora's windows never tab. Left on, AppKit adds Show Tab Bar and
         // Show All Tabs to the View menu and tab items to Window (probed).
@@ -248,7 +248,7 @@ enum MainMenu {
     /// The View menu's title; `refreshPaneKeys` finds the menu by it.
     private static let viewTitle = "View"
 
-    /// View › one item per content sidebar pane, in sidebar order, on ⌘1…⌘6.
+    /// View › one item per content sidebar pane, in sidebar order, on ⌘1…⌘4.
     /// Settings stays on ⌘, in the App menu. Each item carries its `MainPane`
     /// for `menuShowPane(_:)`. Internal so the selftest can pin the order.
     static func viewMenu(target: AnyObject) -> NSMenu {
@@ -263,7 +263,7 @@ enum MainMenu {
         return menu
     }
 
-    /// Re-derives the installed View menu's ⌘1…⌘6 after a hotkey change.
+    /// Re-derives the installed View menu's ⌘1…⌘4 after a hotkey change.
     static func refreshPaneKeys(hotkeys: [Hotkey]) {
         guard let view = NSApp.mainMenu?.item(withTitle: viewTitle)?.submenu else {
             return
@@ -276,7 +276,7 @@ enum MainMenu {
     /// shortcut that never arrives (a 0.25.0 user may have ⌘3 saved).
     /// Items without a pane (AppKit's Enter Full Screen) keep their keys.
     ///
-    ///     hotkeys [⌘3]  →  Home ⌘1  History ⌘2  Stats —  Modes ⌘4 …
+    ///     hotkeys [⌘3]  →  Modes ⌘1  History ⌘2  Dictionary —  Meetings ⌘4
     private static func setPaneKeys(in menu: NSMenu, takenBy hotkeys: [Hotkey]) {
         let taken = Set(hotkeys.compactMap(\.paneDigit))
         for item in menu.items {
