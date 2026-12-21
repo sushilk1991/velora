@@ -45,6 +45,13 @@ def build_native_context(gate, config, raw: str, *, app_name=None, entities=None
     stock = _stock_modes().get(gate.mode.name.casefold())
     if stock is None or gate.mode.prompt != stock["prompt"] or gate.mode.formatting != stock["formatting"]:
         return None
+    # The student was trained on the stock prose modes as they shipped. Tone,
+    # switches, examples and reference text are instructions it never saw,
+    # and Agent is a mode it never saw: those stay on the standard model.
+    mode = gate.mode
+    if (mode.kind == "agent" or mode.tone != "neutral" or mode.options or mode.examples
+            or gate.rewrite or {"selection", "clipboard"} & set(gate.context_used)):
+        return None
     instructions = [formatting._STRENGTH_INSTRUCTIONS.get(
         gate.mode.formatting, formatting._STRENGTH_INSTRUCTIONS["full"])]
     if not config.auto_punctuation:

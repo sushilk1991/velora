@@ -73,11 +73,29 @@ DEFAULT_CONFIG: dict[str, Any] = {
     # ONNX models downloaded on first use, all local). Audio-only clusters have
     # no trustworthy identity, so transcript labels remain stable Me/Them.
     "meeting_diarization": True,
+    # Dictionary entries scoped to one mode, keyed by lowercased mode name
+    # (docs/ARCHITECTURE.md, "Dictionary scopes").
+    "mode_vocabulary": {},
+    "mode_replacements": {},
+    # Where the writing pass runs: "local" (on this Mac), "ollama" or "cli".
+    # Anything but local is opt-in and falls back to local on any failure.
+    "cleanup_backend": "local",
+    "cleanup_ollama_model": "",
+    "cleanup_cli": "",
 }
 
 DEFAULT_MAX_RECORDING_S = 3600.0
 
 VALID_FORMATTING = ("off", "light", "full")
+VALID_TONES = ("casual", "neutral", "formal")
+VALID_KINDS = ("default", "message", "email", "note", "code", "agent", "raw", "custom")
+VALID_BACKENDS = ("local", "ollama", "cli")
+CLEANUP_CLIS = ("claude", "codex", "pi", "gemini")
+MODE_OPTIONS = ("instruction", "exact_identifiers", "literal_symbols")
+MAX_MODE_EXAMPLES = 8
+MAX_EXAMPLE_CHARS = 2_000
+MAX_MODE_SITES = 64
+MAX_SITE_CHARS = 200
 
 
 def velora_home() -> Path:
@@ -108,6 +126,14 @@ def _is_dictionary_word(word: str) -> bool:
 SITE_SLUGS = frozenset("gmail outlook proton fastmail superhuman hey zoho yahoo gdocs notion obsidian linear keep evernote onenote coda craft confluence slack discord whatsapp messenger telegram teams gchat instagram".split())
 PROCESSING_STEPS = ("spoken_commands", "fillers", "punctuation", "replacements")
 MAX_MODE_NAME_CHARS = 240
+MODE_FIELDS = frozenset({
+    "name", "prompt", "formatting", "apps", "sites", "steps", "vocabulary", "replacements",
+    "kind", "icon", "tone", "options", "examples", "context_active_app",
+    "context_selection", "context_clipboard", "shortcut", "auto_send",
+})
+# A built-in's kind when its file does not say; anything else is custom.
+_KIND_BY_NAME = {"default": "default", "message": "message", "email": "email", "note": "note",
+                 "code": "code", "terminal": "code", "agent": "agent", "raw": "raw"}
 
 
 def normalize_site_slug(value: Any) -> str | None:
@@ -116,6 +142,46 @@ def normalize_site_slug(value: Any) -> str | None:
         return None
     slug = value.strip().casefold()
     return slug if slug in SITE_SLUGS else None
+
+
+def normalize_site_rule(value: Any) -> str | None:
+    """A mode's website rule as stored and matched: lowercased, no scheme,
+    no `www.`, no query or fragment, no trailing slash. None when unusable."""
+    if not isinstance(value, str):
+        return None
+    rule = value.strip().casefold()
+    if "://" in rule:
+        rule = rule.split("://", 1)[1]
+    rule = rule.split("?", 1)[0].split("#", 1)[0]
+    if rule.startswith("www."):
+        rule = rule[4:]
+    rule = rule.rstrip("/")
+    if (not rule or len(rule) > MAX_SITE_CHARS
+            or any(char.isspace() or ord(char) < 0x20 for char in rule)):
+        return None
+    return rule
+
+
+def site_rule_matches(rule: str, slug: str | None, url: str | None) -> bool:
+    """Whether a normalized site rule covers the detected slug or page URL.
+
+    A legacy slug ("gmail") matches the detected slug. A domain matches the
+    page's host or any subdomain of it. A rule with a path also needs the
+    page path to start with it. A bare word ("figma") matches inside the host.
+    """
+    if slug and rule == slug:
+        return True
+    page = normalize_site_rule(url)
+    if page is None:
+        return False
+    host, _, path = page.partition("/")
+    rule_host, _, rule_path = rule.partition("/")
+    if "." not in rule_host:
+        if rule_host not in host:
+            return False
+    elif host != rule_host and not host.endswith("." + rule_host):
+        return False
+    return path.startswith(rule_path)
 
 
 def _mode_text(value: Any, maximum: int, label: str, *, nonempty: bool = False) -> str:
@@ -131,7 +197,7 @@ def validate_mode_fields(value: Any) -> dict[str, Any]:
     """One allowlist and Unicode limits for disk, preview, and shared recipes."""
     if not isinstance(value, dict):
         raise ValueError("The mode must be a JSON object.")
-    if set(value) - {"name", "prompt", "formatting", "apps", "sites", "steps", "vocabulary", "replacements"}:
+    if set(value) - MODE_FIELDS:
         raise ValueError("The mode contains unsupported fields.")
     _mode_text(value.get("name"), MAX_MODE_NAME_CHARS, "Name", nonempty=True)
     _mode_text(value.get("prompt", ""), 12_000, "Instructions")
@@ -150,9 +216,37 @@ def validate_mode_fields(value: Any) -> dict[str, Any]:
         _mode_text(key, 200, "Replacement phrase", nonempty=True)
         _mode_text(item, 4_000, "Replacement text")
     sites = value.get("sites", [])
-    if (not isinstance(sites, list) or any(not isinstance(site, str) or site not in SITE_SLUGS for site in sites)
-            or len(sites) != len(set(sites))):
-        raise ValueError("Sites must be a unique list of recognized site names.")
+    normalized_sites = [normalize_site_rule(site) for site in sites] if isinstance(sites, list) else [None]
+    if (not isinstance(sites, list) or len(sites) > MAX_MODE_SITES or None in normalized_sites
+            or len(normalized_sites) != len(set(normalized_sites))):
+        raise ValueError(
+            f"Sites must be a unique list of at most {MAX_MODE_SITES} domains or URL parts.")
+    if value.get("kind", "custom") not in VALID_KINDS:
+        raise ValueError("Kind must be one of: " + ", ".join(VALID_KINDS) + ".")
+    if value.get("tone", "neutral") not in VALID_TONES:
+        raise ValueError("Tone must be casual, neutral, or formal.")
+    icon = value.get("icon")
+    if icon is not None and (not isinstance(icon, str) or not 0 < len(icon) <= 64
+                             or not all(c.isascii() and (c.isalnum() or c in "._-") for c in icon)):
+        raise ValueError("Icon must be a symbol name.")
+    options = value.get("options", {})
+    if (not isinstance(options, dict) or set(options) - set(MODE_OPTIONS)
+            or any(not isinstance(flag, bool) for flag in options.values())):
+        raise ValueError("Options must be on/off switches: " + ", ".join(MODE_OPTIONS) + ".")
+    examples = value.get("examples", [])
+    if not isinstance(examples, list) or len(examples) > MAX_MODE_EXAMPLES:
+        raise ValueError(f"A mode can have at most {MAX_MODE_EXAMPLES} examples.")
+    for example in examples:
+        if not isinstance(example, dict) or set(example) != {"input", "output"}:
+            raise ValueError("Each example needs an input and an output.")
+        _mode_text(example["input"], MAX_EXAMPLE_CHARS, "Example input", nonempty=True)
+        _mode_text(example["output"], MAX_EXAMPLE_CHARS, "Example output", nonempty=True)
+    for key in ("context_active_app", "context_selection", "context_clipboard", "auto_send"):
+        if key in value and not isinstance(value[key], bool):
+            raise ValueError(f"{key} must be true or false.")
+    shortcut = value.get("shortcut")
+    if shortcut is not None:
+        _mode_text(shortcut, 64, "Shortcut")
     if "steps" in value:
         steps = value["steps"]
         if (not isinstance(steps, list) or any(not isinstance(step, str) or step not in PROCESSING_STEPS for step in steps)
@@ -175,6 +269,21 @@ class Mode:
     # None preserves the existing formatter. An explicit list is model-free;
     # [] preserves recognizer text, apart from the established outer trim.
     steps: list[str] | None = None
+    # Modes v2 (docs/ARCHITECTURE.md). Each default reproduces the pre-0.44
+    # behaviour, so a file without these fields is unchanged.
+    kind: str = "custom"
+    icon: str | None = None
+    tone: str = "neutral"
+    options: dict[str, bool] = field(default_factory=dict)
+    examples: list[tuple[str, str]] = field(default_factory=list)
+    context_active_app: bool = True
+    context_selection: bool = False
+    context_clipboard: bool = False
+    shortcut: str | None = None
+    auto_send: bool = False
+
+    def option(self, name: str) -> bool:
+        return self.options.get(name) is True
 
     @classmethod
     def from_dict(cls, d: dict[str, Any]) -> "Mode":
@@ -193,8 +302,19 @@ class Mode:
             formatting=d.get("formatting", "full"), apps=apps,
             vocabulary=list(d.get("vocabulary", [])),
             replacements=dict(d.get("replacements", {})),
-            sites=list(d.get("sites", [])),
+            sites=[normalize_site_rule(site) for site in d.get("sites", [])],
             steps=list(d["steps"]) if "steps" in d else None,
+            kind=d.get("kind") or _KIND_BY_NAME.get(d["name"].strip().casefold(), "custom"),
+            icon=d.get("icon"),
+            tone=d.get("tone", "neutral"),
+            options={key: flag for key, flag in d.get("options", {}).items() if flag},
+            examples=[(example["input"].strip(), example["output"].strip())
+                      for example in d.get("examples", [])],
+            context_active_app=d.get("context_active_app", True),
+            context_selection=d.get("context_selection", False),
+            context_clipboard=d.get("context_clipboard", False),
+            shortcut=(d.get("shortcut") or "").strip() or None,
+            auto_send=d.get("auto_send", False),
         )
 
 
@@ -209,7 +329,7 @@ class Mode:
 # When a packaged built-in changes, add its OLD content here and bump
 # _BUILTIN_MODES_REV.
 
-_BUILTIN_MODES_REV = 3
+_BUILTIN_MODES_REV = 4
 
 _BUILTIN_MODE_SUPERSEDED: dict[str, tuple[dict[str, Any], ...]] = {
     "email.json": (
@@ -356,6 +476,35 @@ _BUILTIN_MODE_SUPERSEDED: dict[str, tuple[dict[str, Any], ...]] = {
             "vocabulary": [],
             "replacements": {},
         },
+        # v3 (through 0.43: Zed still in Code; it moved to Agent).
+        {'name': 'Code',
+         'prompt': 'The speaker is dictating into a code editor or terminal. Keep code VERBATIM: do '
+                   'not capitalize identifiers, keywords, commands, or flags, and never add a trailing '
+                   'period (it breaks shell commands). Preserve casing, symbols, and operators '
+                   "exactly. Convert a spoken symbol only when unmistakably intended — 'dash m' → "
+                   "'-m', an extension like 'main dot py' → 'main.py'. Fix only obvious duplicate "
+                   'words and hesitation fillers. When unsure, output exactly what was said.',
+         'formatting': 'light',
+         'apps': ['com.microsoft.VSCode',
+                  'com.todesktop.230313mzl4w4u92',
+                  'dev.zed.Zed',
+                  'com.sublimetext.4',
+                  'com.sublimetext.3',
+                  'com.apple.dt.Xcode',
+                  'com.exafunction.windsurf',
+                  'com.jetbrains.intellij',
+                  'com.jetbrains.intellij.ce',
+                  'com.jetbrains.pycharm',
+                  'com.jetbrains.pycharm.ce',
+                  'com.jetbrains.WebStorm',
+                  'com.jetbrains.goland',
+                  'com.jetbrains.rider',
+                  'com.jetbrains.CLion',
+                  'com.jetbrains.PhpStorm',
+                  'com.jetbrains.rubymine',
+                  'com.jetbrains.datagrip'],
+         'vocabulary': [],
+         'replacements': {}},
     ),
     "terminal.json": (
         {
@@ -374,6 +523,20 @@ _BUILTIN_MODE_SUPERSEDED: dict[str, tuple[dict[str, Any], ...]] = {
             "vocabulary": [],
             "replacements": {},
         },
+        # v2 (through 0.43: Ghostty and Terminal moved to Agent).
+        {'name': 'Terminal',
+         'prompt': '',
+         'formatting': 'off',
+         'apps': ['com.apple.Terminal',
+                  'com.googlecode.iterm2',
+                  'com.mitchellh.ghostty',
+                  'dev.warp.Warp-Stable',
+                  'org.alacritty',
+                  'net.kovidgoyal.kitty',
+                  'com.cmuxterm.app',
+                  'com.github.wez.wezterm'],
+         'vocabulary': [],
+         'replacements': {}},
     ),
 }
 
@@ -544,6 +707,72 @@ class Config:
         merged.update({str(k): str(v) for k, v in (self.data.get("replacements") or {}).items()})
         return merged
 
+    def _scoped(self, key: str, mode_name: str | None) -> Any:
+        table = self.data.get(key)
+        if not isinstance(table, dict) or not mode_name:
+            return None
+        return table.get(mode_name.strip().casefold())
+
+    def mode_vocabulary(self, mode: Mode | None) -> list[str]:
+        """Words that apply only in `mode`: its Dictionary scope, then the
+        mode file's own list."""
+        if mode is None:
+            return []
+        scoped = self._scoped("mode_vocabulary", mode.name)
+        terms = [str(term) for term in scoped] if isinstance(scoped, list) else []
+        return list(dict.fromkeys(term for term in terms + list(mode.vocabulary) if term))
+
+    def vocabulary_for(self, mode: Mode | None) -> list[str]:
+        """Every spelling active in `mode`: personal first, then the mode's."""
+        return list(dict.fromkeys(self.global_vocabulary + self.mode_vocabulary(mode)))
+
+    def mode_replacements(self, mode: Mode | None) -> dict[str, str]:
+        """Replacements that apply only in `mode`; its Dictionary scope wins
+        over the mode file's own pairs."""
+        if mode is None:
+            return {}
+        merged = {str(k): str(v) for k, v in mode.replacements.items()}
+        scoped = self._scoped("mode_replacements", mode.name)
+        if isinstance(scoped, dict):
+            merged.update({str(k): str(v) for k, v in scoped.items()
+                           if isinstance(k, str) and isinstance(v, str)})
+        return merged
+
+    def replacements_for(self, mode: Mode | None) -> dict[str, str]:
+        """Every deterministic replacement active in `mode`. A mode-scoped
+        rule is the more specific instruction, so it wins a conflicting heard
+        phrase (matched case-insensitively) over the global one."""
+        merged: dict[str, str] = {}
+        for source in (self.global_replacements, self.mode_replacements(mode)):
+            for heard, written in source.items():
+                for existing in [k for k in merged if k.casefold() == heard.casefold()]:
+                    del merged[existing]
+                merged[heard] = written
+        return merged
+
+    def replacement_scopes(self, mode: Mode | None) -> dict[str, str]:
+        """heard phrase (casefolded) -> "learned" | "global" | lowercased mode
+        name, for the Dictionary tester."""
+        scopes = {k.casefold(): "learned" for k in self._learned_replacements}
+        scopes.update({str(k).casefold(): "global" for k in (self.data.get("replacements") or {})})
+        if mode is not None:
+            scopes.update({k.casefold(): mode.name.casefold() for k in self.mode_replacements(mode)})
+        return scopes
+
+    @property
+    def cleanup_backend(self) -> str:
+        value = self.data.get("cleanup_backend")
+        return value if value in VALID_BACKENDS else "local"
+
+    @property
+    def cleanup_ollama_model(self) -> str:
+        return str(self.data.get("cleanup_ollama_model") or "").strip()
+
+    @property
+    def cleanup_cli(self) -> str:
+        value = str(self.data.get("cleanup_cli") or "").strip()
+        return value if value in CLEANUP_CLIS else ""
+
     @property
     def soft_corrections(self) -> dict[str, str]:
         """Context-gated learned corrections (real-word wrongs): surfaced to
@@ -562,9 +791,12 @@ class Config:
         self._load_or_create_config()
         self._load_learned()
         self._load_auto_vocab()
-        self._ensure_builtin_modes()
+        # Refresh before install: a new built-in that takes apps from an
+        # older one (Agent from Terminal and Code) must find the pristine
+        # older file already updated, and a customized one still owning them.
         self._migrate_stale_builtins()
         self._refresh_builtin_modes()
+        self._ensure_builtin_modes()
         self._migrate_superseded_cleanup_model()
         self._migrate_retired_settings()
         self._load_modes()
@@ -770,21 +1002,46 @@ class Config:
             return DEFAULT_STT_MODEL
 
     def _ensure_builtin_modes(self) -> None:
-        """Write built-in mode files on first run (never overwrite user edits)."""
+        """Write built-in mode files on first run (never overwrite user edits).
+
+        A built-in added by an update arrives beside the user's files. It
+        never takes an app or site one of those files already assigns."""
         self.modes_dir.mkdir(parents=True, exist_ok=True)
         pkg = importlib.resources.files("velora_engine") / "modes_builtin"
-        for res in pkg.iterdir():
-            if not res.name.endswith(".json"):
+        packaged = {res.name: res.read_text() for res in pkg.iterdir() if res.name.endswith(".json")}
+        installed = {path.name for path in self.modes_dir.glob("*.json")}
+        missing = sorted(set(packaged) - installed)
+        if not missing:
+            return
+        claimed_apps: set[str] = set()
+        claimed_sites: set[str] = set()
+        for path in self.modes_dir.glob("*.json"):
+            try:
+                data = json.loads(path.read_text())
+                claimed_apps.update(str(app).strip().casefold() for app in data.get("apps") or [])
+                claimed_sites.update(filter(None, map(normalize_site_rule, data.get("sites") or [])))
+            except Exception:  # noqa: BLE001 — a bad file is handled by _load_modes
                 continue
-            dest = self.modes_dir / res.name
+        for name in missing:
+            text = packaged[name]
+            if claimed_apps or claimed_sites:
+                data = json.loads(text)
+                apps = [app for app in data.get("apps", []) if app.casefold() not in claimed_apps]
+                sites = [site for site in data.get("sites", [])
+                         if normalize_site_rule(site) not in claimed_sites]
+                if apps != data.get("apps", []) or sites != data.get("sites", []):
+                    data["apps"] = apps
+                    if "sites" in data:
+                        data["sites"] = sites
+                    text = json.dumps(data, indent=2, ensure_ascii=False) + "\n"
             # Create exclusively: Velora renames its own mode file into
             # place at any moment, and a check-then-write would truncate it.
             try:
-                with dest.open("x") as out:
-                    out.write(res.read_text())
+                with (self.modes_dir / name).open("x") as out:
+                    out.write(text)
             except FileExistsError:
                 continue
-            log.info("installed built-in mode %s", dest.name)
+            log.info("installed built-in mode %s", name)
 
     # The exact `apps` list the old default Code mode shipped with. Migration
     # only fires when the on-disk file matches this set (plus empty prompt/vocab/
@@ -999,8 +1256,16 @@ class Config:
                 return mode
         return None
 
-    def mode_for_site(self, site: str | None) -> Mode | None:
-        site = normalize_site_slug(site)
-        if site is None:
+    def mode_for_site(self, site: str | None, url: str | None = None) -> Mode | None:
+        """The mode whose website rule covers the detected site slug or page
+        URL. The longest matching rule wins, so `github.com/pulls` beats
+        `github.com`."""
+        slug = normalize_site_slug(site)
+        if slug is None and not url:
             return None
-        return next((mode for mode in self.modes.values() if site in mode.sites), None)
+        best: tuple[int, Mode] | None = None
+        for mode in self.modes.values():
+            for rule in mode.sites:
+                if site_rule_matches(rule, slug, url) and (best is None or len(rule) > best[0]):
+                    best = (len(rule), mode)
+        return best[1] if best else None

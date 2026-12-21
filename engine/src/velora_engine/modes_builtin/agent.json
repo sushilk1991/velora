@@ -1,0 +1,28 @@
+{
+  "name": "Agent",
+  "kind": "agent",
+  "prompt": "The speaker is dictating a prompt for an AI coding agent or assistant. Keep every requirement, constraint, name, and detail the speaker gave, and add none. Use short paragraphs, and a list only when the speaker counts off separate tasks.",
+  "formatting": "full",
+  "options": {
+    "instruction": true,
+    "exact_identifiers": true
+  },
+  "apps": [
+    "com.superlogical.rex",
+    "com.stablyai.orca",
+    "com.google.antigravity",
+    "com.anthropic.claudefordesktop",
+    "com.openai.chat",
+    "com.openai.codex",
+    "com.mitchellh.ghostty",
+    "com.apple.Terminal",
+    "dev.zed.Zed"
+  ],
+  "sites": [
+    "claude.ai",
+    "chatgpt.com",
+    "gemini.google.com"
+  ],
+  "vocabulary": [],
+  "replacements": {}
+}

@@ -52,13 +52,15 @@ from .cleanup import (
     QUEUE_TIMEOUT_S,
     _RETRACTION_RE,
     adaptive_timeout_ms,
+    check_divergence,
 )
 from .cleanup_process import CleanupProcess, respawn_backoff_s
 from .native_cleanup import NativeCleanupRouter
 from .native_contract import build_native_context
 from .native_runtime import discover_package
 from .downloads import DownloadCoordinator, DownloadError, DownloadResult
-from .config import Config, MAX_MODE_NAME_CHARS, velora_home
+from .config import Config, MAX_MODE_NAME_CHARS, VALID_BACKENDS, velora_home
+from .remote_cleanup import BENCHMARK_SAMPLE, RemoteCleanup, remote_timeout_s
 from .formatting import STATIC_SYSTEM_PROMPT
 from .media import (
     MEETING_FAILURE_SUFFIX, MEETING_SLICE_S, MeetingAudio, MeetingTrackTooShort,
@@ -438,6 +440,10 @@ class _CleanupContext:
     stream_prefix_candidates: list[tuple[str, str]]
     # The take's student controls; each piece sends its own transcript.
     native_context: dict[str, Any] | None = None
+    # A mode that may reword (formal tone, examples) skips the copy guard.
+    stream_rewrite: bool = False
+    stream_examples: tuple[tuple[str, str], ...] = ()
+    stream_replacements: dict[str, str] | None = None
 
 
 def _cleanup_units(raw: str) -> int:
@@ -654,6 +660,9 @@ class Session:
     def __init__(self, session_id: str, context: dict[str, Any], owner: asyncio.StreamWriter | None = None) -> None:
         self.id = session_id
         self.context = context or {}
+        # The page URL and the selection/clipboard reference text ride with
+        # the screen entities, so every gate call site sees them.
+        self.context["entities"] = formatting.context_entities(self.context)
         self.queue: asyncio.Queue[Any] = asyncio.Queue()
         self.feeder: asyncio.Task[None] | None = None
         self.preview_task: asyncio.Task[None] | None = None
@@ -712,6 +721,9 @@ class Session:
         # at every seam — one gate, one final postprocess matches the
         # whole-text semantics (review finding).
         self.stream_prompt: str | None = None
+        self.stream_replacements: dict[str, str] = {}
+        # Context kinds the final's mode put in front of the model.
+        self.context_used: tuple[str, ...] = ()
         # Exact stable mode/strength prompt probes. The first real cleanup
         # extends the static cache while doing prompt work it already needed;
         # no separate prefill job runs at session start or during recording.
@@ -830,6 +842,9 @@ class Engine:
         self._warming_sessions: set[Session] = set()
         # V-02 key-down prewarm: at most one in-flight task, rate-limited 1/s.
         self._prewarm_task: asyncio.Task[None] | None = None
+        # Optional Ollama / CLI writing backends; local cleanup is the fallback.
+        self.remote = RemoteCleanup()
+        self._remote_jobs: set[asyncio.Task[Any]] = set()
         self._prewarm_cancel = threading.Event()
         self._last_prewarm_at: float = 0.0
         # Mirror-image guard for START: `self.session` is published only after
@@ -2344,8 +2359,14 @@ class Engine:
                 ):
                     self._meeting_transcribe_cancel = True
                     self._meeting_convert_cancel.set()
-            elif cmd == "format_text":
+            elif cmd in ("format_text", "test_mode"):
                 await self._cmd_format_text(msg)
+            elif cmd == "test_dictionary":
+                await self._cmd_test_dictionary(msg)
+            elif cmd == "detect_cleanup_backends":
+                await self._cmd_detect_cleanup_backends(msg)
+            elif cmd == "benchmark_cleanup":
+                await self._cmd_benchmark_cleanup(msg)
             elif cmd == "format_text_cancel":
                 if (self._format_request_id is not None
                         and msg.get("request_id") == self._format_request_id):
@@ -2608,7 +2629,9 @@ class Engine:
                 config = self._session_config(session)
                 ctx = session.context
                 backend.set_vocabulary(self._session_hotwords(
-                    config, formatting.resolve_mode(config, ctx.get("bundle_id"), ctx.get("mode")),
+                    config,
+                    formatting.resolve_mode(config, ctx.get("bundle_id"), ctx.get("mode"),
+                                            session.start_entities),
                     session.start_entities))
             if hasattr(backend, "preview_enabled"):
                 backend.preview_enabled = (session.context.get("stream_typing") is True
@@ -2706,7 +2729,10 @@ class Engine:
                 session.route_event = {"event": "session_route", "session": session.id,
                                        "model": self.stt.model_id, "language": language,
                                        "fallback": "The keyboard language rule is invalid. Using your selected model."}
-        session.admission_glossary = self._glossary(session.start_entities)
+        session.admission_glossary = self._glossary(
+            session.start_entities,
+            formatting.resolve_mode(self.config, session.context.get("bundle_id"),
+                                    session.context.get("mode"), session.start_entities))
         snapshot = copy(self.config)
         snapshot.data = deepcopy(self.config.data)
         snapshot.data["language"] = language
@@ -2827,7 +2853,8 @@ class Engine:
         """Resolve student controls without rewriting the model's raw input."""
         config = self._session_config(session)
         ctx = session.context
-        mode = formatting.resolve_mode(config, ctx.get("bundle_id"), ctx.get("mode"))
+        mode = formatting.resolve_mode(config, ctx.get("bundle_id"), ctx.get("mode"),
+                                       session.start_entities)
         category = formatting.category_for_bundle(ctx.get("bundle_id"))
         use_llm = config.cleanup_enabled and mode.formatting != "off" and mode.steps is None
         prompt = session.stream_prompt or formatting.build_system_prompt(
@@ -2836,7 +2863,9 @@ class Engine:
         romanize = use_llm and config.romanize_output and formatting.is_mostly_non_latin(raw)
         gate = formatting.GateResult(
             mode, category, use_llm, "llm" if use_llm else "formatting_off", raw, prompt,
-            romanize=romanize,
+            config.replacements_for(mode),
+            romanize=romanize, rewrite=formatting.allows_rewrite(mode),
+            examples=tuple(mode.examples) if mode.formatting != "off" else (),
         )
         context = build_native_context(
             gate, config, raw, app_name=ctx.get("app_name"), entities=session.start_entities)
@@ -3482,7 +3511,22 @@ class Engine:
             # crash finalize (which would drop the transcript).
             clean = [e for e in stop_entities if isinstance(e, dict)]
             if clean:
-                session.context["entities"] = clean
+                if not any(e.get("type") == "site" for e in clean):
+                    # The stop list is spelling data; the site found at start
+                    # still decides a website rule.
+                    clean += [e for e in session.context.get("entities") or []
+                              if isinstance(e, dict) and e.get("type") == "site"]
+                session.context["entities"] = formatting.context_entities(session.context, clean)
+        # A mode picked on the HUD while recording replaces the start-time
+        # mode. Chunks already cleaned under the old mode are dropped: the
+        # whole take is cleaned once in the mode that was asked for.
+        stop_mode = msg.get("mode")
+        if (isinstance(stop_mode, str) and stop_mode.strip()
+                and self._session_config(session).mode_by_name(stop_mode) is not None
+                and stop_mode.strip().casefold() != str(session.context.get("mode") or "").casefold()):
+            session.context["mode"] = stop_mode.strip()
+            session.streaming_disabled = True
+            self._cancel_chunk_tasks(session)
         self.session = None
         self._begin_finalize(session)
 
@@ -3767,6 +3811,8 @@ class Engine:
             final_evt["audio"] = audio_name
         if auto_stopped:
             final_evt["auto_stopped"] = True
+        if session.context_used:
+            final_evt["context_used"] = list(session.context_used)
         await self._send(final_evt)
         log.info(
             "session %s done: stt_ms=%d mode=%s reason=%s cleanup_ms=%d "
@@ -3845,10 +3891,14 @@ class Engine:
                 )
                 if long_gate.use_llm:
                     gate = long_gate
-            if not gate.use_llm:
+            # A mode that rewords or carries examples, and a writing backend
+            # outside the engine, clean the whole take once at stop.
+            if (not gate.use_llm or gate.rewrite or gate.examples
+                    or self._session_config(session).cleanup_backend != "local"):
                 session.streaming_disabled = True
                 self._cancel_chunk_tasks(session)
                 return
+            session.stream_replacements = dict(gate.replacements)
             session.stream_prompt = gate.system_prompt or STATIC_SYSTEM_PROMPT
             session.stream_allowed_terms = self._allowed_terms(gate.mode, session.start_entities)
             session.stream_prefix_candidates = (
@@ -3970,6 +4020,14 @@ class Engine:
                     formatting.decode_breaks(seg_raw))
             return self._deterministic_cleanup(seg_raw)
 
+        def pre_replaced(text: str) -> str:
+            # Dictionary replacements before the model, as run_gate does for a
+            # whole take. A gated piece already carries them.
+            rules = getattr(session, "stream_replacements", None)
+            if not rules or romanize or input_stage is _InputStage.gated:
+                return text
+            return formatting.apply_replacements(text, rules)
+
         try:
             system_prompt = session.stream_prompt
             cleanup = self.cleanup
@@ -3984,7 +4042,7 @@ class Engine:
                                   if live else session.native_context)
                 if native_context is not None:
                     result = await cleanup.cleanup_dictation(
-                        seg_raw, system_prompt, native_context,
+                        pre_replaced(seg_raw), system_prompt, native_context,
                         timeout_ms=timeout_ms, cancel_event=cancel_event,
                         allowed_terms=session.stream_allowed_terms, copy_draft=True,
                     )
@@ -4024,7 +4082,7 @@ class Engine:
             # breaks before the LLM ever sees the chunk.
             seg_input = (
                 seg_raw if romanize or input_stage is _InputStage.gated else
-                formatting.apply_spoken_commands(seg_raw)
+                pre_replaced(formatting.apply_spoken_commands(seg_raw))
             )
             if not seg_input.strip():
                 # A chunk that was ONLY a break command must keep its break.
@@ -4037,11 +4095,14 @@ class Engine:
                 "cancel_event": cancel_event,
                 "prefix_candidates": session.stream_prefix_candidates,
             }
-            if romanize:
+            rewrite = getattr(session, "stream_rewrite", False)
+            if romanize or rewrite:
                 kwargs["check_ratio"] = False
             else:
                 kwargs["allowed_terms"] = session.stream_allowed_terms
                 kwargs["copy_draft"] = True
+            if getattr(session, "stream_examples", None) and not romanize:
+                kwargs["examples"] = session.stream_examples
             if timeout_ms is not None:
                 kwargs["timeout_ms"] = timeout_ms
             if queue_timeout_s is not None:
@@ -4057,6 +4118,8 @@ class Engine:
                 result = await cleanup.cleanup(
                     cleanup_input, session.stream_prompt, **kwargs)
                 elapsed_ms += result.ms
+            if result.applied and rewrite and formatting.rewrite_guard(cleanup_input, result.text):
+                return _ChunkResult(fallback(), elapsed_ms)
             if result.applied:
                 return _ChunkResult(result.text, elapsed_ms, applied=True)
             return _ChunkResult(fallback(), elapsed_ms)
@@ -4197,6 +4260,7 @@ class Engine:
             session.stream_allowed_terms,
             session.stream_prefix_candidates,
             native_context,
+            stream_replacements=getattr(session, "stream_replacements", None),
         )
         return await self._clean_piece_sequence(
             raw, context, cancel_event=cancel_event,
@@ -4237,6 +4301,7 @@ class Engine:
         if gate.romanize or formatting.is_mostly_non_latin(raw):
             log.info("full transcript requires non-Latin handling — falling back to whole-text cleanup")
             return None
+        session.context_used = gate.context_used
         tail_head = " ".join(tail.split()[:RETRACTION_HEAD_WORDS])
         tail_retracts = bool(
             tail
@@ -4441,6 +4506,10 @@ class Engine:
         if not getattr(self.config, "cleanup_enabled", True):
             await self._send({"event": "warmed", "started": False, "reason": "cleanup_disabled"})
             return
+        if self.config.cleanup_backend == "ollama":
+            # Key down: have the kept-alive connection (and a local Ollama
+            # model's weights) ready before the words arrive.
+            self._spawn_remote_job(self.remote.warm("ollama", self.config.cleanup_ollama_model))
 
         cleanup = self.cleanup
         if cleanup is None or getattr(cleanup, "unhealthy", False):
@@ -4652,8 +4721,14 @@ class Engine:
             entities=entities,
         )
         allowed_terms = formatting.cleanup_vocabulary(config, gate.mode, entities)
+        if session is not None:
+            session.context_used = gate.context_used if gate.use_llm else ()
         if not raw.strip():
             return "", gate.mode.name, 0, False, "empty_transcript"
+        if gate.use_llm and not gate.romanize and config.cleanup_backend != "local":
+            remote = await self._remote_formatting(gate, config, allowed_terms, cancel_event, session)
+            if remote is not None:
+                return remote
         native_context = None
         router = self.cleanup if isinstance(self.cleanup, NativeCleanupRouter) else None
         if (router is not None and router.native_enabled and not router.native_error
@@ -4720,6 +4795,8 @@ class Engine:
                     allowed_terms,
                     prefix_candidates,
                     piece_context,
+                    stream_rewrite=gate.rewrite,
+                    stream_examples=gate.examples,
                 )
                 result = await self._clean_piece_sequence(
                     source, context,
@@ -4756,7 +4833,12 @@ class Engine:
             else:
                 kwargs = dict(timeout_ms=timeout_ms, cancel_event=cancel_event,
                     allowed_terms=allowed_terms, prefix_candidates=prefix_candidates,
-                    copy_draft=True, queue_timeout_s=queue_timeout_s)
+                    copy_draft=not gate.rewrite, queue_timeout_s=queue_timeout_s)
+                if gate.rewrite:
+                    # Formal tone and user examples ask for changed wording:
+                    # the copy guard would reject it, so a length check runs
+                    # on the result below instead.
+                    kwargs["check_ratio"] = False
                 if gate.examples:
                     kwargs["examples"] = gate.examples
                 if native_context is not None:
@@ -4775,6 +4857,12 @@ class Engine:
                     "stage": "cleanup", "completed": 1, "total": 1,
                     "stall_after_s": STALL_FLOOR_S,
                 })
+            rejected = (formatting.rewrite_guard(gate.text, result.text)
+                        if result.applied and gate.rewrite and not gate.romanize else None)
+            if rejected:
+                log.warning("rewrite guard tripped (%s) — deterministic cleanup", rejected)
+                text = formatting.postprocess(self._deterministic_cleanup(raw), gate)
+                return text, gate.mode.name, result.ms, False, rejected
             if result.applied:
                 text = formatting.postprocess(result.text, gate)
             else:
@@ -4787,6 +4875,119 @@ class Engine:
             text = formatting.postprocess(self._deterministic_cleanup(raw), gate)
             return text, gate.mode.name, 0, False, "cleanup_unavailable"
         return gate.text, gate.mode.name, 0, False, gate.reason
+
+    async def _remote_formatting(
+        self, gate: Any, config: Config, allowed_terms: list[str],
+        cancel_event: threading.Event | None, session: Session | None,
+    ) -> tuple[str, str, int, bool, str] | None:
+        """One cleanup on the configured Ollama or CLI backend.
+
+        Returns None on any failure — not installed, timeout, network error,
+        an answer instead of a transcript — and the caller cleans locally as
+        if no backend were set. The same output guard as local cleanup runs
+        here: a remote model is no more trusted to transcribe than ours.
+        """
+        backend = config.cleanup_backend
+        target = config.cleanup_ollama_model if backend == "ollama" else config.cleanup_cli
+        if backend == "cli" and not target:
+            return None
+        source = formatting.encode_breaks(gate.text)
+        timeout_s = remote_timeout_s(backend, source)
+        if session is not None:
+            # The app's stall watchdog must outlast this attempt plus the
+            # local cleanup that follows a failed one.
+            await self._send({
+                "event": "finalize_progress", "session": session.id,
+                "stage": "cleanup", "completed": 0, "total": 1,
+                "stall_after_s": timeout_s + self._cleanup_stall_s(),
+            })
+        result = await self.remote.run(
+            backend, target, gate.system_prompt or STATIC_SYSTEM_PROMPT, source,
+            gate.examples, timeout_s=timeout_s, cancel_event=cancel_event)
+        reason = result.reason
+        if result.ok:
+            reason = (formatting.rewrite_guard(source, result.text) if gate.rewrite
+                      else check_divergence(source, result.text, allowed_terms))
+        if reason:
+            log.warning("%s cleanup not used (%s) after %dms — cleaning locally",
+                        backend, reason, result.ms)
+            return None
+        if session is not None:
+            await self._send({
+                "event": "finalize_progress", "session": session.id,
+                "stage": "cleanup", "completed": 1, "total": 1,
+                "stall_after_s": STALL_FLOOR_S,
+            })
+        return (formatting.postprocess(result.text, gate), gate.mode.name,
+                result.ms, True, backend)
+
+    async def _cmd_test_dictionary(self, msg: dict[str, Any]) -> None:
+        """Model-free: what the Dictionary does to a sentence in a mode."""
+        text = msg.get("text")
+        mode = msg.get("mode")
+        if not isinstance(text, str) or len(text) > text_formatting.MAX_TEXT_CHARS:
+            await self._send({"event": "dictionary_tested", "id": msg.get("id"),
+                              "error": "Enter some text to test."})
+            return
+        report = formatting.test_dictionary(
+            self.config, text, mode if isinstance(mode, str) else None)
+        await self._send({"event": "dictionary_tested", "id": msg.get("id"), **report})
+
+    async def _cmd_detect_cleanup_backends(self, msg: dict[str, Any]) -> None:
+        async def run() -> None:
+            found = await self.remote.detect()
+            await self._send({"event": "cleanup_backends", "id": msg.get("id"), **found})
+        self._spawn_remote_job(run())
+
+    async def _cmd_benchmark_cleanup(self, msg: dict[str, Any]) -> None:
+        """Time one sample on a named backend without changing settings."""
+        backend = msg.get("backend") if msg.get("backend") in VALID_BACKENDS else self.config.cleanup_backend
+        model = msg.get("model") if isinstance(msg.get("model"), str) else ""
+        if not model:
+            model = (self.config.cleanup_ollama_model if backend == "ollama"
+                     else self.config.cleanup_cli if backend == "cli" else self.config.cleanup_model)
+        sample = msg.get("text") if isinstance(msg.get("text"), str) and msg["text"].strip() else BENCHMARK_SAMPLE
+        sample = sample.strip()[:2_000]
+        reply: dict[str, Any] = {"event": "cleanup_benchmark", "id": msg.get("id"),
+                                 "backend": backend, "model": model, "ok": False,
+                                 "ms": 0, "text": "", "error": None}
+
+        async def run() -> None:
+            try:
+                if backend == "local":
+                    busy = (self._adopting or self.session is not None or self._starting
+                            or self._finalizing or self._reprocessing or self._editing
+                            or self._planning or self._action_session is not None)
+                    if busy or self.cleanup is None or not await self._ensure_cleanup_loaded(None):
+                        reply["error"] = ("Velora is busy. Try again in a moment." if busy
+                                          else "The writing model is not ready.")
+                    else:
+                        started = time.perf_counter()
+                        result = await self.cleanup.cleanup(
+                            sample, STATIC_SYSTEM_PROMPT, copy_draft=True)
+                        reply.update(ok=result.applied, text=result.text,
+                                     ms=int((time.perf_counter() - started) * 1000),
+                                     error=None if result.applied else (result.reason or "failed"))
+                else:
+                    if backend == "ollama":
+                        model_name, _cloud = await self.remote.ollama_model(model)
+                        reply["model"] = model_name or ""
+                    result = await self.remote.run(
+                        backend, model, STATIC_SYSTEM_PROMPT, sample,
+                        timeout_s=remote_timeout_s(backend, sample))
+                    reply.update(ok=result.ok, text=result.text if result.ok else "",
+                                 ms=result.ms, error=None if result.ok else result.reason)
+            except Exception as exc:  # noqa: BLE001 — a benchmark must not raise
+                log.exception("cleanup benchmark failed")
+                reply["error"] = str(exc)
+            await self._send(reply)
+        self._spawn_remote_job(run())
+
+    def _spawn_remote_job(self, coroutine: Any) -> None:
+        """Backend probes can take seconds; never hold the socket reader."""
+        task = asyncio.create_task(coroutine)
+        self._remote_jobs.add(task)
+        task.add_done_callback(self._remote_jobs.discard)
 
     @staticmethod
     def _deterministic_cleanup(raw: str) -> str:
@@ -4804,12 +5005,14 @@ class Engine:
 
     # ---------------- STT glossary + idle vocab mining (smartness-v2 §4) ----------------
 
-    def _glossary(self, entities: list[dict[str, Any]] | None = None) -> str | None:
+    def _glossary(self, entities: list[dict[str, Any]] | None = None,
+                  mode: Any = None) -> str | None:
         """The whisper initial_prompt for the current config + screen context.
         Screen terms pass the cleanup prompt's bounded, injection-screened
-        sanitizer, so nearby free text and instruction-shaped values stay out."""
+        sanitizer, so nearby free text and instruction-shaped values stay out.
+        Words scoped to the session's mode count as the user's own."""
         return build_glossary_prompt(
-            self.config.user_vocabulary,
+            list(dict.fromkeys(self.config.user_vocabulary + self.config.mode_vocabulary(mode))),
             self.config.learned_vocabulary,
             self.config.auto_vocabulary,
             formatting.context_terms(entities, _STT_CONTEXT_TYPES),
@@ -4820,7 +5023,7 @@ class Engine:
                           entities: list[dict[str, Any]] | None = None) -> list[str]:
         """Qwen3-ASR hotwords, most trusted first; the backend dedups and caps
         at 24, so lower-priority learned and auto-mined terms fill what's left."""
-        return (config.user_vocabulary + list(getattr(mode, "vocabulary", None) or [])
+        return (config.user_vocabulary + config.mode_vocabulary(mode)
                 + formatting.context_terms(entities, _STT_CONTEXT_TYPES)
                 + config.learned_vocabulary + config.auto_vocabulary)
 

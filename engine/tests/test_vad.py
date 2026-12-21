@@ -117,9 +117,14 @@ def test_fallback_to_rms_when_model_absent(home, monkeypatch):
     assert tracker.is_speaking is False
     assert tracker.trailing_silence_s == pytest.approx(0.5)
 
-    # Without neural model, trim_silence is a zero-copy no-op.
+    # Without the neural model the level-based trim drops dead air and keeps
+    # 0.3 s around the speech; a clip with nothing to drop comes back as is.
     clip = np.concatenate([_silence(1.0), _tone(1.0), _silence(1.0)])
-    assert tracker.trim_silence(clip) is clip
+    trimmed = tracker.trim_silence(clip)
+    assert np.array_equal(trimmed, clip[int(0.7 * 16_000):int(2.3 * 16_000)])
+    tight = np.concatenate([_silence(0.4), _tone(1.0), _silence(0.5)])
+    assert tracker.trim_silence(tight) is tight
+    assert tracker.trim_silence(_silence(2.0)).size == 2 * 16_000  # never empty
 
 
 def test_neural_tracker_streaming_and_queue_drain():

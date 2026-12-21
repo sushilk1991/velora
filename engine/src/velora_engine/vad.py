@@ -263,7 +263,9 @@ class NeuralSilenceTracker:
         if audio.size == 0 or len(audio) < int(min_clip_s * SAMPLE_RATE):
             return audio
         if self._ensure_detector() is None:
-            return audio
+            # No neural model installed: the level-based trim still drops
+            # dead air, with wider margins.
+            return self._rms.trim_silence(audio)
 
         # Use a fresh detector instance for batch trimming so we never disturb
         # streaming state (or reuse a reset detector if factory returns one).

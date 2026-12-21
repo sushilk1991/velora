@@ -206,6 +206,100 @@ engine → app  {"event":"final","session":"...","text":"...","raw":"...","mode"
 ```
 Other commands: `cancel`, `ping`, `status`, `reload_config` (modes/vocab changed), `set_model`, `reprocess`.
 
+## Modes v2, Dictionary scopes and cleanup backends (0.44)
+
+### Mode file (`~/.velora/modes/*.json`)
+
+Every field after `formatting` is optional; a file without the new fields
+behaves exactly as it did before 0.44. Validation lives in
+`config.validate_mode_fields` (engine) and `ModeRecipeDocument` (app), which
+must agree.
+
+| Field | Type | Default | Meaning |
+|---|---|---|---|
+| `name`, `prompt`, `formatting` | text, text, `off\|light\|full` | — | Unchanged. The UI calls `formatting` "Cleanup". |
+| `apps` | [bundle id] | [] | An app belongs to one mode. |
+| `sites` | [text] | [] | Any domain or URL substring (`claude.ai`, `github.com/pulls`), lowercased without scheme or `www.`. The 26 legacy slugs (`gmail`, `slack`, …) still match the detected site slug. A site rule beats the browser's app rule. |
+| `kind` | `default\|message\|email\|note\|code\|agent\|raw\|custom` | from the name, else `custom` | Icon, template and the Agent/Code gates. |
+| `icon` | SF Symbol name | by kind | Display only. |
+| `tone` | `casual\|neutral\|formal` | `neutral` | One prompt sentence; `neutral` adds nothing. Ignored when `formatting` is `off`. |
+| `options` | `{instruction, exact_identifiers, literal_symbols}` bools | all false | Code/Agent switches; one prompt sentence each. |
+| `examples` | `[{input, output}]`, ≤ 8 | [] | Few-shot pairs sent to the writing model as prior turns. |
+| `context_active_app` | bool | true | App line and on-screen spellings in the prompt. |
+| `context_selection` | bool | false | Selected text as reference data. |
+| `context_clipboard` | bool | false | Clipboard text as reference data; the app sends it only when it was copied within 3 s before recording. |
+| `shortcut` | hotkey text | none | Starts a recording in this mode (app only). |
+| `auto_send` | bool | false | Press Return after insert (app only). |
+| `vocabulary`, `replacements`, `steps` | as before | — | Still honoured. The app moves `vocabulary`/`replacements` into Dictionary entries scoped to the mode. |
+
+Mode for one dictation, first match wins: explicit mode (per-mode shortcut or
+HUD pick, `context.mode` / `stop.mode`) → site rule → app rule → category
+fallback → Default.
+
+### Dictionary scopes
+
+`config.json` carries the global manual dictionary in `vocabulary` and
+`replacements`, and the mode-scoped one in `mode_vocabulary`
+(`{"agent": ["Rex"]}`) and `mode_replacements`
+(`{"agent": {"cloud code": "Claude Code"}}`), keyed by lowercased mode name.
+The active set for a dictation is global + that mode's scope + the mode
+file's own fields; on a conflicting heard phrase the mode-scoped rule wins.
+
+Replacements are case-insensitive whole-phrase matches and run twice: before
+the writing model sees the transcript (so it reads "Claude Code", not "cloud
+code") and after it (so a spelling it reverted or recased is restored). They
+also run on every model-free path: cleanup off, Raw, formatting-off modes and
+short terminal text (command lines with shell syntax stay byte-for-byte).
+Vocabulary reaches STT as Qwen3-ASR hotwords and the Whisper/Parakeet glossary
+prompt, and the writing model as allowed spellings.
+
+### Dictation context additions
+
+`start.context` may add `url` (page URL without query, for site rules),
+`selection` and `clipboard` (text, ≤ 2,000 characters each). The engine uses
+`selection`/`clipboard` only when the resolved mode enables that context.
+`stop` may add `mode` to override the mode chosen at start (HUD switch while
+recording). `final` adds `context_used: ["app","selection","clipboard"]`.
+
+### Cleanup backends
+
+`cleanup_backend` is `local` (default, on the Mac), `ollama`, or `cli`;
+`cleanup_ollama_model` names an Ollama tag and `cleanup_cli` one of `claude`,
+`codex`, `pi`, `gemini`. Ollama is called on a kept-alive connection to
+`http://127.0.0.1:11434/api/chat` (`stream:false`, `think:false`,
+`keep_alive:"10m"`, tight `num_predict`). A tag with a `remote_host` or a
+`cloud` suffix is Ollama Cloud: the transcript leaves the Mac, and Settings
+says so. Any timeout, error or rejected output falls back silently to local
+cleanup, so a dictation never fails on the backend. The local writing model
+stays loaded for that fallback. `warm` (hotkey down) also opens the Ollama
+connection.
+
+### New commands
+
+```
+app -> engine  {"cmd":"test_dictionary","id":"1","text":"open cloud code in valora","mode":"Agent"}
+engine -> app  {"event":"dictionary_tested","id":"1","before":"…","after":"open Claude Code in Velora",
+                 "mode":"Agent","rules":[{"heard":"cloud code","written":"Claude Code","scope":"agent"},
+                                          {"heard":"valora","written":"Velora","scope":"global"}],
+                 "vocabulary":["Rex","Velora"]}
+app -> engine  {"cmd":"test_mode","request_id":"2","text":"…","mode":"Agent"}      # or "inline_mode":{…}
+engine -> app  {"event":"text_formatted","request_id":"2",…}                        # same reply as format_text
+app -> engine  {"cmd":"detect_cleanup_backends","id":"3"}
+engine -> app  {"event":"cleanup_backends","id":"3",
+                 "ollama":{"available":true,"recommended":"glm-5.3-flash:cloud",
+                           "models":[{"name":"glm-5.3-flash:cloud","cloud":true,"size":317}]},
+                 "clis":[{"name":"claude","path":"/usr/local/bin/claude"}]}
+app -> engine  {"cmd":"benchmark_cleanup","id":"4","backend":"ollama","model":"glm-5.3-flash:cloud"}
+engine -> app  {"event":"cleanup_benchmark","id":"4","backend":"ollama","model":"glm-5.3-flash:cloud",
+                 "ok":true,"ms":691,"text":"…cleaned sample…","error":null}
+```
+
+`test_dictionary` is model-free and instant. `benchmark_cleanup` runs one
+fixed sample through the named backend (or the saved one) without changing
+settings; `text` may supply a different sample. `recommended` is the model to
+preselect: a known fast cloud model when pulled, else the first cloud model,
+else the first local one. Embedding-only models are left out of `models`.
+
 ## Action Mode
 
 Hold the Action hotkey (⌃⇧A by default), speak a command, and Velora carries it

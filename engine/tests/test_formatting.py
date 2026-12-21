@@ -65,9 +65,11 @@ def test_resolve_unknown_explicit_falls_through(config):
 def test_terminal_short_command_stays_verbatim(config):
     # Short dictations into terminals stay verbatim — a command must not be
     # reshaped (smart-terminal only engages past SMART_TERMINAL_MIN_WORDS).
-    for bid in ("com.apple.Terminal", "com.mitchellh.ghostty", "com.googlecode.iterm2"):
+    # Agent owns Terminal and Ghostty since 0.44 and keeps the same contract.
+    for bid, mode in (("com.apple.Terminal", "Agent"), ("com.mitchellh.ghostty", "Agent"),
+                      ("com.googlecode.iterm2", "Terminal")):
         gate = run_gate("git rebase dash dash interactive head tilde three", config, bundle_id=bid)
-        assert gate.mode.name == "Terminal"
+        assert gate.mode.name == mode
         assert gate.use_llm is False
         assert gate.reason == "formatting_off"
         assert gate.text == "git rebase dash dash interactive head tilde three"
@@ -130,7 +132,7 @@ def test_short_terminal_does_not_apply_replacements_or_tags(config):
 def test_terminal_long_prose_uses_smart_llm(config):
     # Terminals host AI chats (Claude Code): long prose there gets LLM cleanup
     # with the terminal-aware prompt instead of landing unpunctuated.
-    gate = run_gate(LONG, config, bundle_id="com.apple.Terminal")
+    gate = run_gate(LONG, config, bundle_id="com.googlecode.iterm2")
     assert gate.mode.name == "Terminal"
     assert gate.use_llm is True
     assert gate.reason == "smart_terminal"
@@ -227,7 +229,7 @@ def test_customized_terminal_prompt_composes_with_smart_safety(config):
     # layers: both must reach the model while command safety keeps precedence.
     custom = "Use concise paragraphs but preserve every package name."
     config.modes["terminal"].prompt = custom
-    gate = run_gate(LONG, config, bundle_id="com.apple.Terminal")
+    gate = run_gate(LONG, config, bundle_id="com.googlecode.iterm2")
     assert gate.use_llm is True
     assert gate.reason == "smart_terminal"
     assert formatting.SMART_TERMINAL_PROMPT in (gate.system_prompt or "")
@@ -404,7 +406,8 @@ def test_stale_code_json_migrated_on_first_load(home):
     assert code.formatting == "light"
     assert code.prompt  # got the AI instruction
     assert "com.apple.Terminal" not in code.apps  # terminals moved out
-    assert resolve_mode(cfg, "com.apple.Terminal", None).name == "Terminal"
+    assert resolve_mode(cfg, "com.googlecode.iterm2", None).name == "Terminal"
+    assert resolve_mode(cfg, "com.apple.Terminal", None).name == "Agent"
 
 
 def test_user_customized_code_json_not_migrated(home):
@@ -437,7 +440,7 @@ def test_migration_runs_once_no_revert_loop(home):
 
 def test_code_editor_uses_llm(config):
     # Code editors now get a real AI instruction (light formatting → LLM).
-    for bid in ("com.microsoft.VSCode", "dev.zed.Zed", "com.todesktop.230313mzl4w4u92"):
+    for bid in ("com.microsoft.VSCode", "com.sublimetext.4", "com.todesktop.230313mzl4w4u92"):
         gate = run_gate(LONG, config, bundle_id=bid)
         assert gate.mode.name == "Code"
         assert gate.use_llm is True
@@ -965,22 +968,25 @@ def test_manual_dictionary_wins_and_applies_to_short_utterance(tmp_path):
     assert "Airlearn" in prompt
 
 
-def test_manual_dictionary_wins_over_conflicting_mode_replacement(config):
+def test_mode_replacement_wins_over_conflicting_global_rule(config):
+    # A rule scoped to a mode is the more specific instruction (0.44).
     config.data["replacements"] = {"air learn": "Airlearn"}
     for mode_name in ("default", "raw"):
-        config.modes[mode_name].replacements["air learn"] = "ModeWrong"
+        config.modes[mode_name].replacements["air learn"] = "ModeRight"
 
     short = run_gate("air learn", config, explicit_mode="Default")
-    assert formatting.postprocess("air learn", short) == "Airlearn."
+    assert formatting.postprocess("air learn", short) == "ModeRight."
 
     formatting_off = run_gate("air learn", config, explicit_mode="Raw")
-    assert formatting_off.text == "Airlearn"
+    assert formatting_off.text == "ModeRight"
 
     long_gate = run_gate(LONG + " air learn", config, explicit_mode="Default")
-    assert long_gate.replacements["air learn"] == "Airlearn"
+    assert long_gate.replacements["air learn"] == "ModeRight"
     assert formatting.postprocess("Please ask air learn about this", long_gate) == (
-        "Please ask Airlearn about this."
+        "Please ask ModeRight about this."
     )
+    # Another mode still gets the global rule.
+    assert run_gate("air learn", config, explicit_mode="Note").replacements["air learn"] == "Airlearn"
 
 
 def test_screen_injection_is_dropped(config):

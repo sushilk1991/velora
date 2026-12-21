@@ -63,8 +63,10 @@ def test_site_rule_priority_and_automatic_fallback(home):
     config.modes["recipe"] = Mode.from_dict({"name": "Recipe", "sites": ["gmail"]})
     context = dict(bundle_id="com.google.Chrome", entities=[{"type": "site", "value": "gmail"}])
     assert run_gate("hello", config, **context).mode.name == "Recipe"
+    # A website rule is more specific than the browser it runs in (0.44).
     config.modes["bound"] = Mode.from_dict({"name": "Bound", "apps": ["com.google.Chrome"]})
-    assert run_gate("hello", config, **context).mode.name == "Bound"
+    assert run_gate("hello", config, **context).mode.name == "Recipe"
+    assert run_gate("hello", config, bundle_id="com.google.Chrome").mode.name == "Bound"
     assert run_gate("hello", config, explicit_mode="Note", **context).mode.name == "Note"
     del config.modes["bound"]
     assert run_gate("hello", config, explicit_mode="missing", **context).mode.name == "Recipe"
@@ -107,7 +109,12 @@ def test_fast_and_technical_modes_keep_their_contract(home):
 
 @pytest.mark.parametrize("fields", [
     {"name": " "}, {"name": "x" * 241}, {"name": "x", "prompt": None},
-    {"name": "x", "apps": [False]}, {"name": "x", "sites": ["made-up"]},
+    {"name": "x", "apps": [False]}, {"name": "x", "sites": ["two words"]},
+    {"name": "x", "sites": ["x" * 201]}, {"name": "x", "tone": "angry"},
+    {"name": "x", "kind": "robot"}, {"name": "x", "examples": [{"input": "a"}]},
+    {"name": "x", "examples": [{"input": "a", "output": "b"}] * 9},
+    {"name": "x", "options": {"made_up": True}}, {"name": "x", "auto_send": "yes"},
+    {"name": "x", "context_clipboard": 1},
     {"name": "x", "sites": ["gmail", "gmail"]}, {"name": "x", "steps": ["execute"]},
     {"name": "x", "steps": ["fillers", "fillers"]}, {"name": "x", "steps": "fillers"},
     {"name": "x", "steps": None}, {"name": "x", "steps": [], "formatting": "off"},
@@ -131,7 +138,7 @@ def test_unicode_limits_and_private_snapshot(home):
                                               "steps": ["replacements"], "replacements": {"x": "SECRET"}})
     snapshot = configuration_snapshot(config, personal_context=False)
     assert snapshot.mode_by_name("Private") is None
-    assert all(not mode.sites and mode.steps is None for mode in snapshot.modes.values())
+    assert all("gmail" not in mode.sites and mode.steps is None for mode in snapshot.modes.values())
 
 
 def test_existing_long_mode_name_loads_and_previews_with_shared_schema_limit(home):

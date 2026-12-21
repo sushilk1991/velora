@@ -54,7 +54,8 @@ def configuration_snapshot(config: Config, *, personal_context: bool = True) -> 
     if not personal_context:
         # Broker callers supplied text, not access to private snippets, learned
         # spellings, or saved mode instructions. UI previews retain those.
-        snapshot.data.update(vocabulary=[], replacements={}, default_mode="Default", allow_snippets=False)
+        snapshot.data.update(vocabulary=[], replacements={}, mode_vocabulary={}, mode_replacements={},
+                             default_mode="Default", allow_snippets=False)
         snapshot._learned_vocab = []
         snapshot._learned_replacements = {}
         snapshot._learned_soft = {}

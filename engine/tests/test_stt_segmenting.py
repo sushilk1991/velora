@@ -999,7 +999,9 @@ def test_speechless_segment_error_contract(whisper):
     assert fake.calls[0][0] == int(HARD_SEGMENT_S * SAMPLE_RATE)
     assert backend.finalize() == "whole clip rescue"
     assert backend.segments_used_for_final is False
-    assert fake.calls[-1][0] == int(2 * HARD_SEGMENT_S * SAMPLE_RATE)
+    # The whole-clip decode drops the dead air before the first word and
+    # keeps 0.3 s of lead-in.
+    assert fake.calls[-1][0] == int((HARD_SEGMENT_S + 0.3) * SAMPLE_RATE)
 
 
 def test_speechless_finalize_error_contract(whisper):

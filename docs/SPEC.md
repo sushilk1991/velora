@@ -1,6 +1,6 @@
 # Velora — Product Specification
 
-Velora is an open-source, local-first dictation app for macOS. Hold a hotkey, speak, release — polished text appears in whatever app you're using. All inference (speech-to-text and LLM cleanup) runs on-device via MLX on Apple Silicon. No audio or text ever leaves the machine.
+Velora is an open-source, local-first dictation app for macOS. Hold a hotkey, speak, release — polished text appears in whatever app you're using. All inference (speech-to-text and LLM cleanup) runs on-device via MLX on Apple Silicon. No audio ever leaves the machine, and no text does unless the user picks an external writing backend (below).
 
 **Positioning:** the open-source answer to Superwhisper and Wispr Flow, with Wispr Flow's feel (invisible, fast, smart) and Superwhisper's customizability (modes, prompts, vocabulary) — minus the cloud, the subscription, and the trust problem. Dictation and screen context work offline after local setup. Setup/model downloads, GitHub updates, and Personal Dictionary iCloud sync are separate network paths.
 
@@ -98,7 +98,8 @@ Velora is an open-source, local-first dictation app for macOS. Hold a hotkey, sp
 - iOS companion.
 
 ## Non-goals
-- No cloud inference of any kind. No accounts, telemetry, or analytics.
+- No cloud inference by default. No accounts, telemetry, or analytics.
+- Opt-in writing backends (0.44): Settings can route cleanup to a local Ollama model, an Ollama Cloud model, or an installed agent CLI (`claude`, `codex`, `pi`, `gemini`). Speech-to-text always stays on-device and audio is never sent. An Ollama Cloud model or a CLI receives the transcript text and the mode's prompt; Settings says so beside the choice. The default is On Mac, nothing is detected or contacted until the user opens that setting, and any backend failure falls back to on-device cleanup.
 - No cloud screen understanding or vision model. Dictation screen context uses bounded Accessibility text and local Apple Vision OCR for spelling only; screenshots and extracted context are never saved. Only the Screen Recording grant behind the OCR fallback is optional.
 - No silent or autonomous meeting recording. Detection never implies consent.
 - No claimed individual-speaker diarization from the remote/system track; `Me` and `Them` are audio-channel labels only.

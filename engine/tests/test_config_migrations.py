@@ -113,7 +113,8 @@ def test_deliberate_unbind_is_not_recaptured_by_the_fallback(home):
     assert "com.googlecode.iterm2" in cfg.unbound_builtin_apps
     assert resolve_mode(cfg, "com.googlecode.iterm2", None).name == "Default"
     # Apps still claimed resolve normally, and a pristine install unbinds none.
-    assert resolve_mode(cfg, "com.apple.Terminal", None).name == "Terminal"
+    assert resolve_mode(cfg, "com.apple.Terminal", None).name == "Agent"
+    assert resolve_mode(cfg, "com.github.wez.wezterm", None).name == "Terminal"
     fresh_home = home / "fresh"
     import os
     os.environ["VELORA_HOME"] = str(fresh_home)

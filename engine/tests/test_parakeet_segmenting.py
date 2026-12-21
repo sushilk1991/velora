@@ -460,7 +460,7 @@ def timeline_decoder(calls):
     """
 
     def decode(audio):
-        start_s = float(audio[0])
+        start_s = round(float(audio[0]) - TIMELINE_LEVEL, 2)
         calls.append((round(start_s), round(len(audio) / SAMPLE_RATE)))
         first = int(np.ceil(start_s))
         last = start_s + len(audio) / SAMPLE_RATE - WORD_S
@@ -472,8 +472,13 @@ def timeline_decoder(calls):
     return decode
 
 
+# Every sample sits at speech level, so the final-decode silence trim has
+# nothing to drop from the fake timeline.
+TIMELINE_LEVEL = 64.0
+
+
 def timeline_audio(seconds: int) -> np.ndarray:
-    return (np.arange(seconds * SAMPLE_RATE) / SAMPLE_RATE).astype(np.float32)
+    return (TIMELINE_LEVEL + np.arange(seconds * SAMPLE_RATE) / SAMPLE_RATE).astype(np.float32)
 
 
 def test_long_span_decodes_in_overlapping_windows_without_duplicates(parakeet):

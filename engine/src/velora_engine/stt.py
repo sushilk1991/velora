@@ -129,6 +129,14 @@ class SilenceTracker:
     _EMA_ALPHA = 0.1
     _EMA_START = 0.02
     _MIN_THRESHOLD = 0.003
+    # Final-decode trim. Deliberately loose: a frame counts as speech at a
+    # tenth of the session's speech level, 0.3 s is kept on each side for soft
+    # onsets and trailing consonants, and an edge shorter than 0.6 s is left
+    # alone. Only real dead air goes — the hold before the first word and the
+    # pause before the key came up.
+    _TRIM_LEVEL_FRACTION = 0.10
+    _TRIM_PAD_S = 0.30
+    _TRIM_MIN_DEAD_S = 0.60
 
     def __init__(self) -> None:
         self._speech_ema = self._EMA_START
@@ -164,8 +172,24 @@ class SilenceTracker:
         return self._speech_ema
 
     def trim_silence(self, audio: np.ndarray, **_kwargs: Any) -> np.ndarray:
-        """RMS-only fallback does not trim; neural VAD overrides this."""
-        return audio
+        """Drop dead air at either end of a clip before the final decode.
+
+        Returns the clip unchanged when there is nothing safe to drop, and
+        never returns an empty clip: with no frame at speech level the caller's
+        own no-speech handling decides.
+        """
+        threshold = max(self._MIN_THRESHOLD, self._TRIM_LEVEL_FRACTION * self._speech_ema)
+        bounds = _speech_bounds(audio, threshold)
+        if bounds is None:
+            return audio
+        pad = int(self._TRIM_PAD_S * SAMPLE_RATE)
+        min_dead = int(self._TRIM_MIN_DEAD_S * SAMPLE_RATE)
+        first, last = bounds
+        start = first - pad if first >= min_dead else 0
+        end = last + pad if len(audio) - last >= min_dead else len(audio)
+        if start == 0 and end == len(audio):
+            return audio
+        return audio[start:end]
 
     def consume_pause(self) -> None:
         """Zero the trailing-silence run (a segment consumed this pause) while

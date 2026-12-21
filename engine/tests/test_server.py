@@ -2777,7 +2777,7 @@ async def test_cancel_discards(engine):
     assert evt["event"] == "pong"
 
     # engine is idle again: a fresh session works end to end
-    await client.send_json({"cmd": "start", "session": "s4", "context": {"bundle_id": "com.apple.Terminal"}})
+    await client.send_json({"cmd": "start", "session": "s4", "context": {"bundle_id": "com.googlecode.iterm2"}})
     await client.send_audio(AUDIO)
     await client.send_json({"cmd": "stop", "session": "s4"})
     final = await client.recv_event("final")

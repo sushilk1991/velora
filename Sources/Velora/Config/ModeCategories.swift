@@ -125,6 +125,8 @@ enum ModeCategory: String {
         "com.apple.Terminal": .terminal,
         "com.googlecode.iterm2": .terminal,
         "com.mitchellh.ghostty": .terminal,
+        "com.superlogical.rex": .terminal,
+        "com.stablyai.orca": .terminal,
         "dev.warp.Warp-Stable": .terminal,
         "org.alacritty": .terminal,
         "net.kovidgoyal.kitty": .terminal,
