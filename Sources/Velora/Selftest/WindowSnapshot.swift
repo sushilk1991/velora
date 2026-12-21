@@ -4,20 +4,26 @@
 import AppKit
 import SwiftUI
 
-/// Dev-only real-window captures: `Velora --window-snapshot <dir>` puts the
-/// production shell windows, onboarding and the HUD pill ON SCREEN, captures
-/// each with `screencapture -l`, and orders it out again. It shows what
-/// `--snapshot`'s offscreen `cacheDisplay` cannot draw: traffic lights,
+/// Dev-only real-window captures: `Velora --window-snapshot <dir>` orders in
+/// the production shell windows, onboarding and the HUD pill, takes each
+/// one's window-server image, and orders it out again. It shows what
+/// `--snapshot`'s offscreen `cacheDisplay` cannot draw: window corners,
 /// toolbar safe areas, glass and vibrancy.
 ///
-///     --window-snapshot dir
+///     --window-snapshot dir [--onscreen]
 ///       └ re-exec in place with CFFIXED_USER_HOME=<scratch>   ~/.velora → fixtures
 ///                           and VELORA_SCRATCH_DEFAULTS       defaults → <scratch>/defaults
-///           └ per shot: orderFrontRegardless → settle → screencapture → orderOut
+///           └ HeadlessWindows.install()      every window parks off all displays
+///               └ per shot: order in (parked) → settle → window-server image → orderOut
 ///
-/// The app is never activated (grey traffic lights, no Dock icon, no menu
-/// bar), and no engine, hotkey, or status item is started. The launching
-/// shell needs Screen Recording. The binary embeds the app's Info.plist, so
+/// Nothing shows on any display: each window is composited where no screen
+/// is (`HeadlessWindows`), so whoever is using the Mac sees and loses
+/// nothing. The app is never activated (grey traffic lights, no Dock icon,
+/// no menu bar), and no engine, hotkey, or status item is started. No
+/// Screen Recording grant is needed. `--onscreen` (or
+/// `VELORA_ONSCREEN_SNAPSHOT=1`) shows the windows over the desktop
+/// instead, for a look at glass over real content; ask the owner first.
+/// The binary embeds the app's Info.plist, so
 /// `.standard` would be the installed app's defaults domain: the re-exec'd
 /// process swaps AppConfig onto an absolute-path suite inside the scratch
 /// home. Debug builds only, and after the exec the process refuses any home
@@ -48,16 +54,29 @@ enum WindowSnapshot {
     private static let belowMinimum = NSSize(width: 500, height: 400)
     private static let settingsSize = NSSize(width: 780, height: 640)
 
-    static func run(outputDir: String) -> Never {
+    /// Shots taken, and how many fell back to `cacheDisplay`.
+    private static var shots = 0
+    private static var fallbacks = 0
+
+    static func run(outputDir: String, onScreen: Bool) -> Never {
         enterScratchHome(label: "window-snapshot")
 
         let app = NSApplication.shared
-        app.setActivationPolicy(.accessory)
+        if onScreen {
+            app.setActivationPolicy(.accessory)
+        } else {
+            HeadlessWindows.install()
+        }
         let dir = URL(fileURLWithPath: outputDir, isDirectory: true)
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         Task { @MainActor in
             await shootAll(into: dir)
-            exit(0)
+            HeadlessWindows.sweep()
+            let escapes = HeadlessWindows.escapes
+            print("window-snapshot: \(shots) shots, \(fallbacks) drawn offscreen, "
+                + (onScreen ? "shown on screen (--onscreen)" : "\(escapes.count) windows over a display"))
+            escapes.forEach { print("window-snapshot: over a display: \($0)") }
+            exit(escapes.isEmpty ? 0 : 1)
         }
         app.run()
         exit(1)  // app.run never returns
@@ -343,6 +362,7 @@ enum WindowSnapshot {
 
         window.setContentSize(belowMinimum)
         await shoot(window, name: "main-history-below-minimum-\(suffix)", into: dir)
+        window.orderOut(nil)
     }
 
     /// The open meeting's Passages card with a question asked: scrolls to
@@ -378,7 +398,7 @@ enum WindowSnapshot {
         SnapshotRenderer.scrollToEnd(in: window.contentView)
         try? await Task.sleep(for: settle)
         capture(window, name: name, into: dir)
-        window.orderOut(nil)
+        release(window)
     }
 
     /// Settings in the real shell at both sizes, then deep-linked: the page
@@ -410,6 +430,7 @@ enum WindowSnapshot {
             try? await Task.sleep(nanoseconds: 400_000_000)
             await shoot(window, name: "main-settings-\(section.rawValue)-\(suffix)", into: dir)
         }
+        window.orderOut(nil)
     }
 
     /// The production onboarding window with a harness-owned model, so the
@@ -425,6 +446,7 @@ enum WindowSnapshot {
             window.contentView = NSHostingView(rootView: OnboardingView(model: model))
             await shoot(window, name: "onboarding-\(step)-\(suffix)", into: dir)
         }
+        window.orderOut(nil)
     }
 
     /// The real `HUDPanel` driven through a dictation: listening with a
@@ -559,33 +581,73 @@ enum WindowSnapshot {
 
     @MainActor
     private static func shoot(_ window: NSWindow, name: String, into dir: URL) async {
+        if window.isVisible {
+            window.makeFirstResponder(nil)  // as a fresh order-in leaves a shell window
+        }
         window.orderFrontRegardless()
         try? await Task.sleep(for: settle)
         capture(window, name: name, into: dir)
-        window.orderOut(nil)
+        release(window)
     }
 
-    /// `screencapture -l` grabs this one window at the display's scale,
-    /// without its shadow (`-o`), wherever other windows overlap it.
+    /// On screen, a window orders out after its shot so it shows only while
+    /// it is shot. Parked, it stays ordered in: nobody sees it, and a window
+    /// resized while ordered out comes back magnified by new size / old size
+    /// when the window server holds a transform on it, as it does for every
+    /// window behind a locked screen (measured on macOS 27.2). Resized while
+    /// ordered in, it is right either way.
+    @MainActor
+    private static func release(_ window: NSWindow) {
+        if !HeadlessWindows.isInstalled {
+            window.orderOut(nil)
+        }
+    }
+
+    /// Saves this one window's window-server image: the window alone at its
+    /// backing scale, without its shadow, wherever it sits.
     @MainActor
     private static func capture(_ window: NSWindow, name: String, into dir: URL) {
         restScrollers(in: window)
-        let path = dir.appendingPathComponent("\(name).png").path
-        let tool = Process()
-        tool.executableURL = URL(fileURLWithPath: "/usr/sbin/screencapture")
-        tool.arguments = ["-x", "-o", "-l", String(window.windowNumber), path]
-        try? tool.run()
-        tool.waitUntilExit()
-
-        // A locked screen or asleep display gives screencapture no image.
-        // Draw the content view instead: no traffic lights, glass or
-        // vibrancy, but layout, type and symbols still show.
-        var source = ""
-        if !FileManager.default.fileExists(atPath: path) {
-            renderOffscreen(window, to: path)
-            source = " (offscreen: screen unavailable)"
+        let url = dir.appendingPathComponent("\(name).png")
+        shots += 1
+        var source: String
+        if let image = HeadlessWindows.image(of: window), !isBlank(image),
+           let png = NSBitmapImageRep(cgImage: image).representation(using: .png, properties: [:]),
+           (try? png.write(to: url)) != nil {
+            // A locked screen shrinks every window in the session; the
+            // image is still the real render, at that scale.
+            let scale = Double(image.width) / Double(window.frame.width)
+            source = String(format: "%dx%d px @%.2gx", image.width, image.height, scale)
+            if abs(scale - Double(window.backingScaleFactor)) > 0.01 {
+                source += " (the screen is locked: the window server scales windows down)"
+            }
+        } else {
+            // The window server gives no image of a window behind a locked
+            // screen that sits over a display (`--onscreen`). Draw the
+            // window's frame view instead: layout, type and traffic lights
+            // show, but no corners, glass or vibrancy.
+            renderOffscreen(window, to: url)
+            fallbacks += 1
+            source = "drawn offscreen: no window-server image"
         }
-        print("window-snapshot \(name) id \(window.windowNumber) \(trafficLights(window))\(source)")
+        print("window-snapshot \(name) id \(window.windowNumber) \(trafficLights(window)) [\(source)]")
+    }
+
+    /// Whether every pixel is one colour, judged on a 32 × 32 reduction.
+    private static func isBlank(_ image: CGImage) -> Bool {
+        let side = 32
+        var pixels = [UInt32](repeating: 0, count: side * side)
+        let drawn = pixels.withUnsafeMutableBytes { buffer -> Bool in
+            guard let context = CGContext(
+                data: buffer.baseAddress, width: side, height: side, bitsPerComponent: 8,
+                bytesPerRow: side * 4, space: CGColorSpaceCreateDeviceRGB(),
+                bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else {
+                return false
+            }
+            context.draw(image, in: CGRect(x: 0, y: 0, width: side, height: side))
+            return true
+        }
+        return !drawn || pixels.allSatisfy { $0 == pixels[0] }
     }
 
     /// Puts every overlay scroller in the window at rest. A window that has
@@ -610,13 +672,13 @@ enum WindowSnapshot {
     }
 
     @MainActor
-    private static func renderOffscreen(_ window: NSWindow, to path: String) {
-        guard let view = window.contentView,
+    private static func renderOffscreen(_ window: NSWindow, to url: URL) {
+        guard let view = window.contentView?.superview ?? window.contentView,
               let rep = view.bitmapImageRepForCachingDisplay(in: view.bounds) else {
             return
         }
         view.cacheDisplay(in: view.bounds, to: rep)
-        try? rep.representation(using: .png, properties: [:])?.write(to: URL(fileURLWithPath: path))
+        try? rep.representation(using: .png, properties: [:])?.write(to: url)
     }
 
     /// The close button in window points, y down from the top edge — the

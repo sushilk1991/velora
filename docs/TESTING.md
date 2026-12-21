@@ -29,6 +29,32 @@ not the one `--selftest` ran. It is built from the same sources with the same
 release flags, minus the harness, and `verify-dmg.sh` checks the shipped
 bytes with CLI, MCP, and engine-bootstrap smoke tests.
 
+## The Mac harness shows nothing
+
+`--selftest`, `--snapshot` and `--window-snapshot` run while someone is
+using the Mac, so they put nothing on a display and never take focus.
+`HeadlessWindows` (in `Sources/Velora/Selftest`) keeps the process
+`.prohibited` (no Dock icon, no menu bar, no activation) and moves every
+window off all displays as it orders in. The window server still composites
+a parked window, so first responders, sheets and SwiftUI layout behave as
+they do on screen, and `--window-snapshot` saves each window's real image:
+traffic lights, corners and glass, at the display's scale, with no Screen
+Recording grant. `--selftest` fails if any of its windows was ever over a
+display.
+
+| To | Run | Shows on screen |
+|---|---|---|
+| Run the Mac self-tests | `make test-swift` | nothing |
+| Capture real windows | `.build/debug/Velora --window-snapshot <dir>` | nothing |
+| Capture windows over the desktop (glass over real content) | `.build/debug/Velora --window-snapshot <dir> --onscreen`, or `VELORA_ONSCREEN_SNAPSHOT=1` | each window while it is shot |
+| Let a self-test order windows in over a display | `VELORA_ONSCREEN_SELFTEST=1 .build/debug/Velora --selftest` | transparent windows |
+| Run the tests that drive TextEdit | `VELORA_SELFTEST_LIVE=1` (or the test's own variable) | TextEdit, in front |
+| Run the sandboxed dictation below | `python3 scripts/test-sandbox-dictation.py` (sets `VELORA_ONSCREEN_SELFTEST=1`) | its own window, in front |
+
+Behind a locked screen the window server scales every window to 0.9×, so
+`--window-snapshot` images come out at 1.8× instead of 2×; each log line
+says so. Ask the owner before any run in the last four rows.
+
 ## Sandboxed bundled-engine dictation
 
 ```sh

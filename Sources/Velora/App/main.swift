@@ -47,20 +47,26 @@ if let index = CommandLine.arguments.firstIndex(of: "--sandbox-e2e") {
     #endif
 }
 
-// Real-window design QA: shows the shell windows, onboarding and the pill on
-// screen without activating, and captures each one. Debug builds only; runs
+// Real-window design QA: orders in the shell windows, onboarding and the
+// pill off every display, without activating, and saves each one's
+// window-server image; nothing shows on screen unless `--onscreen` (or
+// VELORA_ONSCREEN_SNAPSHOT=1) asks for it. Debug builds only; runs
 // in a scratch home before any path below can touch preferences. A missing
 // directory exits with usage rather than launching the app, and a release
 // build refuses the flag rather than launching the app on the user's data.
 // See WindowSnapshot.
 if let windowSnapshotIndex = CommandLine.arguments.firstIndex(of: "--window-snapshot") {
     #if DEBUG && !VELORA_DISTRIBUTION
-    guard CommandLine.arguments.count > windowSnapshotIndex + 1 else {
-        print("usage: Velora --window-snapshot <output-dir>")
+    guard CommandLine.arguments.count > windowSnapshotIndex + 1,
+          !CommandLine.arguments[windowSnapshotIndex + 1].hasPrefix("--") else {
+        print("usage: Velora --window-snapshot <output-dir> [--onscreen]")
         exit(EX_USAGE)
     }
 
-    WindowSnapshot.run(outputDir: CommandLine.arguments[windowSnapshotIndex + 1])
+    WindowSnapshot.run(
+        outputDir: CommandLine.arguments[windowSnapshotIndex + 1],
+        onScreen: CommandLine.arguments.contains("--onscreen")
+            || ProcessInfo.processInfo.environment["VELORA_ONSCREEN_SNAPSHOT"] == "1")
     #else
     FileHandle.standardError.write(Data(
         "Velora: --window-snapshot needs a debug build; run .build/debug/Velora --window-snapshot <output-dir>\n".utf8))

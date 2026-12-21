@@ -174,7 +174,18 @@ enum Selftest {
                && deletion.revision.insertion.isEmpty, "AX trailing deletion has an empty insertion")
     }
 
+    /// `VELORA_ONSCREEN_SELFTEST=1` leaves the probe windows over the
+    /// display (transparent, as before `HeadlessWindows`), for a test that
+    /// must see a window on a real screen. Never set by `make test`.
+    static let onScreenOptIn = ProcessInfo.processInfo.environment["VELORA_ONSCREEN_SELFTEST"] == "1"
+
     static func run() -> Int32 {
+        // Before any test builds a window: every window this run orders in
+        // parks off the owner's displays, and the process stays
+        // `.prohibited` and cannot activate.
+        if !onScreenOptIn {
+            HeadlessWindows.install()
+        }
         // Read-only: the isolation check at the end flags only scratch
         // plists this run adds to the owner's Preferences.
         let preferencesBaseline = Set(scratchPreferenceFiles().map(\.lastPathComponent))
@@ -425,6 +436,7 @@ enum Selftest {
         testShellClicks()
         testScratchPreferenceCheck()
         testSelftestIsolation(preferencesBaseline: preferencesBaseline)
+        testHeadlessWindowParking()
         testNothingLeftOnScreen()
         print(failures == 0
             ? "selftest OK — \(checks) checks"
@@ -432,21 +444,86 @@ enum Selftest {
         return failures == 0 ? 0 : 1
     }
 
-    /// `--selftest` shows nothing: once the tests have run, no window of this
-    /// process is on screen with any opacity (design-verify: testShellMenus'
-    /// pill sat on the owner's screen from finishLaunching until exit).
-    /// Transparent probe windows other tests order in don't count.
+    /// `--selftest` shows nothing. During the run no window of this process
+    /// was found over a display (`HeadlessWindows` parks each one as it
+    /// orders in and counts any it has to chase), the process never left
+    /// `.prohibited`, and once the tests have run none is left ordered in
+    /// over a display at any opacity (design-verify: testShellMenus' pill
+    /// sat on the owner's screen from finishLaunching until exit). With the
+    /// on-screen opt-in, transparent probe windows may sit over a display;
+    /// an opaque one still may not be left there.
     private static func testNothingLeftOnScreen() {
+        if !onScreenOptIn {
+            HeadlessWindows.sweep()
+            expect(HeadlessWindows.escapes.isEmpty,
+                   "no selftest window was ever over a display (\(HeadlessWindows.escapes))")
+            expect(NSApplication.shared.activationPolicy() == .prohibited,
+                   "the selftest stays a prohibited app: no Dock icon, no menu bar, no activation")
+            expect(!NSApplication.shared.isActive, "the selftest never became the active app")
+        }
+
+        // The window server's own list, not AppKit's.
+        let displays = NSScreen.screens.map { screen -> CGRect in
+            (screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? CGDirectDisplayID)
+                .map(CGDisplayBounds) ?? .null
+        }
         let onScreen = CGWindowListCopyWindowInfo([.optionOnScreenOnly], kCGNullWindowID)
             as? [[String: Any]] ?? []
-        let shown = onScreen.filter {
-            ($0[kCGWindowOwnerPID as String] as? Int32) == getpid()
-                && (($0[kCGWindowAlpha as String] as? Double) ?? 1) > 0
+        let shown = onScreen.filter { row in
+            guard (row[kCGWindowOwnerPID as String] as? Int32) == getpid(),
+                  let bounds = (row[kCGWindowBounds as String] as? NSDictionary)
+                      .flatMap({ CGRect(dictionaryRepresentation: $0) }) else {
+                return false
+            }
+            let opaque = ((row[kCGWindowAlpha as String] as? Double) ?? 1) > 0
+            return (opaque || !onScreenOptIn) && !bounds.isEmpty && displays.contains { $0.intersects(bounds) }
         }
         let described = shown.map {
             "#\($0[kCGWindowNumber as String] ?? 0) layer \($0[kCGWindowLayer as String] ?? 0)"
         }
-        expect(shown.isEmpty, "the selftest leaves no window of its own on screen (\(described))")
+        expect(shown.isEmpty, "the selftest leaves no window of its own over a display (\(described))")
+    }
+
+    /// The parking itself: an on-display frame moves off every display by
+    /// one fixed step, an off-display frame is left alone, and a real
+    /// titled window ordered in stays parked through AppKit's own
+    /// constraining and a later move.
+    private static func testHeadlessWindowParking() {
+        guard HeadlessWindows.isInstalled, let screen = NSScreen.screens.first else {
+            print("  skip: window parking (on-screen opt-in, or no display)")
+            return
+        }
+
+        let onDisplay = NSRect(x: screen.frame.midX, y: screen.frame.midY, width: 400, height: 300)
+        let parked = HeadlessWindows.parked(onDisplay)
+        expect(HeadlessWindows.isOverDisplay(onDisplay) && !HeadlessWindows.isOverDisplay(parked),
+               "a frame over a display parks off every display (\(parked))")
+        expect(parked.size == onDisplay.size && HeadlessWindows.parked(parked) == parked,
+               "parking keeps the size and leaves a parked frame where it is")
+
+        let window = NSWindow(
+            contentRect: onDisplay, styleMask: [.titled, .closable], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        defer { window.close() }
+        expect(window.frame.intersects(screen.frame), "a hidden window keeps the frame it was given")
+        let escapesBefore = HeadlessWindows.escapes.count
+        window.orderFrontRegardless()
+        waitUntil(timeout: 0.2) { false }
+        expect(window.isVisible && !HeadlessWindows.isOverDisplay(window.frame),
+               "a titled window orders in off every display (\(window.frame))")
+        window.setFrame(onDisplay, display: true)
+        window.setFrameOrigin(onDisplay.origin)
+        window.center()
+        waitUntil(timeout: 0.2) { false }
+        expect(!HeadlessWindows.isOverDisplay(window.frame),
+               "moving a visible window back over a display parks it again (\(window.frame))")
+        expect(HeadlessWindows.escapes.count == escapesBefore,
+               "the swapped methods caught every order-in and move before the sweep had to")
+        expect(HeadlessWindows.image(of: window).map { $0.width > 0 } ?? false,
+               "the window server still composites a parked window")
+        NSApplication.shared.activate(ignoringOtherApps: true)
+        expect(!NSApplication.shared.isActive && HeadlessWindows.refusedActivations > 0,
+               "the selftest refuses to activate itself")
     }
 
     /// `--selftest` must leave the machine as it found it: no lines in the

@@ -10,6 +10,15 @@ import Foundation
 /// fences as well as this harness's fresh-home gate.
 enum DictationE2E {
     static func run(audio: String, report: String) -> Int32 {
+        // The take is inserted into this process's own key window, so the
+        // run brings that window to the front and takes the owner's focus.
+        // It is the one harness that has to; it says so before it does.
+        guard Selftest.onScreenOptIn else {
+            print("sandbox-e2e: this run shows a window and takes keyboard focus; "
+                + "set VELORA_ONSCREEN_SELFTEST=1 to allow it (scripts/test-sandbox-dictation.py does)")
+            return EX_USAGE
+        }
+
         // NSTemporaryDirectory can be too long for Darwin AF_UNIX sockets.
         WindowSnapshot.enterScratchHome(label: "sandbox-e2e",
             temporaryDirectory: URL(fileURLWithPath: "/tmp", isDirectory: true))

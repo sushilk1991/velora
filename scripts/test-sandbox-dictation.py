@@ -49,7 +49,9 @@ def main():
     env = {"HOME": str(home), "USER": os.environ.get("USER", ""),
            # Keep scratch-home socket paths below Darwin AF_UNIX limits.
            "TMPDIR": "/tmp/",
-           "PATH": "/usr/bin:/bin:/usr/sbin:/sbin", "UV_NO_CONFIG": "1"}
+           "PATH": "/usr/bin:/bin:/usr/sbin:/sbin", "UV_NO_CONFIG": "1",
+           # The run inserts into its own front window: it takes focus.
+           "VELORA_ONSCREEN_SELFTEST": "1"}
     prefix = ["/usr/bin/sandbox-exec", "-f", str(profile)]
     # Opening for append does not write or truncate; this proves the fence
     # without risking the contents even if sandbox-exec were ineffective.
