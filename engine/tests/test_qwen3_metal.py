@@ -427,6 +427,33 @@ def test_audio_edge_cases_never_crash_the_decode(monkeypatch):
     assert stt.transcribe_clip(backend, voice(0.5)).split()
 
 
+@pytest.mark.parametrize("seconds,expected", [
+    (64, 2048), (65, 2080), (90, 2880), (150, 4800), (256, 8192), (300, 8192)])
+def test_long_clips_keep_the_full_token_budget_on_the_fast_path(monkeypatch, seconds, expected):
+    """32 tokens a second up to 8,192, as generate() gets. A 2,048 cap here
+    truncated every transcript past 64 s of speech."""
+    backend = tiny_backend(monkeypatch)
+    monkeypatch.setattr(stt, "_QWEN_FAST_MAX_AUDIO_S", 600.0)  # reach the ceiling
+    limits = []
+    monkeypatch.setattr(backend, "_infer",
+                        lambda audio, language, limit: limits.append(limit) or "text")
+    stock = []
+    monkeypatch.setattr(backend._model, "generate",
+                        lambda audio, **kwargs: stock.append(kwargs["max_tokens"])
+                        or SimpleNamespace(text="text"))
+    audio = voice(seconds)
+    assert decode(backend, audio) == "text"
+    backend._fast = False
+    assert decode(backend, audio) == "text"
+    assert limits == stock == [expected]
+
+
+def test_decoder_accepts_the_whole_token_budget(library):
+    decoder = qwen3_metal.MetalDecoder("/snapshot", [EOS_TOKEN], "/lib.dylib", "/decoder.metal")
+    assert decoder.decode(prefilled(), 9, stt._QWEN_MAX_TOKENS) == [9]
+    decoder.close()
+
+
 def test_clips_past_the_fast_path_bound_take_stock_generate(monkeypatch):
     backend = tiny_backend(monkeypatch)
     calls = []
@@ -911,6 +938,7 @@ def test_real_decoder_limits_eos_and_leaves_the_cache_alone(real):
     # frees that cache on return and the next call allocates again.
     whole = decoder.decode(cache, first, 2048)
     assert whole[:4] == actual and decoder.decode(cache, first, 2048) == whole
+    assert decoder.decode(cache, first, stt._QWEN_MAX_TOKENS) == whole  # the full budget
     assert decoder.decode(cache, first, 4) == actual
     expected = []
     for _ in range(4):
@@ -1002,6 +1030,33 @@ def test_real_decoder_and_prefix_are_exact_against_stock_on_the_stock_tower(
         metal.close()
 
 
+def test_real_clip_past_64_seconds_decodes_whole_on_metal(real, monkeypatch):
+    """90 s of speech: a 2,880-token budget and more KV than the decoder keeps."""
+    names = ["clean-49.flac", "clean-327.flac", "clean-691.flac", "clean-902.flac"]
+    pieces = [clip(name) for name in names]
+    audio = np.concatenate((pieces * 8))[:90 * stt.SAMPLE_RATE]
+    assert len(audio) == 90 * stt.SAMPLE_RATE
+    limits = []
+    decode_native = real._metal_decoder.decode
+    monkeypatch.setattr(real._metal_decoder, "decode",
+                        lambda cache, first, limit: limits.append(limit)
+                        or decode_native(cache, first, limit))
+    real.language = "en"
+    real.set_vocabulary([])
+    metal = real._decode(audio, had_speech=True)
+    assert limits == [2880]
+    decoder, real._metal_decoder = real._metal_decoder, None
+    try:
+        assert real._decode(audio, had_speech=True) == metal
+    finally:
+        real._metal_decoder = decoder
+    # Every repeat of the last piece is there: nothing was cut off.
+    words = normalize(metal)
+    last = normalize(real._decode(pieces[0], had_speech=True))
+    assert words.count(last.split()[0]) >= 2 and len(words.split()) > 150
+    assert real._decode(pieces[3], had_speech=True)  # the decoder reallocates after the shrink
+
+
 def test_real_short_clips_and_repeats_are_stable(real):
     audio = clip("clean-902.flac")
     whole = transcribe(real, "clean-902.flac", "auto", [])
@@ -1038,8 +1093,10 @@ def test_real_prefix_survives_other_lengths_and_shrinks_at_session_end(real):
     released = before - mx.get_active_memory()
     split = real._prefix[1]
     assert cache[0].keys.shape[2] == split
-    # 28 layers of keys and values, 8 heads of 128 BF16s a position.
-    assert released >= 0.9 * (grown - split) * 28 * 2 * 8 * 128 * 2
+    # 28 layers of keys and values, 8 heads of 128 BF16s a position. The new
+    # prefix-sized arrays take up to 3 MiB of that back (11% here), depending
+    # on whether MLX serves them from its buffer cache.
+    assert released >= 0.8 * (grown - split) * 28 * 2 * 8 * 128 * 2
     assert real._decode(short, had_speech=True) == expected
     assert real._decode(long, had_speech=True) == longer
     real._prefix = None

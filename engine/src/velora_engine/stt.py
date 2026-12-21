@@ -2110,6 +2110,9 @@ def _speech_bounds(audio: np.ndarray, threshold: float) -> tuple[int, int] | Non
 # prefills in 2048-token steps and splits at 20 minutes. Live windows, file
 # pieces and meeting chunks all stay under it.
 _QWEN_FAST_MAX_AUDIO_S = 150.0
+# Token budget of one decode: 32 a second of audio, at least 64, at most this.
+# It is also the most the native decoder accepts in one call (decoder.h).
+_QWEN_MAX_TOKENS = 8192
 
 
 class _MetalDecodeFailed(Exception):
@@ -2230,13 +2233,16 @@ class Qwen3ASRBackend(WhisperBackend):
                              if name.lower() == hint), None)
         seconds = len(audio) / SAMPLE_RATE
         audio = qwen3_metal.pad_to_minimum(audio)
+        # One budget for every path: a lower cap on the fast path would cut
+        # off the transcript of a clip longer than 64 s.
+        max_tokens = min(_QWEN_MAX_TOKENS, max(64, int(seconds * 32)))
         if not self._fast or seconds > _QWEN_FAST_MAX_AUDIO_S:
             result = self._model.generate(
                 audio, language=language, hotwords=list(self.hotwords),
-                max_tokens=min(8192, max(64, int(seconds * 32))),
+                max_tokens=max_tokens,
             )
             return (result.text or "").strip()
-        return self._fast_decode(audio, language, min(2048, max(64, int(seconds * 32))))
+        return self._fast_decode(audio, language, max_tokens)
 
     def _fast_decode(self, audio: np.ndarray, language: str | None, limit: int) -> str:
         try:
