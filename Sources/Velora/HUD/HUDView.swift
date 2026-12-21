@@ -904,7 +904,7 @@ struct HUDView: View {
                 context, iconSide: HUDGeometry.chipIconSide,
                 limit: HUDGeometry.maximumChipWidth, showsSite: true)
                 .id(chipIdentity(context))
-                .transition(.opacity)
+                .transition(chipTransition)
                 .animation(reduceMotion ? nil : VeloraMotion.modeSwitch, value: chipIdentity(context))
         }
     }
@@ -916,9 +916,23 @@ struct HUDView: View {
                 context, iconSide: HUDGeometry.chipIconSide,
                 limit: HUDGeometry.liveChipLimit, showsSite: true)
                 .id(chipIdentity(context))
-                .transition(.opacity)
+                .transition(chipTransition)
                 .animation(reduceMotion ? nil : VeloraMotion.modeSwitch, value: chipIdentity(context))
         }
+    }
+
+    /// A new app or mode: the old chip lifts away as it blurs out and the
+    /// new one settles up into place as it sharpens, so the label morphs
+    /// rather than blinks. Reduced motion keeps the plain cross-fade.
+    private var chipTransition: AnyTransition {
+        guard !reduceMotion else { return .opacity }
+        return .asymmetric(
+            insertion: .modifier(
+                active: HUDChipMorph(blur: 3, offset: 4, opacity: 0),
+                identity: HUDChipMorph(blur: 0, offset: 0, opacity: 1)),
+            removal: .modifier(
+                active: HUDChipMorph(blur: 3, offset: -4, opacity: 0),
+                identity: HUDChipMorph(blur: 0, offset: 0, opacity: 1)))
     }
 
     private func chipIdentity(_ context: HUDSessionContext) -> String {
@@ -1940,5 +1954,20 @@ private struct LiveStreamingTranscriptView: View {
         return Text(" ●")
             .font(.system(size: 7, weight: .bold))
             .foregroundColor(VeloraBrand.sky.color)
+    }
+}
+
+/// One step of the HUD chip's morph (`HUDView.chipTransition`): blur,
+/// vertical drift and opacity together.
+private struct HUDChipMorph: ViewModifier {
+    let blur: CGFloat
+    let offset: CGFloat
+    let opacity: Double
+
+    func body(content: Content) -> some View {
+        content
+            .blur(radius: blur)
+            .offset(y: offset)
+            .opacity(opacity)
     }
 }

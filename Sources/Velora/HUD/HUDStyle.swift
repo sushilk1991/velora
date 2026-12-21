@@ -104,9 +104,26 @@ enum VeloraStatus {
     })
     static let danger = Color(nsColor: .systemRed)
     static let success = Color(nsColor: .systemGreen)
+    /// Success as text. systemGreen is about 2.2:1 on a light card, so
+    /// light mode uses a deep green (#1a7f37, 5.1:1); dark keeps
+    /// systemGreen.
+    static let successText = Color(nsColor: NSColor(name: nil) { appearance in
+        appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+            ? .systemGreen : successTextLight
+    })
+    /// Danger as text: a deeper red on light (#c0271d, 5.6:1), systemRed on
+    /// dark.
+    static let dangerText = Color(nsColor: NSColor(name: nil) { appearance in
+        appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+            ? .systemRed : dangerTextLight
+    })
 
     private static let warningTextLight = NSColor(
         srgbRed: 163 / 255, green: 74 / 255, blue: 0, alpha: 1)
+    private static let successTextLight = NSColor(
+        srgbRed: 26 / 255, green: 127 / 255, blue: 55 / 255, alpha: 1)
+    private static let dangerTextLight = NSColor(
+        srgbRed: 192 / 255, green: 39 / 255, blue: 29 / 255, alpha: 1)
 }
 
 /// Proofread diff colours on the always-dark HUD: deletions red, insertions
@@ -138,6 +155,21 @@ enum VeloraMotion {
     static let springSlow: Animation = .spring(response: 0.36, dampingFraction: 0.84)
     /// The pill following a new app or mode: width, icon and label together.
     static let modeSwitch: Animation = .spring(response: 0.30, dampingFraction: 0.84)
+    /// A selection pill sliding to its new row or segment (sidebar,
+    /// segmented controls, the HUD's mode strip).
+    static let glide: Animation = .spring(response: 0.32, dampingFraction: 0.86)
+    /// A control going down under the pointer and springing back.
+    static let press: Animation = .spring(response: 0.22, dampingFraction: 0.7)
+    /// How far a pressed control sinks: 0.97 for a capsule button, 0.985
+    /// for a row or card, so large surfaces barely move.
+    static let pressScale: CGFloat = 0.97
+    static let pressScaleLarge: CGFloat = 0.985
+
+    /// `animation`, or nil when the user asked for reduced motion: the state
+    /// still changes, it just doesn't move.
+    static func unlessReduced(_ animation: Animation, _ reduceMotion: Bool) -> Animation? {
+        reduceMotion ? nil : animation
+    }
 }
 
 /// Obsidian Glass HUD surface & semantic waveform tokens. Replaces the flat

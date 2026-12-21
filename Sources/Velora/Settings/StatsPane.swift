@@ -16,6 +16,7 @@ struct StatsStrip: View {
     let open: () -> Void
 
     @State private var hovering = false
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
         let figures = StatsStripFigures.make(week: viewModel.week, typingWPM: viewModel.typingWPM)
@@ -29,6 +30,8 @@ struct StatsStrip: View {
                     Text("Stats")
                     Image(systemName: "chevron.right")
                         .font(.system(size: 9, weight: .bold))
+                        // The chevron leans toward Stats under the pointer.
+                        .offset(x: hovering && !reduceMotion ? 2 : 0)
                 }
                 .font(.system(size: 12.5))
                 .foregroundStyle(VeloraBrand.accent)
@@ -41,8 +44,9 @@ struct StatsStrip: View {
             .veloraCard()
             .contentShape(RoundedRectangle(cornerRadius: VeloraRadius.card, style: .continuous))
         }
-        .buttonStyle(.plain)
+        .buttonStyle(.pressable)
         .onHover { hovering = $0 }
+        .animation(VeloraMotion.quick, value: hovering)
         .opacity(viewModel.weekLoaded ? 1 : 0.6)
         .accessibilityLabel("Stats")
         .accessibilityValue("This week: \(figures.words), \(figures.pace), \(figures.saved)")
@@ -67,6 +71,8 @@ struct StatsStrip: View {
             Text(parts.0)
                 .font(VeloraFont.serif(20))
                 .monospacedDigit()
+                .contentTransition(.numericText())
+                .animation(VeloraMotion.unlessReduced(VeloraMotion.springSlow, reduceMotion), value: parts.0)
             Text(parts.1 + suffix)
                 .font(.system(size: 12.5))
                 .foregroundStyle(VeloraPanel.ink2)
@@ -618,7 +624,7 @@ struct StatsPane: View {
             }
             HStack(spacing: VeloraSpacing.s) {
                 Button(action: copyImage) {
-                    Label(copied ? "Copied" : "Copy Image", systemImage: copied ? "checkmark" : "doc.on.doc")
+                    VeloraConfirmLabel("Copy Image", done: "Copied", symbol: "doc.on.doc", confirmed: copied)
                 }
                 .buttonStyle(.capsule)
                 Button(action: saveImage) {

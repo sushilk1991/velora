@@ -533,6 +533,16 @@ struct MainSidebar: View {
     @FocusState private var listFocused: Bool
     @Environment(\.controlActiveState) private var controlActiveState
     @Environment(\.sidebarFocusOverride) private var focusOverride
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    /// The one selection pill, which glides between rows.
+    @Namespace private var pillSpace
+
+    /// The pill glides only in the key window, where a click, ⌘1–⌘5 or an
+    /// arrow key moved it; a window in the background (and every harness
+    /// window, which is never key) shows the new selection at once.
+    private var selectionAnimation: Animation? {
+        controlActiveState == .key ? VeloraMotion.unlessReduced(VeloraMotion.glide, reduceMotion) : nil
+    }
 
     var body: some View {
         let focus = focusOverride
@@ -550,12 +560,12 @@ struct MainSidebar: View {
                         SidebarRow(
                             symbol: pane.symbol, title: pane.title,
                             selected: selection.current == pane,
-                            focus: focus, tint: pane.tint
+                            focus: focus, tint: pane.tint, pillSpace: pillSpace
                         ) {
                             Kbd(pane.shortcutHint, style: .ghost)
                         }
                     }
-                    .buttonStyle(.plain)
+                    .buttonStyle(.pressable)
                 }
                 Spacer(minLength: VeloraSpacing.m)
                 Rectangle()
@@ -570,13 +580,14 @@ struct MainSidebar: View {
                         symbol: MainPane.settings.symbol,
                         title: MainPane.settings.title,
                         selected: selection.current == .settings,
-                        focus: focus, tint: MainPane.settings.tint
+                        focus: focus, tint: MainPane.settings.tint, pillSpace: pillSpace
                     ) {
                         Kbd(MainPane.settings.shortcutHint, style: .ghost)
                     }
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(.pressable)
             }
+            .animation(selectionAnimation, value: selection.current)
             .focusable()
             .focused($listFocused)
             .focusEffectDisabled()
@@ -773,6 +784,12 @@ struct EngineStatusLine: View {
             Circle()
                 .fill(status.state == .ready ? VeloraStatus.success : VeloraStatus.warning)
                 .frame(width: Self.dotDiameter, height: Self.dotDiameter)
+                // A soft halo of the dot's own colour, so the status reads
+                // as a lamp rather than a full stop.
+                .shadow(
+                    color: (status.state == .ready ? VeloraStatus.success : VeloraStatus.warning).opacity(0.55),
+                    radius: 2.5)
+                .animation(VeloraMotion.standard, value: status.state == .ready)
                 .alignmentGuide(.firstTextBaseline) { $0[VerticalAlignment.center] + Self.dotLift }
             VStack(alignment: .leading, spacing: 2) {
                 Text(L10n.text(stateText))

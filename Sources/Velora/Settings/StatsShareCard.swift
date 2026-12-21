@@ -190,6 +190,8 @@ enum StatsShareTheme: Equatable {
     var text3: Color { self == .ink ? Self.hex(0x9C958F) : Self.hex(0x716B66) }
     var hairline: Color { self == .ink ? Color.white.opacity(0.10) : Self.hex(0x1D1A18, opacity: 0.11) }
     var tagFill: Color { self == .ink ? Color.white.opacity(0.07) : Self.hex(0x1D1A18, opacity: 0.05) }
+    /// The mount line's lit top edge (`StatsShareCardView.keyline`).
+    var keylineTop: Color { self == .ink ? Color.white.opacity(0.16) : Self.hex(0x1D1A18, opacity: 0.14) }
     var warm: Color { self == .ink ? VeloraBrand.apricot.color : VeloraBrand.apricotDeep.color }
     var sky: Color { self == .ink ? VeloraBrand.sky.color : VeloraBrand.skyDeep.color }
     var skyGlow: Double { self == .ink ? 0.26 : 0.16 }
@@ -228,8 +230,16 @@ struct StatsShareCardView: View {
             Spacer(minLength: 0)
             hero
             Spacer(minLength: 0)
+            // The rule fades out toward the trailing edge, as a printed
+            // rule under a headline does, instead of stopping square.
             Rectangle()
-                .fill(theme.hairline)
+                .fill(LinearGradient(
+                    stops: [
+                        .init(color: theme.hairline, location: 0),
+                        .init(color: theme.hairline, location: 0.55),
+                        .init(color: theme.hairline.opacity(0), location: 1),
+                    ],
+                    startPoint: .leading, endPoint: .trailing))
                 .frame(height: 1)
             metrics
                 .padding(.top, 14)
@@ -241,7 +251,26 @@ struct StatsShareCardView: View {
         .padding(Self.inset)
         .frame(width: Self.size.width, height: Self.size.height, alignment: .topLeading)
         .background(ground)
+        .overlay(keyline)
     }
+
+    /// A mount line just inside the edge: a 1 pt hairline at a 10 pt inset,
+    /// brighter along the top like the app's cards, so the image reads as
+    /// a finished print in a feed or a chat bubble rather than a crop of
+    /// the window.
+    private var keyline: some View {
+        RoundedRectangle(cornerRadius: Self.keylineRadius, style: .continuous)
+            .strokeBorder(
+                LinearGradient(
+                    colors: [theme.keylineTop, theme.hairline.opacity(0.5)],
+                    startPoint: .top, endPoint: .bottom),
+                lineWidth: 1)
+            .padding(Self.keylineInset)
+            .allowsHitTesting(false)
+    }
+
+    private static let keylineInset: CGFloat = 10
+    private static let keylineRadius: CGFloat = 16
 
     private var header: some View {
         HStack(spacing: 9) {

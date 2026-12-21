@@ -63,6 +63,10 @@ enum VeloraPanel {
     /// A card's paper shadow: ink 4.5 % on light, none on dark.
     static let cardShadowColor = dynamic(
         dark: .clear, light: srgb(29, 26, 24, alpha: 0.045))
+    /// The card's contact shadow, the crisp edge where paper meets the
+    /// desk: ink 5 % on light, none on dark.
+    static let cardContactShadowColor = dynamic(
+        dark: .clear, light: srgb(29, 26, 24, alpha: 0.05))
     /// A card's top inner sheen: white 5 % on dark, none on light.
     static let cardSheenColor = dynamic(
         dark: NSColor.white.withAlphaComponent(0.05), light: .clear)
@@ -128,19 +132,41 @@ enum VeloraRadius {
 
 /// Coloured icon tile with a white symbol: 22 pt in the sidebar (radius 6),
 /// 26 pt in the Modes rail (radius 7), 34 pt in a mode's header (radius 9).
+/// Lit like a macOS app icon: a soft light falling from the top, a 0.5 pt
+/// inner highlight on the upper rim, and a hairline of shade under the
+/// symbol so the glyph sits on the plate rather than floating over it.
 struct IconTile: View {
     let symbol: String
     let color: Color
     var side: CGFloat = 26
 
+    /// White at the top fading to a faint shade at the foot.
+    private static let gloss = LinearGradient(
+        stops: [
+            .init(color: .white.opacity(0.20), location: 0),
+            .init(color: .white.opacity(0), location: 0.55),
+            .init(color: .black.opacity(0.10), location: 1),
+        ],
+        startPoint: .top, endPoint: .bottom)
+    /// The rim catches light at the top and none at the foot.
+    private static let rim = LinearGradient(
+        colors: [.white.opacity(0.32), .white.opacity(0.04)],
+        startPoint: .top, endPoint: .bottom)
+
     var body: some View {
+        let shape = RoundedRectangle(cornerRadius: (side * 0.27).rounded(), style: .continuous)
         Image(systemName: symbol)
             .font(.system(size: (side * 0.55).rounded(), weight: .semibold))
             .foregroundStyle(.white)
+            .shadow(color: .black.opacity(0.18), radius: 0.5, y: 0.5)
             .frame(width: side, height: side)
-            .background(
-                RoundedRectangle(cornerRadius: (side * 0.27).rounded(), style: .continuous)
-                    .fill(color))
+            .background {
+                ZStack {
+                    shape.fill(color)
+                    shape.fill(Self.gloss)
+                }
+            }
+            .overlay(shape.strokeBorder(Self.rim, lineWidth: 0.5).allowsHitTesting(false))
             .accessibilityHidden(true)
     }
 }
@@ -337,6 +363,10 @@ struct VeloraSegmented<Value: Hashable>: View {
     private let options: [Option]
 
     @Environment(\.isEnabled) private var isEnabled
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    /// The one selection pill, which slides between segments.
+    @Namespace private var pillSpace
+    @State private var hovered: Value?
 
     /// `label` names the control for VoiceOver; it is not drawn.
     init(_ label: String, selection: Binding<Value>, options: [Option]) {
@@ -358,6 +388,8 @@ struct VeloraSegmented<Value: Hashable>: View {
         .padding(2)
         .veloraWell(radius: 9)
         .fixedSize()
+        .animation(VeloraMotion.unlessReduced(VeloraMotion.glide, reduceMotion), value: selection)
+        .animation(VeloraMotion.quick, value: hovered)
         .opacity(isEnabled ? 1 : 0.45)
         .focusable()
         .onMoveCommand { direction in
@@ -371,27 +403,48 @@ struct VeloraSegmented<Value: Hashable>: View {
         .accessibilityLabel(label)
     }
 
+    /// The selected segment's raised pill: the card fill, a soft drop
+    /// shadow and a hairline rim, so it reads as a key sitting proud of the
+    /// well. One instance, matched across segments, so a new selection
+    /// slides there instead of blinking.
+    private var pill: some View {
+        Self.segmentShape
+            .fill(VeloraPanel.card)
+            .shadow(color: .black.opacity(0.10), radius: 1.5, y: 1)
+            .overlay(Self.segmentShape.strokeBorder(VeloraPanel.hairline, lineWidth: 0.5))
+            .matchedGeometryEffect(id: "segment-pill", in: pillSpace)
+    }
+
     private func segment(_ option: Option) -> some View {
         let selected = option.value == selection
+        let hovering = !selected && hovered == option.value && isEnabled
         return Button {
             selection = option.value
         } label: {
             Text(option.title)
                 .font(.system(size: 12.5, weight: selected ? .semibold : .regular))
-                .foregroundStyle(selected ? AnyShapeStyle(.primary) : AnyShapeStyle(VeloraPanel.ink2))
+                .foregroundStyle(
+                    selected || hovering ? AnyShapeStyle(.primary) : AnyShapeStyle(VeloraPanel.ink2))
                 .lineLimit(1)
                 .padding(.horizontal, 11)
                 .frame(height: 24)
                 .background {
                     if selected {
-                        Self.segmentShape
-                            .fill(VeloraPanel.card)
-                            .shadow(color: .black.opacity(0.12), radius: 1, y: 1)
+                        pill
+                    } else if hovering {
+                        Self.segmentShape.fill(VeloraPanel.sidebarHover)
                     }
                 }
                 .contentShape(Self.segmentShape)
         }
-        .buttonStyle(.plain)
+        .buttonStyle(.pressable(scale: VeloraMotion.pressScale))
+        .onHover { inside in
+            if inside {
+                hovered = option.value
+            } else if hovered == option.value {
+                hovered = nil
+            }
+        }
         .accessibilityAddTraits(selected ? [.isSelected] : [])
     }
 
@@ -433,11 +486,14 @@ extension View {
     }
 
     /// The card surface, radius 12: `card` fill and a hairline border, with
-    /// a soft paper shadow on light and a faint top sheen on dark.
+    /// paper elevation on light (a tight contact shadow under a soft
+    /// ambient one, as a sheet resting on a desk casts) and a faint top
+    /// sheen on dark.
     func veloraCard(radius: CGFloat = VeloraRadius.card) -> some View {
         background(
             RoundedRectangle(cornerRadius: radius, style: .continuous)
                 .fill(VeloraPanel.card)
+                .shadow(color: Color(nsColor: VeloraPanel.cardContactShadowColor), radius: 0.5, x: 0, y: 0.5)
                 .shadow(color: Color(nsColor: VeloraPanel.cardShadowColor), radius: 6, x: 0, y: 2))
         .overlay(
             RoundedRectangle(cornerRadius: radius, style: .continuous)
@@ -615,26 +671,42 @@ struct SidebarTopSpace: View {
 struct SidebarRowFrame<Content: View>: View {
     let selected: Bool
     private let focus: SidebarFocus
+    /// Set by a list that slides one pill between its rows: the selected
+    /// row's pill (and its focus ring) is matched across rows in this
+    /// namespace, so a new selection glides there. Nil draws the pill in
+    /// place.
+    private let pillSpace: Namespace.ID?
     private let content: Content
     @State private var hovering = false
 
     private static var shape: RoundedRectangle {
         RoundedRectangle(cornerRadius: VeloraRadius.row, style: .continuous)
     }
-    /// The focus ring: thin and translucent, so it marks the row without
-    /// competing with the tile's colour.
 
     init(
-        selected: Bool, focus: SidebarFocus = .inactive,
+        selected: Bool, focus: SidebarFocus = .inactive, pillSpace: Namespace.ID? = nil,
         @ViewBuilder content: () -> Content
     ) {
         self.selected = selected
         self.focus = focus
+        self.pillSpace = pillSpace
         self.content = content()
     }
 
-    private var fill: Color {
-        SidebarRowChrome.fill(selected: selected, hovering: hovering)
+    /// The selected pill with its focus ring: the neutral fill, never the
+    /// accent; focus adds only the thin accent ring.
+    private var pill: some View {
+        Self.shape
+            .fill(SidebarRowChrome.fill(selected: true, hovering: hovering))
+            .overlay {
+                // The focus ring: thin and translucent, so it marks the row
+                // without competing with the tile's colour.
+                if SidebarRowChrome.showsFocusRing(selected: selected, focus: focus) {
+                    Self.shape.strokeBorder(
+                        VeloraBrand.accent.opacity(SidebarRowChrome.focusRingOpacity),
+                        lineWidth: SidebarRowChrome.focusRingWidth)
+                }
+            }
     }
 
     var body: some View {
@@ -642,12 +714,16 @@ struct SidebarRowFrame<Content: View>: View {
             .padding(.horizontal, WindowShellMetrics.railInset)
             .frame(height: WindowShellMetrics.rowHeight)
             .frame(maxWidth: .infinity, alignment: .leading)
-            .background(Self.shape.fill(fill))
-            .overlay {
-                if SidebarRowChrome.showsFocusRing(selected: selected, focus: focus) {
-                    Self.shape.strokeBorder(
-                        VeloraBrand.accent.opacity(SidebarRowChrome.focusRingOpacity),
-                        lineWidth: SidebarRowChrome.focusRingWidth)
+            .background {
+                if selected {
+                    if let pillSpace {
+                        pill.matchedGeometryEffect(id: SidebarRowChrome.pillID, in: pillSpace)
+                    } else {
+                        pill
+                    }
+                } else {
+                    Self.shape.fill(SidebarRowChrome.fill(selected: false, hovering: hovering))
+                        .animation(VeloraMotion.quick, value: hovering)
                 }
             }
             .contentShape(Self.shape)
@@ -660,6 +736,8 @@ struct SidebarRowFrame<Content: View>: View {
 enum SidebarRowChrome {
     static let focusRingWidth: CGFloat = 1.5
     static let focusRingOpacity: Double = 0.65
+    /// The matched-geometry id of a list's one sliding pill.
+    static let pillID = "sidebar-selection-pill"
 
     static func fill(selected: Bool, hovering: Bool) -> Color {
         if selected {
@@ -793,6 +871,8 @@ struct SidebarRow<Trailing: View>: View {
     let selected: Bool
     var focus = SidebarFocus.inactive
     var tint: Color?
+    /// The list's sliding-pill namespace (`SidebarRowFrame`), if it has one.
+    var pillSpace: Namespace.ID?
     @ViewBuilder var trailing: Trailing
 
     private var symbolStyle: AnyShapeStyle {
@@ -800,7 +880,7 @@ struct SidebarRow<Trailing: View>: View {
     }
 
     var body: some View {
-        SidebarRowFrame(selected: selected, focus: focus) {
+        SidebarRowFrame(selected: selected, focus: focus, pillSpace: pillSpace) {
             HStack(spacing: VeloraSpacing.s) {
                 if let tint {
                     IconTile(symbol: symbol, color: tint, side: WindowShellMetrics.symbolWell)
@@ -833,9 +913,12 @@ struct SidebarRow<Trailing: View>: View {
 extension SidebarRow where Trailing == EmptyView {
     init(
         symbol: String, title: String, selected: Bool, focus: SidebarFocus = .inactive,
-        tint: Color? = nil
+        tint: Color? = nil, pillSpace: Namespace.ID? = nil
     ) {
-        self.init(symbol: symbol, title: title, selected: selected, focus: focus, tint: tint) {
+        self.init(
+            symbol: symbol, title: title, selected: selected, focus: focus, tint: tint,
+            pillSpace: pillSpace
+        ) {
             EmptyView()
         }
     }
@@ -1180,42 +1263,187 @@ struct CapsuleButtonStyle: ButtonStyle {
     }
 
     func makeBody(configuration: Configuration) -> some View {
-        configuration.label
-            .font(.system(size: 12, weight: .medium))
-            .padding(.horizontal, VeloraSpacing.m)
-            .frame(height: Self.height)
-            .background(
-                Self.shape
-                    .fill(configuration.isPressed
-                        ? Color.primary.opacity(Self.pressedOpacity) : VeloraPanel.selection))
-            .opacity(isEnabled ? 1 : Self.disabledOpacity)
-            .contentShape(Self.shape)
+        Chrome(configuration: configuration, isEnabled: isEnabled)
+    }
+
+    /// A view, not a modifier chain, so the button can track the pointer:
+    /// hover lifts the fill a step, a press darkens it and sinks the
+    /// capsule to `pressScale`, springing back on release.
+    private struct Chrome: View {
+        let configuration: Configuration
+        let isEnabled: Bool
+        @Environment(\.accessibilityReduceMotion) private var reduceMotion
+        @State private var hovering = false
+
+        private var fill: Color {
+            if configuration.isPressed {
+                return Color.primary.opacity(CapsuleButtonStyle.pressedOpacity)
+            }
+            return VeloraPanel.selection
+        }
+
+        var body: some View {
+            let pressed = configuration.isPressed && !reduceMotion
+            configuration.label
+                .font(.system(size: 12, weight: .medium))
+                .padding(.horizontal, VeloraSpacing.m)
+                .frame(height: CapsuleButtonStyle.height)
+                .background {
+                    ZStack {
+                        CapsuleButtonStyle.shape.fill(fill)
+                        // Hover: the same fill one step brighter on dark,
+                        // one step deeper on light.
+                        CapsuleButtonStyle.shape
+                            .fill(Color.primary.opacity(0.05))
+                            .opacity(hovering && isEnabled && !configuration.isPressed ? 1 : 0)
+                    }
+                }
+                .opacity(isEnabled ? 1 : CapsuleButtonStyle.disabledOpacity)
+                .contentShape(CapsuleButtonStyle.shape)
+                .scaleEffect(pressed ? VeloraMotion.pressScale : 1)
+                .onHover { hovering = $0 }
+                .animation(VeloraMotion.quick, value: hovering)
+                .animation(VeloraMotion.unlessReduced(VeloraMotion.press, reduceMotion), value: configuration.isPressed)
+        }
     }
 }
 
 /// 28 pt primary capsule: accent fill (sky on dark, sky-deep on light) with
 /// ink / white text, 12 pt semibold. Dims when disabled, since a custom
 /// style gets no disabled look for free (onboarding's Continue waits on a
-/// permission grant).
+/// permission grant). Lit from above like the icon tiles: a soft sheen on
+/// the top half and a faint accent glow under it; hover brightens, a press
+/// sinks it.
 struct PrimaryCapsuleButtonStyle: ButtonStyle {
     @Environment(\.isEnabled) private var isEnabled
 
     private static var height: CGFloat { 28 }
     private static var pressedOpacity: Double { 0.85 }
     private static var disabledOpacity: Double { 0.4 }
+    private static var shape: RoundedRectangle {
+        RoundedRectangle(cornerRadius: VeloraRadius.capsule, style: .continuous)
+    }
+    private static let sheen = LinearGradient(
+        stops: [
+            .init(color: .white.opacity(0.18), location: 0),
+            .init(color: .white.opacity(0), location: 0.6),
+        ],
+        startPoint: .top, endPoint: .bottom)
 
     func makeBody(configuration: Configuration) -> some View {
-        configuration.label
-            .font(.system(size: 12, weight: .semibold))
-            .foregroundStyle(VeloraPanel.onAccent)
-            .padding(.horizontal, VeloraSpacing.m)
-            .frame(height: Self.height)
-            .background(
-                RoundedRectangle(cornerRadius: VeloraRadius.capsule, style: .continuous)
-                    .fill(VeloraBrand.accent)
-                    .opacity(configuration.isPressed ? Self.pressedOpacity : 1))
-            .opacity(isEnabled ? 1 : Self.disabledOpacity)
-            .contentShape(RoundedRectangle(cornerRadius: VeloraRadius.capsule, style: .continuous))
+        Chrome(configuration: configuration, isEnabled: isEnabled)
+    }
+
+    private struct Chrome: View {
+        let configuration: Configuration
+        let isEnabled: Bool
+        @Environment(\.accessibilityReduceMotion) private var reduceMotion
+        @State private var hovering = false
+
+        var body: some View {
+            let pressed = configuration.isPressed && !reduceMotion
+            configuration.label
+                .font(.system(size: 12, weight: .semibold))
+                .foregroundStyle(VeloraPanel.onAccent)
+                .padding(.horizontal, VeloraSpacing.m)
+                .frame(height: PrimaryCapsuleButtonStyle.height)
+                .background {
+                    ZStack {
+                        PrimaryCapsuleButtonStyle.shape.fill(VeloraBrand.accent)
+                        PrimaryCapsuleButtonStyle.shape.fill(PrimaryCapsuleButtonStyle.sheen)
+                        PrimaryCapsuleButtonStyle.shape
+                            .fill(Color.white.opacity(0.08))
+                            .opacity(hovering && isEnabled ? 1 : 0)
+                    }
+                    .opacity(configuration.isPressed ? PrimaryCapsuleButtonStyle.pressedOpacity : 1)
+                    .shadow(
+                        color: VeloraBrand.accent.opacity(isEnabled ? 0.22 : 0),
+                        radius: hovering ? 5 : 3, y: 1)
+                }
+                .opacity(isEnabled ? 1 : PrimaryCapsuleButtonStyle.disabledOpacity)
+                .contentShape(PrimaryCapsuleButtonStyle.shape)
+                .scaleEffect(pressed ? VeloraMotion.pressScale : 1)
+                .onHover { hovering = $0 }
+                .animation(VeloraMotion.quick, value: hovering)
+                .animation(VeloraMotion.unlessReduced(VeloraMotion.press, reduceMotion), value: configuration.isPressed)
+        }
+    }
+}
+
+/// A plain button that answers a press: the label sinks to `scale` and
+/// springs back. For rows and cards whose own fill already says hover and
+/// selection (mode rail rows, context cards, template rows). Draws nothing
+/// else, like `.plain`.
+struct VeloraPressStyle: ButtonStyle {
+    var scale: CGFloat = VeloraMotion.pressScaleLarge
+
+    func makeBody(configuration: Configuration) -> some View {
+        Chrome(configuration: configuration, scale: scale)
+    }
+
+    private struct Chrome: View {
+        let configuration: Configuration
+        let scale: CGFloat
+        @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+        var body: some View {
+            configuration.label
+                .scaleEffect(configuration.isPressed && !reduceMotion ? scale : 1)
+                .animation(VeloraMotion.unlessReduced(VeloraMotion.press, reduceMotion), value: configuration.isPressed)
+        }
+    }
+}
+
+extension ButtonStyle where Self == VeloraPressStyle {
+    /// `.buttonStyle(.pressable)`: a row or card that sinks 1.5 % on press.
+    static var pressable: VeloraPressStyle { VeloraPressStyle() }
+
+    /// `.buttonStyle(.pressable(scale: 0.97))` for a small control.
+    static func pressable(scale: CGFloat) -> VeloraPressStyle { VeloraPressStyle(scale: scale) }
+}
+
+/// The label of a button that confirms what it did in place: "Copy" turns
+/// into "✓ Copied" for a moment, the checkmark springing in green and the
+/// title interpolating, then turns back. With an idle `symbol` the icon
+/// morphs into the check; without one the check grows in beside the title.
+///
+///     Button(action: copy) {
+///         VeloraConfirmLabel("Copy Image", done: "Copied", symbol: "doc.on.doc", confirmed: copied)
+///     }
+struct VeloraConfirmLabel: View {
+    let title: String
+    let done: String
+    var symbol: String?
+    let confirmed: Bool
+
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    init(_ title: String, done: String, symbol: String? = nil, confirmed: Bool) {
+        self.title = title
+        self.done = done
+        self.symbol = symbol
+        self.confirmed = confirmed
+    }
+
+    var body: some View {
+        HStack(spacing: 5) {
+            if let symbol {
+                Image(systemName: confirmed ? "checkmark" : symbol)
+                    .fontWeight(confirmed ? .bold : .regular)
+                    .foregroundStyle(confirmed ? AnyShapeStyle(VeloraStatus.success) : AnyShapeStyle(.primary))
+                    .contentTransition(.symbolEffect(.replace))
+            } else if confirmed {
+                Image(systemName: "checkmark")
+                    .fontWeight(.bold)
+                    .foregroundStyle(VeloraStatus.success)
+                    .transition(.scale(scale: 0.4).combined(with: .opacity))
+            }
+            Text(L10n.text(confirmed ? done : title))
+                .contentTransition(.interpolate)
+        }
+        .animation(VeloraMotion.unlessReduced(VeloraMotion.spring, reduceMotion), value: confirmed)
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(L10n.text(confirmed ? done : title))
     }
 }
 

@@ -438,6 +438,13 @@ struct ModeRulesCard: View {
     @State private var showsPicker = false
     @State private var expanded = false
     @State private var catalog: [CatalogApp] = []
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    /// A chip added or removed: it grows in from (or shrinks back to) its
+    /// own centre as the row reflows around it.
+    private var chipTransition: AnyTransition {
+        reduceMotion ? .opacity : .scale(scale: 0.8).combined(with: .opacity)
+    }
 
     var body: some View {
         GroupCard(
@@ -459,8 +466,10 @@ struct ModeRulesCard: View {
                             kind: .app(bundleID: bundleID, installed: AppIcon.image(forBundleID: bundleID) != nil),
                             title: ModesAppCatalog.name(for: bundleID),
                             onRemove: { vm.remove(app: bundleID) })
+                        .transition(chipTransition)
                     case .site(let site):
                         RuleChip(kind: .site, title: site, onRemove: { vm.remove(site: site) })
+                            .transition(chipTransition)
                     }
                 }
                 if hidden > 0 || expanded && items.count > ModesRuleChips.collapsedLimit {
@@ -469,7 +478,7 @@ struct ModeRulesCard: View {
                                       ? L10n.text("Show fewer")
                                       : L10n.format("+ %@ more", String(hidden)))
                     }
-                    .buttonStyle(.plain)
+                    .buttonStyle(.pressable(scale: VeloraMotion.pressScale))
                     .accessibilityLabel(expanded
                                         ? L10n.text("Show fewer apps and sites")
                                         : L10n.format("Show %@ more apps and sites", String(hidden)))
@@ -484,8 +493,8 @@ struct ModeRulesCard: View {
             .padding(.bottom, ModesMetrics.rowInset)
             .frame(maxWidth: .infinity, alignment: .leading)
         }
-        .animation(VeloraMotion.quick, value: vm.draft.apps)
-        .animation(VeloraMotion.quick, value: vm.draft.sites)
+        .animation(VeloraMotion.unlessReduced(VeloraMotion.spring, reduceMotion) ?? VeloraMotion.quick, value: vm.draft.apps)
+        .animation(VeloraMotion.unlessReduced(VeloraMotion.spring, reduceMotion) ?? VeloraMotion.quick, value: vm.draft.sites)
         // Another mode opens collapsed.
         .onChange(of: vm.selectedID) { _, _ in expanded = false }
     }
@@ -556,9 +565,12 @@ struct ModeContextCard: View {
                         .lineLimit(1)
                 }
                 Spacer(minLength: 0)
+                // The lamp: lit and haloed when on, a small unlit dot when off.
                 Circle()
                     .fill(on ? VeloraBrand.accent : VeloraPanel.hairlineStrong)
                     .frame(width: 8, height: 8)
+                    .scaleEffect(on ? 1 : 0.75)
+                    .shadow(color: VeloraBrand.accent.opacity(on ? 0.55 : 0), radius: 3)
             }
             .padding(.horizontal, 10)
             .frame(height: 44)
@@ -570,8 +582,9 @@ struct ModeContextCard: View {
                 RoundedRectangle(cornerRadius: 10, style: .continuous)
                     .strokeBorder(on ? VeloraBrand.accent : VeloraPanel.hairlineStrong, lineWidth: 1))
             .contentShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+            .animation(VeloraMotion.quick, value: on)
         }
-        .buttonStyle(.plain)
+        .buttonStyle(.pressable)
         .accessibilityLabel(L10n.text(title))
         .accessibilityValue(L10n.text(on ? "On" : "Off"))
         .accessibilityHint(L10n.text(detail))

@@ -13,6 +13,11 @@ struct HUDModeStripView: View {
 
     @Environment(\.colorSchemeContrast) private var colorSchemeContrast
     @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    /// The selected chip's lit pill, matched across chips so Tab, a digit
+    /// or an app switch slides it to the new mode.
+    @Namespace private var pillSpace
+    @State private var hoveredID: String?
 
     private var width: CGFloat { HUDGeometry.stripWidth(strip) }
     private var visible: Range<Int> { HUDGeometry.stripVisibleRange(strip) }
@@ -40,6 +45,8 @@ struct HUDModeStripView: View {
                     }
                 }
                 .fixedSize()
+                .animation(VeloraMotion.unlessReduced(VeloraMotion.glide, reduceMotion), value: strip.selectedID)
+                .animation(VeloraMotion.quick, value: hoveredID)
                 .frame(maxWidth: .infinity)
                 if pages { hint("chevron.right", on: visible.upperBound < strip.items.count) }
             }
@@ -74,38 +81,71 @@ struct HUDModeStripView: View {
         }
     }
 
+    private static var chipShape: RoundedRectangle {
+        RoundedRectangle(cornerRadius: HUDGeometry.stripHeight / 2 - 4, style: .continuous)
+    }
+
+    /// The active mode's pill: a white 14 % wash with a rim that catches
+    /// light along its top edge, like the pill's own specular hairline.
+    private var activePill: some View {
+        Self.chipShape
+            .fill(Color.white.opacity(0.14))
+            .overlay(
+                Self.chipShape.strokeBorder(
+                    LinearGradient(
+                        colors: [Color.white.opacity(0.22), Color.white.opacity(0.03)],
+                        startPoint: .top, endPoint: .bottom),
+                    lineWidth: 0.5))
+            .matchedGeometryEffect(id: "strip-active-pill", in: pillSpace)
+    }
+
     private func chip(_ item: HUDModeStrip.Item) -> some View {
         let selected = item.id == strip.selectedID
+        let hovering = !selected && hoveredID == item.id
         return Button { onPick(item.id) } label: {
             HStack(spacing: VeloraSpacing.xs) {
                 Image(systemName: selected ? "checkmark" : item.symbol)
                     .font(.system(size: 11, weight: .semibold))
-                    .foregroundStyle(selected ? VeloraBrand.sky.color : Color.white.opacity(0.72))
+                    .foregroundStyle(selected ? VeloraBrand.sky.color : Color.white.opacity(hovering ? 0.9 : 0.72))
+                    .contentTransition(.symbolEffect(.replace))
                     .frame(width: HUDGeometry.stripSymbolSide)
                 Text(item.name)
                     .font(Font(HUDGeometry.stripFont))
-                    .foregroundStyle(Color.white.opacity(selected ? 1 : 0.86))
+                    .foregroundStyle(Color.white.opacity(selected || hovering ? 1 : 0.86))
                     .lineLimit(1)
                     .truncationMode(.tail)
                     .frame(width: HUDGeometry.stripNameWidth(item), alignment: .leading)
                 if let digit = item.digit {
+                    // The active mode's key lights in sky, so the digit that
+                    // would pick it again reads as "this one".
                     Text("\(digit)")
                         .font(Font(HUDGeometry.stripDigitFont))
-                        .foregroundStyle(Color.white.opacity(0.62))
+                        .foregroundStyle(selected ? VeloraBrand.skyLink.color : Color.white.opacity(0.62))
                         .frame(width: 14, height: 16)
                         .background(
                             RoundedRectangle(cornerRadius: 4, style: .continuous)
-                                .fill(Color.white.opacity(0.08)))
+                                .fill(selected ? VeloraBrand.sky.color.opacity(0.22) : Color.white.opacity(0.08)))
                 }
             }
             .padding(.horizontal, HUDGeometry.stripChipInset)
             .frame(height: HUDGeometry.stripHeight - VeloraSpacing.s)
-            .background(
-                RoundedRectangle(cornerRadius: HUDGeometry.stripHeight / 2 - 4, style: .continuous)
-                    .fill(Color.white.opacity(selected ? 0.14 : 0)))
+            .background {
+                if selected {
+                    activePill
+                } else {
+                    Self.chipShape.fill(Color.white.opacity(hovering ? 0.06 : 0))
+                }
+            }
             .contentShape(Rectangle())
         }
-        .buttonStyle(.plain)
+        .buttonStyle(.pressable(scale: VeloraMotion.pressScale))
+        .onHover { inside in
+            if inside {
+                hoveredID = item.id
+            } else if hoveredID == item.id {
+                hoveredID = nil
+            }
+        }
         .accessibilityLabel(item.name)
         .accessibilityAddTraits(selected ? [.isButton, .isSelected] : .isButton)
     }

@@ -530,6 +530,7 @@ struct DictionarySettingsView: View {
     @ObservedObject var model: SettingsModel
     @StateObject private var tester: DictionaryTester
     @FocusState private var testerFocused: Bool
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var query = ""
     @State private var section: Page = .words
     @State private var filter: DictionarySettingsLogic.ScopeFilter
@@ -875,10 +876,12 @@ struct DictionarySettingsView: View {
                 testerLine(
                     "Written",
                     text: Text(DictionarySettingsLogic.highlighted(report)))
+                    .modifier(DictionaryMatchFlash(signature: report.rules))
                 if report.rules.isEmpty {
                     Text("No rule applied.")
                         .font(.system(size: 12))
                         .foregroundStyle(VeloraPanel.ink2)
+                        .transition(.opacity)
                 } else {
                     VStack(alignment: .leading, spacing: VeloraSpacing.xs) {
                         ForEach(Array(report.rules.enumerated()), id: \.offset) { _, rule in
@@ -889,10 +892,14 @@ struct DictionarySettingsView: View {
                                 ScopeTag(display: ruleScope(rule.scope), neutral: rule.scope == "global" || rule.scope == "learned")
                                 Spacer(minLength: 0)
                             }
+                            .transition(.asymmetric(
+                                insertion: .offset(x: -6).combined(with: .opacity),
+                                removal: .opacity))
                         }
                     }
                 }
             }
+            .animation(VeloraMotion.unlessReduced(VeloraMotion.spring, reduceMotion), value: report.rules)
             .padding(.horizontal, DictionaryMetrics.rowInset)
             .padding(.vertical, VeloraSpacing.m)
             .frame(maxWidth: .infinity, alignment: .leading)
@@ -1988,5 +1995,36 @@ struct DictionaryEditorSheet: View {
         } catch {
             errorMessage = error.localizedDescription
         }
+    }
+}
+
+/// The tester's "Written" line when a rule starts firing (or a different
+/// one does): an accent wash rises behind the line and fades, so the eye
+/// lands on the change as it is typed. Nothing moves under reduced motion;
+/// the inline highlight still marks the words.
+private struct DictionaryMatchFlash: ViewModifier {
+    let signature: [DictionaryTester.Rule]
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var lit = false
+
+    private static let hold: TimeInterval = 0.5
+
+    func body(content: Content) -> some View {
+        content
+            .padding(.vertical, 3)
+            .padding(.horizontal, 6)
+            .background(
+                RoundedRectangle(cornerRadius: VeloraRadius.control, style: .continuous)
+                    .fill(VeloraPanel.accentSoft)
+                    .opacity(lit ? 1 : 0))
+            .padding(.vertical, -3)
+            .padding(.horizontal, -6)
+            .onChange(of: signature) { old, new in
+                guard !reduceMotion, !new.isEmpty, new != old else { return }
+                withAnimation(VeloraMotion.quick) { lit = true }
+                DispatchQueue.main.asyncAfter(deadline: .now() + Self.hold) {
+                    withAnimation(VeloraMotion.standard) { lit = false }
+                }
+            }
     }
 }

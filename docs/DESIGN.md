@@ -106,7 +106,8 @@ App (`HUDStyle.swift`, `SettingsDesign.swift`):
 | `VeloraRadius.sidebar / capsule / window` | 14 / 14 / 18 pt (window is cosmetic; AppKit owns the corners) |
 | `HUDGeometry.height` | 56 pt pill |
 | Card | `VeloraPanel.card` fill, hairline `separatorColor` at 0.8, shadow black 5 % radius 2 y 1 |
-| Group card | `VeloraPanel.card` fill, `VeloraPanel.hairline` border; on light a paper shadow (ink 4.5 %, radius 6, y 2), on dark a 0.5 pt top sheen (`.veloraCard()`) |
+| Group card | `VeloraPanel.card` fill, `VeloraPanel.hairline` border; on light a contact shadow (ink 5 %, radius 0.5, y 0.5) under a paper shadow (ink 4.5 %, radius 6, y 2), on dark a 0.5 pt top sheen (`.veloraCard()`) |
+| Icon tile | flat tile colour, lit from the top (white 20 % fading out by mid-height, black 10 % at the foot), a 0.5 pt rim bright at the top, a hairline shadow under the white symbol (`IconTile`) |
 | Card header | `CardHeaderBar`: 13 pt above, 9 pt below, 14 pt sides, then a 0.5 pt hairline |
 | Well | `VeloraPanel.raised` fill, `VeloraPanel.hairline` border (`.veloraWell()`): fields, editors, segmented tracks, chips, sample boxes |
 | Sidebar | inset 8 pt, glass over `VeloraPanel.sidebar`, rows 32 pt |
@@ -129,14 +130,42 @@ Rules:
 
 ## 4. Motion
 
-App (`VeloraMotion`):
+App (`VeloraMotion`, in `HUDStyle.swift`):
 
 | Token | Use |
 |---|---|
 | `quick` (150 ms ease-out) | hover, toggles, chips |
 | `standard` (250 ms ease-out) | HUD state changes |
-| `spring` (0.35 / 0.8) | HUD pill resize, card appearance |
-| `springSlow` (0.4 / 0.85) | window-level transitions |
+| `spring` (0.28 / 0.82) | HUD pill resize, confirmations, chips in and out |
+| `springSlow` (0.36 / 0.84) | window-level transitions, Stats range switch |
+| `modeSwitch` (0.30 / 0.84) | the HUD pill following a new app or mode |
+| `glide` (0.32 / 0.86) | a selection pill sliding to its new row or segment |
+| `press` (0.22 / 0.7) | a control sinking under the pointer and springing back |
+| `pressScale` / `pressScaleLarge` | 0.97 for capsules and chips, 0.985 for rows and cards |
+
+Wrap every non-hover animation in `VeloraMotion.unlessReduced(_:_:)` with
+`accessibilityReduceMotion`: the state still changes, it just doesn't move.
+
+The app's interaction vocabulary, each built once and reused:
+
+- **One pill, sliding.** A list or segmented control draws its selection
+  as a single matched-geometry pill that glides to the new row
+  (`SidebarRowFrame(pillSpace:)`, the Modes rail, `VeloraSegmented`, the
+  HUD mode strip). The main sidebar and Modes rail glide only in the key
+  window, where a click, ⌘1–⌘5 or an arrow moved them.
+- **Press.** `.buttonStyle(.capsule)` and `.primaryCapsule` lift a step on
+  hover and sink to `pressScale` on press. A row or card that draws its own
+  hover and selection takes `.buttonStyle(.pressable)`: no chrome, just the
+  1.5 % sink.
+- **Confirm in place.** A button that copies says so on itself:
+  `VeloraConfirmLabel` turns `Copy` into a green `✓ Copied` and back. A
+  saved mode shows `ModeSavedMark` (the check pops, the word rises).
+- **Numbers roll.** A value that changes with a range (`StatTile`, the
+  History strip) uses `.contentTransition(.numericText())`; charts animate
+  their marks to the new series.
+- **Hover reads a mark.** Stats' words chart and hour heatmap light the
+  mark under the pointer and show a `StatsCallout` (what it is over its
+  value) instead of a tooltip.
 
 Site (`--ease`, `--ease-soft`, `--ease-both`):
 
@@ -271,11 +300,16 @@ The pill by the cursor is the product's face. Rules:
   full-width `GroupDivider`s, and an optional `SettingsFooter` below.
   `VeloraPanel.groupFill` is for the other windows only.
 - A choice among two to four options is a `VeloraSegmented` (raised track,
-  `card` pill on the selection), not a native segmented picker. A badge on
+  one `card` pill with a hairline rim that slides to the selection, a
+  hover wash on the others), not a native segmented picker. A badge on
   a list row is a `VeloraBadge`, tinted with its mode's colour or neutral;
   `VeloraTag` (small capitals) is for a header only.
 - Buttons outside Forms use `.buttonStyle(.capsule)` (glass, 28 pt) or
-  `.primaryCapsule` (accent fill). One primary per pane.
+  `.primaryCapsule` (accent fill lit by a top sheen, a faint accent glow).
+  One primary per pane. Both answer hover and press (§4).
+- A permission's status is a `PermissionPill`: the glyph in the status
+  colour, the word in its text shade (`VeloraStatus.successText`,
+  `.warningText`, `.dangerText`), a hairline rim of the colour.
 - A pane's one sentence of welcome or celebration is a `SerifHeadline`.
   Onboarding uses the same canvas, `WindowGlow`, `SerifHeadline` step titles
   and `.primaryCapsule` buttons.

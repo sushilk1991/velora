@@ -1363,11 +1363,13 @@ struct MeetingFollowUpCard: View {
                     .accessibilityLabel("Follow-up message")
                 HStack {
                     Spacer()
-                    Button(copied ? "Copied" : "Copy") {
+                    Button {
                         NSPasteboard.general.clearContents()
                         NSPasteboard.general.setString(draft, forType: .string)
                         copied = true
                         DispatchQueue.main.asyncAfter(deadline: .now() + 1.2) { copied = false }
+                    } label: {
+                        VeloraConfirmLabel("Copy", done: "Copied", confirmed: copied)
                     }
                     .buttonStyle(.capsule)
                 }

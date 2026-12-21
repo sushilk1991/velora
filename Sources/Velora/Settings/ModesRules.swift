@@ -173,6 +173,8 @@ struct RuleChip: View {
     let title: String
     let onRemove: () -> Void
 
+    @State private var hoveringRemove = false
+
     var body: some View {
         HStack(spacing: 6) {
             switch kind {
@@ -195,13 +197,18 @@ struct RuleChip: View {
                 .lineLimit(1)
                 .truncationMode(.middle)
             Button(action: onRemove) {
+                // Under the pointer the x lifts onto a small disc, so it
+                // reads as its own target inside the chip.
                 Image(systemName: "xmark")
                     .font(.system(size: 9, weight: .semibold))
-                    .foregroundStyle(VeloraPanel.ink3)
+                    .foregroundStyle(hoveringRemove ? AnyShapeStyle(.primary) : AnyShapeStyle(VeloraPanel.ink3))
                     .frame(width: 18, height: 18)
+                    .background(Circle().fill(hoveringRemove ? VeloraPanel.selection : Color.clear))
                     .contentShape(Rectangle())
+                    .animation(VeloraMotion.quick, value: hoveringRemove)
             }
-            .buttonStyle(.plain)
+            .buttonStyle(.pressable(scale: 0.9))
+            .onHover { hoveringRemove = $0 }
             .help(L10n.text("Remove"))
             .accessibilityLabel(L10n.format("Remove %@", title))
         }

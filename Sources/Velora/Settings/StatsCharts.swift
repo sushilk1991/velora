@@ -158,6 +158,8 @@ struct StatTile<Caption: View>: View {
     var trend: StatTileTrend = .series([])
     @ViewBuilder var caption: Caption
 
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
     private var valueStyle: AnyShapeStyle {
         switch emphasis {
         case .plain: return AnyShapeStyle(.primary)
@@ -171,12 +173,15 @@ struct StatTile<Caption: View>: View {
                 .font(.system(size: 12))
                 .foregroundStyle(VeloraPanel.ink2)
                 .lineLimit(1)
+            // A new range rolls each digit to its new value.
             Text(value)
                 .font(VeloraFont.serif(28))
                 .monospacedDigit()
                 .foregroundStyle(valueStyle)
                 .lineLimit(1)
                 .minimumScaleFactor(0.6)
+                .contentTransition(.numericText())
+                .animation(VeloraMotion.unlessReduced(VeloraMotion.springSlow, reduceMotion), value: value)
             caption
             // Zero ideal width: a tile's ideal width is its text, which is
             // what the Stats row measures to pick four across or 2 × 2.
@@ -197,6 +202,70 @@ struct StatTile<Caption: View>: View {
             StatsSparkline(series: values)
         case .days(let days, let streak):
             StatsDayStrip(days: days, streak: streak)
+        }
+    }
+}
+
+/// The small plate a chart shows over the mark under the pointer: what
+/// the mark is in secondary ink over its value, on the card fill with a
+/// hairline and a soft lift.
+///
+///     ╭────────────╮
+///     │ Wed 16 Dec │
+///     │ 828 words  │
+///     ╰────────────╯
+struct StatsCallout: View {
+    let title: String
+    let value: String
+
+    private static var shape: RoundedRectangle {
+        RoundedRectangle(cornerRadius: VeloraRadius.control, style: .continuous)
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 1) {
+            Text(title)
+                .font(.system(size: 10.5))
+                .foregroundStyle(VeloraPanel.ink2)
+            Text(value)
+                .font(.system(size: 12, weight: .semibold))
+                .monospacedDigit()
+        }
+        .lineLimit(1)
+        .fixedSize()
+        .padding(.horizontal, VeloraSpacing.s)
+        .padding(.vertical, 5)
+        .background(
+            Self.shape
+                .fill(VeloraPanel.card)
+                .shadow(color: .black.opacity(0.14), radius: 6, y: 2))
+        .overlay(Self.shape.strokeBorder(VeloraPanel.hairlineStrong, lineWidth: 0.5))
+        .allowsHitTesting(false)
+        .accessibilityHidden(true)
+    }
+}
+
+/// A clear layer over a chart that reports the pointer in the plot area's
+/// coordinates (what `ChartProxy.value(at:)` reads) as it moves, and nil
+/// when it leaves.
+struct StatsHoverSurface: View {
+    let proxy: ChartProxy
+    let onHover: (CGPoint?) -> Void
+
+    var body: some View {
+        GeometryReader { geometry in
+            let plot = proxy.plotFrame.map { geometry[$0] } ?? CGRect(origin: .zero, size: geometry.size)
+            Rectangle()
+                .fill(Color.clear)
+                .contentShape(Rectangle())
+                .onContinuousHover(coordinateSpace: .local) { phase in
+                    switch phase {
+                    case .active(let location) where plot.contains(location):
+                        onHover(CGPoint(x: location.x - plot.minX, y: location.y - plot.minY))
+                    case .active, .ended:
+                        onHover(nil)
+                    }
+                }
         }
     }
 }
@@ -228,6 +297,8 @@ private enum StatsChartStyle {
 private struct StatsSparkline: View {
     let series: [Double]
 
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
     private static let height = StatsChartStyle.trendHeight
     private static let lineWidth: CGFloat = 1.5
     private static let areaOpacity = 0.25
@@ -251,6 +322,7 @@ private struct StatsSparkline: View {
                 .chartXAxis(.hidden)
                 .chartYAxis(.hidden)
                 .chartYScale(domain: 0...max(series.max() ?? 0, 1))
+                .animation(VeloraMotion.unlessReduced(VeloraMotion.springSlow, reduceMotion), value: series)
             }
         }
     }
@@ -341,6 +413,20 @@ struct StatsWordsChart: View {
     let bars: [StatsBar]
     let range: StatsRange
 
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    /// The bucket under the pointer, if any: it stays lit while the rest
+    /// dim, and a callout above the plot reads its date and words.
+    @State private var hoveredDate: Date?
+
+    private var hoveredBar: StatsBar? {
+        hoveredDate.flatMap(bar(at:))
+    }
+
+    /// The bar whose bucket holds `date`.
+    private func bar(at date: Date) -> StatsBar? {
+        bars.first { Calendar.current.isDate($0.date, equalTo: date, toGranularity: unit) }
+    }
+
     private static let height: CGFloat = 190
     private static let radius: CGFloat = 3
     private static let yTicks = 4
@@ -366,10 +452,11 @@ struct StatsWordsChart: View {
                 averageKey(average)
                     .opacity(average > 0 ? 1 : 0)
                     .accessibilityHidden(average <= 0)
+                let lit = hoveredBar
                 Chart {
                     ForEach(bars) { bar in
                         BarMark(x: .value("Date", bar.date, unit: unit), y: .value("Words", bar.words))
-                            .foregroundStyle(VeloraBrand.accent)
+                            .foregroundStyle(VeloraBrand.accent.opacity(lit == nil || lit == bar ? 1 : Self.dimmed))
                             .cornerRadius(Self.radius)
                     }
                     if average > 0 {
@@ -377,7 +464,30 @@ struct StatsWordsChart: View {
                             .foregroundStyle(Color.secondary)
                             .lineStyle(StrokeStyle(lineWidth: 1, dash: Self.dash))
                     }
+                    if let lit {
+                        RuleMark(x: .value("Date", lit.date, unit: unit))
+                            .foregroundStyle(Color.clear)
+                            .annotation(
+                                position: .top, spacing: 0,
+                                overflowResolution: .init(x: .fit(to: .chart), y: .fit(to: .chart))
+                            ) {
+                                StatsCallout(
+                                    title: lit.date.formatted(calloutFormat),
+                                    value: HistoryJournal.plural(lit.words, "word"))
+                            }
+                    }
                 }
+                .chartOverlay { proxy in
+                    StatsHoverSurface(proxy: proxy) { location in
+                        // Snap to the bucket, so moving within one bar
+                        // changes nothing.
+                        let date = location.flatMap { proxy.value(atX: $0.x, as: Date.self) }
+                        let bucket = date.flatMap(bar(at:))?.date
+                        if bucket != hoveredDate { hoveredDate = bucket }
+                    }
+                }
+                .animation(VeloraMotion.unlessReduced(VeloraMotion.springSlow, reduceMotion), value: bars)
+                .animation(VeloraMotion.quick, value: lit?.date)
                 .chartXAxis {
                     AxisMarks(values: xTicks) { _ in
                         AxisGridLine().foregroundStyle(StatsChartStyle.grid)
@@ -420,6 +530,18 @@ struct StatsWordsChart: View {
         }
     }
 
+    /// Bars beside the hovered one fade to this.
+    private static let dimmed = 0.38
+
+    /// "2 PM", "Wed 16 Dec" or "Dec 2026", by the bucket's size.
+    private var calloutFormat: Date.FormatStyle {
+        switch range {
+        case .today: return .dateTime.hour()
+        case .sevenDays, .thirtyDays: return .dateTime.weekday(.abbreviated).day().month(.abbreviated)
+        case .allTime: return .dateTime.month(.abbreviated).year()
+        }
+    }
+
     private static let lastLabelRoom: CGFloat = 22
 
     private var xTicks: AxisMarkValues {
@@ -451,11 +573,21 @@ struct StatsWordsChart: View {
 struct StatsHourHeatmap: View {
     let cells: [HistoryStore.WeekdayHourSample]
 
+    /// The cell under the pointer (row, hour): lit full strength, with a
+    /// callout naming its weekday, hour and words.
+    @State private var hovered: Slot.Key?
+
     private struct Slot: Identifiable {
+        struct Key: Equatable {
+            let row: Int
+            let hour: Int
+        }
+
         let row: Int
         let hour: Int
         let words: Int
         var id: Int { row * StatsRangeDetail.hoursPerDay + hour }
+        var key: Key { Key(row: row, hour: hour) }
     }
 
     private static let height: CGFloat = 170
@@ -470,16 +602,49 @@ struct StatsHourHeatmap: View {
         let order = StatsWeekdays.order(calendar: calendar)
         let slots = Self.slots(cells, order: order)
         let peak = Double(max(slots.map(\.words).max() ?? 0, 1))
+        let lit = hovered.flatMap { key in slots.first { $0.key == key } }
         StatsChartBox(height: Self.height) {
-            Chart(slots) { slot in
-                RectangleMark(
-                    xStart: .value("Hour", Double(slot.hour) + Self.inset),
-                    xEnd: .value("Hour", Double(slot.hour + 1) - Self.inset),
-                    yStart: .value("Day", Double(slot.row) + Self.inset),
-                    yEnd: .value("Day", Double(slot.row + 1) - Self.inset))
-                    .foregroundStyle(fill(slot.words, peak: peak))
-                    .cornerRadius(Self.radius)
+            Chart {
+                ForEach(slots) { slot in
+                    RectangleMark(
+                        xStart: .value("Hour", Double(slot.hour) + Self.inset),
+                        xEnd: .value("Hour", Double(slot.hour + 1) - Self.inset),
+                        yStart: .value("Day", Double(slot.row) + Self.inset),
+                        yEnd: .value("Day", Double(slot.row + 1) - Self.inset))
+                        .foregroundStyle(fill(slot.words, peak: peak, lit: slot.key == hovered))
+                        .cornerRadius(Self.radius)
+                }
+                if let lit {
+                    PointMark(
+                        x: .value("Hour", Double(lit.hour) + 0.5),
+                        y: .value("Day", Double(lit.row)))
+                        .symbolSize(0)
+                        .annotation(
+                            position: .top, spacing: 2,
+                            overflowResolution: .init(x: .fit(to: .chart), y: .fit(to: .chart))
+                        ) {
+                            StatsCallout(
+                                title: "\(StatsWeekdays.symbol(order[min(max(lit.row, 0), order.count - 1)], calendar: calendar)) \(hourLabel(lit.hour, calendar: calendar))",
+                                value: HistoryJournal.plural(lit.words, "word"))
+                        }
+                }
             }
+            .chartOverlay { proxy in
+                StatsHoverSurface(proxy: proxy) { location in
+                    guard let location,
+                          let (x, y) = proxy.value(at: location, as: (Double, Double).self),
+                          x >= 0, y >= 0
+                    else {
+                        hovered = nil
+                        return
+                    }
+                    let key = Slot.Key(
+                        row: min(Int(y), StatsWeekdays.count - 1),
+                        hour: min(Int(x), StatsRangeDetail.hoursPerDay - 1))
+                    if key != hovered { hovered = key }
+                }
+            }
+            .animation(VeloraMotion.quick, value: hovered)
             .chartXScale(domain: 0.0...Double(StatsRangeDetail.hoursPerDay))
             .chartYScale(domain: [Double(StatsWeekdays.count), 0.0])
             .chartXAxis {
@@ -515,9 +680,12 @@ struct StatsHourHeatmap: View {
         }
     }
 
-    private func fill(_ words: Int, peak: Double) -> Color {
+    private func fill(_ words: Int, peak: Double, lit: Bool = false) -> Color {
         guard words > 0 else {
-            return StatsChartStyle.well
+            return lit ? Color.primary.opacity(0.16) : StatsChartStyle.well
+        }
+        if lit {
+            return VeloraBrand.accent
         }
         return VeloraBrand.accent.opacity(Self.floorOpacity + (1 - Self.floorOpacity) * (Double(words) / peak).squareRoot())
     }

@@ -100,6 +100,15 @@ private struct ModeRail: View {
     @ObservedObject var vm: ModesViewModel
     @State private var showsTemplates = false
     @State private var hoveringNewMode = false
+    @Environment(\.controlActiveState) private var controlActiveState
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    /// The open mode's accent wash, which glides between rows.
+    @Namespace private var pillSpace
+
+    /// As in the sidebar: the wash glides only in the key window.
+    private var selectionAnimation: Animation? {
+        controlActiveState == .key ? VeloraMotion.unlessReduced(VeloraMotion.glide, reduceMotion) : nil
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
@@ -114,9 +123,11 @@ private struct ModeRail: View {
                         ModeRailRow(
                             mode: shown(mode), selected: mode.id == vm.selectedID,
                             isDefault: mode.name.caseInsensitiveCompare(vm.defaultModeName) == .orderedSame,
+                            pillSpace: pillSpace,
                             open: { vm.requestSelect(mode.id) },
                             step: { step(from: mode.id, by: $0) })
                     }
+                    .animation(selectionAnimation, value: vm.selectedID)
                     newModeRow
                         .padding(.top, VeloraSpacing.s)
                 }
@@ -145,8 +156,11 @@ private struct ModeRail: View {
             .frame(height: 36)
             .background(shape.fill(lit ? VeloraPanel.selection : Color.clear))
             .overlay(
-                shape.strokeBorder(VeloraPanel.hairlineStrong, style: StrokeStyle(lineWidth: 1, dash: [4, 3])))
+                shape.strokeBorder(
+                    lit ? VeloraPanel.hairlineStrong : VeloraPanel.hairline,
+                    style: StrokeStyle(lineWidth: 1, dash: [4, 3])))
             .contentShape(shape)
+            .animation(VeloraMotion.quick, value: lit)
         }
         .buttonStyle(.plain)
         .keyboardShortcut("n", modifiers: .command)
@@ -201,9 +215,15 @@ private struct ModeRailRow: View {
     let mode: Mode
     let selected: Bool
     let isDefault: Bool
+    /// The rail's sliding-wash namespace (`ModeRail`).
+    let pillSpace: Namespace.ID
     let open: () -> Void
     let step: (Int) -> Void
     @State private var hovering = false
+
+    private static var shape: RoundedRectangle {
+        RoundedRectangle(cornerRadius: VeloraRadius.row, style: .continuous)
+    }
 
     var body: some View {
         Button(action: open) {
@@ -236,12 +256,19 @@ private struct ModeRailRow: View {
             }
             .padding(.horizontal, 8)
             .frame(height: 42)
-            .background(
-                RoundedRectangle(cornerRadius: VeloraRadius.row, style: .continuous)
-                    .fill(selected ? VeloraPanel.accentSoft : hovering ? VeloraPanel.selection : Color.clear))
-            .contentShape(RoundedRectangle(cornerRadius: VeloraRadius.row, style: .continuous))
+            .background {
+                if selected {
+                    Self.shape
+                        .fill(VeloraPanel.accentSoft)
+                        .matchedGeometryEffect(id: "mode-rail-selection", in: pillSpace)
+                } else {
+                    Self.shape.fill(hovering ? VeloraPanel.selection : Color.clear)
+                }
+            }
+            .contentShape(Self.shape)
+            .animation(VeloraMotion.quick, value: hovering)
         }
-        .buttonStyle(.plain)
+        .buttonStyle(.pressable)
         .onHover { hovering = $0 }
         .onKeyPress(.upArrow) { step(-1); return .handled }
         .onKeyPress(.downArrow) { step(1); return .handled }
@@ -462,14 +489,7 @@ private struct ModeHeader: View {
 
             Spacer(minLength: VeloraSpacing.s)
 
-            Label(L10n.text("Saved"), systemImage: "checkmark")
-                .font(.system(size: 11))
-                .foregroundStyle(VeloraPanel.ink3)
-                .lineLimit(1)
-                .fixedSize()
-                .opacity(vm.justSaved ? 1 : 0)
-                .animation(VeloraMotion.quick, value: vm.justSaved)
-                .accessibilityHidden(!vm.justSaved)
+            ModeSavedMark(saved: vm.justSaved)
 
             HeaderMenu(actions: L10n.text("Mode actions")) {
                 ActionMenuItem(L10n.text("Duplicate")) { if vm.flush() { vm.duplicate() } }
@@ -491,5 +511,35 @@ private struct ModeHeader: View {
         }
         .frame(height: WindowShellMetrics.titleHeight)
         .padding(.bottom, VeloraSpacing.m)
+    }
+}
+
+/// "✓ Saved" beside the mode's header: on each autosave the check pops
+/// in green and the word rises into place, then the mark settles back and
+/// fades. Reduced motion keeps the fade alone.
+private struct ModeSavedMark: View {
+    let saved: Bool
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    var body: some View {
+        HStack(spacing: 4) {
+            Image(systemName: "checkmark")
+                .font(.system(size: 10, weight: .bold))
+                .foregroundStyle(VeloraStatus.success)
+                .symbolEffect(.bounce, value: saved && !reduceMotion)
+            Text(L10n.text("Saved"))
+                .font(.system(size: 11))
+                .foregroundStyle(VeloraPanel.ink3)
+        }
+        .lineLimit(1)
+        .fixedSize()
+        .opacity(saved ? 1 : 0)
+        .offset(y: saved || reduceMotion ? 0 : 3)
+        .blur(radius: saved || reduceMotion ? 0 : 2)
+        .animation(saved ? VeloraMotion.unlessReduced(VeloraMotion.spring, reduceMotion) ?? VeloraMotion.quick
+                         : VeloraMotion.standard, value: saved)
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(L10n.text("Saved"))
+        .accessibilityHidden(!saved)
     }
 }

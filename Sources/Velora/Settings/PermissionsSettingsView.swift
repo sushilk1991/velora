@@ -127,21 +127,40 @@ struct PermissionsCard: View {
     }
 }
 
-/// Status as a word and a symbol as well as a colour.
+/// Status as a word and a symbol as well as a colour: the glyph in the
+/// status colour, the word in its readable text shade, on a soft wash of
+/// the colour with a hairline rim. A change of status morphs the glyph.
 struct PermissionPill: View {
     let status: PermissionStatus
 
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
     var body: some View {
-        Label(L10n.text(title), systemImage: symbol)
-            .font(.system(size: 11, weight: .semibold))
-            .labelStyle(.titleAndIcon)
-            .foregroundStyle(tint)
-            .padding(.horizontal, 8)
-            .frame(height: 22)
-            .background(Capsule().fill(tint.opacity(0.14)))
-            .fixedSize()
-            .accessibilityElement(children: .ignore)
-            .accessibilityLabel(L10n.text(title))
+        HStack(spacing: 4) {
+            Image(systemName: symbol)
+                .foregroundStyle(tint)
+                .contentTransition(.symbolEffect(.replace))
+            Text(L10n.text(title))
+                .foregroundStyle(textTint)
+        }
+        .font(.system(size: 11, weight: .semibold))
+        .padding(.horizontal, 8)
+        .frame(height: 22)
+        .background(Capsule().fill(tint.opacity(0.13)))
+        .overlay(Capsule().strokeBorder(tint.opacity(0.22), lineWidth: 0.5))
+        .fixedSize()
+        .animation(VeloraMotion.unlessReduced(VeloraMotion.spring, reduceMotion), value: status)
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(L10n.text(title))
+    }
+
+    private var textTint: Color {
+        switch status {
+        case .granted: return VeloraStatus.successText
+        case .needed: return VeloraStatus.warningText
+        case .denied: return VeloraStatus.dangerText
+        case .onUse: return .secondary
+        }
     }
 
     private var title: String {

@@ -1119,6 +1119,7 @@ private struct JournalEntry: View {
         .padding(.vertical, 12)
         .frame(maxWidth: .infinity, alignment: .leading)
         .background(hovering ? VeloraPanel.selection.opacity(Self.hoverOpacity) : Color.clear)
+        .animation(VeloraMotion.quick, value: hovering)
         .contentShape(Rectangle())
         .onHover { hovering = $0 }
         .onTapGesture(perform: onToggle)
@@ -1319,10 +1320,12 @@ private struct JournalEntry: View {
             }
             HStack(spacing: VeloraSpacing.s) {
                 if hasTranscript {
-                    Button(copied ? "Copied" : (showsRaw ? "Copy as heard" : "Copy")) {
+                    Button {
                         onCopy(showsRaw && HistoryJournal.hasDistinctRaw(record) ? record.raw : record.final)
                         copied = true
                         DispatchQueue.main.asyncAfter(deadline: .now() + Self.copiedFlash) { copied = false }
+                    } label: {
+                        VeloraConfirmLabel(showsRaw ? "Copy as heard" : "Copy", done: "Copied", confirmed: copied)
                     }
                     .buttonStyle(.capsule)
 
