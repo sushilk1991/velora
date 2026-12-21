@@ -271,6 +271,26 @@ fi
 grep -q 'VELORA_PROVISIONING_PROFILE' "$TMP_DIR/missing-profile.log"
 [[ "$(shasum VERSION Resources/Info.plist)" == "$VERSION_HASH" ]]
 
+# The Qwen3-ASR decoder library is built into the bundle, signed with the same
+# arguments as the other nested code, and signed before the app is sealed.
+grep -Fq 'native/metal_qwen3/build.sh "$METAL_QWEN3_LIB"' scripts/make-app.sh
+grep -Fq 'cp native/metal_qwen3/decoder.metal "$NATIVE_DIR/decoder.metal"' scripts/make-app.sh
+METAL_SIGN_LINE="$(grep -nF 'codesign "${SIGN_ARGS[@]}" "$METAL_QWEN3_LIB"' scripts/make-app.sh | cut -d: -f1)"
+APP_SIGN_LINE="$(grep -nF 'codesign "${SIGN_ARGS[@]}" "${APP_SIGN_ARGS[@]}" --identifier "$APP_BUNDLE_ID" "$APP"' scripts/make-app.sh | cut -d: -f1)"
+[[ -n "$METAL_SIGN_LINE" && -n "$APP_SIGN_LINE" ]] && (( METAL_SIGN_LINE < APP_SIGN_LINE ))
+grep -Fq 'codesign --verify --strict --verbose=2 "$METAL_QWEN3_LIB"' scripts/verify-dmg.sh
+METAL_BUILD_OUT="$TMP_DIR/metal/libmetal_qwen3.dylib"
+METAL_BUILD_LOG="$(native/metal_qwen3/build.sh "$METAL_BUILD_OUT" 2>&1 >/dev/null)"
+if [[ -n "$METAL_BUILD_LOG" ]]; then
+  echo "FAIL: native/metal_qwen3 must compile without warnings" >&2
+  echo "$METAL_BUILD_LOG" >&2
+  exit 1
+fi
+codesign --force --sign - "$METAL_BUILD_OUT"
+codesign --verify --strict "$METAL_BUILD_OUT"
+python3 -c 'import ctypes, sys; ctypes.CDLL(sys.argv[1]).qasr_destroy(None)' "$METAL_BUILD_OUT"
+[[ "$(otool -D "$METAL_BUILD_OUT" | tail -n 1)" == '@rpath/libmetal_qwen3.dylib' ]]
+
 grep -Fq 'APP="build/Velora Dev.app"' scripts/make-app.sh
 grep -Fq 'APP_BUNDLE_ID="$VELORA_DEV_BUNDLE_ID"' scripts/make-app.sh
 [[ "$VELORA_DEV_BUNDLE_ID" == "com.sushil.velora.dev" ]]

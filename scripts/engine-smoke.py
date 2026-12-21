@@ -107,8 +107,10 @@ def main() -> None:
     reader = FrameReader(sock)
 
     t0 = time.perf_counter()
+    # The engine reports model downloads and status before it is ready.
     ready = reader.read_event(timeout=120)
-    assert ready.get("event") == "ready", f"expected ready, got {ready}"
+    while ready.get("event") != "ready":
+        ready = reader.read_event(timeout=120)
     print(f"ready ({(time.perf_counter() - t0) * 1000:.0f}ms): stt={ready.get('stt_model')}")
 
     session = str(uuid.uuid4())

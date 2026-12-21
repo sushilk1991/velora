@@ -512,7 +512,8 @@ final class EngineSupervisor: NSObject, EngineClientDelegate {
             env["UV_PYTHON_INSTALL_DIR"] = support.appendingPathComponent("python").path
         }
         if let resources = Bundle.main.resourceURL {
-            // The signed LFM3 worker. An explicit override in the environment
+            // The signed native code: the LFM3 worker and the Qwen3-ASR
+            // decoder library. An explicit override in the environment
             // (development builds) still wins.
             let native = resources.appendingPathComponent("native", isDirectory: true)
             if env["VELORA_NATIVE_BINARY_DIR"] == nil,

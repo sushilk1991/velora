@@ -676,6 +676,18 @@ silently allocate full-precision weights. A saved choice the picker no longer
 offers (`models.REMOVED_STT_MODELS`) moves to the recommendation on config
 load, so the startup download job fetches it like a first run.
 
+**Qwen3-ASR decode.** The 1.7B 4-bit model generates its tokens on a native
+Metal decoder (`native/metal_qwen3`, loaded by `qwen3_metal.py` from the app's
+`Resources/native`). MLX still encodes the audio, on an FP16 tower converted
+in place at load, and prefills the prompt; the native decoder reads that KV
+and holds its own copy of the decoder weights (about 0.95 GB more process
+memory than MLX decoding, measured). The hotword part of the prompt
+is kept as KV between decodes and cut back to the prefix when a session ends.
+The other Qwen3-ASR models, a bundle without the library, and a native failure
+at run time all decode on MLX; a failure moves that backend to MLX until it is
+reloaded. Clips longer than 150 s take mlx-audio's `generate()`.
+`VELORA_QWEN3_METAL=0` restores stock decoding for A/B runs.
+
 "Add smart writing" during setup is optional (off by default below 12 GB).
 Settings › Dictation › Fast dictation uses the existing `cleanup_enabled`
 preference: no generative rewrite or transliteration, no startup writing-model
@@ -752,6 +764,7 @@ Concurrency: Swift 5 language mode (`.swiftLanguageMode(.v5)`) to avoid strict-c
 |---|---|
 | `server.py` | asyncio unix-socket server, framing, session state machine |
 | `stt.py` | mlx-whisper, parakeet-mlx and whisper.cpp (transcribe-cpp) backends behind one interface; both decode pause-bounded segments during recording and serve Stream Typing previews (see Streaming segment pipeline) |
+| `qwen3_metal.py` | Qwen3-ASR native Metal decoder (ctypes), checkpoint check, packed FP16 audio tower |
 | `cleanup.py` | mlx-lm load/generate, immutable prefix snapshot/fork, cancellation, TTFT-aware deadline, divergence guard |
 | `formatting.py` | deterministic gate, mode resolution, prompt assembly, replacements |
 | `models.py` | HF download/verify, model registry (user-selectable), language-scope + RAM-tied defaults |

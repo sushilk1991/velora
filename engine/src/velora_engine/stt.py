@@ -1,7 +1,8 @@
 """STT backends behind one interface.
 
 - Qwen3ASRBackend: mlx-audio — multilingual native PCM recognition with
-  hotword biasing, shared pause segments and LocalAgreement previews.
+  hotword biasing, shared pause segments and LocalAgreement previews. The
+  1.7B 4-bit model decodes on the native Metal decoder (qwen3_metal.py).
 - TranscribeCppCohereBackend: transcribe.cpp — Cohere Transcribe 2 Nano in
   clean style; same audio-only gating and lifecycle as Qwen3-ASR.
 - ParakeetBackend: parakeet-mlx — each pause-bounded segment is decoded whole
@@ -34,6 +35,7 @@ from typing import Any, Protocol
 
 import numpy as np
 
+from . import qwen3_metal
 from .media import quietest_cut
 from .preview_agreement import PreviewState, StreamingLocalAgreement, TimedLocalAgreement
 from .vad import NeuralSilenceTracker, VadFactory
@@ -2103,11 +2105,32 @@ def _speech_bounds(audio: np.ndarray, threshold: float) -> tuple[int, int] | Non
     return int(active[0]) * _SPEECH_FRAME_SAMPLES, (int(active[-1]) + 1) * _SPEECH_FRAME_SAMPLES
 
 
+# The fast path prefills a whole prompt in one step and copies its KV to the
+# native decoder. Past this length a clip takes mlx-audio's generate(), which
+# prefills in 2048-token steps and splits at 20 minutes. Live windows, file
+# pieces and meeting chunks all stay under it.
+_QWEN_FAST_MAX_AUDIO_S = 150.0
+# Token budget of one decode: 32 a second of audio, at least 64, at most this.
+# It is also the most the native decoder accepts in one call (decoder.h).
+_QWEN_MAX_TOKENS = 8192
+
+
+class _MetalDecodeFailed(Exception):
+    """The native decoder raised. The MLX prefill before it had succeeded."""
+
+
 class Qwen3ASRBackend(WhisperBackend):
     """Native MLX Qwen3-ASR with the shared pause/preview lifecycle.
 
     Only audio evidence gates decoding; Whisper-specific prompt stripping and
     text heuristics are deliberately bypassed for this model.
+
+    load() turns on the fast path unless VELORA_QWEN3_METAL=0: an FP16 audio
+    tower with packed attention, the hotword prompt prefix kept as KV between
+    decodes, and greedy decoding on the native Metal decoder. Each part falls
+    back alone: the stock tower when the layers cannot be packed, a pipelined
+    MLX loop when the native decoder is missing, rejects the model or fails.
+    With the flag off, decoding is mlx-audio's generate() as before.
     """
 
     preview_interval_s = _QWEN_ASR_PREVIEW_INTERVAL_S
@@ -2116,6 +2139,12 @@ class Qwen3ASRBackend(WhisperBackend):
         super().__init__(model_id, language)
         self._model: Any = None
         self.hotwords: list[str] = []
+        self._fast = False
+        self._encode: Any = None  # (mel, mask) -> audio features
+        self._metal_decoder: qwen3_metal.MetalDecoder | None = None
+        self._eos: frozenset[int] = frozenset()
+        # (hotwords, prefix length, KV cache) of the prompt up to the audio.
+        self._prefix: tuple[tuple[str, ...], int, list[Any]] | None = None
 
     def load(self) -> None:
         if fake_stt_enabled():
@@ -2126,26 +2155,71 @@ class Qwen3ASRBackend(WhisperBackend):
         # Resolve first: the loader must never choose a remote revision itself.
         self._model_path = ensure_downloaded(self.model_id)
         self._model = load_model(Path(self._model_path))
+        if qwen3_metal.enabled():
+            self._enable_fast_path(load_model)
+        else:
+            log.info("Qwen3-ASR fast path is off (%s=0)", qwen3_metal.ENV_FLAG)
         self._loaded = True
 
+    def _enable_fast_path(self, load_model: Any) -> None:
+        self._close_metal()  # a second load() replaces the first one's decoder
+        self._prefix = None
+        try:
+            self._eos = frozenset(int(token) for token in self._model._eos_token_ids())
+        except Exception:  # noqa: BLE001 — an unknown model still loads and decodes
+            log.warning("Qwen3-ASR fast path unavailable; using stock decoding", exc_info=True)
+            return
+        try:
+            encode = qwen3_metal.pack_audio_tower(self._model.audio_tower)
+        except Exception:  # noqa: BLE001
+            # The tower was being converted in place and may be half done.
+            log.warning("Qwen3-ASR audio tower packing failed; reloading the stock tower",
+                        exc_info=True)
+            self._model = load_model(Path(self._model_path))
+            encode = None
+        if encode is None:
+            log.info("Qwen3-ASR audio tower kept as loaded for %s", self.model_id)
+        self._encode = encode or self._model.get_audio_features
+        self._metal_decoder = self._open_metal_decoder()
+        self._fast = True
+
+    def _open_metal_decoder(self) -> qwen3_metal.MetalDecoder | None:
+        problem = qwen3_metal.metal_decoder_problem(self._model_path)
+        if problem is not None:
+            log.info("Qwen3-ASR decodes on MLX: the native Metal decoder does not run %s (%s)",
+                     self.model_id, problem)
+            return None
+        assets = qwen3_metal.native_assets()
+        if assets is None:
+            log.warning("Qwen3-ASR decodes on MLX: %s is not installed",
+                        qwen3_metal.LIBRARY_NAME)
+            return None
+        try:
+            decoder = qwen3_metal.MetalDecoder(self._model_path, self._eos, *assets)
+        except Exception as exc:  # noqa: BLE001 — dlopen, shader compile, weights
+            log.warning("Qwen3-ASR decodes on MLX: the native Metal decoder did not start (%s)",
+                        exc)
+            return None
+        log.info("Qwen3-ASR decodes on the native Metal decoder (%s)", assets[0])
+        return decoder
+
     def set_vocabulary(self, terms: list[str]) -> None:
-        seen: set[str] = set()
-        hotwords: list[str] = []
-        for term in terms:
-            term = str(term).strip()
-            if term and len(term) <= 100 and term.casefold() not in seen:
-                seen.add(term.casefold())
-                hotwords.append(term)
-            if len(hotwords) == 24:
-                break
-        self.hotwords = hotwords
+        self.hotwords = qwen3_metal.sanitize_hotwords(terms)
+        # The server restores the previous list by assignment after a session,
+        # so compare with what the kept prefix was built from: the same terms
+        # next session reuse it, any other list drops it.
+        if self._prefix is not None and self._prefix[0] != tuple(self.hotwords):
+            self._prefix = None
 
     def _decode(
         self, audio: np.ndarray, *, had_speech: bool | None = None,
         ignore_stop_tail: bool = False,
     ) -> str:
+        if audio is None or not len(audio):
+            return ""
         audio = self._speech_only_audio(
-            audio, had_speech=had_speech, ignore_stop_tail=ignore_stop_tail)
+            qwen3_metal.finite_audio(audio), had_speech=had_speech,
+            ignore_stop_tail=ignore_stop_tail)
         if audio is None:
             return ""
         if self._model is None:
@@ -2157,18 +2231,140 @@ class Qwen3ASRBackend(WhisperBackend):
         if language is None:
             language = next((name for name in QWEN_ASR_LANGUAGES.values()
                              if name.lower() == hint), None)
-        result = self._model.generate(
-            np.asarray(audio, dtype=np.float32), language=language,
-            hotwords=list(self.hotwords),
-            max_tokens=min(8192, max(64, int(len(audio) / SAMPLE_RATE * 32))),
-        )
-        return (result.text or "").strip()
+        seconds = len(audio) / SAMPLE_RATE
+        audio = qwen3_metal.pad_to_minimum(audio)
+        # One budget for every path: a lower cap on the fast path would cut
+        # off the transcript of a clip longer than 64 s.
+        max_tokens = min(_QWEN_MAX_TOKENS, max(64, int(seconds * 32)))
+        if not self._fast or seconds > _QWEN_FAST_MAX_AUDIO_S:
+            result = self._model.generate(
+                audio, language=language, hotwords=list(self.hotwords),
+                max_tokens=max_tokens,
+            )
+            return (result.text or "").strip()
+        return self._fast_decode(audio, language, max_tokens)
+
+    def _fast_decode(self, audio: np.ndarray, language: str | None, limit: int) -> str:
+        try:
+            try:
+                return self._infer(audio, language, limit)
+            except _MetalDecodeFailed as failure:
+                log.warning("Qwen3-ASR native Metal decode failed (%s); this backend now "
+                            "decodes on MLX", failure.__cause__)
+                self._close_metal()
+                self._prefix = None
+                return self._infer(audio, language, limit)
+        except BaseException:
+            # The kept prefix KV may be partly written, or hold arrays whose
+            # evaluation failed. Never trim and reuse it after a failed decode.
+            self._prefix = None
+            raise
+
+    def _infer(self, audio: np.ndarray, language: str | None, limit: int) -> str:
+        import mlx.core as mx
+
+        m = self._model
+        language = m._language_name(language)
+        if language not in m.config.support_languages:
+            language = None
+        mel, mask, _ = m._preprocess_audio(audio)
+        inputs, cache = self._prompt(self._encode(mel, mask), language)
+        # generate() prefills every position but the last, then the last alone.
+        # One pass over all of them rounds differently in BF16 and flipped a
+        # near-tied token in 2 of 101 test decodes; this order matches it.
+        if inputs.shape[1] > 1:
+            m.model(inputs_embeds=inputs[:, :-1], cache=cache)
+            mx.eval([layer.state for layer in cache])
+            inputs = inputs[:, -1:]
+        hidden = m.model(inputs_embeds=inputs, cache=cache)[:, -1, :]
+        project = m.lm_head if m.lm_head is not None else m.model.embed_tokens.as_linear
+        token = mx.argmax(project(hidden), axis=-1)
+        decoder = self._metal_decoder
+        if decoder is None:
+            tokens = qwen3_metal.mlx_tokens(m, token, cache, limit, self._eos)
+        else:
+            first = token.item()
+            try:
+                tokens = decoder.decode(cache, first, limit)
+            except Exception as exc:  # noqa: BLE001 — any native failure falls back
+                raise _MetalDecodeFailed() from exc
+        text = m._tokenizer.decode(tokens, skip_special_tokens=True)
+        if language is None:
+            _, text = m.extract_language(text)
+        return text.strip()
+
+    def _prompt(self, features: Any, language: str | None) -> tuple[Any, list[Any]]:
+        """Embeddings still to prefill, and the KV cache to prefill them into."""
+        import mlx.core as mx
+        from mlx_audio.stt.utils import merge_hotwords
+
+        m = self._model
+        key = tuple(self.hotwords)
+        system = merge_hotwords(None, list(key))
+        ids = m._build_prompt(1, language, system)
+        split = ids.tolist()[0].index(m.config.audio_token_id)
+        embed = m.model.embed_tokens
+        suffix = embed(ids[:, split + 1:])
+        audio = features.astype(suffix.dtype)[None]
+        if not system:
+            self._prefix = None
+            return (mx.concatenate([embed(ids[:, :split]), audio, suffix], axis=1),
+                    m.make_cache())
+
+        # The causal prefix ends before the first audio token. Language follows audio.
+        prefix = self._prefix
+        if (prefix is None or prefix[0] != key or prefix[1] != split
+                or any(layer.keys is None or layer.offset < split for layer in prefix[2])):
+            cache = m.make_cache()
+            m.model(inputs_embeds=embed(ids[:, :split]), cache=cache)
+            mx.eval([layer.state for layer in cache])
+            self._prefix = prefix = key, split, cache
+        cache = prefix[2]
+        for layer in cache:
+            layer.trim(layer.offset - split)
+        return mx.concatenate([audio, suffix], axis=1), cache
+
+    def _compact_prefix(self) -> None:
+        """Cut the kept prefix KV back to the prefix itself.
+
+        A decode leaves the cache arrays as long as its whole prompt, about
+        115 KB a position; only the first `split` positions are ever reused.
+        """
+        if self._prefix is None:
+            return
+        _, split, cache = self._prefix
+        try:
+            import mlx.core as mx
+
+            if all(layer.keys.shape[2] == split for layer in cache):
+                return
+            for layer in cache:
+                # A slice shares its parent's buffer; contiguous() copies it out.
+                layer.state = [mx.contiguous(array[..., :split, :])
+                               for array in (layer.keys, layer.values)]
+            mx.eval([layer.state for layer in cache])
+        except Exception:  # noqa: BLE001 — memory hygiene must never fail a session
+            log.debug("Qwen3-ASR prefix compaction failed", exc_info=True)
+            self._prefix = None
+
+    def _release_decode_cache(self) -> None:
+        self._compact_prefix()
+        super()._release_decode_cache()
+
+    def _close_metal(self) -> None:
+        decoder, self._metal_decoder = self._metal_decoder, None
+        if decoder is not None:
+            decoder.close()
 
     def _strip_final_prompt_echo(self, text: str) -> str:
         return text.strip()
 
     def close(self) -> None:
         self.reset()
+        self._close_metal()
+        self._prefix = None
+        self._encode = None
+        self._fast = False
         self._model = None
         self._loaded = False
         self._release_decode_cache()
