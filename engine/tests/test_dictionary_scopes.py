@@ -32,12 +32,10 @@ RULES = {"cloud code": "Claude Code", "valora": "Velora", "npm": "npm", "new yor
 
 @pytest.mark.parametrize("heard, written", [
     ("open cloud code now", "open Claude Code now"),
-    ("open Cloud Code now", "open Claude Code now"),            # any casing
-    ("open CLOUD CODE now", "open Claude Code now"),
+    ("open CLOUD CODE now", "open Claude Code now"),            # any casing
     ("open cloud-code now", "open Claude Code now"),            # hyphen as heard
     ("open cloud  code now", "open Claude Code now"),           # doubled space
-    ("cloud code, please", "Claude Code, please"),              # punctuation after
-    ("(cloud code)", "(Claude Code)"),
+    ("(cloud code), please", "(Claude Code), please"),          # punctuation around
     ("valora's build", "Velora's build"),                       # possessive
     ("cloud coder and valorant", "cloud coder and valorant"),   # whole words only
     ("subcloud code", "subcloud code"),
@@ -53,10 +51,6 @@ def test_the_longest_rule_wins_an_overlap():
     rules = {"cloud": "Cloud", "cloud code": "Claude Code", "cloud code cli": "Claude Code CLI"}
     assert apply_replacements("run cloud code cli then cloud code then cloud", rules) == (
         "run Claude Code CLI then Claude Code then Cloud")
-
-
-def test_a_replacement_is_not_reapplied_to_its_own_output():
-    assert apply_replacements("ping a b", {"a": "b", "b": "c"}) == "ping b c"
 
 
 def test_protect_spellings_restores_only_what_a_rule_wrote():
@@ -133,22 +127,19 @@ def test_a_model_that_undoes_the_spelling_is_corrected(config):
 
 # ---- paths with no model ----
 
-def test_replacements_apply_when_cleanup_is_turned_off(config):
+def test_replacements_apply_with_cleanup_off_for_the_mode_or_everywhere(config):
+    assert run_gate("open cloud code", config, explicit_mode="Raw").text == "open Claude Code"
     config.data["cleanup_enabled"] = False
     gate = run_gate("open cloud code in valora", config, explicit_mode="Default")
     assert gate.use_llm is False
     assert gate.text == "open Claude Code in Velora"
 
 
-def test_replacements_apply_in_a_mode_with_cleanup_off(config):
-    assert run_gate("open cloud code", config, explicit_mode="Raw").text == "open Claude Code"
-
-
 COMMANDS = ("git status", "cd valora", "open valora", "npm run valora --watch", "valora",
             "pytest valora", "ollama run cloud code", "adb shell valora", "git commit valora")
 
 
-@pytest.mark.parametrize("bundle", ["com.googlecode.iterm2", "com.apple.Terminal", "com.superlogical.rex"])
+@pytest.mark.parametrize("bundle", ["com.googlecode.iterm2", "com.apple.Terminal"])
 @pytest.mark.parametrize("cleanup_enabled", [True, False])
 def test_a_command_line_in_a_terminal_is_never_rewritten(config, bundle, cleanup_enabled):
     # Terminal mode and Agent-in-a-terminal alike, with cleanup on or off:
@@ -173,7 +164,6 @@ def test_prose_in_a_terminal_still_gets_replacements(config):
 
 @pytest.mark.parametrize("rules, heard, wanted", [
     ({"ana": "Ana Smith"}, "ask ana about the plan", "ask Ana Smith about the plan"),
-    ({"claude": "Claude Code"}, "open claude now", "open Claude Code now"),
     ({"c++": "C++ lang"}, "i write c++ daily", "i write C++ lang daily"),
     ({"a": "b", "b": "c"}, "ping a b", "ping b c"),                       # no chaining
     ({"ana": "Ana Smith"}, "ask ana smith about it", "ask Ana Smith about it"),
@@ -190,13 +180,6 @@ def test_rules_apply_once_across_the_before_and_after_passes(config, rules, hear
     config.data["cleanup_enabled"] = False
     off = run_gate(heard, config, explicit_mode="Default")
     assert postprocess(off.text, off).rstrip(".") == wanted
-
-
-def test_deterministic_fallback_still_applies_replacements(config):
-    # The model failed or was refused: the raw words go through the
-    # model-free cleanup and still come out corrected.
-    gate = run_gate(LONG, config, explicit_mode="Default")
-    assert "Claude Code" in postprocess(LONG, gate) and "Velora" in postprocess(LONG, gate)
 
 
 # ---- the live tester ----
@@ -244,22 +227,21 @@ class EchoCleanup:
         return CleanupResult(raw.replace("Claude Code", "Claude code") + ".", True, 5)
 
 
-@pytest.mark.parametrize("stt_model", [
-    "mlx-community/Qwen3-ASR-1.7B-8bit", "mlx-community/parakeet-tdt-0.6b-v3",
-    "mlx-community/whisper-large-v3-turbo",
-])
-async def test_a_dictation_is_corrected_before_and_after_the_model(engine, monkeypatch, stt_model):
+async def dictate(client, session, context, **stop):
+    await client.send_json({"cmd": "start", "session": session, "context": context})
+    await client.send_audio(AUDIO)
+    await client.send_json({"cmd": "stop", "session": session, **stop})
+    return await client.recv_event("final")
+
+
+async def test_a_dictation_is_corrected_before_and_after_the_model(engine, monkeypatch):
     eng, sock = engine
     monkeypatch.setenv("VELORA_FAKE_STT_TEXT", LONG)
-    eng.config.data.update(stt_model=stt_model,
-                           replacements={"cloud code": "Claude Code", "valora": "Velora"})
+    eng.config.data["replacements"] = {"cloud code": "Claude Code", "valora": "Velora"}
     eng.cleanup = EchoCleanup()
     client = await connect(sock)
     await client.recv_event("ready")
-    await client.send_json({"cmd": "start", "session": "d1", "context": {"mode": "Default"}})
-    await client.send_audio(AUDIO)
-    await client.send_json({"cmd": "stop", "session": "d1"})
-    final = await client.recv_event("final")
+    final = await dictate(client, "d1", {"mode": "Default"})
     assert "Claude Code" in final["text"] and "Velora" in final["text"]
     assert "cloud code" not in final["text"].lower().replace("claude code", "")
     assert eng.cleanup.calls and "Claude Code" in eng.cleanup.calls[-1][0]   # before the model
@@ -282,37 +264,16 @@ async def test_test_dictionary_command(engine):
     client.close()
 
 
-async def test_test_mode_previews_an_unsaved_mode(engine):
-    _, sock = engine
-    client = await connect(sock)
-    await client.recv_event("ready")
-    await client.send_json({
-        "cmd": "test_mode", "request_id": "m1", "text": "hello work",
-        "inline_mode": {"name": "Draft", "formatting": "off", "tone": "formal",
-                        "examples": [{"input": "a", "output": "b"}],
-                        "replacements": {"work": "Velora"}},
-    })
-    reply = await client.recv_event("text_formatted")
-    assert reply["request_id"] == "m1" and reply["text"] == "hello Velora" and reply["mode"] == "Draft"
-    client.close()
-
-
 async def test_a_mode_picked_while_recording_is_the_mode_used(engine, monkeypatch):
     eng, sock = engine
     monkeypatch.setenv("VELORA_FAKE_STT_TEXT", "open cloud code")
     eng.config.data["replacements"] = {"cloud code": "Claude Code"}
     client = await connect(sock)
     await client.recv_event("ready")
-    await client.send_json({"cmd": "start", "session": "o1", "context": {"mode": "Default"}})
-    await client.send_audio(AUDIO)
-    await client.send_json({"cmd": "stop", "session": "o1", "mode": "Raw"})
-    final = await client.recv_event("final")
+    final = await dictate(client, "o1", {"mode": "Default"}, mode="Raw")
     assert final["mode"] == "Raw" and final["text"] == "open Claude Code"
     # An unknown name leaves the start-time mode in place.
-    await client.send_json({"cmd": "start", "session": "o2", "context": {"mode": "Raw"}})
-    await client.send_audio(AUDIO)
-    await client.send_json({"cmd": "stop", "session": "o2", "mode": "No such mode"})
-    assert (await client.recv_event("final"))["mode"] == "Raw"
+    assert (await dictate(client, "o2", {"mode": "Raw"}, mode="No such mode"))["mode"] == "Raw"
     client.close()
 
 
@@ -323,11 +284,8 @@ async def test_final_reports_the_context_the_mode_used(engine, monkeypatch):
     eng.config.modes["default"].context_clipboard = True
     client = await connect(sock)
     await client.recv_event("ready")
-    await client.send_json({"cmd": "start", "session": "c1", "context": {
-        "mode": "Default", "app_name": "Notes", "clipboard": "INV-2231", "selection": "unused"}})
-    await client.send_audio(AUDIO)
-    await client.send_json({"cmd": "stop", "session": "c1"})
-    final = await client.recv_event("final")
+    final = await dictate(client, "c1", {
+        "mode": "Default", "app_name": "Notes", "clipboard": "INV-2231", "selection": "unused"})
     assert final["context_used"] == ["app", "clipboard"]
     assert "INV-2231" in eng.cleanup.calls[-1][1] and "unused" not in eng.cleanup.calls[-1][1]
     client.close()

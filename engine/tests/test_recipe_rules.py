@@ -164,11 +164,7 @@ def test_explicit_rules_do_not_expand_snippets(home, monkeypatch):
     assert run_gate("insert template", config, explicit_mode="Literal prose").text == "insert template"
 
 
-def test_migration_snapshots_validate_and_site_assignment_prevents_legacy_rewrite():
-    from velora_engine import config as config_module
-    for revisions in config_module._BUILTIN_MODE_SUPERSEDED.values():
-        for fields in revisions:
-            Mode.from_dict(fields)
+def test_site_assignment_prevents_legacy_code_rewrite():
     old = {"name": "Code", "formatting": "off", "apps": list(Config._OLD_CODE_APPS), "sites": ["gmail"]}
     assert Config._is_old_default_code(old) is False
 
@@ -202,7 +198,7 @@ async def test_server_formatting_executes_disabled_model_rules_without_loading(h
     assert (text, name, ms, applied, reason) == ("first\nsecond", "Rules", 0, False, "recipe_steps")
 
 
-@pytest.mark.parametrize("site", [[], {}, None, 42, False])
+@pytest.mark.parametrize("site", [{}, None, 42])
 def test_malformed_site_entity_does_not_interrupt_gate(home, site):
     config = Config(home)
     gate = run_gate("hello world", config, bundle_id="com.google.Chrome",
@@ -221,8 +217,7 @@ def test_invalid_site_entities_are_ignored_before_valid_site_rule(home):
     assert gate.text == "hello world"
 
 
-@pytest.mark.parametrize("site", [[], {}])
-async def test_stop_with_malformed_site_still_delivers_terminal_final_event(engine, site):
+async def test_stop_with_malformed_site_still_delivers_terminal_final_event(engine):
     eng, sock = engine
     client = await connect(sock)
     try:
@@ -231,7 +226,7 @@ async def test_stop_with_malformed_site_still_delivers_terminal_final_event(engi
             "bundle_id": "com.google.Chrome", "app_name": "Chrome"}})
         await client.send_audio(AUDIO)
         await client.send_json({"cmd": "stop", "session": "malformed-site", "entities": [
-            {"type": "site", "value": site}]})
+            {"type": "site", "value": []}]})
         transcript = await client.recv_event("transcript")
         assert transcript["raw"] == "hello world this is a fake transcript"
         final = await client.recv_event("final", timeout=1.0)

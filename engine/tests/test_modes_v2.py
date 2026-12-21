@@ -223,12 +223,6 @@ def test_rewrite_guard_bounds_length(source, output, tripped):
 
 # ---- Agent in a terminal keeps the command contract ----
 
-def test_agent_in_a_terminal_leaves_a_short_command_alone(config):
-    gate = run_gate("git rebase dash dash interactive", config, bundle_id="com.mitchellh.ghostty")
-    assert gate.mode.name == "Agent" and gate.use_llm is False
-    assert gate.text == "git rebase dash dash interactive"
-
-
 def test_agent_in_a_terminal_cleans_prose_with_command_safety(config):
     gate = run_gate(LONG, config, bundle_id="com.superlogical.rex")
     assert gate.mode.name == "Agent" and gate.use_llm is True

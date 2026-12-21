@@ -3,6 +3,7 @@
 import asyncio
 
 import numpy as np
+import pytest
 
 from test_server import connect, engine  # noqa: F401
 from velora_engine import text_formatting
@@ -31,14 +32,14 @@ async def test_inline_preview_does_not_replace_live_modes(engine):
     client = await connect(sock)
     await client.recv_event("ready")
     modes = dict(eng.config.modes)
-    await client.send_json({
-        "cmd": "format_text", "request_id": "inline", "text": "hello work",
-        "inline_mode": {"name": "Unsaved preview", "formatting": "off",
-                        "replacements": {"work": "Velora"}},
-    })
-    result = await client.recv_event("text_formatted")
-    assert result["mode"] == "Unsaved preview"
-    assert result["text"] == "hello Velora"
+    inline = {"name": "Unsaved preview", "formatting": "off", "tone": "formal",
+              "examples": [{"input": "a", "output": "b"}], "replacements": {"work": "Velora"}}
+    for cmd in ("format_text", "test_mode"):  # the mode editor's "Try it" is the same command
+        await client.send_json({"cmd": cmd, "request_id": cmd, "text": "hello work",
+                                "inline_mode": inline})
+        result = await client.recv_event("text_formatted")
+        assert (result["request_id"], result["mode"], result["text"]) == (
+            cmd, "Unsaved preview", "hello Velora")
     assert eng.config.modes == modes
     assert eng.config.mode_by_name("Unsaved preview") is None
 
@@ -109,12 +110,8 @@ def test_preview_snapshot_and_size_guards(home):
     config.data["language"] = "hi"
     assert snapshot.language == "en"
     assert snapshot.data is not config.data
-    try:
+    with pytest.raises(ValueError, match="60,000"):
         text_formatting.preview_input({"request_id": "large", "text": "x" * 60_001}, config)
-    except ValueError as error:
-        assert "60,000" in str(error)
-    else:
-        raise AssertionError("oversized source was accepted")
 
 
 async def test_display_only_preview_does_not_request_stream_insertion(engine):
