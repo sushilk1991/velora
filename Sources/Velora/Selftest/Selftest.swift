@@ -11340,30 +11340,18 @@ enum Selftest {
     /// The Modes studio is a rail beside one open mode: it always opens a
     /// mode, a switch saves the edit first, and Delete lands on the first.
     private static func testModesPaneNavigation() {
-        let directory = FileManager.default.temporaryDirectory
-            .appendingPathComponent("velora-modes-pane-\(UUID().uuidString)")
-        try! FileManager.default.createDirectory(
-            at: directory, withIntermediateDirectories: true)
-        defer { try? FileManager.default.removeItem(at: directory) }
-
+        let directory = scratchDirectory("modes-pane")
         // What Velora ships, so the list doesn't depend on the checkout.
-        let stock = directory.appendingPathComponent("stock", isDirectory: true)
-        try! FileManager.default.createDirectory(at: stock, withIntermediateDirectories: true)
-        for name in ["Default", "Email", "Raw", "Code"] {
-            try! Data(#"{"name":"\#(name)","prompt":"Stock","formatting":"light","apps":[],"vocabulary":[],"replacements":{}}"#.utf8)
-                .write(to: stock.appendingPathComponent("\(name.lowercased()).json"))
-        }
-
+        let stock = modesWrite(directory.appendingPathComponent("stock"), Dictionary(uniqueKeysWithValues:
+            ["Default", "Email", "Raw", "Code"].map { ($0.lowercased(), modesJSON($0, prompt: "Stock")) }))
         let vm = ModesViewModel(supervisor: nil, directory: directory, packagedDirectory: stock)
-        expect(vm.selectedName == "Default" && vm.hasSelection,
-               "Modes opens on the first mode, never an empty canvas")
+        expect(vm.selectedName == "Default" && vm.hasSelection, "Modes opens on the first mode, never an empty canvas")
         expect(vm.modes.map(\.name) == ["Default", "Code", "Email", "Raw"],
                "the list shows every mode Velora ships before any file exists")
         let rest = vm.modes.dropFirst().map(\.name)
         expect(vm.modes.first?.name == Mode.defaultName
                    && rest == rest.sorted { $0.localizedCaseInsensitiveCompare($1) == .orderedAscending },
                "Default, the fallback, leads the list; the rest run A to Z")
-
         // Opening another mode saves the edit first: no dialog, nothing lost.
         vm.requestSelect(modeID(vm, "Email"))
         expect(vm.selectedName == "Email", "a row opens that mode's editor")
@@ -11371,21 +11359,15 @@ enum Selftest {
         vm.draft.prompt = "Edited"
         expect(vm.isDirty && vm.requestSelect(modeID(vm, "Code")) && vm.selectedName == "Code",
                "a row opens even with an edit pending")
-        expect((try? String(contentsOf: directory.appendingPathComponent("email.json"), encoding: .utf8))?
-                   .contains("Edited") == true,
-               "the switch saved the edit to email.json")
-
+        expect(modesRead(directory, "email")?["prompt"] as? String == "Edited", "the switch saved the edit to email.json")
         // Revert restores the mode as it was when its editor opened.
         vm.requestSelect(modeID(vm, "Email"))
         vm.draft.prompt = "Typed after opening"
         vm.draft.formatting = "off"
         expect(vm.canRevert, "an edited mode can be reverted")
         vm.revert()
-        expect(vm.draft.prompt == "Edited" && vm.draft.formatting == "light" && !vm.isDirty
-                   && !vm.canRevert,
+        expect(vm.draft.prompt == "Edited" && vm.draft.formatting == "light" && !vm.isDirty && !vm.canRevert,
                "Revert puts back what was open, and saves it")
-
-        // A new mode joins the rail, saves, and Delete falls back to the first.
         vm.create(from: ModeTemplate.all[0].mode)
         vm.save()
         let created = vm.selectedID
@@ -11395,70 +11377,47 @@ enum Selftest {
         expect(vm.selectedName == "Default" && !vm.modes.contains { $0.id == created },
                "Delete removes the mode and opens the first")
         vm.park()
-
         ModesViewModel.requestOpen("Email")
-        expect(ModesViewModel(supervisor: nil, directory: directory, packagedDirectory: stock).selectedName == "Email",
-               "a requested mode opens the next pane on that mode")
-        expect(ModesViewModel(supervisor: nil, directory: directory, packagedDirectory: stock).selectedName == "Default",
-               "the open request is one-shot")
-
-        let email = Mode(
-            name: "Email", prompt: "", formatting: "full",
-            apps: ["com.apple.Mail"], vocabulary: [], replacements: [])
-        expect(email.countSummary == "1 app", "a rail row counts the apps")
-        let raw = Mode(
-            name: "Raw", prompt: "", formatting: "off",
-            apps: [], vocabulary: [], replacements: [])
-        expect(raw.countSummary == "No apps or sites", "a rail row says when a mode has no rules")
-        let code = Mode(
-            name: "Code", prompt: "", formatting: "light",
-            apps: ["dev.zed.Zed", "com.todesktop.230313mzl4w4u92"], vocabulary: [], replacements: [],
-            sites: ["github.com", "gitlab.com"])
-        expect(code.countSummary == "2 apps · 2 sites", "a rail row counts apps, then sites")
-        let siteOnly = Mode(
-            name: "Chat", prompt: "", formatting: "light",
-            apps: [], vocabulary: [], replacements: [], sites: ["claude.ai"])
-        expect(siteOnly.countSummary == "1 site", "a rail row counts one site")
-        let fallback = Mode(
-            name: "Default", prompt: "", formatting: "full",
-            apps: [], vocabulary: [], replacements: [])
-        expect(fallback.countSummary == "Everywhere else",
-               "Default's row says it is the fallback, not that it has no rules")
-
+        func reopened() -> String? {
+            ModesViewModel(supervisor: nil, directory: directory, packagedDirectory: stock).selectedName
+        }
+        expect(reopened() == "Email", "a requested mode opens the next pane on that mode")
+        expect(reopened() == "Default", "the open request is one-shot")
+        // A rail row counts apps, then sites; Default's row says it is the fallback.
+        let summaries: [((name: String, apps: [String], sites: [String]), String)] = [
+            (("Email", ["com.apple.Mail"], []), "1 app"),
+            (("Raw", [], []), "No apps or sites"),
+            (("Code", ["dev.zed.Zed", "com.todesktop.230313mzl4w4u92"], ["github.com", "gitlab.com"]), "2 apps · 2 sites"),
+            (("Chat", [], ["claude.ai"]), "1 site"),
+            (("Default", [], []), "Everywhere else"),
+        ]
+        expectTable("rail row summary", summaries) {
+            Mode(name: $0.name, prompt: "", formatting: "light", apps: $0.apps, vocabulary: [], replacements: [],
+                 sites: $0.sites).countSummary
+        }
         // App rows never show a bundle ID: the installed name, else a known
-        // name, else the ID's last part as words.
-        expect(Mode.applicationName(for: "com.todesktop.230313mzl4w4u92", installedName: "Cursor") == "Cursor",
-               "an installed app shows its own name")
-        expect(Mode.applicationName(for: "com.microsoft.VSCode", installedName: nil) == "Visual Studio Code",
-               "a known app that isn't installed shows its name")
-        expect(Mode.applicationName(for: "COM.SUBLIMETEXT.3", installedName: nil) == "Sublime Text 3",
-               "known names match bundle IDs case-insensitively")
-        expect(Mode.applicationName(for: "com.example.my-tool", installedName: nil) == "My Tool",
-               "an unknown app's ID reads as words")
-
+        // name (any case), else the ID's last part as words.
+        let appNames: [((id: String, installed: String?), String)] = [
+            (("com.todesktop.230313mzl4w4u92", "Cursor"), "Cursor"),
+            (("com.microsoft.VSCode", nil), "Visual Studio Code"),
+            (("COM.SUBLIMETEXT.3", nil), "Sublime Text 3"),
+            (("com.example.my-tool", nil), "My Tool"),
+        ]
+        expectTable("app row name", appNames) { Mode.applicationName(for: $0.id, installedName: $0.installed) }
         // A mode Velora ships resets to its packaged file instead of
         // deleting: the engine reinstalls a deleted one on its next reload.
-        let packaged = directory.appendingPathComponent("packaged", isDirectory: true)
-        let userModes = directory.appendingPathComponent("user", isDirectory: true)
-        for folder in [packaged, userModes] {
-            try! FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
-        }
-        try! Data(#"{"name":"Code","prompt":"Stock","formatting":"light","apps":["dev.zed.Zed"],"vocabulary":[],"replacements":{}}"#.utf8)
-            .write(to: packaged.appendingPathComponent("code.json"))
-        try! Data(#"{"name":"Code","prompt":"Mine","formatting":"full","apps":[],"vocabulary":[],"replacements":{}}"#.utf8)
-            .write(to: userModes.appendingPathComponent("code.json"))
-        try! Data(#"{"name":"Banter","prompt":"","formatting":"light","apps":[],"vocabulary":[],"replacements":{}}"#.utf8)
-            .write(to: userModes.appendingPathComponent("banter.json"))
+        let packaged = modesWrite(directory.appendingPathComponent("packaged"),
+                                  ["code": modesJSON("Code", prompt: "Stock", apps: ["dev.zed.Zed"])])
+        let userModes = modesWrite(directory.appendingPathComponent("user"), [
+            "code": modesJSON("Code", prompt: "Mine", formatting: "full"), "banter": modesJSON("Banter")])
         let shipped = ModesViewModel(supervisor: nil, directory: userModes, packagedDirectory: packaged)
         shipped.requestSelect(modeID(shipped, "Banter"))
-        expect(!shipped.resetsToDefault && shipped.canDelete,
-               "a mode the user made has no default; it deletes")
+        expect(!shipped.resetsToDefault && shipped.canDelete, "a mode the user made has no default; it deletes")
         shipped.requestSelect(modeID(shipped, "Code"))
         expect(shipped.resetsToDefault && shipped.canReset && !shipped.isAtDefault,
                "an edited mode Velora ships offers Reset to Default")
         shipped.delete()
-        expect(!shipped.canDelete && shipped.selectedName == "Code"
-                   && FileManager.default.fileExists(atPath: userModes.appendingPathComponent("code.json").path),
+        expect(!shipped.canDelete && shipped.selectedName == "Code" && modesRead(userModes, "code") != nil,
                "a mode Velora ships never deletes")
         shipped.resetToDefault()
         let restored = Mode.loadAll(from: userModes).first { $0.name == "Code" }
@@ -11466,7 +11425,6 @@ enum Selftest {
                    && shipped.draft.apps == ["dev.zed.Zed"] && restored?.prompt == "Stock",
                "Reset to Default restores the shipped file and keeps its editor open")
         expect(shipped.isAtDefault && !shipped.canReset, "a mode at its default has nothing to reset")
-
         // A shipped mode keeps its name. Renaming Code wrote coding.json while
         // the engine reinstalled code.json, and both claimed the same apps.
         shipped.draft.name = "Coding"
@@ -11476,18 +11434,15 @@ enum Selftest {
                "renaming a mode Velora ships is refused; Duplicate makes your own")
         shipped.saveError = nil
         shipped.select(modeID(shipped, "Code"))
-
         // Duplicate copies how a mode writes, not its apps: each app activates
         // one mode, so a copy holding Code's apps could never be saved.
         shipped.duplicate()
-        expect(shipped.selectedName == "Code Copy" && shipped.draft.prompt == "Stock"
-                   && shipped.draft.apps.isEmpty,
+        expect(shipped.selectedName == "Code Copy" && shipped.draft.prompt == "Stock" && shipped.draft.apps.isEmpty,
                "Duplicate copies the writing and leaves the apps with the original")
         shipped.save()
         expect(shipped.saveError == nil && !shipped.isDirty
                    && Mode.loadAll(from: userModes).contains { $0.name == "Code Copy" },
                "a duplicate saves, and Save has nothing left to do")
-
         // Leaving the pane saves the edit and goes; a draft that can't be
         // saved doesn't hold the switch, it is parked for Quit to ask about.
         expect(shipped.requestLeave {}, "a saved mode lets the pane switch straight away")
@@ -11499,15 +11454,37 @@ enum Selftest {
         expect(shipped.requestLeave {} && shipped.isDirty && shipped.saveError == "Give the mode a name.",
                "a draft that can't be saved still lets the pane switch, and says why")
         shipped.revert()
-        expect(shipped.draft.name == "Code Copy" && shipped.saveError == nil && !shipped.isDirty,
-               "Revert drops it")
-
+        expect(shipped.draft.name == "Code Copy" && shipped.saveError == nil && !shipped.isDirty, "Revert drops it")
         // Without the engine's files a shipped mode still never deletes (the
         // engine would reinstall it); Reset waits for a file to restore.
         let unpackaged = ModesViewModel(supervisor: nil, directory: userModes, packagedDirectory: nil)
         unpackaged.requestSelect(modeID(unpackaged, "Code"))
         expect(unpackaged.resetsToDefault && !unpackaged.canReset && !unpackaged.canDelete,
                "a shipped mode is known by name when its packaged file is missing")
+    }
+
+    /// A mode file's JSON, as the engine writes it.
+    private static func modesJSON(
+        _ name: String, prompt: String = "", formatting: String = "light", apps: [String] = []
+    ) -> String {
+        let list = apps.map { "\"\($0)\"" }.joined(separator: ",")
+        return #"{"name":"\#(name)","prompt":"\#(prompt)","formatting":"\#(formatting)","apps":[\#(list)],"vocabulary":[],"replacements":{}}"#
+    }
+
+    /// Creates `folder` and writes each value to `<stem>.json` in it.
+    @discardableResult
+    private static func modesWrite(_ folder: URL, _ files: [String: String]) -> URL {
+        try! FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        for (stem, json) in files {
+            try! Data(json.utf8).write(to: folder.appendingPathComponent("\(stem).json"))
+        }
+        return folder
+    }
+
+    /// `<stem>.json` in `folder` as a JSON object; nil when missing or not JSON.
+    private static func modesRead(_ folder: URL, _ stem: String) -> [String: Any]? {
+        (try? Data(contentsOf: folder.appendingPathComponent("\(stem).json")))
+            .flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] }
     }
 
     /// The Modes review round: every way out of an unsaved mode asks, and
@@ -11517,95 +11494,70 @@ enum Selftest {
     ///     user/      code (Zed)  email  work (VS Code)
     private static func testModesReviewFixes() {
         let fm = FileManager.default
-        let root = fm.temporaryDirectory
-            .appendingPathComponent("velora-modes-review-\(UUID().uuidString)")
-        let packaged = root.appendingPathComponent("packaged", isDirectory: true)
-        let user = root.appendingPathComponent("user", isDirectory: true)
-        for folder in [packaged, user] {
-            try! fm.createDirectory(at: folder, withIntermediateDirectories: true)
-        }
-        defer { try? fm.removeItem(at: root) }
-
-        func write(_ json: String, _ folder: URL, _ stem: String) {
-            try! Data(json.utf8).write(to: folder.appendingPathComponent("\(stem).json"))
-        }
-        write(#"{"name":"Code","prompt":"Stock","formatting":"light","apps":["dev.zed.Zed","com.microsoft.VSCode"],"vocabulary":[],"replacements":{}}"#, packaged, "code")
-        write(#"{"name":"Default","prompt":"Clean","formatting":"light","apps":[],"vocabulary":[],"replacements":{}}"#, packaged, "default")
-        write(#"{"name":"Email","prompt":"Mail","formatting":"full","apps":["com.apple.mail"],"vocabulary":[],"replacements":{}}"#, packaged, "email")
-        write(#"{"name":"Terminal","prompt":"Shell","formatting":"off","apps":["com.apple.Terminal"],"vocabulary":[],"replacements":{}}"#, packaged, "terminal")
-        write(#"{"name":"Code","prompt":"Mine","formatting":"full","apps":["dev.zed.Zed"],"vocabulary":[],"replacements":{}}"#, user, "code")
-        write(#"{"name":"Email","prompt":"Mail","formatting":"full","apps":["com.apple.mail"],"vocabulary":[],"replacements":{}}"#, user, "email")
-        write(#"{"name":"Work","prompt":"","formatting":"light","apps":["com.microsoft.VSCode"],"vocabulary":[],"replacements":{}}"#, user, "work")
-
-        func fileURL(_ stem: String) -> URL {
-            user.appendingPathComponent("\(stem).json")
-        }
-        func onDisk(_ stem: String) -> [String: Any]? {
-            guard let data = try? Data(contentsOf: fileURL(stem)) else {
-                return nil
-            }
-            return (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
-        }
+        let root = scratchDirectory("modes-review")
+        let packaged = modesWrite(root.appendingPathComponent("packaged"), [
+            "code": modesJSON("Code", prompt: "Stock", apps: ["dev.zed.Zed", "com.microsoft.VSCode"]),
+            "default": modesJSON("Default", prompt: "Clean"),
+            "email": modesJSON("Email", prompt: "Mail", formatting: "full", apps: ["com.apple.mail"]),
+            "terminal": modesJSON("Terminal", prompt: "Shell", formatting: "off", apps: ["com.apple.Terminal"]),
+        ])
+        let user = modesWrite(root.appendingPathComponent("user"), [
+            "code": modesJSON("Code", prompt: "Mine", formatting: "full", apps: ["dev.zed.Zed"]),
+            "email": modesJSON("Email", prompt: "Mail", formatting: "full", apps: ["com.apple.mail"]),
+            "work": modesJSON("Work", apps: ["com.microsoft.VSCode"]),
+        ])
+        func fileURL(_ stem: String) -> URL { user.appendingPathComponent("\(stem).json") }
+        func prompt(_ stem: String) -> String? { modesRead(user, stem)?["prompt"] as? String }
         /// The modes on disk that claim `bundleID`, by name.
         func owners(_ bundleID: String) -> [String] {
             let files = (try? fm.contentsOfDirectory(at: user, includingPropertiesForKeys: nil)) ?? []
             return files.filter { $0.pathExtension == "json" }.compactMap { url -> String? in
-                let stem = url.deletingPathExtension().lastPathComponent
-                guard let mode = onDisk(stem),
+                guard let mode = modesRead(user, url.deletingPathExtension().lastPathComponent),
                       let apps = mode["apps"] as? [String],
                       apps.contains(where: { $0.caseInsensitiveCompare(bundleID) == .orderedSame })
-                else {
-                    return nil
-                }
+                else { return nil }
                 return mode["name"] as? String
             }.sorted()
         }
-
+        func setWritable(_ writable: Bool) {
+            try! fm.setAttributes([.posixPermissions: writable ? 0o755 : 0o555], ofItemAtPath: user.path)
+        }
         // The list is what the engine installs: the packaged set, Terminal
         // included, never a hard-coded template list.
         let vm = ModesViewModel(supervisor: nil, directory: user, packagedDirectory: packaged)
         expect(vm.modes.map(\.name) == ["Default", "Code", "Email", "Terminal", "Work"],
                "the Modes list folds in every packaged mode, Terminal included, and nothing else")
-
         // Reset never re-claims an app another mode took since.
         vm.requestSelect(modeID(vm, "Code"))
         expect(vm.resetNotes == ["Visual Studio Code stays in Work."],
                "Reset to Default names each app another mode now owns")
         vm.resetToDefault()
-        expect(owners("com.microsoft.VSCode") == ["Work"],
-               "after Reset an app has exactly one owner on disk")
-        expect(onDisk("code")?["prompt"] as? String == "Stock"
-                   && onDisk("code")?["apps"] as? [String] == ["dev.zed.Zed"],
+        expect(owners("com.microsoft.VSCode") == ["Work"], "after Reset an app has exactly one owner on disk")
+        expect(prompt("code") == "Stock" && modesRead(user, "code")?["apps"] as? [String] == ["dev.zed.Zed"],
                "Reset restores the packaged mode, less the apps other modes kept")
-        expect(vm.isAtDefault && !vm.canReset,
-               "a reset mode reads as at its default, with nothing left to reset")
-
+        expect(vm.isAtDefault && !vm.canReset, "a reset mode reads as at its default, with nothing left to reset")
         // A Reset that can't write says so.
         vm.draft.prompt = "Mine again"
         vm.save()
-        try! fm.setAttributes([.posixPermissions: 0o555], ofItemAtPath: user.path)
+        setWritable(false)
         vm.resetToDefault()
-        try! fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: user.path)
-        expect(vm.saveError != nil && onDisk("code")?["prompt"] as? String == "Mine again",
+        setWritable(true)
+        expect(vm.saveError != nil && prompt("code") == "Mine again",
                "a failed Reset write reports saveError and leaves the file alone")
         vm.saveError = nil
         vm.revert()
         expect(vm.saveError == nil && !vm.isDirty, "Revert after a failed Reset leaves a clean editor")
-
         // Duplicate copies the edit as typed, once it is saved.
         vm.requestSelect(modeID(vm, "Work"))
         vm.draft.prompt = "Edited work"
         expect(vm.flush(), "a valid edit saves when the mode is left")
         vm.duplicate()
-        expect(onDisk("work")?["prompt"] as? String == "Edited work"
-                   && vm.selectedName == "Work Copy" && vm.draft.prompt == "Edited work",
+        expect(prompt("work") == "Edited work" && vm.selectedName == "Work Copy" && vm.draft.prompt == "Edited work",
                "Duplicate copies the saved edit into a new mode")
-        expect(vm.flush() && onDisk("work-copy")?["prompt"] as? String == "Edited work",
-               "the copy is saved too")
+        expect(vm.flush() && prompt("work-copy") == "Edited work", "the copy is saved too")
         vm.delete()
         expect(!fm.fileExists(atPath: fileURL("work-copy").path) && vm.selectedName == "Default",
                "deleting the copy leaves Work alone and opens the first mode")
-
         // Delete removes the open mode's file, whatever its draft is named.
         for name in ["Banter", "Other"] {
             vm.create(from: ModeTemplate.all[0].mode)
@@ -11615,12 +11567,9 @@ enum Selftest {
         vm.requestSelect(modeID(vm, "Banter"))
         vm.draft.name = "Other"
         vm.delete()
-        expect(!fm.fileExists(atPath: fileURL("banter").path)
-                   && fm.fileExists(atPath: fileURL("other").path)
-                   && vm.modes.contains { $0.name == "Other" }
-                   && !vm.modes.contains { $0.name == "Banter" },
+        expect(!fm.fileExists(atPath: fileURL("banter").path) && fm.fileExists(atPath: fileURL("other").path)
+                   && vm.modes.contains { $0.name == "Other" } && !vm.modes.contains { $0.name == "Banter" },
                "Delete goes by the selected mode, not the name typed into its draft")
-
         // Names collide by file stem: "Email!" is email.json too.
         let emailBytes = try? Data(contentsOf: fileURL("email"))
         vm.create(from: ModeTemplate.all[0].mode)
@@ -11629,7 +11578,6 @@ enum Selftest {
         expect(vm.saveError != nil && (try? Data(contentsOf: fileURL("email"))) == emailBytes,
                "a name that shares another mode's file stem is refused, and the file is untouched")
         vm.delete()
-
         // A blank name is refused by save() itself, so a switch can't write
         // one either: the editor stays open on the draft, with its reason.
         vm.create(from: ModeTemplate.all[0].mode)
@@ -11639,17 +11587,13 @@ enum Selftest {
                    && vm.selectedID == heldID && !fm.fileExists(atPath: fileURL("mode").path),
                "a switch refuses a blank name and keeps the editor open")
         vm.delete()
-
-        // The conflict names the app, never its bundle ID.
         vm.requestSelect(modeID(vm, "Other"))
         vm.draft.apps = ["com.microsoft.VSCode"]
         vm.save()
-        expect(vm.saveError?.contains("Visual Studio Code") == true
-                   && vm.saveError?.contains("com.microsoft.VSCode") == false,
+        expect(vm.saveError?.contains("Visual Studio Code") == true && vm.saveError?.contains("com.microsoft.VSCode") == false,
                "an app conflict names the app, not its bundle ID")
         vm.revert()
         expect(vm.saveError == nil && vm.draft.apps.isEmpty, "Revert drops the conflicting app")
-
         // Without the packaged files, every name Velora ships stays reserved.
         let bare = ModesViewModel(supervisor: nil, directory: user, packagedDirectory: nil)
         bare.create(from: ModeTemplate.all[0].mode)
@@ -11661,32 +11605,24 @@ enum Selftest {
         bare.requestSelect(modeID(bare, "Code"))
         expect(bare.selectedName == "Code" && bare.resetsToDefault && !bare.canReset,
                "Reset waits for a packaged file to restore")
-
         // The packaged folder is read where it ships: never through
         // locateEngine(), which re-syncs the engine under the running one.
         let resources = root.appendingPathComponent("Resources", isDirectory: true)
-        let bundled = resources.appendingPathComponent(
-            "engine/src/velora_engine/modes_builtin", isDirectory: true)
+        let bundled = resources.appendingPathComponent("engine/src/velora_engine/modes_builtin", isDirectory: true)
         let override = root.appendingPathComponent("override", isDirectory: true)
         for folder in [bundled, override.appendingPathComponent("src/velora_engine/modes_builtin")] {
             try! fm.createDirectory(at: folder, withIntermediateDirectories: true)
         }
-        expect(Mode.findPackagedModes(
-                environment: [:], resources: resources, bakedEngine: nil, repoRoot: nil)?
-                .standardizedFileURL == bundled.standardizedFileURL,
+        func packagedModes(_ environment: [String: String], _ resources: URL?) -> URL? {
+            Mode.findPackagedModes(environment: environment, resources: resources, bakedEngine: nil, repoRoot: nil)
+        }
+        expect(packagedModes([:], resources)?.standardizedFileURL == bundled.standardizedFileURL,
                "a bundled app reads its packaged modes in place")
-        expect(Mode.findPackagedModes(
-                environment: ["VELORA_ENGINE_DIR": override.path], resources: resources,
-                bakedEngine: nil, repoRoot: nil)?.path.hasPrefix(override.path) == true,
+        expect(packagedModes(["VELORA_ENGINE_DIR": override.path], resources)?.path.hasPrefix(override.path) == true,
                "VELORA_ENGINE_DIR wins, as it does for the engine")
-        expect(Mode.findPackagedModes(
-                environment: [:], resources: nil, bakedEngine: nil, repoRoot: nil) == nil,
-               "no engine anywhere means no packaged modes")
-
-        // Every route into another pane asks the open Modes pane first, which
-        // saves its edit and lets it through:
-        // the sidebar, ⌘1–⌘5, Open Velora and deep links all end in
-        // `request` (MainWindowController.show(selecting:)).
+        expect(packagedModes([:], nil) == nil, "no engine anywhere means no packaged modes")
+        // Every route into another pane (sidebar, ⌘1–⌘5, Open Velora, deep
+        // links) ends in `request`, which asks the open Modes pane first.
         let selection = MainWindowSelection()
         selection.pane = .modes
         selection.openModes = vm
@@ -11696,30 +11632,28 @@ enum Selftest {
         selection.pane = .modes
         vm.draft.prompt = "Route edit"
         selection.request(.dictionary)
-        expect(selection.current == .dictionary && onDisk("work")?["prompt"] as? String == "Route edit",
+        expect(selection.current == .dictionary && prompt("work") == "Route edit",
                "a route saves the open edit, then switches")
-
         // Quit saves what autosave has not yet, and asks only about a draft
         // that can't be saved: the open one, and one parked when the pane closed.
         vm.draft.prompt = "Quit edit"
         var asked: [String] = []
         expect(ModesViewModel.settleBeforeQuit(open: vm) { asked.append($0); return .cancel } == .quit
-                   && asked.isEmpty && onDisk("work")?["prompt"] as? String == "Quit edit",
+                   && asked.isEmpty && prompt("work") == "Quit edit",
                "Quit saves a valid edit without asking")
-        try! fm.setAttributes([.posixPermissions: 0o555], ofItemAtPath: user.path)
+        setWritable(false)
         vm.draft.prompt = "Unwritable"
         expect(ModesViewModel.settleBeforeQuit(open: vm) { asked.append($0); return .cancel } == .stay
                    && asked == ["Work"] && vm.draft.prompt == "Unwritable",
                "Cancel keeps Velora running and the edit open")
         let failed = ModesViewModel.settleBeforeQuit(open: vm) { _ in .save }
-        try! fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: user.path)
+        setWritable(true)
         if case .failed = failed {
             expect(vm.saveError == nil, "a failed save on quit is reported once, by the quit alert")
         } else {
             expect(false, "a save that fails on quit keeps Velora running and says why")
         }
-        expect(ModesViewModel.settleBeforeQuit(open: vm) { _ in .save } == .quit
-                   && onDisk("work")?["prompt"] as? String == "Unwritable",
+        expect(ModesViewModel.settleBeforeQuit(open: vm) { _ in .save } == .quit && prompt("work") == "Unwritable",
                "once the folder is writable the edit saves and Velora quits")
         vm.draft.prompt = "Parked quit"
         vm.draft.name = " "
@@ -11728,8 +11662,7 @@ enum Selftest {
         expect(ModesViewModel.settleBeforeQuit(open: nil) { asked.append($0); return .cancel } == .stay
                    && asked == ["Work"],
                "a draft parked when the pane closed asks before quitting")
-        expect(ModesViewModel.settleBeforeQuit(open: nil) { _ in .dontSave } == .quit
-                   && onDisk("work")?["prompt"] as? String == "Unwritable",
+        expect(ModesViewModel.settleBeforeQuit(open: nil) { _ in .dontSave } == .quit && prompt("work") == "Unwritable",
                "Don't Save drops the parked edit and quits")
         var askedAgain = false
         expect(ModesViewModel.settleBeforeQuit(open: nil) { _ in askedAgain = true; return .cancel } == .quit
@@ -11739,83 +11672,57 @@ enum Selftest {
 
     /// VoiceOver reads the rail as one list named "Modes" with a button
     /// per mode, and pressing one opens that mode. Needs the SwiftUI
-    /// accessibility tree (`enableSwiftUIAccessibilityTree`), so an
-    /// untrusted process skips it.
+    /// accessibility tree, so an untrusted process skips it.
     private static func testModesListAccessibility() {
         guard enableSwiftUIAccessibilityTree() else {
             print("skip: Modes rail accessibility needs an Accessibility-trusted process")
             return
         }
-
-        let directory = FileManager.default.temporaryDirectory
-            .appendingPathComponent("velora-modes-ax-\(UUID().uuidString)")
-        try! FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
-        defer { try? FileManager.default.removeItem(at: directory) }
-
-        // Never ordered on screen, so it can't take a click from anyone.
+        let directory = scratchDirectory("modes-ax")
         let selection = MainWindowSelection()
-        let hosting = NSHostingView(rootView: ModesSettingsView(
-            supervisor: nil, selection: selection, directory: directory))
-        let window = NSWindow(
-            contentRect: NSRect(x: 0, y: 0, width: 1000, height: 900),
-            styleMask: [.titled], backing: .buffered, defer: false)
-        window.contentView = hosting
-        func settle() {
+        let hosting = NSHostingView(rootView: ModesSettingsView(supervisor: nil, selection: selection, directory: directory))
+        let window = axHostWindow(hosting, NSSize(width: 1000, height: 900), style: .titled)
+        defer { window.contentView = nil }
+        func element(_ role: NSAccessibility.Role, _ label: String) -> AnyObject? {
             hosting.layoutSubtreeIfNeeded()
-            RunLoop.main.run(until: Date().addingTimeInterval(0.3))
+            return axFirst(under: hosting) { $0.accessibilityRole?() == role && $0.accessibilityLabel?() == label }
         }
-        settle()
-
-        /// The first element, depth first, labelled `label` in role `role`.
-        func find(_ role: NSAccessibility.Role, _ label: String, in element: AnyObject) -> AnyObject? {
-            if element.accessibilityRole?() == role, element.accessibilityLabel?() == label {
-                return element
-            }
-            for child in (element.accessibilityChildren?() ?? nil) ?? [] {
-                if let found = find(role, label, in: child as AnyObject) {
-                    return found
-                }
-            }
-            return nil
+        func buttons(in element: AnyObject) -> [(label: String, node: AnyObject)] {
+            ((element.accessibilityChildren?() ?? nil) ?? []).map { $0 as AnyObject }
+                .filter { $0.accessibilityRole?() == .button }
+                .map { (($0.accessibilityLabel?() ?? nil) ?? "", $0) }
         }
-
         let names = ModesViewModel(supervisor: nil, directory: directory).modes.map(\.name)
-        guard let list = find(.scrollArea, "Modes", in: hosting) else {
+        var list: AnyObject?
+        waitUntil(timeout: 1) { list = element(.scrollArea, "Modes"); return list != nil }
+        guard let list else {
             expect(false, "VoiceOver finds the rail as one list named Modes")
             return
         }
-        let rows = ((list.accessibilityChildren?() ?? nil) ?? [])
-            .map { $0 as AnyObject }
-            .filter { $0.accessibilityRole?() == .button }
-        let rowNames = rows.map { ($0.accessibilityLabel?() ?? nil) ?? "" }
+        let rows = buttons(in: list)
         // The dashed "New mode" row closes the list, after every mode.
-        expect(!names.isEmpty && rowNames == names + [L10n.text("New mode")],
-               "the Modes group holds one button per mode, in rail order, then New mode (\(rowNames))")
-
-        guard let code = rows.first(where: { ($0.accessibilityLabel?() ?? nil) == "Code" }) else {
+        expect(!names.isEmpty && rows.map(\.label) == names + [L10n.text("New mode")],
+               "the Modes group holds one button per mode, in rail order, then New mode (\(rows.map(\.label)))")
+        guard let code = rows.first(where: { $0.label == "Code" })?.node else {
             expect(false, "the Code row is reachable by VoiceOver")
             return
         }
         _ = code.accessibilityPerformPress?()
-        settle()
-        expect(selection.openModes?.selectedName == "Code",
+        expect(waitUntil(timeout: 1) { selection.openModes?.selectedName == "Code" },
                "pressing a mode's row with VoiceOver opens it")
-
-        // Cleanup is one labelled control of three buttons; the current level
-        // is the selected one, and pressing another changes the draft.
-        if let cleanup = find(.group, "Cleanup", in: hosting) {
-            let segments = ((cleanup.accessibilityChildren?() ?? nil) ?? []).map { $0 as AnyObject }
-                .filter { $0.accessibilityRole?() == .button }
-            let titles = segments.map { ($0.accessibilityLabel?() ?? nil) ?? "" }
-            expect(titles == ["Off", "Light", "Full"], "Cleanup offers Off, Light and Full (\(titles))")
-            if let full = segments.first(where: { ($0.accessibilityLabel?() ?? nil) == "Full" }) {
-                _ = full.accessibilityPerformPress?()
-                settle()
-                expect(selection.openModes?.draft.formatting == "full",
-                       "pressing Full with VoiceOver sets Cleanup to full")
-            }
-        } else {
+        // Cleanup is one labelled control of three buttons; pressing one changes the draft.
+        var cleanup: AnyObject?
+        waitUntil(timeout: 1) { cleanup = element(.group, "Cleanup"); return cleanup != nil }
+        guard let cleanup else {
             expect(false, "VoiceOver finds the Cleanup control")
+            return
+        }
+        let segments = buttons(in: cleanup)
+        expect(segments.map(\.label) == ["Off", "Light", "Full"], "Cleanup offers Off, Light and Full (\(segments.map(\.label)))")
+        if let full = segments.first(where: { $0.label == "Full" })?.node {
+            _ = full.accessibilityPerformPress?()
+            expect(waitUntil(timeout: 1) { selection.openModes?.draft.formatting == "full" },
+                   "pressing Full with VoiceOver sets Cleanup to full")
         }
     }
 
@@ -11830,80 +11737,54 @@ enum Selftest {
     ///       two rows; saving either is refused until it's renamed
     private static func testModesFileIdentity() {
         let fm = FileManager.default
-        let root = fm.temporaryDirectory
-            .appendingPathComponent("velora-modes-identity-\(UUID().uuidString)")
-        let noPackaged = root.appendingPathComponent("no-packaged", isDirectory: true)
-        try! fm.createDirectory(at: noPackaged, withIntermediateDirectories: true)
-        var locked: [URL] = []
-        defer {
-            for file in locked {
-                try? fm.setAttributes([.immutable: false], ofItemAtPath: file.path)
-            }
-            try? fm.removeItem(at: root)
-        }
-
-        func mode(_ name: String, prompt: String) -> String {
-            #"{"name":"\#(name)","prompt":"\#(prompt)","formatting":"light","apps":[],"vocabulary":[],"replacements":{}}"#
-        }
+        let root = scratchDirectory("modes-identity")
+        let noPackaged = modesWrite(root.appendingPathComponent("no-packaged"), [:])
+        func mode(_ name: String, prompt: String) -> String { modesJSON(name, prompt: prompt) }
         func folder(_ name: String, _ files: [String: String]) -> URL {
-            let url = root.appendingPathComponent(name, isDirectory: true)
-            try! fm.createDirectory(at: url, withIntermediateDirectories: true)
-            for (stem, json) in files {
-                try! Data(json.utf8).write(to: url.appendingPathComponent("\(stem).json"))
-            }
-            return url
+            modesWrite(root.appendingPathComponent(name), files)
         }
-        func read(_ folder: URL, _ stem: String) -> [String: Any]? {
-            guard let data = try? Data(contentsOf: folder.appendingPathComponent("\(stem).json")) else {
-                return nil
-            }
-            return (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
+        func read(_ folder: URL, _ stem: String) -> [String: Any]? { modesRead(folder, stem) }
+        func prompt(_ folder: URL, _ stem: String) -> String? { read(folder, stem)?["prompt"] as? String }
+        func name(_ folder: URL, _ stem: String) -> String? { read(folder, stem)?["name"] as? String }
+        func text(_ folder: URL, _ file: String) -> String? {
+            try? String(contentsOf: folder.appendingPathComponent(file), encoding: .utf8)
         }
         func exists(_ folder: URL, _ stem: String) -> Bool {
             fm.fileExists(atPath: folder.appendingPathComponent("\(stem).json").path)
         }
+        func listing(_ folder: URL) -> [String] { ((try? fm.contentsOfDirectory(atPath: folder.path)) ?? []).sorted() }
+        /// A model of `folder` (no packaged modes unless given), with `stem` open.
+        func open(_ folder: URL, _ stem: String? = nil, packaged: URL? = nil) -> ModesViewModel {
+            let vm = ModesViewModel(supervisor: nil, directory: folder, packagedDirectory: packaged ?? noPackaged)
+            if let stem { vm.requestSelect(stem) }
+            return vm
+        }
+        func lock(_ file: URL, _ locked: Bool) { try! fm.setAttributes([.immutable: locked], ofItemAtPath: file.path) }
         let handEdited = ["a": mode("B", prompt: "mine"), "b": mode("C", prompt: "c")]
-
         let deleting = folder("delete", handEdited)
-        let deleter = ModesViewModel(supervisor: nil, directory: deleting, packagedDirectory: noPackaged)
-        deleter.requestSelect("a")
-        deleter.delete()
-        expect(!exists(deleting, "a") && read(deleting, "b")?["name"] as? String == "C",
+        open(deleting, "a").delete()
+        expect(!exists(deleting, "a") && name(deleting, "b") == "C",
                "Delete removes the file B came from (a.json), never C's b.json")
-
         let editing = folder("edit", handEdited)
-        let editor = ModesViewModel(supervisor: nil, directory: editing, packagedDirectory: noPackaged)
-        editor.requestSelect("a")
+        let editor = open(editing, "a")
         editor.draft.prompt = "edited"
         editor.save()
-        expect(editor.saveError == nil && read(editing, "a")?["prompt"] as? String == "edited"
-                   && read(editing, "b")?["name"] as? String == "C",
+        expect(editor.saveError == nil && prompt(editing, "a") == "edited" && name(editing, "b") == "C",
                "saving B writes back to a.json and leaves C's b.json alone")
         editor.draft.name = "D"
         editor.save()
-        expect(read(editing, "d")?["name"] as? String == "D" && !exists(editing, "a")
-                   && read(editing, "b")?["name"] as? String == "C",
+        expect(name(editing, "d") == "D" && !exists(editing, "a") && name(editing, "b") == "C",
                "renaming B writes d.json and removes a.json, never b.json")
-
         let resetting = folder("reset", handEdited)
-        let stock = folder("stock", ["a": mode("B", prompt: "Stock")])
-        let resetter = ModesViewModel(supervisor: nil, directory: resetting, packagedDirectory: stock)
-        resetter.requestSelect("a")
-        expect(resetter.resetsToDefault && resetter.canReset,
-               "B, loaded from a.json, is the shipped a mode and offers Reset")
+        let resetter = open(resetting, "a", packaged: folder("stock", ["a": mode("B", prompt: "Stock")]))
+        expect(resetter.resetsToDefault && resetter.canReset, "B, loaded from a.json, is the shipped a mode and offers Reset")
         resetter.resetToDefault()
-        expect(read(resetting, "a")?["prompt"] as? String == "Stock"
-                   && read(resetting, "b")?["name"] as? String == "C",
-               "Reset writes a.json, never C's b.json")
-
+        expect(prompt(resetting, "a") == "Stock" && name(resetting, "b") == "C", "Reset writes a.json, never C's b.json")
         // A rename that can't remove the old file rolls back: two files
         // would both claim the mode's apps.
         let stuck = folder("stuck", ["banter": mode("Banter", prompt: "")])
-        let renamer = ModesViewModel(supervisor: nil, directory: stuck, packagedDirectory: noPackaged)
-        renamer.requestSelect("banter")
-        let old = stuck.appendingPathComponent("banter.json")
-        try! fm.setAttributes([.immutable: true], ofItemAtPath: old.path)
-        locked.append(old)
+        let renamer = open(stuck, "banter")
+        lock(stuck.appendingPathComponent("banter.json"), true)
         renamer.draft.name = "Chatter"
         renamer.save()
         expect(renamer.saveError != nil && !exists(stuck, "chatter") && exists(stuck, "banter")
@@ -11915,174 +11796,134 @@ enum Selftest {
         } else {
             expect(false, "Quit's Save reports the failed rename and keeps Velora running")
         }
-
+        lock(stuck.appendingPathComponent("banter.json"), false)
         // Two files that both say "B": two modes, each its own file.
         let twins = ["a": mode("B", prompt: "from a"), "b": mode("B", prompt: "from b")]
-        func twinsIntact(_ folder: URL) -> Bool {
-            read(folder, "a")?["prompt"] as? String == "from a"
-                && read(folder, "b")?["prompt"] as? String == "from b"
-        }
         let pair = folder("twins", twins)
-        let twin = ModesViewModel(supervisor: nil, directory: pair, packagedDirectory: noPackaged)
+        let twin = open(pair)
         expect(twin.modes.map(\.id) == ["a", "b"] && twin.modes.map(\.name) == ["B", "B"],
                "two files named B list as two modes, a and b (got \(twin.modes.map(\.id)))")
         twin.requestSelect("a")
         twin.draft.prompt = "edited"
         twin.save()
-        expect(twin.saveError != nil && twinsIntact(pair),
+        expect(twin.saveError != nil && prompt(pair, "a") == "from a" && prompt(pair, "b") == "from b",
                "saving one of two modes named B is refused before any write")
         twin.draft.name = "D"
         twin.save()
-        expect(twin.saveError == nil && read(pair, "d")?["prompt"] as? String == "edited"
-                   && !exists(pair, "a") && read(pair, "b")?["prompt"] as? String == "from b"
-                   && twin.modes.map(\.id) == ["b", "d"] && twin.selectedID == "d",
+        expect(twin.saveError == nil && prompt(pair, "d") == "edited" && !exists(pair, "a")
+                   && prompt(pair, "b") == "from b" && twin.modes.map(\.id) == ["b", "d"] && twin.selectedID == "d",
                "renaming one B to D moves only a.json to d.json (ids \(twin.modes.map(\.id)))")
         twin.requestSelect(nil)
         twin.create(from: ModeTemplate.all[0].mode)
         twin.draft.name = "d"
         twin.save()
-        expect(twin.saveError != nil && read(pair, "d")?["prompt"] as? String == "edited",
+        expect(twin.saveError != nil && prompt(pair, "d") == "edited",
                "a new mode named d is refused: D has that name in another case")
-
         let pruning = folder("twins-delete", twins)
-        let pruner = ModesViewModel(supervisor: nil, directory: pruning, packagedDirectory: noPackaged)
-        pruner.requestSelect("b")
+        let pruner = open(pruning, "b")
         pruner.delete()
-        expect(!exists(pruning, "b") && read(pruning, "a")?["prompt"] as? String == "from a"
-                   && pruner.modes.map(\.id) == ["a"],
+        expect(!exists(pruning, "b") && prompt(pruning, "a") == "from a" && pruner.modes.map(\.id) == ["a"],
                "deleting one B removes b.json and its one row, never a's")
-
         let restoring = folder("twins-reset", twins)
-        let twinStock = folder("twins-stock", ["a": mode("B", prompt: "Stock")])
-        let restorer = ModesViewModel(supervisor: nil, directory: restoring, packagedDirectory: twinStock)
-        restorer.requestSelect("a")
+        let restorer = open(restoring, "a", packaged: folder("twins-stock", ["a": mode("B", prompt: "Stock")]))
         restorer.resetToDefault()
-        expect(read(restoring, "a")?["prompt"] as? String == "Stock"
-                   && read(restoring, "b")?["prompt"] as? String == "from b"
+        expect(prompt(restoring, "a") == "Stock" && prompt(restoring, "b") == "from b"
                    && restorer.modes.map(\.id) == ["a", "b"],
                "resetting one B writes a.json only")
-
         // The stem keeps its case on disk, and a case-only rename keeps
         // the file: the disk would call Work.json and work.json one file.
-        func listing(_ folder: URL) -> [String] {
-            ((try? fm.contentsOfDirectory(atPath: folder.path)) ?? []).sorted()
-        }
         let cased = folder("cased", ["Work": mode("Work", prompt: "")])
-        let caser = ModesViewModel(supervisor: nil, directory: cased, packagedDirectory: noPackaged)
-        caser.requestSelect("Work")
+        let caser = open(cased, "Work")
         caser.draft.prompt = "edited"
         caser.save()
-        expect(caser.saveError == nil && caser.modes.map(\.id) == ["Work"]
-                   && caser.modes.map(\.stem) == ["Work"] && listing(cased) == ["Work.json"]
-                   && read(cased, "Work")?["prompt"] as? String == "edited",
+        expect(caser.saveError == nil && caser.modes.map(\.id) == ["Work"] && caser.modes.map(\.stem) == ["Work"]
+                   && listing(cased) == ["Work.json"] && prompt(cased, "Work") == "edited",
                "Work.json stays Work.json when saved (files \(listing(cased)), stems \(caser.modes.map(\.stem)))")
         let renaming = folder("case-rename", ["a": mode("B", prompt: "")])
-        let recaser = ModesViewModel(supervisor: nil, directory: renaming, packagedDirectory: noPackaged)
-        recaser.requestSelect("a")
+        let recaser = open(renaming, "a")
         recaser.draft.name = "b"
         recaser.save()
-        expect(recaser.saveError == nil && listing(renaming) == ["a.json"]
-                   && read(renaming, "a")?["name"] as? String == "b" && recaser.selectedID == "a",
+        expect(recaser.saveError == nil && listing(renaming) == ["a.json"] && name(renaming, "a") == "b"
+                   && recaser.selectedID == "a",
                "renaming B to b keeps a.json (files \(listing(renaming)))")
-
         // Save rereads the folder: it can hold a file the list never
         // showed. d.json isn't valid JSON, E.json is what a disk that
         // ignores case opens for e.json, f.json arrived after the pane
         // opened. Each refusal names the file and writes nothing.
         let unseen = folder("unseen", ["a": mode("B", prompt: "mine"), "d": "not json", "E": "not json"])
-        func untouched(_ stem: String) -> Bool {
-            (try? String(contentsOf: unseen.appendingPathComponent("\(stem).json"), encoding: .utf8)) == "not json"
-        }
-        for (name, file) in [("D", "d.json"), ("e", "E.json"), ("F", "f.json")] {
-            let blind = ModesViewModel(supervisor: nil, directory: unseen, packagedDirectory: noPackaged)
-            if name == "F" {
+        for (newName, file) in [("D", "d.json"), ("e", "E.json"), ("F", "f.json")] {
+            let blind = open(unseen)
+            if newName == "F" {
                 try! Data("not json".utf8).write(to: unseen.appendingPathComponent("f.json"))
             }
             blind.requestSelect("a")
-            blind.draft.name = name
+            blind.draft.name = newName
             blind.save()
-            expect(blind.saveError?.contains(file) == true
-                       && untouched("d") && untouched("E") && (name != "F" || untouched("f"))
-                       && read(unseen, "a")?["name"] as? String == "B" && blind.selectedID == "a",
-                   "renaming B to \(name) is refused for \(file), which it would overwrite (\(blind.saveError ?? "saved"))")
+            expect(blind.saveError?.contains(file) == true && text(unseen, "d.json") == "not json"
+                       && text(unseen, "E.json") == "not json" && (newName != "F" || text(unseen, "f.json") == "not json")
+                       && name(unseen, "a") == "B" && blind.selectedID == "a",
+                   "renaming B to \(newName) is refused for \(file), which it would overwrite (\(blind.saveError ?? "saved"))")
         }
         let late = folder("late-new", [:])
-        let lateModel = ModesViewModel(supervisor: nil, directory: late, packagedDirectory: noPackaged)
+        let lateModel = open(late)
         lateModel.create(from: ModeTemplate.all[0].mode)
         try! Data("not json".utf8).write(to: late.appendingPathComponent("new-mode.json"))
         lateModel.save()
-        expect(lateModel.saveError?.contains("new-mode.json") == true
-                   && (try? String(contentsOf: late.appendingPathComponent("new-mode.json"), encoding: .utf8)) == "not json",
+        expect(lateModel.saveError?.contains("new-mode.json") == true && text(late, "new-mode.json") == "not json",
                "a new mode is refused for a new-mode.json added after the pane opened (\(lateModel.saveError ?? "saved"))")
-
         // A hand-made "New Mode.json" named Foo is the row New Mode; a
         // new mode named New Mode is a second row with an id of its own.
         let handMade = folder("hand-made", ["New Mode": mode("Foo", prompt: "foo")])
-        let maker = ModesViewModel(supervisor: nil, directory: handMade, packagedDirectory: noPackaged)
+        let maker = open(handMade)
         maker.create(from: ModeTemplate.all[0].mode)
         let rowIDs = maker.modes.map(\.id)
-        expect(Set(rowIDs).count == rowIDs.count && maker.selectedName == "New mode"
-                   && maker.selectedID != "New Mode",
+        expect(Set(rowIDs).count == rowIDs.count && maker.selectedName == "New mode" && maker.selectedID != "New Mode",
                "an unsaved mode's row id never matches a file's stem (ids \(rowIDs))")
         maker.draft.prompt = "new"
         maker.save()
-        expect(maker.saveError == nil && read(handMade, "New Mode")?["name"] as? String == "Foo"
-                   && read(handMade, "new-mode")?["prompt"] as? String == "new"
+        expect(maker.saveError == nil && name(handMade, "New Mode") == "Foo" && prompt(handMade, "new-mode") == "new"
                    && maker.selectedID == "new-mode" && maker.modes.count == 2,
                "saving it writes new-mode.json beside Foo's New Mode.json (ids \(maker.modes.map(\.id)))")
         maker.requestSelect("New Mode")
         expect(maker.draft.name == "Foo", "the New Mode row still opens Foo")
-
-        // Modes that share a name list by file, whatever order the disk
-        // returns them in.
-        let many = folder("many-twins", Dictionary(uniqueKeysWithValues: (0..<10).map {
-            ("t\($0)", mode("Twin", prompt: "\($0)"))
-        }))
+        // Modes that share a name list by file, whatever order the disk returns them in.
+        let many = folder("many-twins", Dictionary(uniqueKeysWithValues: (0..<10).map { ("t\($0)", mode("Twin", prompt: "\($0)")) }))
         let byFile = (0..<10).map { "t\($0)" }
-        let manyModel = ModesViewModel(supervisor: nil, directory: many, packagedDirectory: noPackaged)
+        let manyModel = open(many)
         let loadedStems = Mode.loadAll(from: many, packaged: noPackaged).compactMap(\.stem)
         manyModel.create(from: ModeTemplate.all[0].mode)
         let afterNew = manyModel.modes.compactMap(\.stem)
         expect(loadedStems == byFile && afterNew == byFile,
                "modes named alike list by file (loaded \(loadedStems), after a new mode \(afterNew))")
-
         // The lock marks the built-in's file, as Reset and Delete go by
         // it: default.json named Foo is locked, x.json named Default isn't.
         let locks = folder("locks", ["default": mode("Foo", prompt: ""), "x": mode("Default", prompt: "")])
-        var lockByStem: [String: Bool] = [:]
-        for row in Mode.loadAll(from: locks, packaged: noPackaged) {
-            lockByStem[row.stem ?? row.name] = row.isProtected
-        }
+        let lockByStem = Dictionary(uniqueKeysWithValues:
+            Mode.loadAll(from: locks, packaged: noPackaged).map { ($0.stem ?? $0.name, $0.isProtected) })
         expect(lockByStem == ["default": true, "x": false],
                "the lock follows default.json, not the name Default (got \(lockByStem))")
-
         // Email keeps its name, so a hand-made x.json also named Email is
         // the file to remove, not a name to change.
-        let shippedTwin = folder("shipped-twin", ["email": mode("Email", prompt: "mine"), "x": mode("Email", prompt: "copy")])
-        let mailer = ModesViewModel(supervisor: nil, directory: shippedTwin, packagedDirectory: noPackaged)
-        mailer.requestSelect("email")
+        let mailer = open(folder("shipped-twin", ["email": mode("Email", prompt: "mine"), "x": mode("Email", prompt: "copy")]),
+                          "email")
         mailer.draft.prompt = "edited"
         mailer.save()
-        expect(mailer.saveError?.contains("x.json") == true
-                   && mailer.saveError?.contains("Choose a different name") == false,
+        expect(mailer.saveError?.contains("x.json") == true && mailer.saveError?.contains("Choose a different name") == false,
                "saving Email beside x.json named Email names x.json to delete (\(mailer.saveError ?? "saved"))")
-
         // Words, replacements and processing steps have no editor here any
         // more, but a mode's file keeps them exactly, whatever else is saved.
         let tidy = folder("tidy", [
             "t": #"{"name":"Tidy","prompt":"","formatting":"light","apps":[],"vocabulary":[" Kubernetes ","","Velora"],"replacements":{"cloud code":"Claude Code"},"steps":["fillers","punctuation"]}"#,
         ])
-        let tidier = ModesViewModel(supervisor: nil, directory: tidy, packagedDirectory: noPackaged)
-        tidier.requestSelect("t")
+        let tidier = open(tidy, "t")
         expect(!tidier.isDirty && !ModesViewModel.hasUnsavedEdits(open: tidier),
                "opening a mode with words and replacements isn't an edit")
         tidier.draft.prompt = "Edited"
-        expect(tidier.flush() && read(tidy, "t")?["prompt"] as? String == "Edited"
+        expect(tidier.flush() && prompt(tidy, "t") == "Edited"
                    && read(tidy, "t")?["vocabulary"] as? [String] == [" Kubernetes ", "", "Velora"]
                    && read(tidy, "t")?["replacements"] as? [String: String] == ["cloud code": "Claude Code"]
                    && read(tidy, "t")?["steps"] as? [String] == ["fillers", "punctuation"],
                "saving keeps the mode's words, replacements and steps untouched")
-
         // Save, Reset and Delete touch only the files the list read. One
         // replaced or rewritten since is refused by name, and nothing is
         // written. Each refusal says the same thing, and does it: Revert
@@ -12091,34 +11932,26 @@ enum Selftest {
         func changedBy(_ file: String) -> String {
             "\(file) was changed by another app. Choose Revert to load that version."
         }
-        func goBackDiscarding(_ vm: ModesViewModel) {
-            vm.revert()
-        }
         let changed = folder("changed", ["a": mode("B", prompt: "mine")])
         let changedFile = changed.appendingPathComponent("a.json")
-        let stale = ModesViewModel(supervisor: nil, directory: changed, packagedDirectory: noPackaged)
-        stale.requestSelect("a")
+        let stale = open(changed, "a")
         try! Data(mode("B", prompt: "theirs").utf8).write(to: changedFile, options: .atomic)
         stale.draft.prompt = "edited"
         stale.save()
-        expect(stale.saveError == changedBy("a.json")
-                   && read(changed, "a")?["prompt"] as? String == "theirs",
+        expect(stale.saveError == changedBy("a.json") && prompt(changed, "a") == "theirs",
                "saving B over an a.json replaced since it loaded is refused (\(stale.saveError ?? "saved"))")
         stale.saveError = nil
-        goBackDiscarding(stale)
+        stale.revert()
         let staleRow = stale.modes.first { $0.id == "a" }?.prompt
         stale.requestSelect("a")
         stale.draft.prompt = "mine again"
         stale.save()
-        expect(staleRow == "theirs" && stale.saveError == nil
-                   && read(changed, "a")?["prompt"] as? String == "mine again",
+        expect(staleRow == "theirs" && stale.saveError == nil && prompt(changed, "a") == "mine again",
                "Don't Save loads a.json as replaced, and the next Save writes (row \(staleRow ?? "gone"), \(stale.saveError ?? "saved"))")
-        let staleDelete = ModesViewModel(supervisor: nil, directory: changed, packagedDirectory: noPackaged)
-        staleDelete.requestSelect("a")
+        let staleDelete = open(changed, "a")
         try! Data(mode("B", prompt: "replaced").utf8).write(to: changedFile, options: .atomic)
         staleDelete.delete()
-        expect(staleDelete.saveError == changedBy("a.json")
-                   && read(changed, "a")?["prompt"] as? String == "replaced"
+        expect(staleDelete.saveError == changedBy("a.json") && prompt(changed, "a") == "replaced"
                    && staleDelete.selectedID == "a" && staleDelete.modes.contains { $0.id == "a" },
                "deleting B after a.json was replaced removes nothing (\(staleDelete.saveError ?? "deleted"))")
         staleDelete.saveError = nil
@@ -12129,56 +11962,46 @@ enum Selftest {
         expect(reopenedPrompt == "replaced" && staleDelete.saveError == nil && !exists(changed, "a"),
                "going back to All Modes loads a.json as replaced, and Delete then works (\(staleDelete.saveError ?? "deleted"))")
         try! Data(mode("B", prompt: "mine").utf8).write(to: changedFile)
-        let staleRename = ModesViewModel(supervisor: nil, directory: changed, packagedDirectory: noPackaged)
-        staleRename.requestSelect("a")
+        let staleRename = open(changed, "a")
         try! Data(mode("B", prompt: "rewritten").utf8).write(to: changedFile)
         staleRename.draft.name = "C"
         staleRename.save()
-        expect(staleRename.saveError == changedBy("a.json") && !exists(changed, "c")
-                   && read(changed, "a")?["prompt"] as? String == "rewritten",
+        expect(staleRename.saveError == changedBy("a.json") && !exists(changed, "c") && prompt(changed, "a") == "rewritten",
                "renaming B after a.json was rewritten in place writes and removes nothing (\(staleRename.saveError ?? "saved"))")
         staleRename.saveError = nil
-        goBackDiscarding(staleRename)
+        staleRename.revert()
         staleRename.requestSelect("a")
         staleRename.draft.name = "C"
         staleRename.save()
-        expect(staleRename.saveError == nil && read(changed, "c")?["prompt"] as? String == "rewritten"
-                   && !exists(changed, "a"),
+        expect(staleRename.saveError == nil && prompt(changed, "c") == "rewritten" && !exists(changed, "a"),
                "after Don't Save, renaming B to C moves a.json as rewritten (\(staleRename.saveError ?? "saved"))")
-
         // The old file changes while a rename writes the new one: the
         // cleanup refuses with the same words and takes the new file back.
         let midRename = folder("mid-rename", ["a": mode("B", prompt: "mine")])
-        let midFile = midRename.appendingPathComponent("a.json")
         let midRenamer = ModesViewModel(
             supervisor: nil, directory: midRename, packagedDirectory: noPackaged,
             writeBytes: { data, url in
-                try Data(mode("B", prompt: "theirs").utf8).write(to: midFile, options: .atomic)
+                try Data(mode("B", prompt: "theirs").utf8).write(to: midRename.appendingPathComponent("a.json"), options: .atomic)
                 try ModesViewModel.diskWriter(data, url)
             })
         midRenamer.requestSelect("a")
         midRenamer.draft.name = "C"
         midRenamer.save()
-        expect(midRenamer.saveError == changedBy("a.json") && !exists(midRename, "c")
-                   && read(midRename, "a")?["prompt"] as? String == "theirs",
+        expect(midRenamer.saveError == changedBy("a.json") && !exists(midRename, "c") && prompt(midRename, "a") == "theirs",
                "a rename whose old file changed mid-save is refused and rolled back (\(midRenamer.saveError ?? "saved"))")
-
         // Velora's Code with no file of its own yet: a code.json that
         // Velora can't read is still a file, so Save and Reset leave it.
         let broken = folder("broken-code", ["code": "not json"])
         let codeStock = folder("code-stock", ["code": mode("Code", prompt: "Stock")])
-        let coder = ModesViewModel(supervisor: nil, directory: broken, packagedDirectory: codeStock)
-        coder.requestSelect("code")
+        let coder = open(broken, "code", packaged: codeStock)
         coder.draft.prompt = "edited"
         coder.save()
         let codeSave = coder.saveError
         coder.saveError = nil
         coder.resetToDefault()
-        let codeBytes = try? String(contentsOf: broken.appendingPathComponent("code.json"), encoding: .utf8)
         let unreadable = "code.json isn't a mode Velora can read. Fix or remove it, then save."
-        expect(codeSave == unreadable && coder.saveError == unreadable && codeBytes == "not json",
+        expect(codeSave == unreadable && coder.saveError == unreadable && text(broken, "code.json") == "not json",
                "Save and Reset on stock Code leave an unreadable code.json alone (save: \(codeSave ?? "saved"), reset: \(coder.saveError ?? "reset"))")
-
         // A create that fails partway (a full disk) leaves no file to
         // block the next Save, and no temp file behind.
         let partial = folder("partial", [:])
@@ -12186,9 +12009,7 @@ enum Selftest {
         let writer = ModesViewModel(
             supervisor: nil, directory: partial, packagedDirectory: noPackaged,
             writeBytes: { data, url in
-                guard diskFull else {
-                    return try ModesViewModel.diskWriter(data, url)
-                }
+                guard diskFull else { return try ModesViewModel.diskWriter(data, url) }
                 diskFull = false
                 try ModesViewModel.diskWriter(data.prefix(4), url)
                 throw CocoaError(.fileWriteOutOfSpace)
@@ -12199,105 +12020,93 @@ enum Selftest {
         let afterFailure = listing(partial)
         writer.save()
         expect(failedCreate != nil && afterFailure.isEmpty && writer.saveError == nil
-                   && read(partial, "new-mode")?["name"] as? String == "New mode"
-                   && listing(partial) == ["new-mode.json"],
+                   && name(partial, "new-mode") == "New mode" && listing(partial) == ["new-mode.json"],
                "Save after a failed create writes new-mode.json (then: \(failedCreate ?? "saved"), files \(afterFailure); now: \(writer.saveError ?? "saved"), files \(listing(partial)))")
-
         // Another app's new-mode.json lands after Save checked the folder,
         // while Velora writes its own: the install finds it (EEXIST) and
         // the Save is refused, their bytes untouched, no temp file left.
-        let raced = folder("raced", [:])
-        let racedFile = raced.appendingPathComponent("new-mode.json")
-        let racer = ModesViewModel(
-            supervisor: nil, directory: raced, packagedDirectory: noPackaged,
-            writeBytes: { data, url in
-                try Data("theirs".utf8).write(to: racedFile, options: .withoutOverwriting)
-                try ModesViewModel.diskWriter(data, url)
-            })
-        racer.create(from: ModeTemplate.all[0].mode)
-        racer.save()
-        expect(racer.saveError?.contains("already has new-mode.json") == true
-                   && (try? String(contentsOf: racedFile, encoding: .utf8)) == "theirs"
-                   && listing(raced) == ["new-mode.json"] && racer.isDirty,
-               "a create that finds another app's new file refuses and leaves it (\(racer.saveError ?? "saved"), files \(listing(raced)))")
-
+        // Without RENAME_EXCL (ENOTSUP, EINVAL) the create goes by hard link
+        // and is just as exclusive.
+        func racedCreate(
+            _ label: String, renameExclusive: @escaping ModesViewModel.ExclusiveRename = ModesViewModel.diskRenameExcl
+        ) -> ModesViewModel {
+            let raced = folder(label, [:])
+            let racer = ModesViewModel(
+                supervisor: nil, directory: raced, packagedDirectory: noPackaged,
+                writeBytes: { data, url in
+                    try Data("theirs".utf8).write(to: raced.appendingPathComponent("new-mode.json"), options: .withoutOverwriting)
+                    try ModesViewModel.diskWriter(data, url)
+                },
+                renameExclusive: renameExclusive)
+            racer.create(from: ModeTemplate.all[0].mode)
+            racer.save()
+            expect(racer.saveError?.contains("already has new-mode.json") == true
+                       && text(raced, "new-mode.json") == "theirs" && listing(raced) == ["new-mode.json"],
+                   "\(label): a create that finds another app's new file refuses and keeps it (\(racer.saveError ?? "saved"), files \(listing(raced)))")
+            return racer
+        }
+        expect(racedCreate("raced").isDirty, "a refused create keeps its draft unsaved")
         // Delete that can't remove the file (locked) says so and keeps
         // the row; the list changes only once the file is gone.
         let pinned = folder("pinned", ["a": mode("B", prompt: "mine")])
-        let pinnedFile = pinned.appendingPathComponent("a.json")
-        try! fm.setAttributes([.immutable: true], ofItemAtPath: pinnedFile.path)
-        locked.append(pinnedFile)
-        let pinDeleter = ModesViewModel(supervisor: nil, directory: pinned, packagedDirectory: noPackaged)
-        pinDeleter.requestSelect("a")
+        lock(pinned.appendingPathComponent("a.json"), true)
+        let pinDeleter = open(pinned, "a")
         pinDeleter.delete()
-        try! fm.setAttributes([.immutable: false], ofItemAtPath: pinnedFile.path)
-        expect(pinDeleter.saveError != nil
-                   && exists(pinned, "a") && pinDeleter.selectedID == "a"
+        lock(pinned.appendingPathComponent("a.json"), false)
+        expect(pinDeleter.saveError != nil && exists(pinned, "a") && pinDeleter.selectedID == "a"
                    && pinDeleter.modes.contains { $0.id == "a" },
                "Delete of a locked a.json is refused and B stays (\(pinDeleter.saveError ?? "deleted"))")
-
-        // A file another app already deleted is a finished Delete.
-        let gone = folder("gone", ["a": mode("B", prompt: "mine")])
-        let goner = ModesViewModel(supervisor: nil, directory: gone, packagedDirectory: noPackaged)
-        goner.requestSelect("a")
-        try! fm.removeItem(at: gone.appendingPathComponent("a.json"))
-        goner.delete()
-        expect(goner.saveError == nil && goner.selectedID == nil && goner.modes.isEmpty,
-               "Delete of a file already gone removes B's row (\(goner.saveError ?? "deleted"))")
-
+        // A file another app already deleted, or its whole folder, is a finished Delete.
+        for wholeFolder in [false, true] {
+            let what = wholeFolder ? "a modes folder" : "a file"
+            let gone = folder(wholeFolder ? "gone-folder" : "gone", ["a": mode("B", prompt: "mine")])
+            let goner = open(gone, "a")
+            try! fm.removeItem(at: wholeFolder ? gone : gone.appendingPathComponent("a.json"))
+            goner.delete()
+            expect(goner.saveError == nil && goner.selectedID == nil && goner.modes.isEmpty,
+                   "Delete of \(what) already gone removes B's row (\(goner.saveError ?? "deleted"))")
+        }
         // A draft parked while the pane was closed keeps the file it was
         // read from: a.json replaced meanwhile refuses its Save.
         let parking = folder("parked-stamp", ["a": mode("B", prompt: "mine")])
-        let parker = ModesViewModel(supervisor: nil, directory: parking, packagedDirectory: noPackaged)
-        parker.requestSelect("a")
+        let parker = open(parking, "a")
         parker.draft.prompt = "edited"
         parker.park()
-        try! Data(mode("B", prompt: "theirs").utf8)
-            .write(to: parking.appendingPathComponent("a.json"), options: .atomic)
-        let reopened = ModesViewModel(supervisor: nil, directory: parking, packagedDirectory: noPackaged)
+        try! Data(mode("B", prompt: "theirs").utf8).write(to: parking.appendingPathComponent("a.json"), options: .atomic)
+        let reopened = open(parking)
         let restoredDraft = reopened.draft.prompt
         reopened.save()
-        expect(restoredDraft == "edited" && reopened.saveError == changedBy("a.json")
-                   && read(parking, "a")?["prompt"] as? String == "theirs",
+        expect(restoredDraft == "edited" && reopened.saveError == changedBy("a.json") && prompt(parking, "a") == "theirs",
                "a parked draft's Save after a.json was replaced is refused (\(reopened.saveError ?? "saved"))")
         reopened.park()
         let quitCheck = ModesViewModel.settleBeforeQuit(open: nil, ask: { _ in .save })
-        let quitRefused: Bool
-        if case .failed(let reason) = quitCheck {
-            quitRefused = reason == changedBy("a.json")
-        } else {
-            quitRefused = false
-        }
-        expect(quitRefused && read(parking, "a")?["prompt"] as? String == "theirs",
-               "Quit's Save of that parked draft is refused too (\(quitCheck))")
-        let returned = ModesViewModel(supervisor: nil, directory: parking, packagedDirectory: noPackaged)
+        var quitRefused = false
+        if case .failed(let reason) = quitCheck { quitRefused = reason == changedBy("a.json") }
+        expect(quitRefused && prompt(parking, "a") == "theirs", "Quit's Save of that parked draft is refused too (\(quitCheck))")
+        let returned = open(parking)
         returned.save()
         let parkedRefusal = returned.saveError
         returned.saveError = nil
-        goBackDiscarding(returned)
+        returned.revert()
         let parkedRow = returned.modes.first { $0.id == "a" }?.prompt
         returned.requestSelect("a")
         returned.draft.prompt = "new edit"
         returned.save()
         expect(parkedRefusal == changedBy("a.json") && parkedRow == "theirs" && returned.saveError == nil
-                   && read(parking, "a")?["prompt"] as? String == "new edit" && !ModesViewModel.hasUnsavedEdits(open: nil),
+                   && prompt(parking, "a") == "new edit" && !ModesViewModel.hasUnsavedEdits(open: nil),
                "Don't Save on the restored draft loads a.json as replaced, and a new edit saves (row \(parkedRow ?? "gone"), \(returned.saveError ?? "saved"))")
-
         // The engine installs a missing built-in on reload. A code.json
         // equal to Velora's own is that install, so Save replaces it; one
         // that differs is someone else's, and stays.
         let installing = folder("engine-install", [:])
-        let installed = installing.appendingPathComponent("code.json")
-        let installer = ModesViewModel(supervisor: nil, directory: installing, packagedDirectory: codeStock)
-        installer.requestSelect("code")
-        try! fm.copyItem(at: codeStock.appendingPathComponent("code.json"), to: installed)
+        let installer = open(installing, "code", packaged: codeStock)
+        try! fm.copyItem(at: codeStock.appendingPathComponent("code.json"), to: installing.appendingPathComponent("code.json"))
         installer.draft.prompt = "edited"
         installer.save()
-        expect(installer.saveError == nil && read(installing, "code")?["prompt"] as? String == "edited",
+        expect(installer.saveError == nil && prompt(installing, "code") == "edited",
                "Save of stock Code replaces the code.json the engine installed (\(installer.saveError ?? "saved"))")
         let foreign = folder("foreign-code", [:])
-        let foreigner = ModesViewModel(supervisor: nil, directory: foreign, packagedDirectory: codeStock)
-        foreigner.requestSelect("code")
+        let foreigner = open(foreign, "code", packaged: codeStock)
         try! Data(mode("Code", prompt: "theirs").utf8).write(to: foreign.appendingPathComponent("code.json"))
         foreigner.draft.prompt = "edited"
         foreigner.save()
@@ -12305,17 +12114,15 @@ enum Selftest {
         foreigner.saveError = nil
         foreigner.resetToDefault()
         expect(foreignSave == changedBy("code.json") && foreigner.saveError == changedBy("code.json")
-                   && read(foreign, "code")?["prompt"] as? String == "theirs",
+                   && prompt(foreign, "code") == "theirs",
                "Save and Reset of stock Code leave a code.json that isn't Velora's (save: \(foreignSave ?? "saved"), reset: \(foreigner.saveError ?? "reset"))")
         foreigner.saveError = nil
-        goBackDiscarding(foreigner)
+        foreigner.revert()
         foreigner.requestSelect("code")
         let foreignDraft = foreigner.draft.prompt
         foreigner.resetToDefault()
-        expect(foreignDraft == "theirs" && foreigner.saveError == nil
-                   && read(foreign, "code")?["prompt"] as? String == "Stock",
+        expect(foreignDraft == "theirs" && foreigner.saveError == nil && prompt(foreign, "code") == "Stock",
                "after Don't Save, Code shows that code.json and Reset restores Velora's (\(foreigner.saveError ?? "reset"))")
-
         // A parked draft whose file went while the pane was closed (deleted,
         // or no longer a mode Velora can read) comes back as an unsaved mode
         // with its name and edits, so Quit still asks about it.
@@ -12325,91 +12132,61 @@ enum Selftest {
         ]
         for (index, loss) in damages.enumerated() {
             let lost = folder("parked-lost-\(index)", ["a": mode("B", prompt: "mine")])
-            let leaver = ModesViewModel(supervisor: nil, directory: lost, packagedDirectory: noPackaged)
-            leaver.requestSelect("a")
+            let leaver = open(lost, "a")
             leaver.draft.prompt = "edited"
             leaver.park()
             loss.damage(lost.appendingPathComponent("a.json"))
-            let back = ModesViewModel(supervisor: nil, directory: lost, packagedDirectory: noPackaged)
+            let back = open(lost)
             expect(back.hasSelection && back.draft.name == "B" && back.draft.prompt == "edited"
                        && back.isDirty && back.modes.contains { $0.id == back.selectedID },
                    "a parked draft whose a.json was \(loss.label) comes back as unsaved B (selected \(back.selectedID ?? "nil"))")
-            // Autosave would write it again; a draft that can't be saved is
-            // what Quit asks about.
+            // Autosave would write it again; a draft that can't be saved is what Quit asks about.
             back.draft.name = " "
             back.park()
             var asked: String?
             _ = ModesViewModel.settleBeforeQuit(open: nil, ask: { asked = $0; return .dontSave })
             expect(asked == "B", "Quit asks about B once a.json was \(loss.label) (asked \(asked ?? "nothing"))")
         }
-
         // The file the list read is gone: Save writes it afresh. Rewritten
         // as something Velora can't read: Save says that, not "changed".
         let vanished = folder("vanished", ["a": mode("B", prompt: "mine")])
-        let recreator = ModesViewModel(supervisor: nil, directory: vanished, packagedDirectory: noPackaged)
-        recreator.requestSelect("a")
+        let recreator = open(vanished, "a")
         try! fm.removeItem(at: vanished.appendingPathComponent("a.json"))
         recreator.draft.prompt = "edited"
         recreator.save()
-        expect(recreator.saveError == nil && read(vanished, "a")?["prompt"] as? String == "edited",
+        expect(recreator.saveError == nil && prompt(vanished, "a") == "edited",
                "Save after another app deleted a.json writes it again (\(recreator.saveError ?? "saved"))")
         let garbled = folder("garbled", ["a": mode("B", prompt: "mine")])
-        let garbledFile = garbled.appendingPathComponent("a.json")
-        let garbler = ModesViewModel(supervisor: nil, directory: garbled, packagedDirectory: noPackaged)
-        garbler.requestSelect("a")
-        try! Data("not json".utf8).write(to: garbledFile)
+        let garbler = open(garbled, "a")
+        try! Data("not json".utf8).write(to: garbled.appendingPathComponent("a.json"))
         garbler.draft.prompt = "edited"
         garbler.save()
         expect(garbler.saveError == "a.json isn't a mode Velora can read. Fix or remove it, then save."
-                   && (try? String(contentsOf: garbledFile, encoding: .utf8)) == "not json",
+                   && text(garbled, "a.json") == "not json",
                "Save after a.json turned unreadable says so and leaves it (\(garbler.saveError ?? "saved"))")
-
         // A modes folder Velora can't list isn't an empty one: Delete says
         // why and removes nothing.
         let sealed = folder("sealed", ["a": mode("B", prompt: "mine")])
-        let sealer = ModesViewModel(supervisor: nil, directory: sealed, packagedDirectory: noPackaged)
-        sealer.requestSelect("a")
+        let sealer = open(sealed, "a")
         try! fm.setAttributes([.posixPermissions: 0o000], ofItemAtPath: sealed.path)
         sealer.delete()
         try! fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: sealed.path)
-        expect(sealer.saveError != nil && exists(sealed, "a")
-                   && sealer.selectedID == "a" && sealer.modes.contains { $0.id == "a" },
+        expect(sealer.saveError != nil && exists(sealed, "a") && sealer.selectedID == "a"
+                   && sealer.modes.contains { $0.id == "a" },
                "Delete in a folder Velora can't list is refused and B stays (\(sealer.saveError ?? "deleted"))")
-
-        // A volume without RENAME_EXCL (ENOTSUP, EINVAL) still creates
-        // exclusively, by hard link: the file lands, a taken name is refused.
         let linked = folder("no-excl", [:])
         let linker = ModesViewModel(
-            supervisor: nil, directory: linked, packagedDirectory: noPackaged,
-            renameExclusive: { _, _ in ENOTSUP })
+            supervisor: nil, directory: linked, packagedDirectory: noPackaged, renameExclusive: { _, _ in ENOTSUP })
         linker.create(from: ModeTemplate.all[0].mode)
         linker.save()
-        expect(linker.saveError == nil && read(linked, "new-mode")?["name"] as? String == "New mode"
-                   && listing(linked) == ["new-mode.json"],
+        expect(linker.saveError == nil && name(linked, "new-mode") == "New mode" && listing(linked) == ["new-mode.json"],
                "without RENAME_EXCL a new mode still saves (\(linker.saveError ?? "saved"), files \(listing(linked)))")
-        let linkRaced = folder("no-excl-raced", [:])
-        let linkRacedFile = linkRaced.appendingPathComponent("new-mode.json")
-        let linkRacer = ModesViewModel(
-            supervisor: nil, directory: linkRaced, packagedDirectory: noPackaged,
-            writeBytes: { data, url in
-                try Data("theirs".utf8).write(to: linkRacedFile, options: .withoutOverwriting)
-                try ModesViewModel.diskWriter(data, url)
-            },
-            renameExclusive: { _, _ in EINVAL })
-        linkRacer.create(from: ModeTemplate.all[0].mode)
-        linkRacer.save()
-        expect(linkRacer.saveError?.contains("already has new-mode.json") == true
-                   && (try? String(contentsOf: linkRacedFile, encoding: .utf8)) == "theirs"
-                   && listing(linkRaced) == ["new-mode.json"],
-               "without RENAME_EXCL another app's new file is still refused and kept (\(linkRacer.saveError ?? "saved"), files \(listing(linkRaced)))")
-
+        _ = racedCreate("no-excl-raced", renameExclusive: { _, _ in EINVAL })
         // Temp files are .velora-<UUID>.partial, whatever the mode's name:
         // a 230-character name fits (its own temp name would not). One a
         // crash left goes when Modes next loads, once it's an hour old.
         func isTempName(_ name: String) -> Bool {
-            guard name.hasPrefix(".velora-"), name.hasSuffix(".partial") else {
-                return false
-            }
+            guard name.hasPrefix(".velora-"), name.hasSuffix(".partial") else { return false }
             return UUID(uuidString: String(name.dropFirst(".velora-".count).dropLast(".partial".count))) != nil
         }
         let longName = String(repeating: "x", count: 230)
@@ -12438,18 +12215,17 @@ enum Selftest {
         for url in [staleTemp, notOurs] {
             try! fm.setAttributes([.modificationDate: twoHoursAgo], ofItemAtPath: url.path)
         }
-        _ = ModesViewModel(supervisor: nil, directory: littered, packagedDirectory: noPackaged)
+        _ = open(littered)
         expect(!fm.fileExists(atPath: staleTemp.path) && fm.fileExists(atPath: freshTemp.path)
                    && fm.fileExists(atPath: notOurs.path) && exists(littered, "a"),
                "loading Modes removes only a .velora-*.partial over an hour old (files \(listing(littered)))")
-
         // Only a regular file named .velora-<UUID>.partial is a temp: a
         // look-alike name, a directory and a symlink stay, however old.
         let lookalikes = folder("litter-lookalikes", [:])
         let notUUID = lookalikes.appendingPathComponent(".velora-notauuid.partial")
         let dirTemp = lookalikes.appendingPathComponent(".velora-\(UUID().uuidString).partial", isDirectory: true)
         let linkTemp = lookalikes.appendingPathComponent(".velora-\(UUID().uuidString).partial")
-        let linkTarget = root.appendingPathComponent("link-target-\(UUID().uuidString).txt")
+        let linkTarget = root.appendingPathComponent("link-target.txt")
         try! Data("x".utf8).write(to: notUUID)
         try! fm.createDirectory(at: dirTemp, withIntermediateDirectories: false)
         try! Data("keep".utf8).write(to: dirTemp.appendingPathComponent("keep.txt"))
@@ -12461,7 +12237,7 @@ enum Selftest {
         let then = Int(twoHoursAgo.timeIntervalSince1970)
         var linkTimes = [timeval(tv_sec: then, tv_usec: 0), timeval(tv_sec: then, tv_usec: 0)]
         let linkAged = lutimes(linkTemp.path, &linkTimes) == 0
-        _ = ModesViewModel(supervisor: nil, directory: lookalikes, packagedDirectory: noPackaged)
+        _ = open(lookalikes)
         expect(fm.fileExists(atPath: notUUID.path),
                "loading Modes keeps an old .velora-notauuid.partial (files \(listing(lookalikes)))")
         expect(fm.fileExists(atPath: dirTemp.appendingPathComponent("keep.txt").path),
@@ -12469,54 +12245,39 @@ enum Selftest {
         expect(linkAged && (try? fm.destinationOfSymbolicLink(atPath: linkTemp.path)) != nil
                    && fm.fileExists(atPath: linkTarget.path),
                "loading Modes keeps an old symlink named .velora-<UUID>.partial (aged \(linkAged), files \(listing(lookalikes)))")
-
         // A file Velora can't stat isn't a file that's gone: Delete and
         // Save refuse and keep the identity they read, and work once the
         // read does.
         let cantCheck = "Velora couldn't check a.json for changes. Try again."
-        var deleteStatFails = false
-        let blindDeleting = folder("unchecked-delete", ["a": mode("B", prompt: "mine")])
-        let blindDeleter = ModesViewModel(
-            supervisor: nil, directory: blindDeleting, packagedDirectory: noPackaged,
-            canReadStamp: { _ in !deleteStatFails })
-        blindDeleter.requestSelect("a")
-        deleteStatFails = true
-        blindDeleter.delete()
-        let blindDelete = blindDeleter.saveError
-        blindDeleter.saveError = nil
-        deleteStatFails = false
-        expect(blindDelete == cantCheck && exists(blindDeleting, "a")
-                   && blindDeleter.selectedID == "a" && blindDeleter.modes.contains { $0.id == "a" },
-               "Delete while a.json can't be checked is refused and keeps it (\(blindDelete ?? "deleted"))")
-        blindDeleter.delete()
-        expect(blindDeleter.saveError == nil && !exists(blindDeleting, "a"),
-               "once a.json can be checked, Delete removes it (\(blindDeleter.saveError ?? "deleted"))")
-        var saveStatFails = false
-        let blindSaving = folder("unchecked-save", ["a": mode("B", prompt: "mine")])
-        let blindSaver = ModesViewModel(
-            supervisor: nil, directory: blindSaving, packagedDirectory: noPackaged,
-            canReadStamp: { _ in !saveStatFails })
-        blindSaver.requestSelect("a")
-        blindSaver.draft.prompt = "edited"
-        saveStatFails = true
-        blindSaver.save()
-        let blindSave = blindSaver.saveError
-        blindSaver.saveError = nil
-        saveStatFails = false
-        expect(blindSave == cantCheck && read(blindSaving, "a")?["prompt"] as? String == "mine",
-               "Save while a.json can't be checked is refused and writes nothing (\(blindSave ?? "saved"))")
-        blindSaver.save()
-        expect(blindSaver.saveError == nil && read(blindSaving, "a")?["prompt"] as? String == "edited",
-               "once a.json can be checked, Save writes it (\(blindSaver.saveError ?? "saved"))")
-
+        for deleting in [true, false] {
+            var statFails = false
+            let blindFolder = folder(deleting ? "unchecked-delete" : "unchecked-save", ["a": mode("B", prompt: "mine")])
+            let blind = ModesViewModel(supervisor: nil, directory: blindFolder, packagedDirectory: noPackaged,
+                                       canReadStamp: { _ in !statFails })
+            blind.requestSelect("a")
+            if !deleting { blind.draft.prompt = "edited" }
+            let act = deleting ? blind.delete : blind.save
+            statFails = true
+            act()
+            let refusal = blind.saveError
+            blind.saveError = nil
+            statFails = false
+            let verb = deleting ? "Delete" : "Save"
+            expect(refusal == cantCheck && exists(blindFolder, "a") && prompt(blindFolder, "a") == "mine"
+                       && blind.selectedID == "a" && blind.modes.contains { $0.id == "a" },
+                   "\(verb) while a.json can't be checked is refused and keeps it (\(refusal ?? "done"))")
+            act()
+            expect(blind.saveError == nil && (deleting ? !exists(blindFolder, "a") : prompt(blindFolder, "a") == "edited"),
+                   "once a.json can be checked, \(verb) works (\(blind.saveError ?? "done"))")
+        }
         // Velora's Code keeps its name, so a code.json that lands mid-save
         // (the engine installing it) asks for another try, not a new name.
         let builtinRace = folder("builtin-raced", [:])
-        let builtinFile = builtinRace.appendingPathComponent("code.json")
         let builtinRacer = ModesViewModel(
             supervisor: nil, directory: builtinRace, packagedDirectory: codeStock,
             writeBytes: { data, url in
-                try? fm.copyItem(at: codeStock.appendingPathComponent("code.json"), to: builtinFile)
+                try? fm.copyItem(at: codeStock.appendingPathComponent("code.json"),
+                                 to: builtinRace.appendingPathComponent("code.json"))
                 try ModesViewModel.diskWriter(data, url)
             })
         builtinRacer.requestSelect("code")
@@ -12527,7 +12288,7 @@ enum Selftest {
         builtinRacer.save()
         expect(builtinRefusal?.hasSuffix("Try saving again.") == true
                    && builtinRefusal?.contains("Choose a different name") == false
-                   && builtinRacer.saveError == nil && read(builtinRace, "code")?["prompt"] as? String == "edited",
+                   && builtinRacer.saveError == nil && prompt(builtinRace, "code") == "edited",
                "stock Code raced by the engine's install asks to save again, and that save works (\(builtinRefusal ?? "saved"), then \(builtinRacer.saveError ?? "saved"))")
     }
 
@@ -12541,12 +12302,15 @@ enum Selftest {
     /// 75 s after quit starts, past any Cancel), and Quit asks once at a
     /// time. The update window names the mode and offers Show Modes.
     private static func testModesQuitGuards() {
-        expect(UpdateRelaunchSafety.block(
-            dictationBusy: false, fileTranscriptionBusy: false, meetingCaptureBusy: false,
-            unsavedMode: "Work") == .unsavedMode("Work"),
-               "an update relaunch waits for unsaved edits to Work")
-        let waiting = UpdateCopy.caption(
-            for: .ready(version: "1.2.3"), installsWhenReady: true, waitingFor: .unsavedMode("Work"))
+        func block(_ unsavedMode: String?) -> UpdateRelaunchSafety.Block? {
+            UpdateRelaunchSafety.block(dictationBusy: false, fileTranscriptionBusy: false, meetingCaptureBusy: false,
+                                       unsavedMode: unsavedMode)
+        }
+        func caption(_ waitingFor: UpdateRelaunchSafety.Block?) -> String? {
+            UpdateCopy.caption(for: .ready(version: "1.2.3"), installsWhenReady: true, waitingFor: waitingFor)
+        }
+        expect(block("Work") == .unsavedMode("Work"), "an update relaunch waits for unsaved edits to Work")
+        let waiting = caption(.unsavedMode("Work"))
         expect(waiting == "Save or discard your changes to “Work” to install.",
                "the update window names the mode it waits on (got \(waiting ?? "nil"))")
         let window = UpdateWindowModel(preview: UpdateWindowModel.Preview(
@@ -12555,40 +12319,27 @@ enum Selftest {
         var shown = 0
         let previousShowModes = UpdateWindowModel.showModes
         UpdateWindowModel.showModes = { shown += 1 }
+        defer { UpdateWindowModel.showModes = previousShowModes }
         window.showModes()
-        UpdateWindowModel.showModes = previousShowModes
         expect(window.waitingModeName == "Work" && shown == 1,
                "the update window's Show Modes opens Modes while an install waits on Work")
-
         // Local agents asking `status` hear that edits hold a restart, not
         // the update window's words or the mode's name.
         let agentReason = UpdateRelaunchSafety.Block.unsavedMode("Work").controlReason
         expect(!agentReason.contains("Work") && !agentReason.contains("install"),
                "the control socket's restart reason is neutral (got \(agentReason))")
-
         let fm = FileManager.default
-        let root = fm.temporaryDirectory
-            .appendingPathComponent("velora-modes-quit-\(UUID().uuidString)")
-        let noPackaged = root.appendingPathComponent("no-packaged", isDirectory: true)
-        let user = root.appendingPathComponent("user", isDirectory: true)
-        for folder in [noPackaged, user] {
-            try! fm.createDirectory(at: folder, withIntermediateDirectories: true)
-        }
-        defer {
-            try? fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: user.path)
-            try? fm.removeItem(at: root)
-        }
-
+        let root = scratchDirectory("modes-quit")
+        let noPackaged = modesWrite(root.appendingPathComponent("no-packaged"), [:])
+        let user = modesWrite(root.appendingPathComponent("user"), [:])
+        func model() -> ModesViewModel { ModesViewModel(supervisor: nil, directory: user, packagedDirectory: noPackaged) }
         // The menubar's waiting row names the mode too, and opens Modes;
         // work that finishes by itself leaves the row inert.
-        let menuHistory = HistoryStore(url: root.appendingPathComponent("history.sqlite3"))
-        let menubar = StatusItemController(history: menuHistory)
+        let menubar = StatusItemController(history: HistoryStore(url: root.appendingPathComponent("history.sqlite3")))
         let modesRow = menubar.updateWaitingItem(version: "1.2.3", waitingFor: .unsavedMode("Work"))
-        UpdateWindowModel.showModes = { shown += 1 }
         if let action = modesRow.action, modesRow.target === menubar {
             _ = menubar.perform(action)
         }
-        UpdateWindowModel.showModes = previousShowModes
         expect(modesRow.toolTip == waiting && modesRow.isEnabled && shown == 2,
                "the menubar's waiting row names Work and opens Modes (tooltip \(modesRow.toolTip ?? "nil"))")
         let busyRow = menubar.updateWaitingItem(
@@ -12596,14 +12347,11 @@ enum Selftest {
         expect(busyRow.action == nil && !busyRow.isEnabled
                    && busyRow.toolTip == "Velora 1.2.3 installs when current work finishes.",
                "a waiting row held by dictation stays inert")
-
-        try! Data(#"{"name":"Work","prompt":"Mail","formatting":"full","apps":[],"vocabulary":[],"replacements":{}}"#.utf8)
-            .write(to: user.appendingPathComponent("work.json"))
-
+        modesWrite(user, ["work": modesJSON("Work", prompt: "Mail", formatting: "full")])
         // The model's init takes any draft an earlier check parked. The
         // hold goes by the mode's saved name, not each letter typed.
-        let vm = ModesViewModel(supervisor: nil, directory: user, packagedDirectory: noPackaged)
-        let clean = ModesViewModel(supervisor: nil, directory: user, packagedDirectory: noPackaged)
+        let vm = model()
+        let clean = model()
         expect(!ModesViewModel.hasUnsavedEdits(open: vm), "a clean Modes pane holds no update back")
         vm.requestSelect(modeID(vm, "Work"))
         vm.draft.prompt = "Unsaved"
@@ -12616,12 +12364,8 @@ enum Selftest {
         vm.park()
         expect(ModesViewModel.unsavedModeName(open: nil) == "Work",
                "a draft parked when the pane closed holds it too, by its saved name")
-
-        // An open, clean pane is the truth: a parked copy another model
-        // left behind doesn't hold the update.
-        expect(!ModesViewModel.hasUnsavedEdits(open: clean),
-               "an open clean pane holds no update back, whatever was parked")
-
+        // An open, clean pane is the truth: a parked copy another model left doesn't hold the update.
+        expect(!ModesViewModel.hasUnsavedEdits(open: clean), "an open clean pane holds no update back, whatever was parked")
         // One quit prompt at a time: a quit while it's up is cancelled.
         // The prompt's model takes the parked draft, and the update still
         // waits on it while the prompt is up.
@@ -12629,69 +12373,60 @@ enum Selftest {
         var reentered: Bool?
         var heldDuringPrompt: String?
         var askedAbout: String?
+        func reenter() -> Bool {
+            ModesViewModel.confirmQuit(open: nil, ask: { _ in asks += 1; return .dontSave }, report: { _ in })
+        }
         let answered = ModesViewModel.confirmQuit(open: nil, ask: { name in
             asks += 1
             askedAbout = name
-            heldDuringPrompt = ModesViewModel.hasUnsavedEdits(open: nil)
-                ? ModesViewModel.unsavedModeName(open: nil) : nil
-            reentered = ModesViewModel.confirmQuit(
-                open: nil, ask: { _ in asks += 1; return .dontSave }, report: { _ in })
+            heldDuringPrompt = ModesViewModel.hasUnsavedEdits(open: nil) ? ModesViewModel.unsavedModeName(open: nil) : nil
+            reentered = reenter()
             return .cancel
         }, report: { _ in })
         expect(!answered && reentered == false && asks == 1,
                "a quit that arrives while the prompt is up is cancelled, not asked again")
         expect(heldDuringPrompt == "Work" && askedAbout == "Work",
                "the quit prompt's draft still holds the update while the prompt is up")
-
         // Also while a failed save's report is up.
         try! fm.setAttributes([.posixPermissions: 0o555], ofItemAtPath: user.path)
         var reported: [String] = []
         let failed = ModesViewModel.confirmQuit(open: nil, ask: { _ in .save }, report: { reason in
             reported.append(reason)
-            reentered = ModesViewModel.confirmQuit(
-                open: nil, ask: { _ in asks += 1; return .dontSave }, report: { _ in })
+            reentered = reenter()
         })
         try! fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: user.path)
         expect(!failed && reported.count == 1 && reentered == false && asks == 1,
                "a quit during the failed-save report is cancelled, not asked again")
-
         expect(ModesViewModel.confirmQuit(open: nil, ask: { _ in .dontSave }, report: { _ in })
                    && !ModesViewModel.hasUnsavedEdits(open: nil),
                "once the prompt closes, Quit asks again and Don't Save lets it through")
-
         // A mode not saved yet goes by the name it's being given: a new
         // one named Client, a copy of Work named Standup.
         func named(_ open: ModesViewModel) -> (caption: String?, asked: String?) {
-            let block = UpdateRelaunchSafety.block(
-                dictationBusy: false, fileTranscriptionBusy: false, meetingCaptureBusy: false,
-                unsavedMode: ModesViewModel.unsavedModeName(open: open))
+            let held = block(ModesViewModel.unsavedModeName(open: open))
             var asked: String?
             _ = ModesViewModel.settleBeforeQuit(open: open, ask: { asked = $0; return .cancel })
-            return (UpdateCopy.caption(
-                for: .ready(version: "1.2.3"), installsWhenReady: true, waitingFor: block), asked)
+            return (caption(held), asked)
         }
-        let newcomer = ModesViewModel(supervisor: nil, directory: user, packagedDirectory: noPackaged)
+        let newcomer = model()
         newcomer.create(from: ModeTemplate.all[0].mode)
         newcomer.draft.name = "Client"
         let client = named(newcomer)
         expect(client.caption == UpdateCopy.saveModeToInstall("Client") && client.asked == nil
                    && !newcomer.isDirty && fm.fileExists(atPath: user.appendingPathComponent("client.json").path),
                "a new mode named Client holds the update as Client, and Quit saves it unasked (caption \(client.caption ?? "nil"), asked \(client.asked ?? "nil"))")
-        let blank = ModesViewModel(supervisor: nil, directory: user, packagedDirectory: noPackaged)
+        let blank = model()
         blank.create(from: ModeTemplate.all[0].mode)
         blank.draft.name = " "
-        expect(ModesViewModel.unsavedModeName(open: blank) == "New mode",
-               "a new mode with a blank name goes by New mode")
+        expect(ModesViewModel.unsavedModeName(open: blank) == "New mode", "a new mode with a blank name goes by New mode")
         _ = named(blank)
-        let copier = ModesViewModel(supervisor: nil, directory: user, packagedDirectory: noPackaged)
+        let copier = model()
         copier.requestSelect(modeID(copier, "Work"))
         copier.duplicate()
         copier.draft.name = "Standup"
-        expect(ModesViewModel.unsavedModeName(open: copier) == "Standup",
-               "a copy of Work named Standup holds the update as Standup")
+        expect(ModesViewModel.unsavedModeName(open: copier) == "Standup", "a copy of Work named Standup holds the update as Standup")
         copier.draft.name = " "
-        expect(ModesViewModel.unsavedModeName(open: copier) == copier.selectedName
-                   && copier.selectedName == "Work Copy",
+        expect(ModesViewModel.unsavedModeName(open: copier) == copier.selectedName && copier.selectedName == "Work Copy",
                "a copy with a blank name goes by its row's name, Work Copy (got \(ModesViewModel.unsavedModeName(open: copier) ?? "nil"))")
     }
 
@@ -12701,591 +12436,373 @@ enum Selftest {
         // VoiceOver reaches every button the pill shows: an error's message and
         // Retry chip as much as meeting controls. Idle and recording states
         // stay one clickable element.
-        expect(HUDView.containsAccessibility(for: .error("Couldn't transcribe")),
-               "VoiceOver reaches the HUD error message and its Retry button")
-        expect(HUDView.containsAccessibility(
-                for: .meetingFailure(meetingID: "m1", message: "Notes failed")),
-               "VoiceOver reaches the HUD meeting failure Open and Retry buttons")
-        expect(!HUDView.containsAccessibility(for: .standby),
-               "HUD standby pill reads as one clickable element")
-        expect(!HUDView.containsAccessibility(for: .listening),
-               "HUD listening pill reads as one clickable element")
-
-        let previewContext = HUDSessionContext(
-            appIcon: nil, modeName: "Stream Preview", livePreview: true)
-        expect(previewContext != HUDSessionContext(appIcon: nil, modeName: "Stream Preview"),
+        let reaches: [(HUDState, Bool)] = [
+            (.error("Couldn't transcribe"), true),
+            (.meetingFailure(meetingID: "m1", message: "Notes failed"), true),
+            (.standby, false),
+            (.listening, false),
+        ]
+        expectTable("VoiceOver reaches the pill's own buttons", reaches) { HUDView.containsAccessibility(for: $0) }
+        expect(HUDSessionContext(appIcon: nil, modeName: "Stream Preview", livePreview: true)
+                   != HUDSessionContext(appIcon: nil, modeName: "Stream Preview"),
                "live-preview state participates in the HUD cache key")
-
-        let verifiedResult = HUDState.actionResult(
-            id: "action-verified", status: .verified,
-            symbol: "paperplane.fill", message: "Sent Hi to Gaurav", appName: "Slack")
-        let unverifiedResult = HUDState.actionResult(
-            id: "action-unverified", status: .unverified,
-            symbol: "paperplane.fill", message: "Could not verify the recipient", appName: "Slack")
-        expect(
-            verifiedResult.usesNativeMouseControls
-                && unverifiedResult.usesNativeMouseControls,
-            "Action result card clicks cannot start dictation")
-        // Persistent standby pill (2026-07 HUD round).
+        // Action result cards and meeting questions take native clicks, so a
+        // click on them cannot start dictation; dictation keeps whole-pill taps.
+        let meeting = HUDState.meeting(title: "Design review", systemAudio: true)
+        let suggestion = HUDState.meetingSuggestion(title: "Harshi Ko", source: "Google Meet")
+        let end = HUDState.meetingEnd(title: "Harshi Ko")
+        let nativeClicks: [(HUDState, Bool)] = [
+            (.actionResult(id: "action-verified", status: .verified, symbol: "paperplane.fill",
+                           message: "Sent Hi to Gaurav", appName: "Slack"), true),
+            (.actionResult(id: "action-unverified", status: .unverified, symbol: "paperplane.fill",
+                           message: "Could not verify the recipient", appName: "Slack"), true),
+            (suggestion, true), (end, true), (meeting, true), (.listening, false),
+        ]
+        expectTable("the pill takes native mouse clicks", nativeClicks) { $0.usesNativeMouseControls }
+        // Persistent standby pill (2026-07 HUD round): a live session or meeting owns the HUD.
         expect(!HUDState.standby.isHidden, "the standby pill is a visible state")
-        expect(HUDState.standby.isAvailable, "standby counts as free for toasts")
-        expect(HUDState.hidden(.cancel).isAvailable, "hidden stays free for toasts")
-        expect(!HUDState.listening.isAvailable, "a live session blocks toasts")
-        let meetingState = HUDState.meeting(title: "Design review", systemAudio: true)
-        expect(!meetingState.isAvailable,
-               "a live meeting owns the HUD until recording stops")
-        let suggestionState = HUDState.meetingSuggestion(
-            title: "Harshi Ko", source: "Google Meet")
-        let endState = HUDState.meetingEnd(title: "Harshi Ko")
-        expect(!suggestionState.isAvailable && !endState.isAvailable,
-               "meeting questions own the HUD until answered")
-        expect(suggestionState.usesNativeMouseControls
-               && endState.usesNativeMouseControls
-               && meetingState.usesNativeMouseControls
-               && !HUDState.listening.usesNativeMouseControls,
-               "meeting buttons receive native clicks while dictation keeps whole-pill taps")
-        expect(
-            HUDEdge.edge(for: .bottomRight) == .trailing
-                && HUDEdge.edge(for: .topLeft) == .leading
-                && HUDEdge.edge(for: .bottomCenter) == .center
-                && HUDEdge.edge(for: .custom) == .center,
-            "corner presets anchor the capsule to the matching panel edge")
-        expect(
-            HUDEdge.edge(for: .custom, custom: .trailing) == .trailing
-                && HUDEdge.edge(for: .bottomCenter, custom: .trailing) == .center,
-            "the stored custom anchor applies to custom positions only")
-
+        let free: [(HUDState, Bool)] = [
+            (.standby, true), (.hidden(.cancel), true), (.listening, false), (meeting, false), (suggestion, false), (end, false),
+        ]
+        expectTable("the HUD is free for toasts", free) { $0.isAvailable }
+        expect(HUDEdge.edge(for: .bottomRight) == .trailing && HUDEdge.edge(for: .topLeft) == .leading
+                   && HUDEdge.edge(for: .bottomCenter) == .center && HUDEdge.edge(for: .custom) == .center,
+               "corner presets anchor the capsule to the matching panel edge")
+        expect(HUDEdge.edge(for: .custom, custom: .trailing) == .trailing
+                   && HUDEdge.edge(for: .bottomCenter, custom: .trailing) == .center,
+               "the stored custom anchor applies to custom positions only")
         // Dragged placement re-anchors toward the nearest screen edge so the
         // listening capsule can never grow off-screen (user-reported crop:
         // pill parked at the right edge, waveform clipped mid-capsule).
         let visible = NSRect(x: 0, y: 0, width: 1512, height: 950)
         let pill = HUDGeometry.standbySize
+        let maxWidth = HUDGeometry.maxListeningWidth
         func drop(x: CGFloat, y: CGFloat) -> (edge: HUDEdge, panelOrigin: NSPoint) {
-            HUDPanel.customAnchor(
-                capsule: NSRect(origin: CGPoint(x: x, y: y), size: pill), visible: visible)
+            HUDPanel.customAnchor(capsule: NSRect(origin: CGPoint(x: x, y: y), size: pill), visible: visible)
         }
-        let right = drop(x: visible.maxX - pill.width - 6, y: 400)
-        expect(right.edge == .trailing, "a drop near the right edge anchors trailing")
-        let left = drop(x: visible.minX + 6, y: 400)
-        expect(left.edge == .leading, "a drop near the left edge anchors leading")
+        /// Whether the widest, tallest session capsule at `anchor` fits `screen` across and down.
+        func fits(_ anchor: (edge: HUDEdge, panelOrigin: NSPoint), _ screen: NSRect) -> (across: Bool, down: Bool) {
+            let minX = anchor.panelOrigin.x + HUDPanel.capsuleMinX(edge: anchor.edge, capsuleWidth: maxWidth)
+            let midY = anchor.panelOrigin.y + HUDPanel.panelSize.height / 2
+            return (minX >= screen.minX && minX + maxWidth <= screen.maxX,
+                    midY - HUDGeometry.height / 2 >= screen.minY && midY + HUDGeometry.height / 2 <= screen.maxY)
+        }
         let middle = drop(x: visible.midX - pill.width / 2, y: 400)
-        expect(middle.edge == .center, "a drop in open space keeps the center anchor")
-        for anchored in [right, left, middle] {
-            // Reconstruct the widest session capsule at its anchor and assert
-            // it stays fully inside the visible frame.
-            let maxWidth = HUDGeometry.maxListeningWidth
-            let grownMinX = anchored.panelOrigin.x
-                + HUDPanel.capsuleMinX(edge: anchored.edge, capsuleWidth: maxWidth)
-            expect(
-                grownMinX >= visible.minX && grownMinX + maxWidth <= visible.maxX,
-                "the max-width capsule fits on screen from a dragged anchor")
-            let capsuleMidY = anchored.panelOrigin.y + HUDPanel.panelSize.height / 2
-            expect(
-                capsuleMidY - HUDGeometry.height / 2 >= visible.minY
-                    && capsuleMidY + HUDGeometry.height / 2 <= visible.maxY,
-                "the full-height capsule fits vertically from a dragged anchor")
+        let drops: [(String, (edge: HUDEdge, panelOrigin: NSPoint), HUDEdge)] = [
+            ("near the right edge", drop(x: visible.maxX - pill.width - 6, y: 400), .trailing),
+            ("near the left edge", drop(x: visible.minX + 6, y: 400), .leading),
+            ("in open space", middle, .center),
+        ]
+        for (place, anchored, edge) in drops {
+            expectEqual(anchored.edge, edge, "a drop \(place) anchors \(edge)")
+            expect(fits(anchored, visible).across, "the max-width capsule fits on screen from a drop \(place)")
+            expect(fits(anchored, visible).down, "the full-height capsule fits vertically from a drop \(place)")
         }
-        // The pill itself must not move when it re-anchors in open space.
-        let dropX = visible.midX - pill.width / 2
-        expect(
-            abs((middle.panelOrigin.x + HUDPanel.capsuleMinX(
-                edge: .center, capsuleWidth: pill.width)) - dropX) < 0.5,
-            "re-anchoring in open space keeps the pill exactly where it was dropped")
-        // A drop dragged half off the right edge is pulled back on screen.
+        expect(abs(middle.panelOrigin.x + HUDPanel.capsuleMinX(edge: .center, capsuleWidth: pill.width)
+                   - (visible.midX - pill.width / 2)) < 0.5,
+               "re-anchoring in open space keeps the pill exactly where it was dropped")
         let offscreen = drop(x: visible.maxX - pill.width / 2, y: 400)
-        let pulledMaxX = offscreen.panelOrigin.x
-            + HUDPanel.capsuleMinX(edge: .trailing, capsuleWidth: pill.width) + pill.width
-        expect(
-            offscreen.edge == .trailing && pulledMaxX <= visible.maxX,
-            "a half-offscreen drop snaps back inside the visible frame")
-        // A drop near the bottom clamps so the taller session capsule fits.
+        expect(offscreen.edge == .trailing
+                   && offscreen.panelOrigin.x + HUDPanel.capsuleMinX(edge: .trailing, capsuleWidth: pill.width)
+                       + pill.width <= visible.maxX,
+               "a half-offscreen drop snaps back inside the visible frame")
         let low = drop(x: 700, y: visible.minY + 2)
-        expect(
-            low.panelOrigin.y + HUDPanel.panelSize.height / 2 - HUDGeometry.height / 2
-                >= visible.minY,
-            "a drop hugging the Dock leaves room for the full-height capsule")
-
-        // Persistence round-trip: the stored fraction is the pill CENTER, so
-        // it is always 0…1 and restores fully on-screen on ANY display size —
-        // a panel-origin fraction scaled its fixed overhang across screens
-        // and pushed the capsule off-screen (review finding).
+        expect(low.panelOrigin.y + HUDPanel.panelSize.height / 2 - HUDGeometry.height / 2 >= visible.minY,
+               "a drop hugging the Dock leaves room for the full-height capsule")
+        // The stored fraction is the pill's centre, so it is always 0…1 and
+        // restores fully on-screen on any display size; a panel-origin
+        // fraction scaled its fixed overhang across screens (review finding).
         let small = NSRect(x: 0, y: 25, width: 1280, height: 775)
         let big = NSRect(x: 0, y: 31, width: 3008, height: 1661)
         for (store, restore) in [(small, big), (big, small), (small, small)] {
-            // Flush bottom-right drop on the store screen…
             let dropped = HUDPanel.customAnchor(
-                capsule: NSRect(
-                    x: store.maxX - pill.width - 2, y: store.minY + 1,
-                    width: pill.width, height: pill.height),
+                capsule: NSRect(x: store.maxX - pill.width - 2, y: store.minY + 1, width: pill.width, height: pill.height),
                 visible: store)
-            let frac = HUDPanel.customFraction(
-                panelOrigin: dropped.panelOrigin, edge: dropped.edge, visible: store)
-            expect(
-                (0...1).contains(frac.x) && (0...1).contains(frac.y),
-                "the persisted custom fraction is always within 0…1")
-            // …restored on the restore screen.
-            let back = HUDPanel.customAnchor(
-                capsule: HUDPanel.customPillRect(fraction: frac, visible: restore),
-                visible: restore)
-            let maxWidth = HUDGeometry.maxListeningWidth
-            let grownMinX = back.panelOrigin.x
-                + HUDPanel.capsuleMinX(edge: back.edge, capsuleWidth: maxWidth)
-            expect(
-                grownMinX >= restore.minX && grownMinX + maxWidth <= restore.maxX,
-                "a custom spot restores with the max-width capsule on-screen on any display")
-            let backMidY = back.panelOrigin.y + HUDPanel.panelSize.height / 2
-            expect(
-                backMidY - HUDGeometry.height / 2 >= restore.minY
-                    && backMidY + HUDGeometry.height / 2 <= restore.maxY,
-                "a custom spot restores with the full-height capsule on-screen on any display")
+            let frac = HUDPanel.customFraction(panelOrigin: dropped.panelOrigin, edge: dropped.edge, visible: store)
+            expect((0...1).contains(frac.x) && (0...1).contains(frac.y), "the persisted custom fraction is always within 0…1")
+            let back = HUDPanel.customAnchor(capsule: HUDPanel.customPillRect(fraction: frac, visible: restore), visible: restore)
+            expect(fits(back, restore).across, "a custom spot restores with the max-width capsule on-screen on any display")
+            expect(fits(back, restore).down, "a custom spot restores with the full-height capsule on-screen on any display")
             if store == restore {
-                expect(
-                    abs(back.panelOrigin.x - dropped.panelOrigin.x) < 0.5
-                        && abs(back.panelOrigin.y - dropped.panelOrigin.y) < 0.5,
-                    "same-screen restore is an exact fixpoint — the pill does not creep")
+                expect(abs(back.panelOrigin.x - dropped.panelOrigin.x) < 0.5 && abs(back.panelOrigin.y - dropped.panelOrigin.y) < 0.5,
+                       "same-screen restore is an exact fixpoint — the pill does not creep")
             }
         }
-
-        // Hit testing mirrors the visible capsule — an oversized rect is an
+        // Hit testing mirrors the visible capsule: an oversized rect is an
         // invisible click-to-record strip over the frontmost app (review
         // finding: the .inserted circle is 56 pt, not 420).
-        expect(
-            HUDPanel.hitRect(for: .hidden(.cancel), edge: .center, context: nil) == .zero,
-            "a hidden HUD is fully click-through")
-        let inserted = HUDPanel.hitRect(for: .inserted, edge: .center, context: nil)
-        expect(
-            inserted.width <= HUDGeometry.insertedDiameter + VeloraSpacing.s,
-            "the success circle's hit area hugs the 56 pt circle")
+        expect(HUDPanel.hitRect(for: .hidden(.cancel), edge: .center, context: nil) == .zero,
+               "a hidden HUD is fully click-through")
+        expect(HUDPanel.hitRect(for: .inserted, edge: .center, context: nil).width
+                   <= HUDGeometry.insertedDiameter + VeloraSpacing.s,
+               "the success circle's hit area hugs the 56 pt circle")
         let standby = HUDPanel.hitRect(for: .standby, edge: .trailing, context: nil)
-        expect(
-            standby.width <= HUDGeometry.standbySize.width + VeloraSpacing.s,
-            "the idle pill's hit area is pill-sized")
-        expect(
-            abs(standby.maxX
-                - (HUDPanel.panelSize.width - HUDGeometry.panelEdgePadding + VeloraSpacing.xs))
-                < 0.5,
-            "a trailing-anchored pill's hit area hugs the panel's right padding")
-        expect(
-            HUDPanel.capsuleMinX(edge: .leading, capsuleWidth: 100)
-                == HUDGeometry.panelEdgePadding,
-            "leading anchor starts at the panel padding")
-        expect(
-            HUDPanel.capsuleMinX(edge: .center, capsuleWidth: HUDPanel.panelSize.width)
-                == 0,
-            "center anchor is symmetric")
-
-        // Click-through: the interactive screen rect is the hit rect offset by
-        // the panel frame, and vanishes with the capsule — the whole reason
-        // the panel can keep `ignoresMouseEvents` on while the margins overlap
-        // the frontmost app (user report: a top-center pill deadened the
-        // browser's address bar).
-        expect(
-            HUDPanel.interactiveScreenRect(
-                panelFrame: NSRect(x: 100, y: 200, width: 480, height: 160),
-                hitRect: .zero) == .zero,
-            "no capsule → no interactive area anywhere on screen")
+        expect(standby.width <= HUDGeometry.standbySize.width + VeloraSpacing.s, "the idle pill's hit area is pill-sized")
+        expect(abs(standby.maxX - (HUDPanel.panelSize.width - HUDGeometry.panelEdgePadding + VeloraSpacing.xs)) < 0.5,
+               "a trailing-anchored pill's hit area hugs the panel's right padding")
+        expect(HUDPanel.capsuleMinX(edge: .leading, capsuleWidth: 100) == HUDGeometry.panelEdgePadding,
+               "leading anchor starts at the panel padding")
+        expect(HUDPanel.capsuleMinX(edge: .center, capsuleWidth: HUDPanel.panelSize.width) == 0, "center anchor is symmetric")
+        // The interactive screen rect is the hit rect offset by the panel
+        // frame, and vanishes with the capsule, so the panel can ignore the
+        // mouse over its margins (user report: a top-center pill deadened
+        // the browser's address bar).
+        let panelFrame = NSRect(x: 100, y: 200, width: 480, height: 160)
+        expect(HUDPanel.interactiveScreenRect(panelFrame: panelFrame, hitRect: .zero) == .zero,
+               "no capsule → no interactive area anywhere on screen")
         let screenRect = HUDPanel.interactiveScreenRect(
-            panelFrame: NSRect(x: 100, y: 200, width: 480, height: 160),
-            hitRect: NSRect(x: 30, y: 60, width: 70, height: 40))
-        expect(
-            screenRect == NSRect(x: 130, y: 260, width: 70, height: 40),
-            "interactive screen rect is the hit rect offset by the panel origin")
-        expect(
-            !screenRect.contains(NSPoint(x: 105, y: 270)),
-            "panel margins outside the capsule stay click-through")
+            panelFrame: panelFrame, hitRect: NSRect(x: 30, y: 60, width: 70, height: 40))
+        expect(screenRect == NSRect(x: 130, y: 260, width: 70, height: 40),
+               "interactive screen rect is the hit rect offset by the panel origin")
+        expect(!screenRect.contains(NSPoint(x: 105, y: 270)), "panel margins outside the capsule stay click-through")
     }
 
-    // MARK: - HUD performance (hot paths)
-
-    /// The HUD is always on screen with "keep on screen when idle", so its hot
-    /// paths run constantly: a global mouse monitor fires for every system-wide
-    /// move, and the waveform Canvas redraws ~30×/s during a session. These pin
-    /// that those paths stay cheap — and specifically that the mouse-move path
-    /// no longer pays Core Text layout on every move (user report: hovering the
-    /// HUD felt glitchy).
-    ///
-    /// The deterministic assertions (dependency contract + "not optimized away")
-    /// always run. The wall-clock BUDGET assertions gate behind
-    /// `VELORA_PERF_SELFTEST=1` (like `testIntelligencePerformance100K`) because
-    /// `systemUptime` includes scheduler preemption — a loaded CI box could
-    /// blow an absolute millisecond budget with no code regression. The timings
-    /// are always printed, so they are visible evidence even in a normal run.
     /// The Proofread HUD shows what changed: each wrong word struck out with
     /// its fix after it, long unchanged stretches shrunk to "…", inside a
     /// card whose size is fixed on entry (DESIGN.md §6).
     private static func testProofreadDiffHUD() {
         typealias Segment = TextDiff.Segment
+        func fix(_ old: String, _ new: String) -> [Segment] {
+            [Segment(kind: .removed, text: old), Segment(kind: .added, text: new)]
+        }
+        func same(_ text: String) -> [Segment] { [Segment(kind: .same, text: text)] }
         let old = "Their going too the stor tomorow."
         let new = "They're going to the store tomorrow."
         let diff = TextDiff.words(from: old, to: new)
-        expect(
-            diff.segments == [
-                Segment(kind: .removed, text: "Their"), Segment(kind: .added, text: "They're"),
-                Segment(kind: .same, text: " going "),
-                Segment(kind: .removed, text: "too"), Segment(kind: .added, text: "to"),
-                Segment(kind: .same, text: " the "),
-                Segment(kind: .removed, text: "stor"), Segment(kind: .added, text: "store"),
-                Segment(kind: .same, text: " "),
-                Segment(kind: .removed, text: "tomorow"), Segment(kind: .added, text: "tomorrow"),
-                Segment(kind: .same, text: "."),
-            ],
-            "each wrong word is struck out with its fix right after it")
+        expect(diff.segments == fix("Their", "They're") + same(" going ") + fix("too", "to") + same(" the ")
+                   + fix("stor", "store") + same(" ") + fix("tomorow", "tomorrow") + same("."),
+               "each wrong word is struck out with its fix right after it")
         expect(diff.changeCount == 4, "a replaced word counts as one change")
         let oldBack = diff.segments.filter { $0.kind != .added }.map(\.text).joined()
         let newBack = diff.segments.filter { $0.kind != .removed }.map(\.text).joined()
         expect(oldBack == old && newBack == new, "the diff loses no characters")
-
         let punctuation = TextDiff.words(from: "i think its fine", to: "I think it's fine.")
-        expect(
-            punctuation.segments == [
-                Segment(kind: .removed, text: "i"), Segment(kind: .added, text: "I"),
-                Segment(kind: .same, text: " think "),
-                Segment(kind: .removed, text: "its"), Segment(kind: .added, text: "it's"),
-                Segment(kind: .same, text: " fine"),
-                Segment(kind: .added, text: "."),
-            ],
-            "apostrophes stay inside words and an added full stop is its own insertion")
+        expect(punctuation.segments == fix("i", "I") + same(" think ") + fix("its", "it's") + same(" fine")
+                   + [Segment(kind: .added, text: ".")],
+               "apostrophes stay inside words and an added full stop is its own insertion")
         expect(punctuation.changeCount == 3, "a pure insertion counts as a change")
-
         let unchanged = TextDiff.words(from: "Fine.", to: "Fine.")
-        expect(
-            unchanged.changeCount == 0 && unchanged.excerpt().isEmpty,
-            "an unchanged proofread has nothing to show")
-
-        let lead = TextDiff.words(
-            from: "one two three four five six seven teh end",
-            to: "one two three four five six seven the end")
-        expect(
-            lead.excerpt(context: 3) == [
-                Segment(kind: .same, text: "… five six seven "),
-                Segment(kind: .removed, text: "teh"), Segment(kind: .added, text: "the"),
-                Segment(kind: .same, text: " end"),
-            ],
-            "a long unchanged lead-in shrinks to an ellipsis and three words")
-        let middle = TextDiff.words(
-            from: "teh a b c d e f teh",
-            to: "the a b c d e f the")
-        expect(
-            middle.excerpt(context: 2) == [
-                Segment(kind: .removed, text: "teh"), Segment(kind: .added, text: "the"),
-                Segment(kind: .same, text: " a b … e f "),
-                Segment(kind: .removed, text: "teh"), Segment(kind: .added, text: "the"),
-            ],
-            "a long unchanged stretch between changes keeps context on both sides")
-        let trail = TextDiff.words(
-            from: "Hi,\n\nteh plan is set for Monday",
-            to: "Hi,\n\nthe plan is set for Monday")
-        expect(
-            trail.excerpt(context: 2) == [
-                Segment(kind: .same, text: "Hi, "),
-                Segment(kind: .removed, text: "teh"), Segment(kind: .added, text: "the"),
-                Segment(kind: .same, text: " plan is …"),
-            ],
-            "line breaks read as one space and a long tail shrinks to an ellipsis")
-
-        let message = "Spelling and grammar fixed"
-        let short = HUDState.diff(
-            symbol: "text.badge.checkmark", message: message,
-            segments: TextDiff.words(from: "Their going.", to: "They're going.").excerpt())
-        let shortSize = HUDView.capsuleMetrics(for: short, context: nil).size
-        expect(
-            shortSize.width == HUDGeometry.maxListeningWidth,
-            "the diff card takes the widest capsule width")
-        expect(
-            shortSize.height == HUDGeometry.diffHeight(lines: 1)
-                && shortSize.height > HUDGeometry.height,
-            "a one-line diff sits under its status line")
-
-        let wrong = Array(repeating: "teh", count: 30).joined(separator: " ")
-        let right = Array(repeating: "the", count: 30).joined(separator: " ")
-        let tall = HUDState.diff(
-            symbol: "text.badge.checkmark", message: message,
-            segments: TextDiff.words(from: wrong, to: right).excerpt())
-        let tallSize = HUDView.capsuleMetrics(for: tall, context: nil).size
+        expect(unchanged.changeCount == 0 && unchanged.excerpt().isEmpty, "an unchanged proofread has nothing to show")
+        let excerpts: [(from: String, to: String, context: Int, want: [Segment], name: String)] = [
+            ("one two three four five six seven teh end", "one two three four five six seven the end", 3,
+             same("… five six seven ") + fix("teh", "the") + same(" end"),
+             "a long unchanged lead-in shrinks to an ellipsis and three words"),
+            ("teh a b c d e f teh", "the a b c d e f the", 2,
+             fix("teh", "the") + same(" a b … e f ") + fix("teh", "the"),
+             "a long unchanged stretch between changes keeps context on both sides"),
+            ("Hi,\n\nteh plan is set for Monday", "Hi,\n\nthe plan is set for Monday", 2,
+             same("Hi, ") + fix("teh", "the") + same(" plan is …"),
+             "line breaks read as one space and a long tail shrinks to an ellipsis"),
+        ]
+        for row in excerpts {
+            expectEqual(TextDiff.words(from: row.from, to: row.to).excerpt(context: row.context), row.want, row.name)
+        }
+        func card(_ from: String, _ to: String) -> HUDState {
+            .diff(symbol: "text.badge.checkmark", message: "Spelling and grammar fixed",
+                  segments: TextDiff.words(from: from, to: to).excerpt())
+        }
+        let shortSize = HUDView.capsuleMetrics(for: card("Their going.", "They're going."), context: nil).size
+        expect(shortSize.width == HUDGeometry.maxListeningWidth, "the diff card takes the widest capsule width")
+        expect(shortSize.height == HUDGeometry.diffHeight(lines: 1) && shortSize.height > HUDGeometry.height,
+               "a one-line diff sits under its status line")
+        let tall = card(Array(repeating: "teh", count: 30).joined(separator: " "),
+                        Array(repeating: "the", count: 30).joined(separator: " "))
         let maximum = HUDGeometry.diffHeight(lines: HUDGeometry.diffMaxLines)
-        expect(
-            tallSize.height == maximum,
-            "a long diff is capped at the maximum line count")
-        expect(
-            maximum <= HUDGeometry.height + VeloraSpacing.xl * 2,
-            "the tallest card grows under 20 pt past the pill each way, inside the screen inset")
-        expect(
-            HUDPanel.panelSize.height >= maximum + (20 + 6) * 2,
-            "the panel holds the tallest card and its shadow")
-        expect(
-            HUDPanel.hitRect(for: tall, edge: .center, context: nil).height
-                == maximum + VeloraSpacing.m,
-            "the click target follows the card, not the pill")
+        expect(HUDView.capsuleMetrics(for: tall, context: nil).size.height == maximum,
+               "a long diff is capped at the maximum line count")
+        expect(maximum <= HUDGeometry.height + VeloraSpacing.xl * 2,
+               "the tallest card grows under 20 pt past the pill each way, inside the screen inset")
+        expect(HUDPanel.panelSize.height >= maximum + (20 + 6) * 2, "the panel holds the tallest card and its shadow")
+        expect(HUDPanel.hitRect(for: tall, edge: .center, context: nil).height == maximum + VeloraSpacing.m,
+               "the click target follows the card, not the pill")
     }
 
+    // MARK: - HUD performance (hot paths)
+
+    /// With the pill kept on screen its hot paths run constantly: a global
+    /// mouse monitor fires on every system-wide move, and the waveform
+    /// redraws ~30×/s. The mouse path must pay no Core Text per move (user
+    /// report: hovering the HUD felt glitchy). The wall-clock budgets gate
+    /// behind `VELORA_PERF_SELFTEST=1`, since preemption on a loaded box can
+    /// blow them with no regression; the timings always print.
     private static func testHUDPerformance() {
         let context = HUDSessionContext(appIcon: nil, modeName: "Terminal")
-
-        // Purity: the geometry that gets cached must be a stable function of its
-        // inputs, or caching it would drift from what is on screen.
-        let hit = HUDPanel.hitRect(for: .listening, edge: .trailing, context: context)
-        expect(
-            hit == HUDPanel.hitRect(for: .listening, edge: .trailing, context: context),
-            "the listening hit rect is a pure function of its inputs")
-
-        // Dependency contract: the hit rect must change when ANY of its inputs
-        // changes, so each is a real cache dependency the panel must invalidate
-        // on. If one of these stopped mattering, HUDPanel could skip
-        // invalidating for it and cache a stale rect.
+        expect(HUDPanel.hitRect(for: .listening, edge: .trailing, context: context)
+                   == HUDPanel.hitRect(for: .listening, edge: .trailing, context: context),
+               "the listening hit rect is a pure function of its inputs")
+        // Each input must change the rect, or HUDPanel could skip invalidating for it.
         let baseline = HUDPanel.hitRect(for: .listening, edge: .center, context: context)
-        expect(
-            baseline != HUDPanel.hitRect(for: .standby, edge: .center, context: context),
-            "state changes the hit rect — HUDPanel must invalidate on transition")
-        expect(
-            baseline != HUDPanel.hitRect(for: .listening, edge: .trailing, context: context),
-            "edge changes the hit rect — HUDPanel must invalidate on reposition")
-        // Two contexts in the unclamped width band so this holds regardless of
-        // the min/max listening-width constants.
-        let shortCtx = HUDSessionContext(appIcon: nil, modeName: "Terminal")
-        let longCtx = HUDSessionContext(appIcon: nil, modeName: "Terminal Window Here")
-        expect(
-            HUDView.capsuleMetrics(for: .listening, context: shortCtx).size
-                != HUDView.capsuleMetrics(for: .listening, context: longCtx).size,
-            "session context changes the capsule width — a cache dependency")
-        // The panel FRAME is a dependency too: a display reconfiguration
-        // relocates the panel with no state change, so the cache re-keys on the
-        // frame (review finding — otherwise the pill's click region goes stale
-        // at the new location).
-        let frameA = HUDPanel.interactiveScreenRect(
-            panelFrame: NSRect(x: 0, y: 0, width: 480, height: 160), hitRect: baseline)
-        let frameB = HUDPanel.interactiveScreenRect(
-            panelFrame: NSRect(x: 300, y: 400, width: 480, height: 160), hitRect: baseline)
-        expect(
-            frameA != frameB,
-            "the panel frame changes the interactive rect — the cache re-keys on frame")
-
-        // Drive the real cache HUDPanel uses. It must recompute exactly on a key
-        // miss and reuse the memoized rect on a hit, so the hot mouse path pays
-        // no Core Text. Each key field — frame, state, edge, context — counts as
-        // a miss, which is what guarantees the pill's click region can never go
-        // stale after a move, transition, reposition, or display reconfig.
-        let cache = HUDHitRectCache()
-        func lookup(_ key: HUDHitRectCache.Key) -> NSRect {
-            cache.rect(for: key) { k in
-                HUDPanel.interactiveScreenRect(
-                    panelFrame: k.frame,
-                    hitRect: HUDPanel.hitRect(for: k.state, edge: k.edge, context: k.context))
-            }
-        }
+        expect(baseline != HUDPanel.hitRect(for: .standby, edge: .center, context: context),
+               "state changes the hit rect — HUDPanel must invalidate on transition")
+        expect(baseline != HUDPanel.hitRect(for: .listening, edge: .trailing, context: context),
+               "edge changes the hit rect — HUDPanel must invalidate on reposition")
+        // Two contexts in the unclamped width band, whatever the min/max listening widths.
+        let longContext = HUDSessionContext(appIcon: nil, modeName: "Terminal Window Here")
+        expect(HUDView.capsuleMetrics(for: .listening, context: context).size
+                   != HUDView.capsuleMetrics(for: .listening, context: longContext).size,
+               "session context changes the capsule width — a cache dependency")
+        // A display reconfiguration moves the panel with no state change (review finding).
         let baseFrame = NSRect(x: 0, y: 0, width: 480, height: 160)
         let movedFrame = NSRect(x: 300, y: 400, width: 480, height: 160)
-        let key0 = HUDHitRectCache.Key(
-            frame: baseFrame, state: .listening, edge: .center, context: context)
+        expect(HUDPanel.interactiveScreenRect(panelFrame: baseFrame, hitRect: baseline)
+                   != HUDPanel.interactiveScreenRect(panelFrame: movedFrame, hitRect: baseline),
+               "the panel frame changes the interactive rect — the cache re-keys on frame")
+        // The real cache HUDPanel uses: a miss on any key field recomputes,
+        // a hit reuses the memoized rect, so the click region never goes stale.
+        let cache = HUDHitRectCache()
+        func direct(_ k: HUDHitRectCache.Key) -> NSRect {
+            HUDPanel.interactiveScreenRect(panelFrame: k.frame, hitRect: HUDPanel.hitRect(for: k.state, edge: k.edge, context: k.context))
+        }
+        func lookup(_ key: HUDHitRectCache.Key) -> NSRect { cache.rect(for: key, compute: direct) }
+        let key0 = HUDHitRectCache.Key(frame: baseFrame, state: .listening, edge: .center, context: context)
         let r0 = lookup(key0)
         expect(cache.recomputeCount == 1, "the first lookup computes the rect")
-        _ = lookup(key0)
-        expect(
-            cache.recomputeCount == 1,
-            "an unchanged key reuses the memoized rect — no Core Text on the hot path")
-        _ = lookup(HUDHitRectCache.Key(
-            frame: movedFrame, state: .listening, edge: .center, context: context))
-        expect(cache.recomputeCount == 2, "a frame move recomputes — no stale click region")
-        _ = lookup(HUDHitRectCache.Key(
-            frame: movedFrame, state: .standby, edge: .center, context: context))
-        expect(cache.recomputeCount == 3, "a state transition recomputes")
-        _ = lookup(HUDHitRectCache.Key(
-            frame: movedFrame, state: .standby, edge: .trailing, context: context))
-        expect(cache.recomputeCount == 4, "a reposition (edge change) recomputes")
-        _ = lookup(HUDHitRectCache.Key(
-            frame: movedFrame, state: .standby, edge: .trailing, context: nil))
-        expect(cache.recomputeCount == 5, "a session-context change recomputes")
-        expect(
-            r0 == HUDPanel.interactiveScreenRect(
-                panelFrame: key0.frame,
-                hitRect: HUDPanel.hitRect(
-                    for: key0.state, edge: key0.edge, context: key0.context)),
-            "the memoized rect matches a direct computation")
-
-        // Measure the worst-case per-move cost: BUILD a fresh key each iteration
-        // (as production does from the model properties) using an icon-bearing
-        // context, so the measurement includes NSImage ARC traffic and String
-        // equality — then hit the cache and run contains. This is everything
-        // syncMouseInteractivity does per move bar the panel.frame getter, with
-        // no Core Text on the hit path.
-        let hotIcon = NSImage(size: NSSize(width: 22, height: 22))
-        let hotContext = HUDSessionContext(appIcon: hotIcon, modeName: "Terminal")
-        let hotFrame = NSRect(x: 12, y: 24, width: 480, height: 160)
-        func hotKey() -> HUDHitRectCache.Key {
-            HUDHitRectCache.Key(
-                frame: hotFrame, state: .listening, edge: .center, context: hotContext)
+        let lookups: [(HUDHitRectCache.Key, Int, String)] = [
+            (key0, 1, "an unchanged key reuses the memoized rect — no Core Text on the hot path"),
+            (.init(frame: movedFrame, state: .listening, edge: .center, context: context), 2,
+             "a frame move recomputes — no stale click region"),
+            (.init(frame: movedFrame, state: .standby, edge: .center, context: context), 3, "a state transition recomputes"),
+            (.init(frame: movedFrame, state: .standby, edge: .trailing, context: context), 4,
+             "a reposition (edge change) recomputes"),
+            (.init(frame: movedFrame, state: .standby, edge: .trailing, context: nil), 5, "a session-context change recomputes"),
+        ]
+        for (key, count, message) in lookups {
+            _ = lookup(key)
+            expectEqual(cache.recomputeCount, count, message)
         }
-        let hotRect = lookup(hotKey())         // prime the hot key (a miss)
+        expect(r0 == direct(key0), "the memoized rect matches a direct computation")
+        // Worst-case per-move cost: build a fresh key each move from an
+        // icon-bearing context (NSImage ARC traffic, String equality), hit
+        // the cache and run contains: syncMouseInteractivity bar panel.frame.
+        let hotContext = HUDSessionContext(appIcon: NSImage(size: NSSize(width: 22, height: 22)), modeName: "Terminal")
+        let hotFrame = NSRect(x: 12, y: 24, width: 480, height: 160)
+        func hotKey() -> HUDHitRectCache.Key { .init(frame: hotFrame, state: .listening, edge: .center, context: hotContext) }
+        let hotRect = lookup(hotKey())
         let primedCount = cache.recomputeCount
         let probe = NSPoint(x: hotRect.midX, y: hotRect.midY)
+        func timed(_ body: () -> Void) -> TimeInterval {
+            let start = ProcessInfo.processInfo.systemUptime
+            body()
+            return ProcessInfo.processInfo.systemUptime - start
+        }
         var containsHits = 0
-        let moveStart = ProcessInfo.processInfo.systemUptime
-        for _ in 0..<200_000 where lookup(hotKey()).contains(probe) { containsHits += 1 }
-        let moveDuration = ProcessInfo.processInfo.systemUptime - moveStart
+        let moveDuration = timed { for _ in 0..<200_000 where lookup(hotKey()).contains(probe) { containsHits += 1 } }
         expect(containsHits == 200_000, "the cached hit test is exercised, not optimized away")
-        expect(
-            cache.recomputeCount == primedCount,
-            "200k hot-path lookups triggered zero recomputes — the cache holds")
-
-        // For contrast, capsuleMetrics for a live session pays NSString Core
-        // Text width measurement (the context chip) — orders of magnitude
-        // costlier than the cached contains, which is exactly why it must never
-        // run on every mouse move.
-        let metricsStart = ProcessInfo.processInfo.systemUptime
-        for _ in 0..<2_000 { _ = HUDView.capsuleMetrics(for: .listening, context: context) }
-        let metricsDuration = ProcessInfo.processInfo.systemUptime - metricsStart
-
-        let standbyStart = ProcessInfo.processInfo.systemUptime
-        for _ in 0..<200_000 { _ = HUDView.capsuleMetrics(for: .standby, context: nil) }
-        let standbyDuration = ProcessInfo.processInfo.systemUptime - standbyStart
-
-        // The waveform Canvas redraws ~30×/s while recording: push a spectrum
-        // and compute bar heights per frame. 20k frames ≈ 11 minutes of
-        // recording.
+        expect(cache.recomputeCount == primedCount, "200k hot-path lookups triggered zero recomputes — the cache holds")
+        // For contrast: live-session metrics pay Core Text for the context chip.
+        let metricsDuration = timed { for _ in 0..<2_000 { _ = HUDView.capsuleMetrics(for: .listening, context: context) } }
+        let standbyDuration = timed { for _ in 0..<200_000 { _ = HUDView.capsuleMetrics(for: .standby, context: nil) } }
+        // The waveform pushes a spectrum and computes bar heights per frame;
+        // 20k frames ≈ 11 minutes of recording.
         let store = WaveformLevelStore()
         let bands = (0..<WaveformLevelStore.halfCount).map { Float($0 % 5) / 5.0 }
         var heightAccum: CGFloat = 0
-        let waveStart = ProcessInfo.processInfo.systemUptime
-        for frame in 0..<20_000 {
-            if frame % 3 == 0 { store.push(bands) }
-            let heights = store.displayHeights(settle: frame % 7 == 0, time: Double(frame) / 30.0)
-            heightAccum += heights[0]
+        let waveDuration = timed {
+            for frame in 0..<20_000 {
+                if frame % 3 == 0 { store.push(bands) }
+                heightAccum += store.displayHeights(settle: frame % 7 == 0, time: Double(frame) / 30.0)[0]
+            }
         }
-        let waveDuration = ProcessInfo.processInfo.systemUptime - waveStart
         expect(heightAccum > 0, "the waveform smoothing actually advances (not optimized away)")
-
         print(String(
             format: "HUD perf — mouse move %.4fs/200k, metrics(listening) %.4fs/2k, "
                 + "metrics(standby) %.4fs/200k, waveform %.4fs/20k",
             moveDuration, metricsDuration, standbyDuration, waveDuration))
-
-        // Absolute wall-clock budgets: opt-in, since preemption on a shared box
-        // can exceed them without any regression. Loose (≈10× the numbers above
-        // on this dev machine) so they still catch a pathological slowdown.
+        // Loose (≈10× this dev machine's timings), so they still catch a pathological slowdown.
         if ProcessInfo.processInfo.environment["VELORA_PERF_SELFTEST"] == "1" {
-            expect(
-                moveDuration < 0.1,
-                "the cached mouse-move hit test stays effectively free (200k in <0.1s)")
-            expect(
-                metricsDuration < 1.0,
-                "even the Core Text capsule-metrics path stays bounded (2k in <1s)")
-            expect(
-                standbyDuration < 0.3,
-                "idle-pill metrics are a constant lookup (200k in <0.3s)")
-            expect(
-                waveDuration < 0.5,
-                "20k waveform frames render in <0.5s — the 30 fps HUD has ~1000× headroom")
+            expect(moveDuration < 0.1, "the cached mouse-move hit test stays effectively free (200k in <0.1s)")
+            expect(metricsDuration < 1.0, "even the Core Text capsule-metrics path stays bounded (2k in <1s)")
+            expect(standbyDuration < 0.3, "idle-pill metrics are a constant lookup (200k in <0.3s)")
+            expect(waveDuration < 0.5, "20k waveform frames render in <0.5s — the 30 fps HUD has ~1000× headroom")
         }
     }
 
     // MARK: - Shell navigation
 
     private static func testShellNavigation() {
-        expect(
-            MainPane.contentPanes == [.modes, .history, .stats, .dictionary, .meetings],
-            "the content sidebar runs Modes, History, Stats, Dictionary, Meetings")
-        expect(
-            MainPane.allCases == [.modes, .history, .stats, .dictionary, .meetings, .settings],
-            "the unified main window sidebar ends with Settings")
-        expect(
-            MainPane.allCases.map(\.shortcutHint) == ["⌘1", "⌘2", "⌘3", "⌘4", "⌘5", "⌘,"],
-            "each sidebar row shows its own key, got \(MainPane.allCases.map(\.shortcutHint))")
-        expect(
-            MainPane.history.moved(.down) == .stats && MainPane.stats.symbol == "chart.bar.xaxis",
-            "Stats sits right below History")
-
+        expect(MainPane.contentPanes == [.modes, .history, .stats, .dictionary, .meetings],
+               "the content sidebar runs Modes, History, Stats, Dictionary, Meetings")
+        expect(MainPane.allCases == [.modes, .history, .stats, .dictionary, .meetings, .settings],
+               "the unified main window sidebar ends with Settings")
+        expect(MainPane.allCases.map(\.shortcutHint) == ["⌘1", "⌘2", "⌘3", "⌘4", "⌘5", "⌘,"],
+               "each sidebar row shows its own key, got \(MainPane.allCases.map(\.shortcutHint))")
+        expect(MainPane.history.moved(.down) == .stats && MainPane.stats.symbol == "chart.bar.xaxis",
+               "Stats sits right below History")
         // The selected row is the neutral pill whether or not the list has
         // keyboard focus; focus adds a ring and never an accent fill.
-        expect(
-            SidebarRowChrome.fill(selected: true, hovering: false) == VeloraPanel.sidebarSelection
-                && SidebarRowChrome.fill(selected: true, hovering: true) == VeloraPanel.sidebarSelection
-                && SidebarRowChrome.fill(selected: false, hovering: true) == VeloraPanel.sidebarHover
-                && SidebarRowChrome.fill(selected: false, hovering: false) == .clear,
-            "a sidebar row fills neutral when selected, half that under the pointer, never accent")
-        expect(
-            SidebarRowChrome.showsFocusRing(selected: true, focus: .focused)
-                && !SidebarRowChrome.showsFocusRing(selected: true, focus: .inactive)
-                && !SidebarRowChrome.showsFocusRing(selected: false, focus: .focused),
-            "only the selected row of a focused sidebar draws the focus ring")
-        expect(
-            Set(SettingsSection.allCases.map(\.title)).count == SettingsSection.allCases.count
-                && SettingsSection.allCases.first == .shortcuts && SettingsSection.allCases.last == .advanced,
-            "Settings is one page of uniquely titled sections, Shortcuts first and Advanced last")
-        expect(
-            Set(MainPane.allCases.map(\.symbol)).count == MainPane.allCases.count,
-            "every sidebar row has its own symbol")
+        let fills: [((selected: Bool, hovering: Bool), Color)] = [
+            ((true, false), VeloraPanel.sidebarSelection), ((true, true), VeloraPanel.sidebarSelection),
+            ((false, true), VeloraPanel.sidebarHover), ((false, false), .clear),
+        ]
+        expectTable("sidebar row fill, never accent", fills) { SidebarRowChrome.fill(selected: $0.selected, hovering: $0.hovering) }
+        let rings: [((selected: Bool, focus: SidebarFocus), Bool)] = [
+            ((true, .focused), true), ((true, .inactive), false), ((false, .focused), false),
+        ]
+        expectTable("only the selected row of a focused sidebar draws the focus ring", rings) {
+            SidebarRowChrome.showsFocusRing(selected: $0.selected, focus: $0.focus)
+        }
+        expect(Set(SettingsSection.allCases.map(\.title)).count == SettingsSection.allCases.count
+                   && SettingsSection.allCases.first == .shortcuts && SettingsSection.allCases.last == .advanced,
+               "Settings is one page of uniquely titled sections, Shortcuts first and Advanced last")
+        expect(Set(MainPane.allCases.map(\.symbol)).count == MainPane.allCases.count, "every sidebar row has its own symbol")
         let fresh = MainWindowSelection()
-        expect(
-            fresh.current == .modes && fresh.settingsSection == nil,
-            "a fresh main window opens on Modes with no Settings section pending")
-
-        // Deep-link to Settings › Advanced selects both pane and section.
-        fresh.requestSettings(.advanced)
-        expect(
-            fresh.current == .settings && fresh.settingsSection == .advanced,
-            "requestSettings(.advanced) selects both the Settings pane and its Advanced section")
-        fresh.requestSettings(.models)
-        expect(
-            fresh.current == .settings && fresh.settingsSection == .models,
-            "requestSettings while already on Settings retargets the section")
-        fresh.requestSettings(nil)
-        expect(
-            fresh.current == .settings && fresh.settingsSection == .models,
-            "requestSettings(nil) keeps the pending section")
-        expect(
-            MainPane.modes.moved(.up) == .modes && MainPane.modes.moved(.down) == .history
-                && MainPane.meetings.moved(.down) == .settings
-                && MainPane.settings.moved(.down) == .settings
-                && MainPane.settings.moved(.up) == .meetings,
-            "sidebar ↑/↓ steps through the six rows and stops at both ends")
+        expect(fresh.current == .modes && fresh.settingsSection == nil,
+               "a fresh main window opens on Modes with no Settings section pending")
+        let deepLinks: [(SettingsSection?, SettingsSection, String)] = [
+            (.advanced, .advanced, "requestSettings(.advanced) selects both the Settings pane and its Advanced section"),
+            (.models, .models, "requestSettings while already on Settings retargets the section"),
+            (nil, .models, "requestSettings(nil) keeps the pending section"),
+        ]
+        for (request, section, message) in deepLinks {
+            fresh.requestSettings(request)
+            expect(fresh.current == .settings && fresh.settingsSection == section, message)
+        }
     }
 
     // MARK: - Pill visibility
+
+    /// Settings-document JSON with each (section, key) set to its value, or
+    /// removed where the value is nil.
+    private static func settingsJSONEdited(_ data: Data, _ edits: [(String, String, Any?)]) throws -> Data {
+        var root = try JSONSerialization.jsonObject(with: data) as? [String: Any] ?? [:]
+        var settings = root["settings"] as? [String: Any] ?? [:]
+        for (section, key, value) in edits {
+            var fields = settings[section] as? [String: Any] ?? [:]
+            fields[key] = value
+            settings[section] = fields
+        }
+        root["settings"] = settings
+        return try JSONSerialization.data(withJSONObject: root)
+    }
 
     /// `hudVisible` ("Show pill") defaults on, survives the portable settings
     /// file both ways, and documents written before the key decode as on.
     private static func testPillVisibilitySetting() {
         expect(SettingsDocument.defaults.settings.hud.visible, "the pill is shown by default")
-
         var document = SettingsDocument.defaults
         document.settings.hud.visible = false
         do {
             let data = try SettingsDocumentCodec.encode(document)
-            let decoded = try SettingsDocumentCodec.decode(data)
-            expect(!decoded.settings.hud.visible, "a closed pill round-trips through the settings file")
+            expect(!(try SettingsDocumentCodec.decode(data)).settings.hud.visible,
+                   "a closed pill round-trips through the settings file")
             expect(try AppConfig.portableSettings(from: data).hud.visible == false,
                    "a closed pill survives the portable export/import path")
-
-            var root = try JSONSerialization.jsonObject(with: data) as? [String: Any] ?? [:]
-            var settings = root["settings"] as? [String: Any] ?? [:]
-            var hud = settings["hud"] as? [String: Any] ?? [:]
-            hud.removeValue(forKey: "visible")
-            settings["hud"] = hud
-            root["settings"] = settings
-            let legacy = try JSONSerialization.data(withJSONObject: root)
+            let legacy = try settingsJSONEdited(data, [("hud", "visible", nil)])
             expect(try SettingsDocumentCodec.decode(legacy).settings.hud.visible,
                    "a settings file written before Show pill decodes as shown")
         } catch {
             expect(false, "pill visibility round-trip threw \(error)")
         }
-
-        // Settings shows one "Show pill" picker over the two stored keys, so
-        // files written by older builds keep their meaning:
-        //
-        //     hud.visible  hud.alwaysVisible  →  picker
-        //     false        either                Never
-        //     true         true                  Always
-        //     true         false                 While dictating
-        expect(PillVisibility(visible: false, alwaysVisible: true) == .never
-                && PillVisibility(visible: false, alwaysVisible: false) == .never,
-               "a hidden pill reads as Never whatever the idle setting")
-        expect(PillVisibility(visible: true, alwaysVisible: true) == .always,
-               "a shown pill kept on screen when idle reads as Always")
-        expect(PillVisibility(visible: true, alwaysVisible: false) == .whileDictating,
-               "a shown pill that hides when idle reads as While dictating")
+        // One "Show pill" picker over the two stored keys, so files written
+        // by older builds keep their meaning: hidden is Never whatever the
+        // idle setting; shown is Always or While dictating by that setting.
+        let reads: [((visible: Bool, always: Bool), PillVisibility)] = [
+            ((false, true), .never), ((false, false), .never), ((true, true), .always), ((true, false), .whileDictating),
+        ]
+        expectTable("Show pill reads", reads) { PillVisibility(visible: $0.visible, alwaysVisible: $0.always) }
         expect(PillVisibility.always.visible && PillVisibility.always.alwaysVisible(keeping: false),
                "Always stores shown and kept on screen")
-        expect(PillVisibility.whileDictating.visible
-                && !PillVisibility.whileDictating.alwaysVisible(keeping: true),
+        expect(PillVisibility.whileDictating.visible && !PillVisibility.whileDictating.alwaysVisible(keeping: true),
                "While dictating stores shown and hidden when idle")
         expect(!PillVisibility.never.visible && PillVisibility.never.alwaysVisible(keeping: true),
                "Never hides the pill and keeps the idle choice for when it comes back")
@@ -13302,22 +12819,17 @@ enum Selftest {
         let windowsBeforePill = Set(NSApplication.shared.windows.map(ObjectIdentifier.init))
         var pillVisible = true
         let pillPanel = HUDPanel(pillEnabled: { pillVisible })
-        let pillWindows = NSApplication.shared.windows.filter {
-            !windowsBeforePill.contains(ObjectIdentifier($0))
-        }
-        expect(pillWindows.count == 1,
-               "the pill's panel is the one window HUDPanel adds (found \(pillWindows.count))")
-        for window in pillWindows {
-            window.alphaValue = 0
-        }
+        let pillWindows = NSApplication.shared.windows.filter { !windowsBeforePill.contains(ObjectIdentifier($0)) }
+        expect(pillWindows.count == 1, "the pill's panel is the one window HUDPanel adds (found \(pillWindows.count))")
+        pillWindows.forEach { $0.alphaValue = 0 }
         // As 0.25.0 shipped: under the Dock, the menu bar and Velora's own
         // alerts. A capsule under the cursor stops ignoring the mouse, so
         // any higher and it would take their clicks.
         expect(pillPanel.level == .floating, "the pill floats at .floating, as 0.25.0 shipped")
         expect(pillPanel.level.rawValue < NSWindow.Level.modalPanel.rawValue,
                "the pill sits under Velora's alerts, the Dock and the menu bar")
-        // The guarantee behind "Hide Pill": no state change orders the
-        // panel front while closed, and "Show Pill" mid-session restores it.
+        // "Hide Pill": no state change orders the panel front while closed,
+        // and "Show Pill" mid-session restores it.
         pillVisible = false
         pillPanel.applyPreferences()
         pillPanel.transition(to: .listening)
@@ -13329,39 +12841,38 @@ enum Selftest {
         pillVisible = true
         pillPanel.applyPreferences()
         expect(pillPanel.isOnScreen, "Show Pill restores a session that was closed mid-way")
+        // Twice: the second hide starts from an idle pill, not a session.
         pillPanel.transition(to: .hidden(.cancel))
-
         pillPanel.transition(to: .hidden(.cancel))
-        for window in pillWindows {
-            window.close()
-        }
-
-        // View › panes: every content sidebar pane, in sidebar order, on ⌘1…⌘5
-        // (HIG: frequent destinations get shortcuts; Settings stays on ⌘,).
+        pillWindows.forEach { $0.close() }
+        // View › panes: every content pane in sidebar order on ⌘1…⌘5 (HIG:
+        // frequent destinations get shortcuts; Settings stays on ⌘,).
         let viewMenu = MainMenu.viewMenu(target: NSObject())
         expect(viewMenu.items.map { $0.representedObject as? MainPane } == MainPane.contentPanes,
                "the View menu lists every content pane in sidebar order")
-        expect(viewMenu.items.map(\.keyEquivalent)
-                == MainPane.contentPanes.indices.map { String($0 + 1) },
+        expect(viewMenu.items.map(\.keyEquivalent) == MainPane.contentPanes.indices.map { String($0 + 1) },
                "View menu panes take ⌘1 onward in sidebar order")
         expect(viewMenu.items.allSatisfy {
-                   $0.action == #selector(AppDelegate.menuShowPane(_:))
-                       && $0.keyEquivalentModifierMask == [.command]
+                   $0.action == #selector(AppDelegate.menuShowPane(_:)) && $0.keyEquivalentModifierMask == [.command]
                },
                "every View menu pane routes through menuShowPane on ⌘")
-
-        // The menu bar as installed: View › panes on ⌘1…⌘5, no two items
-        // anywhere sharing key + modifiers, and no AppKit tab items.
-        _ = NSApplication.shared
+        // The menu bar as installed: no two items anywhere sharing key +
+        // modifiers, and no AppKit tab items.
         let savedMainMenu = NSApp.mainMenu
         let savedWindowsMenu = NSApp.windowsMenu
         let savedHelpMenu = NSApp.helpMenu
         let menuTarget = NSObject()
+        defer {
+            NSApp.mainMenu = savedMainMenu
+            NSApp.windowsMenu = savedWindowsMenu
+            NSApp.helpMenu = savedHelpMenu
+            withExtendedLifetime(menuTarget) {}
+        }
+        func installedView() -> NSMenu? { NSApp.mainMenu?.items.first { $0.title == "View" }?.submenu }
         MainMenu.install(target: menuTarget, hotkeys: [])
-        let installedView = NSApp.mainMenu?.items.first { $0.title == "View" }?.submenu
-        expect(installedView?.items.map(\.keyEquivalent) == ["1", "2", "3", "4", "5"]
-                && installedView?.items.map(\.title)
-                    == ["Modes", "History", "Stats", "Dictionary", "Meetings"].map { L10n.text($0) },
+        expect(installedView()?.items.map(\.keyEquivalent) == ["1", "2", "3", "4", "5"]
+                   && installedView()?.items.map(\.title)
+                       == ["Modes", "History", "Stats", "Dictionary", "Meetings"].map { L10n.text($0) },
                "the installed View menu takes ⌘1 to ⌘5 in sidebar order")
         var shortcutOwners: [String: String] = [:]
         var clashes: [String] = []
@@ -13382,9 +12893,7 @@ enum Selftest {
             collectShortcuts(in: installed)
         }
         expect(clashes.isEmpty, "no two menu bar items share a shortcut \(clashes)")
-        expect(!NSWindow.allowsAutomaticWindowTabbing,
-               "window tabbing is off, so AppKit adds no Show Tab Bar to View")
-
+        expect(!NSWindow.allowsAutomaticWindowTabbing, "window tabbing is off, so AppKit adds no Show Tab Bar to View")
         // A global hotkey on a pane chord takes it from every app, so View
         // drops that ⌘N instead of showing a key that never arrives (a
         // 0.25.0 user may have ⌘3 saved). Only the bare ⌘ chord counts,
@@ -13392,32 +12901,23 @@ enum Selftest {
         // gives the key back.
         let command = CGEventFlags.maskCommand.rawValue
         let kVKANSI3: Int64 = 20
-        MainMenu.install(
-            target: menuTarget,
-            hotkeys: [Hotkey(keyCode: kVKANSI3, modifiers: command, isModifierOnly: false)])
-        let takenView = NSApp.mainMenu?.items.first { $0.title == "View" }?.submenu
+        MainMenu.install(target: menuTarget, hotkeys: [Hotkey(keyCode: kVKANSI3, modifiers: command, isModifierOnly: false)])
+        let takenView = installedView()
         expect(takenView?.items.map(\.keyEquivalent) == ["1", "2", "", "4", "5"],
                "a ⌘3 hotkey drops ⌘3 from View › \(MainPane.allCases[2].title)")
-        expect(takenView?.items[2].keyEquivalentModifierMask == [],
-               "the dropped pane item shows no stray ⌘")
+        expect(takenView?.items[2].keyEquivalentModifierMask == [], "the dropped pane item shows no stray ⌘")
         let fullScreen = NSMenuItem(title: "Enter Full Screen", action: nil, keyEquivalent: "f")
         fullScreen.keyEquivalentModifierMask = [.control, .command]
         takenView?.addItem(fullScreen)
         MainMenu.refreshPaneKeys(hotkeys: [
-            Hotkey(keyCode: kVKANSI3, modifiers: command | CGEventFlags.maskShift.rawValue,
-                   isModifierOnly: false),
+            Hotkey(keyCode: kVKANSI3, modifiers: command | CGEventFlags.maskShift.rawValue, isModifierOnly: false),
             .rightOption,
         ])
         expect(takenView?.items.prefix(5).map(\.keyEquivalent) == ["1", "2", "3", "4", "5"],
                "a hotkey change off ⌘3 gives View its ⌘3 back; ⇧⌘3 takes nothing")
-        expect(takenView?.items[2].keyEquivalentModifierMask == [.command],
-               "the restored pane item is on ⌘ again")
+        expect(takenView?.items[2].keyEquivalentModifierMask == [.command], "the restored pane item is on ⌘ again")
         expect(fullScreen.keyEquivalent == "f" && fullScreen.keyEquivalentModifierMask == [.control, .command],
                "refreshing pane keys leaves AppKit's Enter Full Screen on ⌃⌘F")
-        NSApp.mainMenu = savedMainMenu
-        NSApp.windowsMenu = savedWindowsMenu
-        NSApp.helpMenu = savedHelpMenu
-        withExtendedLifetime(menuTarget) {}
     }
 
     // MARK: - Accessibility tree
@@ -13453,13 +12953,44 @@ enum Selftest {
         return true
     }
 
-    /// Every node under `root` as (label, help), depth first.
-    private static func accessibilityNodes(under root: NSView) -> [(label: String?, help: String?)] {
-        var nodes: [(label: String?, help: String?)] = []
+    /// An off-screen window hosting `view` for its AppKit accessibility
+    /// tree. Never ordered in; set its `contentView` to nil when done.
+    private static func axHostWindow(_ view: NSView, _ size: NSSize, style: NSWindow.StyleMask = .borderless) -> NSWindow {
+        let window = NSWindow(contentRect: NSRect(origin: CGPoint(x: -3000, y: -3000), size: size),
+                              styleMask: style, backing: .buffered, defer: false)
+        window.contentView = view
+        view.layoutSubtreeIfNeeded()
+        return window
+    }
+
+    /// The first accessibility element under `root`, depth first, that `match` accepts.
+    private static func axFirst(under root: Any, depth: Int = 0, _ match: (AnyObject) -> Bool) -> AnyObject? {
+        let node = root as AnyObject
+        if match(node) {
+            return node
+        }
+        guard depth < 24 else { return nil }
+        for child in (node.accessibilityChildren?() ?? nil) ?? [] {
+            if let hit = axFirst(under: child, depth: depth + 1, match) {
+                return hit
+            }
+        }
+        return nil
+    }
+
+    /// Every node under `root`, depth first, after a layout pass.
+    private static func accessibilityNodes(
+        under root: NSView
+    ) -> [(role: String?, label: String?, help: String?, value: String?, frame: CGRect)] {
+        root.layoutSubtreeIfNeeded()
+        var nodes: [(role: String?, label: String?, help: String?, value: String?, frame: CGRect)] = []
         func walk(_ element: Any, depth: Int) {
             guard depth < 16 else { return }
             let node = element as AnyObject
-            nodes.append((node.accessibilityLabel?() ?? nil, node.accessibilityHelp?() ?? nil))
+            let readValue: (() -> Any?)? = node.accessibilityValue
+            nodes.append((node.accessibilityRole?()?.rawValue, node.accessibilityLabel?() ?? nil,
+                          node.accessibilityHelp?() ?? nil, (readValue?() ?? nil) as? String,
+                          node.accessibilityFrame?() ?? .zero))
             for child in (node.accessibilityChildren?() ?? nil) ?? [] {
                 walk(child, depth: depth + 1)
             }
@@ -13481,30 +13012,22 @@ enum Selftest {
             .meeting(title: "Standup", systemAudio: true),
             .meetingEnd(title: "Standup"),
             .meetingFailure(meetingID: "m1", message: "Couldn't finish notes"),
-            .actionResult(id: "a1", status: .verified, symbol: "checkmark", message: "Sent",
-                          appName: "Mail"),
+            .actionResult(id: "a1", status: .verified, symbol: "checkmark", message: "Sent", appName: "Mail"),
         ]
         for state in buttonStates {
-            expect(HUDView.accessibilityHint(for: state).isEmpty,
-                   "the \(state) pill has no capsule hint (got \"\(HUDView.accessibilityHint(for: state))\")")
+            let hint = HUDView.accessibilityHint(for: state)
+            expect(hint.isEmpty, "the \(state) pill has no capsule hint (got \"\(hint)\")")
         }
-
         guard enableSwiftUIAccessibilityTree() else {
             print("  skip: accessibility tree checks (process not trusted for Accessibility)")
             return
         }
         let model = HUDModel()
         let hosting = NSHostingView(rootView: HUDView(model: model))
-        let window = NSWindow(
-            contentRect: NSRect(origin: CGPoint(x: -3000, y: -3000), size: HUDPanel.panelSize),
-            styleMask: [.borderless], backing: .buffered, defer: false)
-        window.contentView = hosting
-        func settle() {
-            hosting.layoutSubtreeIfNeeded()
-            RunLoop.main.run(until: Date().addingTimeInterval(0.15))
-        }
-
-        // States read as one element: label → hint.
+        let window = axHostWindow(hosting, HUDPanel.panelSize)
+        defer { window.contentView = nil }
+        // States read as one element: label → hint. Each waits for its
+        // label to reach the tree, then reads the hint on that node.
         let escNotice = "Working. Esc cancels"
         let oneElement: [(state: HUDState, label: String, hint: String)] = [
             (.standby, "Velora dictation", "Click to start dictation"),
@@ -13512,793 +13035,627 @@ enum Selftest {
             // No "Polishing" before the engine knows cleanup will run
             // (docs/plans/2026-07-11-hud-trust-recovery-design.md).
             (.transcribing, "Transcribing", "Click to stop dictation"),
-            (.notice(symbol: "stop.circle", message: escNotice), escNotice,
-             "Press Escape to cancel the running action"),
+            (.notice(symbol: "stop.circle", message: escNotice), escNotice, "Press Escape to cancel the running action"),
         ]
         for pin in oneElement {
             model.state = pin.state
-            settle()
-            let capsule = accessibilityNodes(under: hosting).first { $0.label == pin.label }
+            var capsule: (role: String?, label: String?, help: String?, value: String?, frame: CGRect)?
+            waitUntil(timeout: 1) {
+                capsule = accessibilityNodes(under: hosting).first { $0.label == pin.label }
+                return capsule != nil
+            }
             expect(capsule?.help == pin.hint,
                    "the \(pin.label) pill's VoiceOver hint is \"\(pin.hint)\" (got \(String(describing: capsule?.help)))")
         }
-
-        // States with their own buttons: no node carries an emptied hint.
+        // States with their own buttons: once the tree changes to show the
+        // state, no node carries an emptied hint.
         let contained: [HUDState] = [
-            .error("Couldn't transcribe"),
-            .meeting(title: "Standup", systemAudio: true),
-            .meetingEnd(title: "Standup"),
+            .error("Couldn't transcribe"), .meeting(title: "Standup", systemAudio: true), .meetingEnd(title: "Standup"),
         ]
         for state in contained {
+            let before = accessibilityNodes(under: hosting).map(\.label)
             model.state = state
-            settle()
-            expect(!accessibilityNodes(under: hosting).contains { $0.help == "" },
-                   "no \(state) node reads an empty VoiceOver hint")
+            waitUntil(timeout: 1) { accessibilityNodes(under: hosting).map(\.label) != before }
+            expect(!accessibilityNodes(under: hosting).contains { $0.help == "" }, "no \(state) node reads an empty VoiceOver hint")
         }
-        window.contentView = nil
-
         // Settings lists five recorders; each says which shortcut it changes.
         let recorder = NSHostingView(rootView: HotkeyRecorderView(
             hotkey: .constant(.rightOption), showsQuickPicks: false, feature: "Stream Typing"))
         window.contentView = recorder
-        recorder.layoutSubtreeIfNeeded()
-        RunLoop.main.run(until: Date().addingTimeInterval(0.15))
-        expect(accessibilityNodes(under: recorder).contains { $0.label == "Change Stream Typing shortcut" },
+        expect(waitUntil(timeout: 1) {
+                   accessibilityNodes(under: recorder).contains { $0.label == "Change Stream Typing shortcut" }
+               },
                "a Settings recorder reads \"Change Stream Typing shortcut\" to VoiceOver")
-        window.contentView = nil
     }
 
-// MARK: - Language-scope STT defaults (onboarding setup step)
+    // MARK: - Language-scope STT defaults (onboarding setup step)
 
-/// The setup step's languages question — multilingual, or English only —
-/// picks the default speech model. The
-/// Swift table mirrors the engine's `recommended_stt_model`; the engine is
-/// the authority (its status reply carries `recommended_stt_model`), this
-/// copy serves onboarding, which runs before the first status reply.
-private static func testLanguageScopeAndSTTDefaults() {
-    expect(STTModel.recommended(languageScope: "english", ramGB: 8)
-           == "handy-computer/cohere-transcribe-2.0-nano-gguf:Q4_K_M",
-           "the english scope picks Cohere Transcribe 2 Nano on an 8 GB Mac")
-    expect(STTModel.recommended(languageScope: "english", ramGB: 128)
-           == "handy-computer/cohere-transcribe-2.0-nano-gguf:Q4_K_M",
-           "the english scope picks Cohere Transcribe 2 Nano at every RAM size")
-    expect(STTModel.recommended(languageScope: "multilingual", ramGB: 36)
-           == "mlx-community/Qwen3-ASR-1.7B-4bit",
-           "the multilingual scope uses Qwen3-ASR on roomy Macs")
-    expect(STTModel.recommended(languageScope: "multilingual", ramGB: 8)
-           == "mlx-community/Qwen3-ASR-0.6B-8bit",
-           "a small-RAM multilingual install uses Qwen3-ASR Fast")
-    expect(STTModel.recommended(languageScope: "multilingual", ramGB: 16)
-           == "mlx-community/Qwen3-ASR-1.7B-4bit"
-           && STTModel.recommended(languageScope: "multilingual", ramGB: 15.9)
-           == "mlx-community/Qwen3-ASR-0.6B-8bit",
-           "the Qwen RAM boundary is 16 GB")
-    expect(STTModel.recommended(languageScope: "martian", ramGB: 36)
-           == "mlx-community/Qwen3-ASR-1.7B-4bit",
-           "an unknown scope falls back to the multilingual default")
-
-    do {
-        // New keys round-trip through the portable document.
-        var document = SettingsDocument.defaults
-        expect(document.settings.dictation.soundWhileRecording == .muffle,
-               "fresh installs default sound while recording to Muffle")
-        document.settings.models.languageScope = "english"
-        document.settings.dictation.soundWhileRecording = .keepPlaying
-        let data = try SettingsDocumentCodec.encode(document)
-        let decoded = try SettingsDocumentCodec.decode(data)
-        expect(decoded.settings.models.languageScope == "english"
-               && decoded.settings.dictation.soundWhileRecording == .keepPlaying,
-               "language scope and sound while recording round-trip the settings document")
-
-        // Files written before these keys existed decode as multilingual with
-        // Muffle enabled by default (ignoring legacy duck_other_audio).
-        var root = try JSONSerialization.jsonObject(with: data) as? [String: Any] ?? [:]
-        var settings = root["settings"] as? [String: Any] ?? [:]
-        var models = settings["models"] as? [String: Any] ?? [:]
-        var dictation = settings["dictation"] as? [String: Any] ?? [:]
-        models.removeValue(forKey: "language_scope")
-        dictation.removeValue(forKey: "sound_while_recording")
-        dictation["duck_other_audio"] = false
-        settings["models"] = models
-        settings["dictation"] = dictation
-        root["settings"] = settings
-        let legacy = try SettingsDocumentCodec.decode(
-            JSONSerialization.data(withJSONObject: root))
-        expect(legacy.settings.models.languageScope == "multilingual"
-               && legacy.settings.dictation.soundWhileRecording == .muffle,
-               "older settings files decode as multilingual with Muffle on by default")
-
-        // An invalid scope never imports.
-        models["language_scope"] = "martian"
-        settings["models"] = models
-        root["settings"] = settings
-        do {
-            _ = try SettingsDocumentCodec.decode(
-                JSONSerialization.data(withJSONObject: root))
-            expect(false, "an invalid language scope is rejected on import")
-        } catch SettingsDocumentError.invalidValue {}
-    } catch {
-        expect(false, "settings codec threw: \(error)")
-    }
-
-    // The scope is projected to the engine config like the other app-owned
-    // keys; soundWhileRecording is app-side behavior and never projected.
-    do {
-        let directory = FileManager.default.temporaryDirectory
-            .appendingPathComponent("velora-selftest-scope-\(UUID().uuidString)")
-        let defaults = UserDefaults(suiteName: "velora-selftest-scope-\(UUID().uuidString)")!
-        let settingsURL = directory.appendingPathComponent("settings.json")
+    /// An AppConfig on scratch defaults and files that registers no
+    /// defaults, and the engine config.json it writes.
+    private static func scratchAppConfig(_ label: String, settingsFile: URL? = nil) -> (config: AppConfig, engineURL: URL) {
+        let directory = scratchDirectory(label)
         let engineURL = directory.appendingPathComponent("config.json")
         let config = AppConfig(
-            defaults: defaults, settingsFileURL: settingsURL,
+            defaults: scratchDefaults(label),
+            settingsFileURL: settingsFile ?? directory.appendingPathComponent("settings.json"),
             engineConfigURL: engineURL, registerDefaults: false)
-        expect(config.soundWhileRecording == .muffle,
-               "AppConfig defaults soundWhileRecording to Muffle")
-        config.languageScope = "english"
-        config.soundWhileRecording = .lower
-        expect(config.writeEngineConfig(), "engine config write succeeds")
-        let payload = try JSONSerialization.jsonObject(
-            with: Data(contentsOf: engineURL)) as? [String: Any]
-        expect(payload?["language_scope"] as? String == "english",
-               "the language scope is projected into config.json")
-        expect(payload?["sound_while_recording"] == nil && payload?["duck_other_audio"] == nil,
-               "sound while recording stays app-side — it never reaches the engine config")
-
-        // The onboarding choice runs through the same store: the scope is
-        // persisted and the recommended model adopted. A fresh install
-        // opens on multilingual, so mixed-language dictation works out of
-        // the box whatever scope a pre-setup write left behind.
-        let model = OnboardingModel(now: Date.init, config: config, downloads: DownloadState())
-        expect(model.languageScope == "multilingual",
-               "a fresh install's setup step opens on multilingual")
-        model.commitLanguageChoice()
-        let expectedMultilingual = STTModel.recommended(
-            languageScope: "multilingual",
-            ramGB: Double(ProcessInfo.processInfo.physicalMemory) / 1_073_741_824)
-        expect(config.languageScope == "multilingual"
-               && config.sttModel == expectedMultilingual,
-               "answering multilingual adopts the RAM-appropriate multilingual default")
-        let englishModel = OnboardingModel(now: Date.init, config: config, downloads: DownloadState())
-        englishModel.languageScope = "english"
-        englishModel.smartWriting = .off
-        englishModel.commitLanguageChoice()
-        expect(!config.cleanupEnabled, "declining smart writing persists the no-writing-model startup path")
-        expect(config.languageScope == "english"
-               && config.sttModel == STTModel.cohereNanoID,
-               "answering english switches to the recommended English model")
-        config.onboardingComplete = true
-        let rerun = OnboardingModel(now: Date.init, config: config, downloads: DownloadState())
-        expect(rerun.languageScope == "english" && rerun.smartWriting == .off,
-               "a re-run preselects the persisted scope and Smart Writing answer")
-
-        // A portable settings document on a new Mac has no local onboarding
-        // flag. It must still retain its deliberate language/model choices.
-        var copied = SettingsDocument.defaults
-        copied.settings.models.languageScope = "multilingual"
-        copied.settings.models.speech = "example/custom-multilingual"
-        copied.settings.engine.cleanupEnabled = false
-        let copiedSettings = directory.appendingPathComponent("copied-settings.json")
-        try SettingsDocumentCodec.encode(copied).write(to: copiedSettings)
-        let copiedConfig = AppConfig(
-            defaults: UserDefaults(suiteName: "velora-copied-\(UUID().uuidString)")!,
-            settingsFileURL: copiedSettings,
-            engineConfigURL: directory.appendingPathComponent("copied-config.json"),
-            registerDefaults: false)
-        let copiedOnboarding = OnboardingModel(config: copiedConfig, downloads: DownloadState())
-        expect(copiedOnboarding.languageScope == "multilingual"
-               && copiedOnboarding.smartWriting == .off,
-               "first-run onboarding preselects imported portable choices")
-        var launchedModel: String?
-        copiedOnboarding.onSpeechModelChosen = { launchedModel = $0 }
-        copiedOnboarding.commitLanguageChoice()
-        expect(copiedConfig.sttModel == "example/custom-multilingual"
-               && launchedModel == copiedConfig.sttModel,
-               "continuing or closing first-run setup preserves a copied custom model")
-    } catch {
-        expect(false, "language-scope config check threw: \(error)")
-    }
-}
-
-// MARK: - Output ducking
-
-private static func testScopeSelectionUsesNewAnswer() {
-    let config = AppConfig.shared
-    let originalScope = config.languageScope
-    let originalModel = config.sttModel
-    defer {
-        config.languageScope = originalScope
-        config.sttModel = originalModel
-    }
-    config.languageScope = "multilingual"
-    config.sttModel = "example/custom-speech"
-    var commands: [[String: Any]] = []
-    let supervisor = EngineSupervisor.forSelftest(
-        commandSink: { commands.append($0) }, readyOverride: { false }, restartSink: {})
-    supervisor.simulateState(.connecting)
-    let item = recoveryItem(state: "ready", model: "example/custom-speech")
-    supervisor.engineClient(supervisor.client, didReceive: .downloadStatus(
-        DownloadSnapshot.parse(recoveryWire([item], boot: "scope-switch"))!))
-    let fixture = DictionaryRepositoryFixture()
-    defer { fixture.remove(); supervisor.downloads.disconnect() }
-    let repository = makeSyncRepository(fixture)
-    let sync = ICloudDictionarySync(repository: repository, transport: FakeDictionarySyncTransport(),
-                                    identityURL: fixture.directory.appendingPathComponent("identity"))
-    let settings = SettingsModel(supervisor: supervisor, dictionary: repository, dictionarySync: sync)
-    supervisor.engineClient(supervisor.client, didReceive: .status([
-        "recommended_stt_model": "mlx-community/Qwen3-ASR-1.7B-4bit",
-        "language_scope": "multilingual",
-    ]))
-    settings.languageScope = "english"
-    expect(commands.contains {
-        $0["cmd"] as? String == "set_model"
-            && $0["model"] as? String == STTModel.cohereNanoID
-    }, "a new English answer ignores the previous multilingual recommendation")
-}
-
-// MARK: - Cohere Nano catalog, download ETA, instant selection, upgrade prompt
-
-private static func testCohereNanoCatalog() {
-    let index = STTModel.all.firstIndex { $0.id == STTModel.cohereNanoID }
-    expect(STTModel.cohereNanoID == "handy-computer/cohere-transcribe-2.0-nano-gguf:Q4_K_M",
-           "the Cohere Nano ID matches the engine registry")
-    expect(index == 3 && STTModel.all[index ?? 0].displayName == "Cohere Transcribe 2 Nano"
-           && STTModel.all[index ?? 0].size == "0.34 GB",
-           "Cohere Nano follows Qwen3-ASR Max Accuracy, in the engine's order")
-    expect(STTModel.all[0].id == "mlx-community/Qwen3-ASR-1.7B-4bit",
-           "Qwen3-ASR stays the first, multilingual default")
-    expect(STTModel.isCurrentGeneration(STTModel.cohereNanoID)
-           && STTModel.isCurrentGeneration("mlx-community/Qwen3-ASR-0.6B-8bit")
-           && STTModel.isCurrentGeneration("mlx-community/Qwen3-ASR-1.7B-8bit"),
-           "Qwen3-ASR tiers (superseded IDs included) and Cohere Nano are current")
-    expect(!STTModel.isCurrentGeneration("mlx-community/whisper-large-v3-turbo")
-           && !STTModel.isCurrentGeneration("mlx-community/parakeet-tdt-0.6b-v3"),
-           "Whisper and Parakeet predate the current generation")
-    expect(STTModel.all.map(\.id) == [
-        "mlx-community/Qwen3-ASR-1.7B-4bit", "mlx-community/Qwen3-ASR-0.6B-8bit",
-        "mlx-community/Qwen3-ASR-1.7B-5bit", STTModel.cohereNanoID,
-        "mlx-community/whisper-large-v3-turbo", "handy-computer/whisper-large-v3-turbo-gguf",
-        "mlx-community/parakeet-tdt-0.6b-v3:int8", "mlx-community/parakeet-tdt-0.6b-v3"],
-           "the speech menu offers only the kept models")
-}
-
-private static func downloadingItem(
-    _ model: String, bytes: Int64, total: Int64?, attempt: String = "a1",
-    state: String = "downloading", active: String? = nil, error: [String: Any]? = nil
-) -> [String: Any] {
-    ["model": model, "kind": "stt", "revision": NSNull(), "attempt": attempt,
-     "state": state, "bytes_received": bytes, "bytes_total": total.map { $0 as Any } ?? NSNull(),
-     "retry_index": 0, "retry_at": NSNull(), "error": error.map { $0 as Any } ?? NSNull(),
-     "resume": "none", "retry_allowed": state == "failed", "restart_allowed": state == "failed",
-     "active_model": active.map { $0 as Any } ?? NSNull()]
-}
-
-private static func testDownloadProgressAndETA() {
-    let t0 = Date(timeIntervalSince1970: 1_000)
-    var estimator = DownloadRateEstimator(attempt: "a")
-    estimator.record(bytes: 0, at: t0)
-    expect(!estimator.hasEstimate, "one sample is not a rate")
-    estimator.record(bytes: 10_000_000, at: t0.addingTimeInterval(0.5))
-    expect(!estimator.hasEstimate, "no estimate inside the one-second warmup")
-    estimator.record(bytes: 20_000_000, at: t0.addingTimeInterval(1.0))
-    expect(estimator.hasEstimate && abs((estimator.bytesPerSecond ?? 0) - 20_000_000) < 1,
-           "steady 20 MB/s reads as 20 MB/s")
-    estimator.record(bytes: 30_000_000, at: t0.addingTimeInterval(2.0))
-    let smoothed = estimator.bytesPerSecond ?? 0
-    expect(smoothed < 20_000_000 && smoothed > 10_000_000,
-           "a slower interval pulls the rate down gradually, not all at once")
-    estimator.record(bytes: 5_000_000, at: t0.addingTimeInterval(3.0))
-    expect(!estimator.hasEstimate, "a rewound counter (file restart) restarts the estimate")
-
-    let text = DownloadProgressText(received: 140_000_000, total: 335_000_000,
-                                    bytesPerSecond: 10_000_000, hasSamples: true)
-    expect(text.percent == 41 && text.bytes == "140 / 335 MB",
-           "percent floors and bytes share the total's unit: \(text.bytes)")
-    expect(text.summary == "41% · ~20s left", "summary reads percent and time left: \(text.summary)")
-    let warming = DownloadProgressText(received: 1_000_000, total: 335_000_000,
-                                       bytesPerSecond: 10_000_000, hasSamples: false)
-    expect(warming.timeRemaining == "Calculating time…", "no time estimate before enough samples")
-    expect(DownloadProgressText.timeRemaining(125) == "~3m left"
-           && DownloadProgressText.timeRemaining(3_900) == "~1h 5m left"
-           && DownloadProgressText.timeRemaining(0.4) == "Almost done"
-           && DownloadProgressText.timeRemaining(12.2) == "~12s left",
-           "time left reads in seconds, minutes, then hours")
-    let large = DownloadProgressText(received: 400_000_000, total: 1_600_000_000,
-                                     bytesPerSecond: nil, hasSamples: false)
-    expect(large.bytes == "0.4 / 1.6 GB", "gigabyte totals use GB: \(large.bytes)")
-    let unknown = DownloadProgressText(received: 140_000_000, total: nil,
-                                       bytesPerSecond: nil, hasSamples: false)
-    expect(unknown.bytes == "140 MB" && unknown.percent == nil,
-           "an unknown total shows bytes received only")
-    let done = DownloadProgressText(received: 334_999_999, total: 335_000_000,
-                                    bytesPerSecond: 1, hasSamples: true)
-    expect(done.percent == 99, "a transfer never reads 100% before it finishes")
-
-    // The live state feeds its estimator from successive snapshots.
-    var clock = t0
-    let state = DownloadState()
-    state.now = { clock }
-    state.connect()
-    let model = STTModel.cohereNanoID
-    for (step, bytes) in [Int64(0), 50_000_000, 100_000_000].enumerated() {
-        clock = t0.addingTimeInterval(Double(step))
-        _ = state.apply(DownloadSnapshot.parse(recoveryWire(
-            [downloadingItem(model, bytes: bytes, total: 340_000_000)], boot: "eta", sequence: step + 1))!)
-    }
-    let item = state.downloads[0]
-    let progress = state.progress(for: item)
-    expect(progress?.secondsRemaining.map { abs($0 - 4.8) < 0.01 } == true,
-           "240 MB left at 50 MB/s is 4.8 s: \(String(describing: progress?.secondsRemaining))")
-    clock = t0.addingTimeInterval(3)
-    _ = state.apply(DownloadSnapshot.parse(recoveryWire(
-        [downloadingItem(model, bytes: 10_000_000, total: 340_000_000, attempt: "a2")],
-        boot: "eta", sequence: 4))!)
-    expect(state.progress(for: state.downloads[0])?.hasSamples == false,
-           "a new attempt starts its own estimate")
-}
-
-private static func testOptimisticModelSelection() {
-    let turbo = "mlx-community/whisper-large-v3-turbo"
-    let cohere = STTModel.cohereNanoID
-    let qwen = "mlx-community/Qwen3-ASR-1.7B-4bit"
-    var commands: [[String: Any]] = []
-    let state = DownloadState()
-    state.bind { commands.append($0) }
-    state.connect()
-    _ = state.apply(DownloadSnapshot.parse(recoveryWire(
-        [downloadingItem(turbo, bytes: 1, total: 1, state: "ready", active: turbo)],
-        boot: "pick", sequence: 1))!)
-    expect(state.rowPhase(model: turbo, kind: .stt, active: turbo, cached: true) == .active,
-           "the serving model reads Active")
-    expect(state.rowPhase(model: qwen, kind: .stt, active: turbo, cached: true) == .downloaded,
-           "a cached, unpicked model reads Downloaded")
-    expect(state.rowPhase(model: cohere, kind: .stt, active: turbo, cached: false) == .idle,
-           "an uncached, unpicked model carries no tag")
-
-    expect(state.select(model: cohere, kind: .stt), "a live engine accepts the pick")
-    expect(state.pending[.stt] == cohere && state.displayedSelection(.stt, active: turbo) == cohere,
-           "the checkmark moves on click, before any engine reply")
-    expect(commands.last?["cmd"] as? String == "set_model"
-           && commands.last?["model"] as? String == cohere, "the pick is sent as set_model")
-    expect(state.rowPhase(model: cohere, kind: .stt, active: turbo, cached: false) == .preparing,
-           "no bytes yet reads Preparing download")
-    expect(state.rowPhase(model: cohere, kind: .stt, active: turbo, cached: true) == .loading,
-           "a cached pick skips straight to Loading")
-    expect(state.rowPhase(model: turbo, kind: .stt, active: turbo, cached: true) == .activeUntilReady,
-           "the old model reads Active until ready")
-
-    _ = state.apply(DownloadSnapshot.parse(recoveryWire([
-        downloadingItem(turbo, bytes: 1, total: 1, state: "ready", active: turbo),
-        downloadingItem(cohere, bytes: 140_000_000, total: 340_000_000, active: turbo),
-    ], boot: "pick", sequence: 2))!)
-    let downloading = state.rowPhase(model: cohere, kind: .stt, active: turbo, cached: false)
-    if case .downloading(let progress) = downloading {
-        expect(progress.percent == 41 && progress.bytes == "140 / 340 MB",
-               "the picked row carries its own progress")
-    } else {
-        expect(false, "bytes arriving read as downloading, got \(downloading)")
-    }
-    expect(downloading.isChosen && downloading.isInFlight, "a downloading pick is checked and cancellable")
-    _ = state.apply(DownloadSnapshot.parse(recoveryWire([
-        downloadingItem(turbo, bytes: 1, total: 1, state: "ready", active: turbo),
-        downloadingItem(cohere, bytes: 340_000_000, total: 340_000_000, state: "loading", active: turbo),
-    ], boot: "pick", sequence: 3))!)
-    expect(state.rowPhase(model: cohere, kind: .stt, active: turbo, cached: false) == .loading,
-           "verifying and loading read Loading into memory")
-
-    // Cancel: the checkmark returns at once and the serving model is re-requested.
-    expect(!state.cancelSelection(.stt, revertTo: ""), "nothing to fall back on, no cancel")
-    expect(state.cancelSelection(.stt, revertTo: turbo), "a pick in flight can be cancelled")
-    expect(state.pending[.stt] == turbo && state.displayedSelection(.stt, active: turbo) == turbo,
-           "cancel moves the checkmark back immediately")
-    expect(commands.last?["model"] as? String == turbo && commands.last?["request_id"] != nil,
-           "cancel supersedes the pick with a tracked request for the serving model")
-    expect(state.rowPhase(model: turbo, kind: .stt, active: turbo, cached: true) == .active,
-           "the serving model reads Active again")
-    let superseded: [String: Any] = ["category": "cancelled", "code": "model_selection_superseded",
-                                     "message": "Model selection changed before adoption.", "retryable": false]
-    _ = state.apply(DownloadSnapshot.parse(recoveryWire([
-        downloadingItem(turbo, bytes: 1, total: 1, state: "ready", active: turbo),
-        downloadingItem(cohere, bytes: 340_000_000, total: 340_000_000, state: "failed",
-                        active: turbo, error: superseded),
-    ], boot: "pick", sequence: 4))!)
-    expect(!state.isUserVisibleFailure(state.downloads[1])
-           && state.rowPhase(model: cohere, kind: .stt, active: turbo, cached: true) == .downloaded,
-           "the supersession a Cancel causes is not shown as a failure")
-    state.reject(model: cohere, kind: .stt, requestID: "stale", message: "late")
-    expect(state.selectionErrors[.stt] == nil && state.pending[.stt] == turbo,
-           "a late reply for the cancelled pick changes nothing")
-    state.accept(model: turbo, kind: .stt, requestID: commands.last?["request_id"] as? String)
-    expect(state.pending[.stt] == nil, "the engine's model_set settles the revert")
-
-    // Re-pick, then live adoption settles it.
-    expect(state.select(model: cohere, kind: .stt), "the cancelled model can be picked again")
-    expect(state.abandoned[.stt] == nil, "picking again clears the cancelled mark")
-    _ = state.apply(DownloadSnapshot.parse(recoveryWire([
-        downloadingItem(turbo, bytes: 1, total: 1, state: "ready", active: cohere),
-        downloadingItem(cohere, bytes: 1, total: 1, attempt: "a2", state: "ready", active: cohere),
-    ], boot: "pick", sequence: 5))!)
-    expect(state.pending[.stt] == nil
-           && state.rowPhase(model: cohere, kind: .stt, active: cohere, cached: true) == .active,
-           "adoption settles the pick and the new model reads Active")
-    expect(state.rowPhase(model: turbo, kind: .stt, active: cohere, cached: true) == .downloaded,
-           "the previous model reads Downloaded: switching back is instant")
-
-    // Retry clears stale selection errors and renders inline download progress.
-    let lfm3 = CleanupModel.recommendedFastID
-    let qwen4B = CleanupModel.maxAccuracy8BitID
-    expect(state.select(model: lfm3, kind: .cleanup), "select LFM3 Fast")
-    let failedReq = commands.last?["request_id"] as? String ?? ""
-    state.reject(model: lfm3, kind: .cleanup, requestID: failedReq,
-                 message: "set_model: Connection interrupted. Retry the download.")
-    var failedLFM3 = downloadingItem(lfm3, bytes: 0, total: 1_099_627_136,
-                                     attempt: "lfm-1", state: "failed", active: qwen4B,
-                                     error: ["category": "network", "code": "network_error",
-                                             "message": "Connection interrupted. Retry the download.",
-                                             "retryable": true])
-    failedLFM3["kind"] = "cleanup"
-    failedLFM3["retry_allowed"] = true
-    _ = state.apply(DownloadSnapshot.parse(recoveryWire([failedLFM3], boot: "pick", sequence: 6))!)
-    expect(state.selectionErrors[.cleanup] != nil, "selection error is recorded before retry")
-    state.request(state.downloads[0], .retry)
-    expect(state.selectionErrors[.cleanup] == nil,
-           "clicking Retry clears stale set_model selection errors immediately")
-    var retryingLFM3 = downloadingItem(lfm3, bytes: 120_000_000, total: 1_099_627_136,
-                                       attempt: "lfm-2", state: "downloading", active: qwen4B)
-    retryingLFM3["kind"] = "cleanup"
-    _ = state.apply(DownloadSnapshot.parse(recoveryWire([retryingLFM3], boot: "pick", sequence: 7))!)
-    if case .downloading(let retryProgress) = state.rowPhase(model: lfm3, kind: .cleanup,
-                                                             active: qwen4B, cached: false) {
-        expect(retryProgress.percent == 10, "retrying download renders inline progress on its row")
-    } else {
-        expect(false, "expected retrying download row to be in .downloading phase")
+        return (config, engineURL)
     }
 
-    // SettingsModel: re-picking the serving row while another loads is Cancel.
-    let config = AppConfig.shared
-    let originalModel = config.sttModel
-    defer { config.sttModel = originalModel }
-    config.sttModel = turbo
-    var sent: [[String: Any]] = []
-    let supervisor = EngineSupervisor.forSelftest(
-        commandSink: { sent.append($0) }, readyOverride: { false }, restartSink: {})
-    supervisor.simulateState(.connecting)
-    supervisor.engineClient(supervisor.client, didReceive: .downloadStatus(
-        DownloadSnapshot.parse(recoveryWire(
-            [downloadingItem(turbo, bytes: 1, total: 1, state: "ready", active: turbo)],
-            boot: "settings-pick"))!))
-    let fixture = DictionaryRepositoryFixture()
-    defer { fixture.remove(); supervisor.downloads.disconnect() }
-    let repository = makeSyncRepository(fixture)
-    let sync = ICloudDictionarySync(repository: repository, transport: FakeDictionarySyncTransport(),
-                                    identityURL: fixture.directory.appendingPathComponent("identity"))
-    let settings = SettingsModel(supervisor: supervisor, dictionary: repository, dictionarySync: sync)
-    settings.setSpeechModel(cohere)
-    expect(settings.downloads.pending[.stt] == cohere && settings.canCancelPendingSelection(.stt),
-           "Settings records the pick synchronously and offers Cancel")
-    settings.setSpeechModel(turbo)
-    expect(settings.downloads.pending[.stt] == turbo && !settings.canCancelPendingSelection(.stt)
-           && sent.last?["cmd"] as? String == "set_model" && sent.last?["model"] as? String == turbo,
-           "clicking the serving row cancels the switch")
-}
-
-private static func testModelUpgradePromptPolicy() {
-    let turbo = "mlx-community/whisper-large-v3-turbo"
-    let lfm3 = CleanupModel.recommendedFastID
-    let qwen4B = CleanupModel.maxAccuracy8BitID
-    func offer(
-        onboarded: Bool = true, seen: String? = nil, stt: String = turbo,
-        cleanup: Bool = true, writing: String? = CleanupModel.recommendedFastID,
-        scope: String = "english", ram: Double = 16
-    ) -> ModelUpgradeOffer? {
-        ModelUpgradePromptPolicy.offer(
-            onboardedBeforeLaunch: onboarded, seenMilestone: seen, sttModel: stt,
-            cleanupEnabled: cleanup, cleanupModel: writing,
-            languageScope: scope, ramGB: ram)
-    }
-    expect(offer(onboarded: false) == nil, "a fresh install never sees the announcement")
-    expect(offer(stt: "mlx-community/Qwen3-ASR-1.7B-4bit", writing: lfm3) == nil,
-           "already on Qwen3-ASR and LFM3: nothing to offer")
-    expect(offer(stt: STTModel.cohereNanoID, writing: nil) == nil,
-           "Cohere Nano with the default writing model: nothing to offer")
-    expect(offer(stt: STTModel.cohereNanoID, cleanup: false, writing: qwen4B) == nil,
-           "Smart Writing off is not a writing upgrade")
-    expect(offer(stt: "/Users/me/ggml-large.bin", writing: lfm3) == nil,
-           "a custom local weights file is a deliberate choice, not an upgrade target")
-
-    let english = offer()
-    expect(english?.offersSpeech == true && english?.offersWriting == false
-           && english?.recommendedSpeech == STTModel.cohereNanoID
-           && english?.speechOptions.map(\.id) == [STTModel.cohereNanoID, "mlx-community/Qwen3-ASR-1.7B-4bit"],
-           "Whisper Turbo in English gets the speech card with Cohere preselected")
-    let small = offer(scope: "multilingual", ram: 8)
-    expect(small?.recommendedSpeech == "mlx-community/Qwen3-ASR-0.6B-8bit",
-           "multilingual on an 8 GB Mac preselects Qwen3-ASR Fast")
-    expect(offer(scope: "multilingual", ram: 32)?.recommendedSpeech == "mlx-community/Qwen3-ASR-1.7B-4bit",
-           "multilingual on a roomy Mac preselects Qwen3-ASR")
-    let writingOnly = offer(stt: "mlx-community/Qwen3-ASR-1.7B-4bit", writing: qwen4B)
-    expect(writingOnly?.offersSpeech == false && writingOnly?.offersWriting == true,
-           "Qwen 4B gets only the Smart Writing card")
-    expect(offer(stt: "mlx-community/whisper-large-v3-turbo", writing: lfm3)?.offersSpeech == true
-           && offer(stt: "mlx-community/parakeet-tdt-0.6b-v3", writing: lfm3)?.offersSpeech == true,
-           "Whisper and Parakeet get the speech card")
-
-    // The sheet's answers.
-    let both = ModelUpgradePromptModel(offer: offer(writing: qwen4B)!)
-    expect(both.offersKeepSpeech && both.plannedSpeech == STTModel.cohereNanoID
-           && both.plannedWriting == lfm3, "both cards preselect the recommended switches")
-    both.speechChoice = ModelUpgradePromptModel.keepSpeech
-    expect(both.plannedSpeech == nil && both.hasChange, "keeping speech still switches writing")
-    both.switchWriting = false
-    expect(!both.hasChange, "nothing chosen leaves nothing to switch")
-    expect(!ModelUpgradePromptModel(offer: english!).offersKeepSpeech,
-           "one card needs no Keep option: Keep Current covers it")
-    var switched: (String?, String?)?
-    var kept = false
-    let sheet = ModelUpgradePromptModel(offer: offer(writing: qwen4B)!)
-    sheet.onSwitch = { switched = ($0, $1) }
-    sheet.onKeep = { kept = true }
-    sheet.confirm()
-    sheet.keep()
-    expect(switched?.0 == STTModel.cohereNanoID && switched?.1 == lfm3 && kept,
-           "Switch & Download hands over both picks; Keep Current answers too")
-
-    // An answer persists per milestone and silences the prompt.
-    let directory = FileManager.default.temporaryDirectory
-        .appendingPathComponent("velora-upgrade-\(UUID().uuidString)", isDirectory: true)
-    try? FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
-    defer { try? FileManager.default.removeItem(at: directory) }
-    let suite = "velora-upgrade-\(UUID().uuidString)"
-    let defaults = UserDefaults(suiteName: suite)!
-    defer { defaults.removePersistentDomain(forName: suite) }
-    let config = AppConfig(
-        defaults: defaults,
-        settingsFileURL: directory.appendingPathComponent("settings.json"),
-        engineConfigURL: directory.appendingPathComponent("config.json"),
-        registerDefaults: false)
-    expect(config.modelUpgradePromptSeenMilestone == nil, "a new Mac has not answered")
-    config.modelUpgradePromptSeenMilestone = ModelUpgradePromptPolicy.milestone
-    expect(offer(seen: config.modelUpgradePromptSeenMilestone) == nil,
-           "after Keep Current or Switch, the same milestone never shows again")
-    expect(offer(seen: "2025-older-milestone") != nil, "a later milestone may announce again")
-}
-
-/// Setup's Smart Writing answer. A first run writes it where the engine
-/// reads it at startup, before the speech-model callback launches the
-/// engine; a running engine switches with `set_model`; an unchanged re-run
-/// keeps the exact model already chosen. LFM3 Fast is the default on every
-/// Mac, whatever its memory.
-private static func testOnboardingSmartWriting() {
-    let directory = FileManager.default.temporaryDirectory
-        .appendingPathComponent("velora-selftest-writing-\(UUID().uuidString)")
-    var suites: [String] = []
-    defer {
-        try? FileManager.default.removeItem(at: directory)
-        suites.forEach { UserDefaults.standard.removePersistentDomain(forName: $0) }
-    }
-    func freshConfig(_ name: String) -> AppConfig {
-        let suite = "velora-selftest-writing-\(UUID().uuidString)"
-        suites.append(suite)
-        return AppConfig(
-            defaults: UserDefaults(suiteName: suite)!,
-            settingsFileURL: directory.appendingPathComponent("\(name)-settings.json"),
-            engineConfigURL: directory.appendingPathComponent("\(name)-config.json"),
-            registerDefaults: false)
-    }
-    func engineEnabled(_ name: String) -> Bool? {
-        let url = directory.appendingPathComponent("\(name)-config.json")
-        let payload = (try? Data(contentsOf: url))
-            .flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] }
-        return payload?["cleanup_enabled"] as? Bool
-    }
-    let ramGB = Double(ProcessInfo.processInfo.physicalMemory) / 1_073_741_824
-
-    // First run, default answer: LFM3 lands before the engine launches.
-    let fresh = freshConfig("fresh")
-    let onboarding = OnboardingModel(config: fresh, downloads: DownloadState())
-    expect(onboarding.smartWriting == .fast, "a fresh install's setup step selects LFM3 Fast on every Mac")
-    var atLaunch: (model: String?, enabled: Bool?)?
-    onboarding.onSpeechModelChosen = { _ in atLaunch = (fresh.cleanupModel, engineEnabled("fresh")) }
-    onboarding.commitLanguageChoice()
-    expect(atLaunch?.model == CleanupModel.recommendedFastID && atLaunch?.enabled == true,
-           "LFM3 Fast and cleanup_enabled reach config.json before the engine launches")
-
-    // First run, Max Accuracy: the 4B precision this Mac's memory gets.
-    let accurate = freshConfig("accurate")
-    let accurateOnboarding = OnboardingModel(config: accurate, downloads: DownloadState())
-    accurateOnboarding.smartWriting = .maxAccuracy
-    accurateOnboarding.commitLanguageChoice()
-    expect(accurate.cleanupEnabled
-           && accurate.cleanupModel == CleanupModel.recommendedMaxAccuracyID(ramGB: ramGB),
-           "Max Accuracy writes the RAM-fitted Qwen 4B before launch")
-
-    // First run, Off: writing disabled, no model chosen for the engine.
-    let off = freshConfig("off")
-    let offOnboarding = OnboardingModel(config: off, downloads: DownloadState())
-    offOnboarding.smartWriting = .off
-    offOnboarding.commitLanguageChoice()
-    expect(!off.cleanupEnabled && engineEnabled("off") == false && off.cleanupModel == nil,
-           "Off disables writing and names no writing model")
-
-    // Re-run with an unchanged answer keeps a custom writing model.
-    let custom = freshConfig("custom")
-    custom.cleanupModel = "example/custom-writing"
-    custom.onboardingComplete = true
-    let unchanged = OnboardingModel(config: custom, downloads: DownloadState())
-    expect(unchanged.smartWriting == .maxAccuracy, "a standard writing model reads as Max Accuracy on a re-run")
-    unchanged.commitLanguageChoice()
-    expect(custom.cleanupEnabled && custom.cleanupModel == "example/custom-writing",
-           "an unchanged re-run keeps the exact writing model")
-
-    // Re-run with a running engine: a changed answer is a set_model.
-    var commands: [[String: Any]] = []
-    let live = DownloadState()
-    live.bind { commands.append($0) }
-    live.connect()
-    expect(live.apply(DownloadSnapshot.parse(recoveryWire([], boot: "onboarding-writing"))!),
-           "the onboarding engine fixture is current")
-    let switching = OnboardingModel(config: custom, downloads: live)
-    switching.smartWriting = .fast
-    switching.commitLanguageChoice()
-    expect(commands.contains {
-        $0["cmd"] as? String == "set_model" && $0["kind"] as? String == "cleanup"
-            && $0["model"] as? String == CleanupModel.recommendedFastID
-    }, "a re-run's new Fast answer selects LFM3 on the running engine")
-    expect(custom.cleanupModel == "example/custom-writing",
-           "the running engine, not setup, persists the adopted model")
-    live.disconnect()
-}
-
-private static func testOutputDucking() {
-    // Duck lowers to a third and restore puts the exact level back.
-    // RecordingOutputVolume is a class so the controller's writes to the
-    // protocol witness stay observable.
-    let recording = RecordingOutputVolume(scalar: 0.9)
-    let duck = OutputDuckingController(volume: recording)
-    duck.duckForDictation()
-    expect(recording.lastWritten != nil
-           && abs(recording.lastWritten! - 0.3) < 0.001,
-           "ducking lowers the volume to a third")
-    expect(duck.isDucked, "the duck is active")
-    duck.restoreAfterDictation()
-    expect(abs(recording.lastWritten! - 0.9) < 0.001,
-           "restore returns the exact previous volume")
-    expect(!duck.isDucked, "the duck cleared")
-
-    // Idempotent in both directions: double duck doesn't halve twice,
-    // double restore doesn't climb.
-    duck.duckForDictation()
-    duck.duckForDictation()
-    expect(abs(recording.lastWritten! - 0.3) < 0.001
-           && recording.writes.count == 3,
-           "a second duck while ducked is a no-op")
-    duck.restoreAfterDictation()
-    duck.restoreAfterDictation()
-    expect(abs(recording.lastWritten! - 0.9) < 0.001,
-           "a second restore without a duck is a no-op")
-
-    // Muted and silent outputs are left alone.
-    let muted = RecordingOutputVolume(scalar: 0.9, muted: true)
-    let mutedDuck = OutputDuckingController(volume: muted)
-    mutedDuck.duckForDictation()
-    expect(!mutedDuck.isDucked && muted.writes.isEmpty,
-           "a muted output is never ducked")
-    let silent = RecordingOutputVolume(scalar: 0.0)
-    let silentDuck = OutputDuckingController(volume: silent)
-    silentDuck.duckForDictation()
-    expect(!silentDuck.isDucked && silent.writes.isEmpty,
-           "a silent output is never ducked")
-
-    // A device without settable volume fails the probe and skips silently.
-    let unsettable = RecordingOutputVolume(scalar: 0.9)
-    unsettable.settable = false
-    let unsettableDuck = OutputDuckingController(volume: unsettable)
-    unsettableDuck.duckForDictation()
-    expect(!unsettableDuck.isDucked, "an output without hardware volume skips ducking")
-
-    // Route changes restore only the device we ducked, never the new output.
-    let routed = RecordingOutputVolume(scalar: 0.9)
-    let routedDuck = OutputDuckingController(volume: routed)
-    routedDuck.duckForDictation()
-    routed.device = 2
-    routedDuck.restoreAfterDictation()
-    expect(routed.writeDevices == [1, 1],
-           "route change restores the original device only")
-    routedDuck.duckForDictation()
-    expect(routed.writeDevices.last == 2, "a later capture binds the new output")
-    routed.scalar = 0.7
-    let writesBeforeRestore = routed.writes.count
-    routedDuck.restoreAfterDictation()
-    expect(routed.writes.count == writesBeforeRestore && routed.scalar == 0.7,
-           "restore respects a manual volume adjustment")
-
-    // Restore without a duck never writes.
-    let fresh = RecordingOutputVolume(scalar: 0.5)
-    let freshDuck = OutputDuckingController(volume: fresh)
-    freshDuck.restoreAfterDictation()
-    expect(fresh.writes.isEmpty, "restoring without a duck writes nothing")
-
-    // Quantized 1/16-step Bluetooth volume (AirPods): duck readback matches
-    // the quantized level so restore puts back the original volume, while a
-    // real manual 1-notch press (0.0625) is still respected.
-    let quantized = RecordingOutputVolume(scalar: 0.5, stepSize: 1.0 / 16.0)
-    let quantizedDuck = OutputDuckingController(volume: quantized)
-    quantizedDuck.duckForDictation()
-    expect(quantizedDuck.isDucked && abs((quantized.scalar ?? 0) - 0.1875) < 0.001,
-           "quantized Bluetooth output settles onto the nearest 1/16 volume step")
-    quantizedDuck.restoreAfterDictation()
-    expect(!quantizedDuck.isDucked && abs((quantized.scalar ?? 0) - 0.5) < 0.001,
-           "restore succeeds after Bluetooth volume quantization")
-
-    quantizedDuck.duckForDictation()
-    quantized.scalar = 0.25 // User pressed volume up one notch (+0.0625).
-    let quantizedWritesBeforeRestore = quantized.writes.count
-    quantizedDuck.restoreAfterDictation()
-    expect(quantized.writes.count == quantizedWritesBeforeRestore
-           && abs((quantized.scalar ?? 0) - 0.25) < 0.001,
-           "a real 1-notch manual adjustment on AirPods is still respected")
-
-    // Mute/unmute lease works on the original device and respects manual unmute.
-    let muteVol = RecordingOutputVolume(scalar: 0.8)
-    let muteCtrl = OutputDuckingController(volume: muteVol)
-    muteCtrl.muteForDictation()
-    expect(muteCtrl.isMutedByDictation && muteVol.muted,
-           "muteForDictation mutes the active output")
-    muteCtrl.restoreAfterDictation()
-    expect(!muteCtrl.isMutedByDictation && !muteVol.muted,
-           "restoreAfterDictation unmutes the output")
-
-    muteCtrl.muteForDictation()
-    muteVol.muted = false // User manually unmuted mid-take.
-    let muteWritesBeforeRestore = muteVol.muteWrites.count
-    muteCtrl.restoreAfterDictation()
-    expect(muteVol.muteWrites.count == muteWritesBeforeRestore,
-           "restore respects a manual unmute during dictation")
-}
-
-/// Reference-type fake so the controller's writes are observable.
-private final class RecordingOutputVolume: OutputVolumeControlling {
-    var scalar: Float?
-    var muted: Bool
-    var settable: Bool
-    var muteSettable: Bool
-    var stepSize: Float?
-    private(set) var writes: [Float] = []
-    private(set) var muteWrites: [Bool] = []
-    private(set) var writeDevices: [AudioObjectID] = []
-    var device: AudioObjectID = 1
-
-    init(
-        scalar: Float?, muted: Bool = false, settable: Bool = true,
-        muteSettable: Bool = true, stepSize: Float? = nil
-    ) {
-        self.scalar = scalar
-        self.muted = muted
-        self.settable = settable
-        self.muteSettable = muteSettable
-        self.stepSize = stepSize
+    /// A SettingsModel over `supervisor` and a scratch dictionary; remove
+    /// the fixture when done.
+    private static func settingsModelFixture(
+        supervisor: EngineSupervisor?
+    ) -> (model: SettingsModel, fixture: DictionaryRepositoryFixture) {
+        let fixture = DictionaryRepositoryFixture()
+        let repository = makeSyncRepository(fixture)
+        let sync = ICloudDictionarySync(repository: repository, transport: FakeDictionarySyncTransport(),
+                                        identityURL: fixture.directory.appendingPathComponent("identity"))
+        return (SettingsModel(supervisor: supervisor, dictionary: repository, dictionarySync: sync), fixture)
     }
 
-    func defaultDevice() -> AudioObjectID? { device }
-    func readVolume(device: AudioObjectID) -> Float? { scalar }
-    func writeVolume(_ value: Float, device: AudioObjectID) -> Bool {
-        guard settable else { return false }
-        let applied = stepSize.map { step in (value / step).rounded() * step } ?? value
-        scalar = applied
-        writes.append(applied)
-        writeDevices.append(device)
-        return true
-    }
-    func isMuted(device: AudioObjectID) -> Bool? { muted }
-    func writeMuted(_ value: Bool, device: AudioObjectID) -> Bool {
-        guard muteSettable else { return false }
-        muted = value
-        muteWrites.append(value)
-        writeDevices.append(device)
-        return true
+    /// The setup step's languages question (multilingual, or English only)
+    /// picks the default speech model. The Swift table mirrors the engine's
+    /// `recommended_stt_model`; the engine is the authority (its status
+    /// reply carries it), this copy serves onboarding, which runs before
+    /// the first status reply.
+    private static func testLanguageScopeAndSTTDefaults() {
+        let nano = "handy-computer/cohere-transcribe-2.0-nano-gguf:Q4_K_M"
+        let qwen = "mlx-community/Qwen3-ASR-1.7B-4bit"
+        let qwenFast = "mlx-community/Qwen3-ASR-0.6B-8bit"
+        // English is Cohere Nano at every RAM size; multilingual is Qwen3-ASR
+        // from 16 GB and Qwen3-ASR Fast below; an unknown scope is multilingual.
+        let picks: [((scope: String, ramGB: Double), String)] = [
+            (("english", 8), nano), (("english", 128), nano),
+            (("multilingual", 36), qwen), (("multilingual", 8), qwenFast),
+            (("multilingual", 16), qwen), (("multilingual", 15.9), qwenFast),
+            (("martian", 36), qwen),
+        ]
+        expectTable("recommended speech model", picks) { STTModel.recommended(languageScope: $0.scope, ramGB: $0.ramGB) }
+        do {
+            var document = SettingsDocument.defaults
+            expect(document.settings.dictation.soundWhileRecording == .muffle,
+                   "fresh installs default sound while recording to Muffle")
+            document.settings.models.languageScope = "english"
+            document.settings.dictation.soundWhileRecording = .keepPlaying
+            let data = try SettingsDocumentCodec.encode(document)
+            let decoded = try SettingsDocumentCodec.decode(data)
+            expect(decoded.settings.models.languageScope == "english"
+                       && decoded.settings.dictation.soundWhileRecording == .keepPlaying,
+                   "language scope and sound while recording round-trip the settings document")
+            // Files written before these keys existed decode as multilingual
+            // with Muffle on by default, ignoring legacy duck_other_audio.
+            let legacyEdits: [(String, String, Any?)] = [
+                ("models", "language_scope", nil), ("dictation", "sound_while_recording", nil),
+                ("dictation", "duck_other_audio", false),
+            ]
+            let legacy = try SettingsDocumentCodec.decode(settingsJSONEdited(data, legacyEdits))
+            expect(legacy.settings.models.languageScope == "multilingual"
+                       && legacy.settings.dictation.soundWhileRecording == .muffle,
+                   "older settings files decode as multilingual with Muffle on by default")
+            do {
+                _ = try SettingsDocumentCodec.decode(
+                    settingsJSONEdited(data, legacyEdits + [("models", "language_scope", "martian")]))
+                expect(false, "an invalid language scope is rejected on import")
+            } catch SettingsDocumentError.invalidValue {}
+        } catch {
+            expect(false, "settings codec threw: \(error)")
+        }
+        // The scope is projected to the engine config like the other app-owned
+        // keys; soundWhileRecording is app-side behavior and never projected.
+        do {
+            let (config, engineURL) = scratchAppConfig("scope")
+            expect(config.soundWhileRecording == .muffle, "AppConfig defaults soundWhileRecording to Muffle")
+            config.languageScope = "english"
+            config.soundWhileRecording = .lower
+            expect(config.writeEngineConfig(), "engine config write succeeds")
+            let payload = try JSONSerialization.jsonObject(with: Data(contentsOf: engineURL)) as? [String: Any]
+            expect(payload?["language_scope"] as? String == "english", "the language scope is projected into config.json")
+            expect(payload?["sound_while_recording"] == nil && payload?["duck_other_audio"] == nil,
+                   "sound while recording stays app-side — it never reaches the engine config")
+            // The onboarding choice runs through the same store: the scope is
+            // persisted and the recommended model adopted. A fresh install
+            // opens on multilingual, so mixed-language dictation works out of
+            // the box whatever scope a pre-setup write left behind.
+            let model = OnboardingModel(now: Date.init, config: config, downloads: DownloadState())
+            expect(model.languageScope == "multilingual", "a fresh install's setup step opens on multilingual")
+            model.commitLanguageChoice()
+            let ramGB = Double(ProcessInfo.processInfo.physicalMemory) / 1_073_741_824
+            expect(config.languageScope == "multilingual"
+                       && config.sttModel == STTModel.recommended(languageScope: "multilingual", ramGB: ramGB),
+                   "answering multilingual adopts the RAM-appropriate multilingual default")
+            let englishModel = OnboardingModel(now: Date.init, config: config, downloads: DownloadState())
+            englishModel.languageScope = "english"
+            englishModel.smartWriting = .off
+            englishModel.commitLanguageChoice()
+            expect(!config.cleanupEnabled, "declining smart writing persists the no-writing-model startup path")
+            expect(config.languageScope == "english" && config.sttModel == STTModel.cohereNanoID,
+                   "answering english switches to the recommended English model")
+            config.onboardingComplete = true
+            let rerun = OnboardingModel(now: Date.init, config: config, downloads: DownloadState())
+            expect(rerun.languageScope == "english" && rerun.smartWriting == .off,
+                   "a re-run preselects the persisted scope and Smart Writing answer")
+            // A portable settings document on a new Mac has no local onboarding
+            // flag. It must still retain its deliberate language/model choices.
+            var copied = SettingsDocument.defaults
+            copied.settings.models.languageScope = "multilingual"
+            copied.settings.models.speech = "example/custom-multilingual"
+            copied.settings.engine.cleanupEnabled = false
+            let copiedSettings = scratchFile("scope-copied", "settings.json")
+            try SettingsDocumentCodec.encode(copied).write(to: copiedSettings)
+            let copiedConfig = scratchAppConfig("scope-copied", settingsFile: copiedSettings).config
+            let copiedOnboarding = OnboardingModel(config: copiedConfig, downloads: DownloadState())
+            expect(copiedOnboarding.languageScope == "multilingual" && copiedOnboarding.smartWriting == .off,
+                   "first-run onboarding preselects imported portable choices")
+            var launchedModel: String?
+            copiedOnboarding.onSpeechModelChosen = { launchedModel = $0 }
+            copiedOnboarding.commitLanguageChoice()
+            expect(copiedConfig.sttModel == "example/custom-multilingual" && launchedModel == copiedConfig.sttModel,
+                   "continuing or closing first-run setup preserves a copied custom model")
+        } catch {
+            expect(false, "language-scope config check threw: \(error)")
+        }
     }
 
-    var lastWritten: Float? { writes.last }
-}
+    private static func testScopeSelectionUsesNewAnswer() {
+        let config = AppConfig.shared
+        let originalScope = config.languageScope
+        let originalModel = config.sttModel
+        defer {
+            config.languageScope = originalScope
+            config.sttModel = originalModel
+        }
+        config.languageScope = "multilingual"
+        config.sttModel = "example/custom-speech"
+        var commands: [[String: Any]] = []
+        let supervisor = EngineSupervisor.forSelftest(
+            commandSink: { commands.append($0) }, readyOverride: { false }, restartSink: {})
+        supervisor.simulateState(.connecting)
+        supervisor.engineClient(supervisor.client, didReceive: .downloadStatus(DownloadSnapshot.parse(recoveryWire(
+            [recoveryItem(state: "ready", model: "example/custom-speech")], boot: "scope-switch"))!))
+        let (settings, fixture) = settingsModelFixture(supervisor: supervisor)
+        defer { fixture.remove(); supervisor.downloads.disconnect() }
+        supervisor.engineClient(supervisor.client, didReceive: .status([
+            "recommended_stt_model": "mlx-community/Qwen3-ASR-1.7B-4bit", "language_scope": "multilingual",
+        ]))
+        settings.languageScope = "english"
+        expect(commands.contains { $0["cmd"] as? String == "set_model" && $0["model"] as? String == STTModel.cohereNanoID },
+               "a new English answer ignores the previous multilingual recommendation")
+    }
+
+    // MARK: - Cohere Nano catalog, download ETA, instant selection, upgrade prompt
+
+    private static func testCohereNanoCatalog() {
+        let index = STTModel.all.firstIndex { $0.id == STTModel.cohereNanoID }
+        expect(STTModel.cohereNanoID == "handy-computer/cohere-transcribe-2.0-nano-gguf:Q4_K_M",
+               "the Cohere Nano ID matches the engine registry")
+        expect(index == 3 && STTModel.all[index ?? 0].displayName == "Cohere Transcribe 2 Nano"
+                   && STTModel.all[index ?? 0].size == "0.34 GB",
+               "Cohere Nano follows Qwen3-ASR Max Accuracy, in the engine's order")
+        expect(STTModel.all[0].id == "mlx-community/Qwen3-ASR-1.7B-4bit", "Qwen3-ASR stays the first, multilingual default")
+        let generations: [(String, Bool)] = [
+            (STTModel.cohereNanoID, true), ("mlx-community/Qwen3-ASR-0.6B-8bit", true),
+            ("mlx-community/Qwen3-ASR-1.7B-8bit", true), ("mlx-community/whisper-large-v3-turbo", false),
+            ("mlx-community/parakeet-tdt-0.6b-v3", false),
+        ]
+        expectTable("current speech generation (Qwen3-ASR tiers and Cohere Nano)", generations) {
+            STTModel.isCurrentGeneration($0)
+        }
+        expect(STTModel.all.map(\.id) == [
+                   "mlx-community/Qwen3-ASR-1.7B-4bit", "mlx-community/Qwen3-ASR-0.6B-8bit",
+                   "mlx-community/Qwen3-ASR-1.7B-5bit", STTModel.cohereNanoID,
+                   "mlx-community/whisper-large-v3-turbo", "handy-computer/whisper-large-v3-turbo-gguf",
+                   "mlx-community/parakeet-tdt-0.6b-v3:int8", "mlx-community/parakeet-tdt-0.6b-v3"],
+               "the speech menu offers only the kept models")
+    }
+
+    private static func downloadingItem(
+        _ model: String, bytes: Int64, total: Int64?, attempt: String = "a1",
+        state: String = "downloading", active: String? = nil, error: [String: Any]? = nil
+    ) -> [String: Any] {
+        ["model": model, "kind": "stt", "revision": NSNull(), "attempt": attempt,
+         "state": state, "bytes_received": bytes, "bytes_total": total.map { $0 as Any } ?? NSNull(),
+         "retry_index": 0, "retry_at": NSNull(), "error": error.map { $0 as Any } ?? NSNull(),
+         "resume": "none", "retry_allowed": state == "failed", "restart_allowed": state == "failed",
+         "active_model": active.map { $0 as Any } ?? NSNull()]
+    }
+
+    private static func testDownloadProgressAndETA() {
+        let t0 = Date(timeIntervalSince1970: 1_000)
+        var estimator = DownloadRateEstimator(attempt: "a")
+        estimator.record(bytes: 0, at: t0)
+        expect(!estimator.hasEstimate, "one sample is not a rate")
+        estimator.record(bytes: 10_000_000, at: t0.addingTimeInterval(0.5))
+        expect(!estimator.hasEstimate, "no estimate inside the one-second warmup")
+        estimator.record(bytes: 20_000_000, at: t0.addingTimeInterval(1.0))
+        expect(estimator.hasEstimate && abs((estimator.bytesPerSecond ?? 0) - 20_000_000) < 1, "steady 20 MB/s reads as 20 MB/s")
+        estimator.record(bytes: 30_000_000, at: t0.addingTimeInterval(2.0))
+        let smoothed = estimator.bytesPerSecond ?? 0
+        expect(smoothed < 20_000_000 && smoothed > 10_000_000, "a slower interval pulls the rate down gradually, not all at once")
+        estimator.record(bytes: 5_000_000, at: t0.addingTimeInterval(3.0))
+        expect(!estimator.hasEstimate, "a rewound counter (file restart) restarts the estimate")
+        let text = DownloadProgressText(received: 140_000_000, total: 335_000_000, bytesPerSecond: 10_000_000, hasSamples: true)
+        expect(text.percent == 41 && text.bytes == "140 / 335 MB", "percent floors and bytes share the total's unit: \(text.bytes)")
+        expect(text.summary == "41% · ~20s left", "summary reads percent and time left: \(text.summary)")
+        let warming = DownloadProgressText(received: 1_000_000, total: 335_000_000, bytesPerSecond: 10_000_000, hasSamples: false)
+        expect(warming.timeRemaining == "Calculating time…", "no time estimate before enough samples")
+        let timesLeft: [(TimeInterval, String)] = [(125, "~3m left"), (3_900, "~1h 5m left"), (0.4, "Almost done"), (12.2, "~12s left")]
+        expectTable("time left reads in seconds, minutes, then hours", timesLeft) { DownloadProgressText.timeRemaining($0) }
+        let large = DownloadProgressText(received: 400_000_000, total: 1_600_000_000, bytesPerSecond: nil, hasSamples: false)
+        expect(large.bytes == "0.4 / 1.6 GB", "gigabyte totals use GB: \(large.bytes)")
+        let unknown = DownloadProgressText(received: 140_000_000, total: nil, bytesPerSecond: nil, hasSamples: false)
+        expect(unknown.bytes == "140 MB" && unknown.percent == nil, "an unknown total shows bytes received only")
+        let done = DownloadProgressText(received: 334_999_999, total: 335_000_000, bytesPerSecond: 1, hasSamples: true)
+        expect(done.percent == 99, "a transfer never reads 100% before it finishes")
+        // The live state feeds its estimator from successive snapshots.
+        var clock = t0
+        let state = DownloadState()
+        state.now = { clock }
+        state.connect()
+        func apply(_ bytes: Int64, attempt: String = "a1", sequence: Int) {
+            _ = state.apply(DownloadSnapshot.parse(recoveryWire(
+                [downloadingItem(STTModel.cohereNanoID, bytes: bytes, total: 340_000_000, attempt: attempt)],
+                boot: "eta", sequence: sequence))!)
+        }
+        for (step, bytes) in [Int64(0), 50_000_000, 100_000_000].enumerated() {
+            clock = t0.addingTimeInterval(Double(step))
+            apply(bytes, sequence: step + 1)
+        }
+        let progress = state.progress(for: state.downloads[0])
+        expect(progress?.secondsRemaining.map { abs($0 - 4.8) < 0.01 } == true,
+               "240 MB left at 50 MB/s is 4.8 s: \(String(describing: progress?.secondsRemaining))")
+        clock = t0.addingTimeInterval(3)
+        apply(10_000_000, attempt: "a2", sequence: 4)
+        expect(state.progress(for: state.downloads[0])?.hasSamples == false, "a new attempt starts its own estimate")
+    }
+
+    private static func testOptimisticModelSelection() {
+        let turbo = "mlx-community/whisper-large-v3-turbo"
+        let cohere = STTModel.cohereNanoID
+        let qwen = "mlx-community/Qwen3-ASR-1.7B-4bit"
+        var commands: [[String: Any]] = []
+        let state = DownloadState()
+        state.bind { commands.append($0) }
+        state.connect()
+        func apply(_ items: [[String: Any]], _ sequence: Int) {
+            _ = state.apply(DownloadSnapshot.parse(recoveryWire(items, boot: "pick", sequence: sequence))!)
+        }
+        func phase(_ model: String, active: String = turbo, cached: Bool) -> ModelRowPhase {
+            state.rowPhase(model: model, kind: .stt, active: active, cached: cached)
+        }
+        let turboReady = downloadingItem(turbo, bytes: 1, total: 1, state: "ready", active: turbo)
+        apply([turboReady], 1)
+        expect(phase(turbo, cached: true) == .active, "the serving model reads Active")
+        expect(phase(qwen, cached: true) == .downloaded, "a cached, unpicked model reads Downloaded")
+        expect(phase(cohere, cached: false) == .idle, "an uncached, unpicked model carries no tag")
+        expect(state.select(model: cohere, kind: .stt), "a live engine accepts the pick")
+        expect(state.pending[.stt] == cohere && state.displayedSelection(.stt, active: turbo) == cohere,
+               "the checkmark moves on click, before any engine reply")
+        expect(commands.last?["cmd"] as? String == "set_model" && commands.last?["model"] as? String == cohere,
+               "the pick is sent as set_model")
+        expect(phase(cohere, cached: false) == .preparing, "no bytes yet reads Preparing download")
+        expect(phase(cohere, cached: true) == .loading, "a cached pick skips straight to Loading")
+        expect(phase(turbo, cached: true) == .activeUntilReady, "the old model reads Active until ready")
+        apply([turboReady, downloadingItem(cohere, bytes: 140_000_000, total: 340_000_000, active: turbo)], 2)
+        let downloading = phase(cohere, cached: false)
+        if case .downloading(let progress) = downloading {
+            expect(progress.percent == 41 && progress.bytes == "140 / 340 MB", "the picked row carries its own progress")
+        } else {
+            expect(false, "bytes arriving read as downloading, got \(downloading)")
+        }
+        expect(downloading.isChosen && downloading.isInFlight, "a downloading pick is checked and cancellable")
+        apply([turboReady, downloadingItem(cohere, bytes: 340_000_000, total: 340_000_000, state: "loading", active: turbo)], 3)
+        expect(phase(cohere, cached: false) == .loading, "verifying and loading read Loading into memory")
+        // Cancel: the checkmark returns at once and the serving model is re-requested.
+        expect(!state.cancelSelection(.stt, revertTo: ""), "nothing to fall back on, no cancel")
+        expect(state.cancelSelection(.stt, revertTo: turbo), "a pick in flight can be cancelled")
+        expect(state.pending[.stt] == turbo && state.displayedSelection(.stt, active: turbo) == turbo,
+               "cancel moves the checkmark back immediately")
+        expect(commands.last?["model"] as? String == turbo && commands.last?["request_id"] != nil,
+               "cancel supersedes the pick with a tracked request for the serving model")
+        expect(phase(turbo, cached: true) == .active, "the serving model reads Active again")
+        let superseded: [String: Any] = ["category": "cancelled", "code": "model_selection_superseded",
+                                         "message": "Model selection changed before adoption.", "retryable": false]
+        apply([turboReady, downloadingItem(cohere, bytes: 340_000_000, total: 340_000_000, state: "failed",
+                                           active: turbo, error: superseded)], 4)
+        expect(!state.isUserVisibleFailure(state.downloads[1]) && phase(cohere, cached: true) == .downloaded,
+               "the supersession a Cancel causes is not shown as a failure")
+        state.reject(model: cohere, kind: .stt, requestID: "stale", message: "late")
+        expect(state.selectionErrors[.stt] == nil && state.pending[.stt] == turbo, "a late reply for the cancelled pick changes nothing")
+        state.accept(model: turbo, kind: .stt, requestID: commands.last?["request_id"] as? String)
+        expect(state.pending[.stt] == nil, "the engine's model_set settles the revert")
+        // Re-pick, then live adoption settles it.
+        expect(state.select(model: cohere, kind: .stt), "the cancelled model can be picked again")
+        expect(state.abandoned[.stt] == nil, "picking again clears the cancelled mark")
+        apply([downloadingItem(turbo, bytes: 1, total: 1, state: "ready", active: cohere),
+               downloadingItem(cohere, bytes: 1, total: 1, attempt: "a2", state: "ready", active: cohere)], 5)
+        expect(state.pending[.stt] == nil && phase(cohere, active: cohere, cached: true) == .active,
+               "adoption settles the pick and the new model reads Active")
+        expect(phase(turbo, active: cohere, cached: true) == .downloaded,
+               "the previous model reads Downloaded: switching back is instant")
+        // Retry clears stale selection errors and renders inline download progress.
+        let lfm3 = CleanupModel.recommendedFastID
+        let qwen4B = CleanupModel.maxAccuracy8BitID
+        func cleanupItem(bytes: Int64, attempt: String, state: String, error: [String: Any]? = nil) -> [String: Any] {
+            var item = downloadingItem(lfm3, bytes: bytes, total: 1_099_627_136, attempt: attempt, state: state,
+                                       active: qwen4B, error: error)
+            item["kind"] = "cleanup"
+            return item
+        }
+        expect(state.select(model: lfm3, kind: .cleanup), "select LFM3 Fast")
+        state.reject(model: lfm3, kind: .cleanup, requestID: commands.last?["request_id"] as? String ?? "",
+                     message: "set_model: Connection interrupted. Retry the download.")
+        var failedLFM3 = cleanupItem(bytes: 0, attempt: "lfm-1", state: "failed", error: [
+            "category": "network", "code": "network_error",
+            "message": "Connection interrupted. Retry the download.", "retryable": true,
+        ])
+        failedLFM3["retry_allowed"] = true
+        apply([failedLFM3], 6)
+        expect(state.selectionErrors[.cleanup] != nil, "selection error is recorded before retry")
+        state.request(state.downloads[0], .retry)
+        expect(state.selectionErrors[.cleanup] == nil, "clicking Retry clears stale set_model selection errors immediately")
+        apply([cleanupItem(bytes: 120_000_000, attempt: "lfm-2", state: "downloading")], 7)
+        if case .downloading(let retryProgress) = state.rowPhase(model: lfm3, kind: .cleanup, active: qwen4B, cached: false) {
+            expect(retryProgress.percent == 10, "retrying download renders inline progress on its row")
+        } else {
+            expect(false, "expected retrying download row to be in .downloading phase")
+        }
+        // SettingsModel: re-picking the serving row while another loads is Cancel.
+        let config = AppConfig.shared
+        let originalModel = config.sttModel
+        defer { config.sttModel = originalModel }
+        config.sttModel = turbo
+        var sent: [[String: Any]] = []
+        let supervisor = EngineSupervisor.forSelftest(commandSink: { sent.append($0) }, readyOverride: { false }, restartSink: {})
+        supervisor.simulateState(.connecting)
+        supervisor.engineClient(supervisor.client, didReceive: .downloadStatus(
+            DownloadSnapshot.parse(recoveryWire([turboReady], boot: "settings-pick"))!))
+        let (settings, fixture) = settingsModelFixture(supervisor: supervisor)
+        defer { fixture.remove(); supervisor.downloads.disconnect() }
+        settings.setSpeechModel(cohere)
+        expect(settings.downloads.pending[.stt] == cohere && settings.canCancelPendingSelection(.stt),
+               "Settings records the pick synchronously and offers Cancel")
+        settings.setSpeechModel(turbo)
+        expect(settings.downloads.pending[.stt] == turbo && !settings.canCancelPendingSelection(.stt)
+                   && sent.last?["cmd"] as? String == "set_model" && sent.last?["model"] as? String == turbo,
+               "clicking the serving row cancels the switch")
+    }
+
+    private static func testModelUpgradePromptPolicy() {
+        let turbo = "mlx-community/whisper-large-v3-turbo"
+        let qwen = "mlx-community/Qwen3-ASR-1.7B-4bit"
+        let lfm3 = CleanupModel.recommendedFastID
+        let qwen4B = CleanupModel.maxAccuracy8BitID
+        func offer(
+            onboarded: Bool = true, seen: String? = nil, stt: String = turbo,
+            cleanup: Bool = true, writing: String? = CleanupModel.recommendedFastID,
+            scope: String = "english", ram: Double = 16
+        ) -> ModelUpgradeOffer? {
+            ModelUpgradePromptPolicy.offer(
+                onboardedBeforeLaunch: onboarded, seenMilestone: seen, sttModel: stt,
+                cleanupEnabled: cleanup, cleanupModel: writing, languageScope: scope, ramGB: ram)
+        }
+        expect(offer(onboarded: false) == nil, "a fresh install never sees the announcement")
+        expect(offer(stt: qwen, writing: lfm3) == nil, "already on Qwen3-ASR and LFM3: nothing to offer")
+        expect(offer(stt: STTModel.cohereNanoID, writing: nil) == nil, "Cohere Nano with the default writing model: nothing to offer")
+        expect(offer(stt: STTModel.cohereNanoID, cleanup: false, writing: qwen4B) == nil, "Smart Writing off is not a writing upgrade")
+        expect(offer(stt: "/Users/me/ggml-large.bin", writing: lfm3) == nil,
+               "a custom local weights file is a deliberate choice, not an upgrade target")
+        let english = offer()
+        expect(english?.offersSpeech == true && english?.offersWriting == false
+                   && english?.recommendedSpeech == STTModel.cohereNanoID
+                   && english?.speechOptions.map(\.id) == [STTModel.cohereNanoID, qwen],
+               "Whisper Turbo in English gets the speech card with Cohere preselected")
+        expect(offer(scope: "multilingual", ram: 8)?.recommendedSpeech == "mlx-community/Qwen3-ASR-0.6B-8bit",
+               "multilingual on an 8 GB Mac preselects Qwen3-ASR Fast")
+        expect(offer(scope: "multilingual", ram: 32)?.recommendedSpeech == qwen, "multilingual on a roomy Mac preselects Qwen3-ASR")
+        let writingOnly = offer(stt: qwen, writing: qwen4B)
+        expect(writingOnly?.offersSpeech == false && writingOnly?.offersWriting == true, "Qwen 4B gets only the Smart Writing card")
+        expect(offer(stt: turbo, writing: lfm3)?.offersSpeech == true
+                   && offer(stt: "mlx-community/parakeet-tdt-0.6b-v3", writing: lfm3)?.offersSpeech == true,
+               "Whisper and Parakeet get the speech card")
+        // The sheet's answers.
+        let both = ModelUpgradePromptModel(offer: offer(writing: qwen4B)!)
+        expect(both.offersKeepSpeech && both.plannedSpeech == STTModel.cohereNanoID && both.plannedWriting == lfm3,
+               "both cards preselect the recommended switches")
+        both.speechChoice = ModelUpgradePromptModel.keepSpeech
+        expect(both.plannedSpeech == nil && both.hasChange, "keeping speech still switches writing")
+        both.switchWriting = false
+        expect(!both.hasChange, "nothing chosen leaves nothing to switch")
+        expect(!ModelUpgradePromptModel(offer: english!).offersKeepSpeech, "one card needs no Keep option: Keep Current covers it")
+        var switched: (String?, String?)?
+        var kept = false
+        let sheet = ModelUpgradePromptModel(offer: offer(writing: qwen4B)!)
+        sheet.onSwitch = { switched = ($0, $1) }
+        sheet.onKeep = { kept = true }
+        sheet.confirm()
+        sheet.keep()
+        expect(switched?.0 == STTModel.cohereNanoID && switched?.1 == lfm3 && kept,
+               "Switch & Download hands over both picks; Keep Current answers too")
+        // An answer persists per milestone and silences the prompt.
+        let config = scratchAppConfig("upgrade").config
+        expect(config.modelUpgradePromptSeenMilestone == nil, "a new Mac has not answered")
+        config.modelUpgradePromptSeenMilestone = ModelUpgradePromptPolicy.milestone
+        expect(offer(seen: config.modelUpgradePromptSeenMilestone) == nil,
+               "after Keep Current or Switch, the same milestone never shows again")
+        expect(offer(seen: "2025-older-milestone") != nil, "a later milestone may announce again")
+    }
+
+    /// Setup's Smart Writing answer. A first run writes it where the engine
+    /// reads it at startup, before the speech-model callback launches the
+    /// engine; a running engine switches with `set_model`; an unchanged re-run
+    /// keeps the exact model already chosen. LFM3 Fast is the default on every
+    /// Mac, whatever its memory.
+    private static func testOnboardingSmartWriting() {
+        func engineEnabled(_ engineURL: URL) -> Bool? {
+            ((try? Data(contentsOf: engineURL)).flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] })?[
+                "cleanup_enabled"] as? Bool
+        }
+        // First run, default answer: LFM3 lands before the engine launches.
+        let (fresh, freshEngine) = scratchAppConfig("writing-fresh")
+        let onboarding = OnboardingModel(config: fresh, downloads: DownloadState())
+        expect(onboarding.smartWriting == .fast, "a fresh install's setup step selects LFM3 Fast on every Mac")
+        var atLaunch: (model: String?, enabled: Bool?)?
+        onboarding.onSpeechModelChosen = { _ in atLaunch = (fresh.cleanupModel, engineEnabled(freshEngine)) }
+        onboarding.commitLanguageChoice()
+        expect(atLaunch?.model == CleanupModel.recommendedFastID && atLaunch?.enabled == true,
+               "LFM3 Fast and cleanup_enabled reach config.json before the engine launches")
+        // First run, Max Accuracy: the 4B precision this Mac's memory gets.
+        let accurate = scratchAppConfig("writing-accurate").config
+        let accurateOnboarding = OnboardingModel(config: accurate, downloads: DownloadState())
+        accurateOnboarding.smartWriting = .maxAccuracy
+        accurateOnboarding.commitLanguageChoice()
+        let ramGB = Double(ProcessInfo.processInfo.physicalMemory) / 1_073_741_824
+        expect(accurate.cleanupEnabled && accurate.cleanupModel == CleanupModel.recommendedMaxAccuracyID(ramGB: ramGB),
+               "Max Accuracy writes the RAM-fitted Qwen 4B before launch")
+        // First run, Off: writing disabled, no model chosen for the engine.
+        let (off, offEngine) = scratchAppConfig("writing-off")
+        let offOnboarding = OnboardingModel(config: off, downloads: DownloadState())
+        offOnboarding.smartWriting = .off
+        offOnboarding.commitLanguageChoice()
+        expect(!off.cleanupEnabled && engineEnabled(offEngine) == false && off.cleanupModel == nil,
+               "Off disables writing and names no writing model")
+        // Re-run with an unchanged answer keeps a custom writing model.
+        let custom = scratchAppConfig("writing-custom").config
+        custom.cleanupModel = "example/custom-writing"
+        custom.onboardingComplete = true
+        let unchanged = OnboardingModel(config: custom, downloads: DownloadState())
+        expect(unchanged.smartWriting == .maxAccuracy, "a standard writing model reads as Max Accuracy on a re-run")
+        unchanged.commitLanguageChoice()
+        expect(custom.cleanupEnabled && custom.cleanupModel == "example/custom-writing",
+               "an unchanged re-run keeps the exact writing model")
+        // Re-run with a running engine: a changed answer is a set_model.
+        var commands: [[String: Any]] = []
+        let live = DownloadState()
+        live.bind { commands.append($0) }
+        live.connect()
+        defer { live.disconnect() }
+        expect(live.apply(DownloadSnapshot.parse(recoveryWire([], boot: "onboarding-writing"))!),
+               "the onboarding engine fixture is current")
+        let switching = OnboardingModel(config: custom, downloads: live)
+        switching.smartWriting = .fast
+        switching.commitLanguageChoice()
+        expect(commands.contains {
+                   $0["cmd"] as? String == "set_model" && $0["kind"] as? String == "cleanup"
+                       && $0["model"] as? String == CleanupModel.recommendedFastID
+               },
+               "a re-run's new Fast answer selects LFM3 on the running engine")
+        expect(custom.cleanupModel == "example/custom-writing", "the running engine, not setup, persists the adopted model")
+    }
+
+    private static func testOutputDucking() {
+        // Duck lowers to a third and restore puts the exact level back.
+        func near(_ value: Float?, _ target: Float) -> Bool { abs((value ?? -1) - target) < 0.001 }
+        let recording = RecordingOutputVolume(scalar: 0.9)
+        let duck = OutputDuckingController(volume: recording)
+        duck.duckForDictation()
+        expect(near(recording.lastWritten, 0.3), "ducking lowers the volume to a third")
+        expect(duck.isDucked, "the duck is active")
+        duck.restoreAfterDictation()
+        expect(near(recording.lastWritten, 0.9), "restore returns the exact previous volume")
+        expect(!duck.isDucked, "the duck cleared")
+        // Idempotent both ways: a double duck doesn't lower twice, a double restore doesn't climb.
+        duck.duckForDictation()
+        duck.duckForDictation()
+        expect(near(recording.lastWritten, 0.3) && recording.writes.count == 3, "a second duck while ducked is a no-op")
+        duck.restoreAfterDictation()
+        duck.restoreAfterDictation()
+        expect(near(recording.lastWritten, 0.9), "a second restore without a duck is a no-op")
+        // Muted, silent and fixed-volume outputs are left alone.
+        let skipped: [(String, RecordingOutputVolume)] = [
+            ("a muted output", RecordingOutputVolume(scalar: 0.9, muted: true)),
+            ("a silent output", RecordingOutputVolume(scalar: 0.0)),
+            ("an output without hardware volume", RecordingOutputVolume(scalar: 0.9, settable: false)),
+        ]
+        for (name, volume) in skipped {
+            let controller = OutputDuckingController(volume: volume)
+            controller.duckForDictation()
+            expect(!controller.isDucked && volume.writes.isEmpty, "\(name) is never ducked")
+        }
+        // Route changes restore only the device we ducked, never the new output.
+        let routed = RecordingOutputVolume(scalar: 0.9)
+        let routedDuck = OutputDuckingController(volume: routed)
+        routedDuck.duckForDictation()
+        routed.device = 2
+        routedDuck.restoreAfterDictation()
+        expect(routed.writeDevices == [1, 1], "route change restores the original device only")
+        routedDuck.duckForDictation()
+        expect(routed.writeDevices.last == 2, "a later capture binds the new output")
+        routed.scalar = 0.7
+        let writesBeforeRestore = routed.writes.count
+        routedDuck.restoreAfterDictation()
+        expect(routed.writes.count == writesBeforeRestore && routed.scalar == 0.7, "restore respects a manual volume adjustment")
+        let fresh = RecordingOutputVolume(scalar: 0.5)
+        OutputDuckingController(volume: fresh).restoreAfterDictation()
+        expect(fresh.writes.isEmpty, "restoring without a duck writes nothing")
+        // Quantized 1/16-step Bluetooth volume (AirPods): duck readback matches
+        // the quantized level so restore puts back the original volume, while a
+        // real manual 1-notch press (0.0625) is still respected.
+        let quantized = RecordingOutputVolume(scalar: 0.5, stepSize: 1.0 / 16.0)
+        let quantizedDuck = OutputDuckingController(volume: quantized)
+        quantizedDuck.duckForDictation()
+        expect(quantizedDuck.isDucked && near(quantized.scalar, 0.1875),
+               "quantized Bluetooth output settles onto the nearest 1/16 volume step")
+        quantizedDuck.restoreAfterDictation()
+        expect(!quantizedDuck.isDucked && near(quantized.scalar, 0.5), "restore succeeds after Bluetooth volume quantization")
+        quantizedDuck.duckForDictation()
+        quantized.scalar = 0.25 // One notch up (+0.0625) by hand.
+        let quantizedWritesBeforeRestore = quantized.writes.count
+        quantizedDuck.restoreAfterDictation()
+        expect(quantized.writes.count == quantizedWritesBeforeRestore && near(quantized.scalar, 0.25),
+               "a real 1-notch manual adjustment on AirPods is still respected")
+        // Mute/unmute lease works on the original device and respects manual unmute.
+        let muteVol = RecordingOutputVolume(scalar: 0.8)
+        let muteCtrl = OutputDuckingController(volume: muteVol)
+        muteCtrl.muteForDictation()
+        expect(muteCtrl.isMutedByDictation && muteVol.muted, "muteForDictation mutes the active output")
+        muteCtrl.restoreAfterDictation()
+        expect(!muteCtrl.isMutedByDictation && !muteVol.muted, "restoreAfterDictation unmutes the output")
+        muteCtrl.muteForDictation()
+        muteVol.muted = false // Unmuted by hand mid-take.
+        let muteWritesBeforeRestore = muteVol.muteWrites.count
+        muteCtrl.restoreAfterDictation()
+        expect(muteVol.muteWrites.count == muteWritesBeforeRestore, "restore respects a manual unmute during dictation")
+    }
+
+    /// Reference-type fake so the controller's writes are observable.
+    private final class RecordingOutputVolume: OutputVolumeControlling {
+        var scalar: Float?
+        var muted: Bool
+        var settable: Bool
+        var muteSettable: Bool
+        var stepSize: Float?
+        private(set) var writes: [Float] = []
+        private(set) var muteWrites: [Bool] = []
+        private(set) var writeDevices: [AudioObjectID] = []
+        var device: AudioObjectID = 1
+        var lastWritten: Float? { writes.last }
+        init(scalar: Float?, muted: Bool = false, settable: Bool = true, muteSettable: Bool = true, stepSize: Float? = nil) {
+            self.scalar = scalar
+            self.muted = muted
+            self.settable = settable
+            self.muteSettable = muteSettable
+            self.stepSize = stepSize
+        }
+        func defaultDevice() -> AudioObjectID? { device }
+        func readVolume(device: AudioObjectID) -> Float? { scalar }
+        func writeVolume(_ value: Float, device: AudioObjectID) -> Bool {
+            guard settable else { return false }
+            let applied = stepSize.map { step in (value / step).rounded() * step } ?? value
+            scalar = applied
+            writes.append(applied)
+            writeDevices.append(device)
+            return true
+        }
+        func isMuted(device: AudioObjectID) -> Bool? { muted }
+        func writeMuted(_ value: Bool, device: AudioObjectID) -> Bool {
+            guard muteSettable else { return false }
+            muted = value
+            muteWrites.append(value)
+            writeDevices.append(device)
+            return true
+        }
+    }
 
     /// Which onboarding buttons answer Return, and that one press moves one
     /// step. Return goes through the hosting view's key equivalents, the
@@ -14324,7 +13681,6 @@ private final class RecordingOutputVolume: OutputVolumeControlling {
         clock += 10
         model.pressContinue(isRepeat: false)
         expect(model.step == .microphone, "Return does not pass a permission that isn't granted")
-
         // Skip sits still while the steps change under it, so it waits out
         // the same gate: a double click passes one step. It still passes a
         // missing grant; that is what it is for.
@@ -14340,20 +13696,11 @@ private final class RecordingOutputVolume: OutputVolumeControlling {
         expect(skipper.step == .microphone, "a held Skip's autorepeat does not advance")
         skipper.pressSkip(isRepeat: false)
         expect(skipper.step == .inputMonitoring, "a settled Skip passes a missing grant")
-
         // The wiring: host the real view on a step, press Return, see where
         // it lands. Input Monitoring is never hosted: its onAppear raises
         // the system prompt.
-        func returnKey(for view: NSView) -> NSEvent? {
-            NSEvent.keyEvent(
-                with: .keyDown, location: .zero, modifierFlags: [], timestamp: 0,
-                windowNumber: view.window?.windowNumber ?? 0, context: nil,
-                characters: "\r", charactersIgnoringModifiers: "\r", isARepeat: false,
-                keyCode: 36)
-        }
         func afterReturn(
-            on step: OnboardingModel.Step, presses: Int = 1,
-            setUp: (OnboardingModel) -> Void = { _ in }
+            on step: OnboardingModel.Step, presses: Int = 1, setUp: (OnboardingModel) -> Void = { _ in }
         ) -> (step: OnboardingModel.Step, finished: Bool) {
             // An unconnected download state: Continue on setup commits its
             // answers without reaching an engine an earlier test connected.
@@ -14363,27 +13710,23 @@ private final class RecordingOutputVolume: OutputVolumeControlling {
             setUp(model)
             model.step = step
             let hosting = NSHostingView(rootView: OnboardingView(model: model))
-            let window = NSWindow(
-                contentRect: NSRect(x: -3000, y: -3000, width: 640, height: 520),
-                styleMask: [.titled], backing: .buffered, defer: false)
-            window.contentView = hosting
-            hosting.layoutSubtreeIfNeeded()
-            RunLoop.main.run(until: Date().addingTimeInterval(0.05))
+            let window = axHostWindow(hosting, NSSize(width: 640, height: 520), style: .titled)
+            // Detach before the run loop can draw the step Return led to.
+            defer { window.contentView = nil }
+            settle(0.05)
             for _ in 0..<presses {
-                if let event = returnKey(for: hosting) {
+                if let event = NSEvent.keyEvent(
+                    with: .keyDown, location: .zero, modifierFlags: [], timestamp: 0,
+                    windowNumber: window.windowNumber, context: nil, characters: "\r",
+                    charactersIgnoringModifiers: "\r", isARepeat: false, keyCode: 36) {
                     _ = hosting.performKeyEquivalent(with: event)
                 }
             }
-            let landed = (model.step, finished)
-            // Detach before the run loop can draw the step Return led to.
-            window.contentView = nil
-            return landed
+            return (model.step, finished)
         }
-
         expect(afterReturn(on: .welcome).step == .setup, "Return on the welcome step is Get Started")
         expect(afterReturn(on: .setup).step == .microphone, "Return on the setup step is Continue")
-        expect(afterReturn(on: .welcome, presses: 2).step == .setup,
-               "a double Return on the welcome step moves one step, not two")
+        expect(afterReturn(on: .welcome, presses: 2).step == .setup, "a double Return on the welcome step moves one step, not two")
         expect(afterReturn(on: .microphone) { $0.microphoneGranted = false }.step == .microphone,
                "Return on the microphone step waits for the grant")
         expect(afterReturn(on: .accessibility) { $0.accessibilityGranted = false }.step == .accessibility,
@@ -14396,14 +13739,12 @@ private final class RecordingOutputVolume: OutputVolumeControlling {
             $0.setupStatus = nil
             $0.dictationSucceeded = true
         }
-        expect(tryIt.step == .tryIt && !tryIt.finished,
-               "Return in the try-it step stays a newline; Finish takes a click")
+        expect(tryIt.step == .tryIt && !tryIt.finished, "Return in the try-it step stays a newline; Finish takes a click")
         let downloading = afterReturn(on: .tryIt) {
             $0.setupComplete = false
             $0.setupStatus = "Downloading the speech model: 42%"
         }
         expect(!downloading.finished, "Return does not choose Continue in the Background")
-
         // A double click on the hotkey step's Continue lands its second
         // click on try-it's Continue in the Background (same spot) or on
         // Skip. Both wait out the gate, then finish. Clicked through the
@@ -14419,43 +13760,26 @@ private final class RecordingOutputVolume: OutputVolumeControlling {
         clicked.setupStatus = "Downloading the speech model: 42%"
         clicked.step = .hotkey
         let hosting = NSHostingView(rootView: OnboardingView(model: clicked))
-        let window = NSWindow(
-            contentRect: NSRect(x: -3000, y: -3000, width: 640, height: 520),
-            styleMask: [.titled], backing: .buffered, defer: false)
-        window.contentView = hosting
-        hosting.layoutSubtreeIfNeeded()
-        RunLoop.main.run(until: Date().addingTimeInterval(0.05))
+        let window = axHostWindow(hosting, NSSize(width: 640, height: 520), style: .titled)
+        defer { window.contentView = nil }
+        /// Presses the button titled `title` once SwiftUI has shown it.
         func click(_ title: String) -> Bool {
-            func find(_ element: Any, depth: Int) -> AnyObject? {
-                guard depth < 24 else { return nil }
-                let node = element as AnyObject
-                let named = node.accessibilityLabel?() == title || node.accessibilityTitle?() == title
-                if named, node.accessibilityRole?() == .button {
-                    return node
+            var button: AnyObject?
+            waitUntil(timeout: 1) {
+                hosting.layoutSubtreeIfNeeded()
+                button = axFirst(under: hosting) {
+                    ($0.accessibilityLabel?() == title || $0.accessibilityTitle?() == title) && $0.accessibilityRole?() == .button
                 }
-                for child in (node.accessibilityChildren?() ?? nil) ?? [] {
-                    if let hit = find(child, depth: depth + 1) {
-                        return hit
-                    }
-                }
-                return nil
+                return button != nil
             }
-            // Let SwiftUI apply the last click's step change first.
-            RunLoop.main.run(until: Date().addingTimeInterval(0.05))
-            hosting.layoutSubtreeIfNeeded()
-            guard let button = find(hosting, depth: 0) else { return false }
-            return button.accessibilityPerformPress?() ?? false
+            return button?.accessibilityPerformPress?() ?? false
         }
-        let continued = click("Continue")
-        expect(continued && clicked.step == .tryIt, "a click on the hotkey step's Continue opens try-it")
-        let background = click("Continue in the Background")
-        expect(background && !clickedFinished,
+        expect(click("Continue") && clicked.step == .tryIt, "a click on the hotkey step's Continue opens try-it")
+        expect(click("Continue in the Background") && !clickedFinished,
                "a double click's second half does not choose Continue in the Background")
-        let skipped = click("Skip")
-        expect(skipped && !clickedFinished, "nor does it Skip past try-it")
+        expect(click("Skip") && !clickedFinished, "nor does it Skip past try-it")
         clock += OnboardingModel.stepSettleInterval + 0.1
         expect(click("Skip") && clickedFinished, "a settled Skip on try-it finishes setup")
-        window.contentView = nil
     }
 
     /// The words chart keys its average above the plot, and the plot keeps
@@ -14467,56 +13791,39 @@ private final class RecordingOutputVolume: OutputVolumeControlling {
             print("  skip: Stats Average key checks (process not trusted for Accessibility)")
             return
         }
-        typealias Node = (role: String?, text: String?, frame: CGRect)
-        func chartTree(words: [Int]) -> [Node] {
-            let calendar = Calendar.current
-            let today = calendar.startOfDay(for: Date())
-            let bars = words.enumerated().map { index, count in
-                StatsBar(
-                    date: calendar.date(byAdding: .day, value: index - words.count + 1, to: today) ?? today,
-                    label: "", words: count)
-            }
-            let hosting = NSHostingView(rootView: StatsWordsChart(bars: bars, range: .sevenDays))
-            let window = NSWindow(
-                contentRect: NSRect(x: -3000, y: -3000, width: 600, height: 190),
-                styleMask: [.borderless], backing: .buffered, defer: false)
-            window.contentView = hosting
-            hosting.layoutSubtreeIfNeeded()
-            RunLoop.main.run(until: Date().addingTimeInterval(0.15))
-            var nodes: [Node] = []
-            func walk(_ element: Any, depth: Int) {
-                guard depth < 16 else { return }
-                let node = element as AnyObject
-                let label = node.accessibilityLabel?() ?? nil
-                let readValue: (() -> Any?)? = node.accessibilityValue
-                let value = (readValue?() ?? nil) as? String
-                nodes.append((node.accessibilityRole?()?.rawValue, label ?? value,
-                              node.accessibilityFrame?() ?? .zero))
-                for child in (node.accessibilityChildren?() ?? nil) ?? [] {
-                    walk(child, depth: depth + 1)
-                }
-            }
-            walk(hosting, depth: 0)
-            window.contentView = nil
-            return nodes
-        }
-
-        // 7,280 words over seven days: an average of 1,040.
-        let keyed = chartTree(words: [900, 1200, 1000, 1100, 800, 1300, 980])
-        let empty = chartTree(words: [0, 0, 0, 0, 0, 0, 0])
+        typealias Node = (role: String?, label: String?, help: String?, value: String?, frame: CGRect)
+        func text(_ node: Node) -> String? { node.label ?? node.value }
         // The tree: the box, the key's text, then the Chart's own group.
         func plot(in tree: [Node]) -> CGRect? {
             tree.dropFirst().first { $0.role == NSAccessibility.Role.group.rawValue }?.frame
         }
-        let key = keyed.first { $0.text == "Average 1,040" }
+        func chartTree(words: [Int], keyed: Bool) -> [Node] {
+            let calendar = Calendar.current
+            let today = calendar.startOfDay(for: Date())
+            let bars = words.enumerated().map { index, count in
+                StatsBar(date: calendar.date(byAdding: .day, value: index - words.count + 1, to: today) ?? today,
+                         label: "", words: count)
+            }
+            let hosting = NSHostingView(rootView: StatsWordsChart(bars: bars, range: .sevenDays))
+            let window = axHostWindow(hosting, NSSize(width: 600, height: 190))
+            defer { window.contentView = nil }
+            var nodes: [Node] = []
+            waitUntil(timeout: 1) {
+                nodes = accessibilityNodes(under: hosting)
+                return plot(in: nodes) != nil && (!keyed || nodes.contains { text($0)?.hasPrefix("Average") == true })
+            }
+            return nodes
+        }
+        // 7,280 words over seven days: an average of 1,040.
+        let keyed = chartTree(words: [900, 1200, 1000, 1100, 800, 1300, 980], keyed: true)
+        let empty = chartTree(words: [0, 0, 0, 0, 0, 0, 0], keyed: false)
+        let key = keyed.first { text($0) == "Average 1,040" }
         expect(key != nil, "the words chart keys its average as \"Average 1,040\"")
         if let key, let keyedPlot = plot(in: keyed) {
             // AX frames are y-up: above means a higher minY.
-            expect(key.frame.minY >= keyedPlot.maxY,
-                   "the Average key sits above the plot, clear of the bars")
+            expect(key.frame.minY >= keyedPlot.maxY, "the Average key sits above the plot, clear of the bars")
         }
-        expect(!empty.contains { $0.text?.hasPrefix("Average") == true },
-               "a chart with no words keys no average to VoiceOver")
+        expect(!empty.contains { text($0)?.hasPrefix("Average") == true }, "a chart with no words keys no average to VoiceOver")
         let keyedHeight = plot(in: keyed)?.height
         let emptyHeight = plot(in: empty)?.height
         expect(keyedHeight != nil && keyedHeight == emptyHeight,
@@ -14524,16 +13831,6 @@ private final class RecordingOutputVolume: OutputVolumeControlling {
     }
 
     // MARK: - Window shell geometry
-
-    /// The traffic lights sit well inside the glass rail and level with the
-    /// pane title (owner report: they straddled the rail's rounded corner).
-    ///
-    ///     window top
-    ///       ├  8  glass edge (railInset)
-    ///       ├ 19  close button top, >= 8 pt inside the glass
-    ///       ├ 26  close button centre = detailTop + titleHeight / 2
-    ///       └ 52  first rail row (trafficLightClearance)
-
 
     /// A shell window keeps the size it was given and its own minimum,
     /// whatever its panes ask for: switching panes never resizes it, and
@@ -14548,7 +13845,6 @@ private final class RecordingOutputVolume: OutputVolumeControlling {
             let gridColumns = 13
             let wideSpan = 8
             let gap: CGFloat = 12
-
             var body: some View {
                 if pane.wide {
                     // A pane whose content asks for more than the window has.
@@ -14558,65 +13854,48 @@ private final class RecordingOutputVolume: OutputVolumeControlling {
                     ScrollView {
                         HStack(spacing: gap) {
                             Color.clear.frame(height: 40)
-                                .containerRelativeFrame(
-                                    .horizontal, count: gridColumns, span: wideSpan, spacing: gap)
+                                .containerRelativeFrame(.horizontal, count: gridColumns, span: wideSpan, spacing: gap)
                             Color.clear.frame(height: 40)
-                                .containerRelativeFrame(
-                                    .horizontal, count: gridColumns,
-                                    span: gridColumns - wideSpan, spacing: gap)
+                                .containerRelativeFrame(.horizontal, count: gridColumns, span: gridColumns - wideSpan, spacing: gap)
                         }
                     }
                 }
             }
         }
         let pane = PaneBox()
-        let root = WindowShell {
-            Color.clear
-        } detail: {
-            Detail(pane: pane)
-        }
         let size = NSSize(width: 1180, height: 760)
         let minimum = NSSize(width: 960, height: 620)
         let window = MainWindowController.makeShellWindow(
-            rootView: root, title: "Selftest", size: size, minimumSize: minimum)
+            rootView: WindowShell { Color.clear } detail: { Detail(pane: pane) },
+            title: "Selftest", size: size, minimumSize: minimum)
         defer { window.close() }
-
-        // Let SwiftUI finish every layout pass it schedules.
-        func settle() {
-            waitUntil(timeout: 0.3) { false }
+        // A growth would come from a later SwiftUI layout pass, so each
+        // check waits out the passes a change schedules.
+        func settled() -> NSSize {
+            settle(0.3)
             window.layoutIfNeeded()
+            return window.contentRect(forFrameRect: window.frame).size
         }
-        let tolerance: CGFloat = 1
-        func contentSize() -> NSSize {
-            window.contentRect(forFrameRect: window.frame).size
+        func matches(_ content: NSSize, _ expected: NSSize) -> Bool {
+            abs(content.width - expected.width) <= 1 && abs(content.height - expected.height) <= 1
         }
-        func matches(_ expected: NSSize) -> Bool {
-            let content = contentSize()
-            return abs(content.width - expected.width) <= tolerance
-                && abs(content.height - expected.height) <= tolerance
-        }
-
-        settle()
-        expect(matches(size),
-               "a shell window keeps its size after its content lays out (asked \(size), got \(contentSize()))")
+        let laidOut = settled()
+        expect(matches(laidOut, size), "a shell window keeps its size after its content lays out (asked \(size), got \(laidOut))")
         expect(window.contentMinSize == minimum,
                "a shell window keeps its own minimum size (asked \(minimum), got \(window.contentMinSize))")
-
         for wide in [true, false] {
             pane.wide = wide
-            settle()
-            expect(matches(size),
-                   "switching to the \(wide ? "wide" : "grid") pane keeps the window at \(size) (got \(contentSize()))")
+            let content = settled()
+            expect(matches(content, size),
+                   "switching to the \(wide ? "wide" : "grid") pane keeps the window at \(size) (got \(content))")
         }
-
         for wide in [false, true] {
+            window.setContentSize(size)
             pane.wide = wide
             window.setContentSize(minimum)
-            settle()
-            expect(matches(minimum),
-                   "the \(wide ? "wide" : "grid") pane lets the window shrink to the shell minimum \(minimum) (got \(contentSize()))")
-            window.setContentSize(size)
-            settle()
+            let content = settled()
+            expect(matches(content, minimum),
+                   "the \(wide ? "wide" : "grid") pane lets the window shrink to the shell minimum \(minimum) (got \(content))")
         }
     }
 
@@ -14627,18 +13906,15 @@ private final class RecordingOutputVolume: OutputVolumeControlling {
     private static func testShellFocusStartsEmpty() {
         struct Detail: View {
             @State var name = "My Mode"
-
             var body: some View {
                 TextField("Name", text: $name)
             }
         }
         let window = MainWindowController.makeShellWindow(
             rootView: WindowShell { Color.clear } detail: { Detail() },
-            title: "Selftest", size: NSSize(width: 1180, height: 760),
-            minimumSize: NSSize(width: 960, height: 620))
+            title: "Selftest", size: NSSize(width: 1180, height: 760), minimumSize: NSSize(width: 960, height: 620))
         window.alphaValue = 0
         defer { window.close() }
-
         // Control: the same show in a plain window selects the whole Name,
         // so the checks below fail without ShellWindow's clearing. Where
         // AppKit gives an ordered-in window no first responder (GitHub's
@@ -14649,69 +13925,65 @@ private final class RecordingOutputVolume: OutputVolumeControlling {
         plain.alphaValue = 0
         defer { plain.close() }
         plain.orderFrontRegardless()
-        waitUntil(timeout: 0.4) { false }
-        let controlSelected = (plain.firstResponder as? NSTextView)?.selectedRange()
+        let whole = NSRange(location: 0, length: "My Mode".utf16.count)
+        var controlSelected: NSRange?
+        waitUntil(timeout: 0.4) {
+            controlSelected = (plain.firstResponder as? NSTextView)?.selectedRange()
+            return controlSelected == whole
+        }
         plain.orderOut(nil)
-        guard controlSelected == NSRange(location: 0, length: "My Mode".utf16.count) else {
+        guard controlSelected == whole else {
             print("  skip: shell focus checks (a plain window's show selected \(String(describing: controlSelected)), not the whole field)")
             return
         }
-
+        // Nothing marks "AppKit is done selecting", so each show waits a fixed time.
         for show in ["first", "second"] {
             window.orderFrontRegardless()
-            waitUntil(timeout: 0.4) { false }
+            settle(0.4)
             let selected = (window.firstResponder as? NSTextView)?.selectedRange()
-            expect(selected == nil,
-                   "the \(show) show of a shell window leaves text unselected (got \(String(describing: selected)))")
+            expect(selected == nil, "the \(show) show of a shell window leaves text unselected (got \(String(describing: selected)))")
             window.orderOut(nil)
         }
-
         // Tab still reaches the field, and showing a window that is already
         // up leaves the user's editing alone.
         window.orderFrontRegardless()
-        waitUntil(timeout: 0.4) { false }
+        settle(0.4)
         window.selectNextKeyView(nil)
-        waitUntil(timeout: 0.2) { false }
-        expect(window.firstResponder is NSTextView,
+        expect(waitUntil(timeout: 1) { window.firstResponder is NSTextView },
                "Tab moves into a shell window's first field (got \(String(describing: window.firstResponder)))")
         window.orderFrontRegardless()
-        waitUntil(timeout: 0.2) { false }
-        expect(window.firstResponder is NSTextView,
-               "showing a visible shell window keeps the field being edited")
+        settle(0.2)
+        expect(window.firstResponder is NSTextView, "showing a visible shell window keeps the field being edited")
         window.orderOut(nil)
     }
 
     /// Dictating into Velora's own window lands only in a text field. Any
     /// NSResponder answers insertText:, so a window or a plain view used to
     /// count as a text target: Home's Start Dictation showed a success
-    /// check while the words went nowhere but the clipboard.
+    /// check while the words went nowhere but the clipboard. A read-only
+    /// text view drops the words while insertText returns, and SwiftUI's
+    /// hosting view (first responder after a click on a plain control)
+    /// takes none.
     private static func testOwnWindowInsertTargets() {
-        let window = NSWindow(
-            contentRect: NSRect(x: 0, y: 0, width: 100, height: 100),
-            styleMask: [.titled], backing: .buffered, defer: true)
-        expect(!TextInserter.insert("hello", mode: nil, into: window),
-               "a window with no field focused is not an own-window text target")
-        expect(!TextInserter.insert("hello", mode: nil, into: NSView()),
-               "a plain view is not an own-window text target")
-
         let field = NSTextView()
-        expect(TextInserter.insert("hello", mode: nil, into: field),
-               "a focused text view takes an own-window insert")
-        expect(field.string == "hello",
-               "the own-window insert puts the words in the field (got \"\(field.string)\")")
-
-        // A read-only text view drops the words while insertText returns,
-        // and SwiftUI's hosting view (first responder after a click on a
-        // plain control) takes none.
         let readOnly = NSTextView()
         readOnly.string = "notes"
         readOnly.isEditable = false
-        expect(!TextInserter.insert("hello", mode: nil, into: readOnly),
-               "a read-only text view is not an own-window text target")
-        expect(readOnly.string == "notes",
-               "a read-only text view keeps its text (got \"\(readOnly.string)\")")
-        expect(!TextInserter.insert("hello", mode: nil, into: NSHostingView(rootView: Text("Home"))),
-               "SwiftUI's hosting view is not an own-window text target")
+        let targets: [(String, NSResponder, Bool)] = [
+            ("a window with no field focused",
+             NSWindow(contentRect: NSRect(x: 0, y: 0, width: 100, height: 100), styleMask: [.titled],
+                      backing: .buffered, defer: true), false),
+            ("a plain view", NSView(), false),
+            ("a focused text view", field, true),
+            ("a read-only text view", readOnly, false),
+            ("SwiftUI's hosting view", NSHostingView(rootView: Text("Home")), false),
+        ]
+        for (name, responder, takes) in targets {
+            expect(TextInserter.insert("hello", mode: nil, into: responder) == takes,
+                   "\(name) \(takes ? "takes" : "is not") an own-window text target")
+        }
+        expect(field.string == "hello", "the own-window insert puts the words in the field (got \"\(field.string)\")")
+        expect(readOnly.string == "notes", "a read-only text view keeps its text (got \"\(readOnly.string)\")")
     }
 
     /// Home's Start Dictation only copies. Its take is fixed as
@@ -14721,115 +13993,81 @@ private final class RecordingOutputVolume: OutputVolumeControlling {
     private static func testDictationIntent() {
         let slack = "com.tinyspeck.slackmacgap"
         let mail = "com.apple.mail"
-
         let home = DictationIntent(delivery: .clipboardOnly, startedInVelora: true)
         let homeTarget = home.targetApp(override: nil, liveExternal: slack, tracked: mail)
-        expect(homeTarget == nil,
-               "a Home take has no target app (got \(homeTarget ?? "nil"))")
-
+        expect(homeTarget == nil, "a Home take has no target app (got \(homeTarget ?? "nil"))")
         // startRecording's context for no target: no bundle, app or mode,
         // and no screen entities to refine a site mode, so the engine picks
         // the default mode and no app name reaches the cleanup prompt.
         let engineContext = AppContext(bundleID: homeTarget, appName: homeTarget)
         let payload = engineContext.payload
-        expect(payload["bundle_id"] is NSNull && payload["app_name"] is NSNull,
-               "a Home take's engine context names no app")
-        expect(payload["mode"] is NSNull,
-               "a Home take asks for no mode, so the engine uses the default")
-        expect(ScreenContext.entities(for: nil, category: nil).isEmpty,
-               "a Home take reads no screen entities")
-        expect(ModeCategory.displayName(forBundleID: homeTarget) == "Text",
-               "a Home take's HUD chip names no app's mode")
-
+        expect(payload["bundle_id"] is NSNull && payload["app_name"] is NSNull, "a Home take's engine context names no app")
+        expect(payload["mode"] is NSNull, "a Home take asks for no mode, so the engine uses the default")
+        expect(ScreenContext.entities(for: nil, category: nil).isEmpty, "a Home take reads no screen entities")
+        expect(ModeCategory.displayName(forBundleID: homeTarget) == "Text", "a Home take's HUD chip names no app's mode")
         // Fixed at start: whichever app is in front at the final, a Home
         // take types nothing and copies with the neutral notice.
+        expect(!home.mayType, "a Home take types nothing, whichever app is in front at the final")
         for veloraInFront in [false, true] {
-            let front = veloraInFront ? "Velora" : "Slack"
-            expect(!home.mayType,
-                   "a Home take ending with \(front) in front types nothing")
             expect(home.copiesQuietly(veloraInFront: veloraInFront),
-                   "a Home take ending with \(front) in front is a plain copy")
+                   "a Home take ending with \(veloraInFront ? "Velora" : "Slack") in front is a plain copy")
         }
-
         let hotkey = DictationIntent(delivery: .frontApp, startedInVelora: false)
         expect(hotkey.targetApp(override: nil, liveExternal: slack, tracked: mail) == slack,
                "the hotkey targets the app in front at start")
         expect(hotkey.targetApp(override: nil, liveExternal: nil, tracked: mail) == mail,
                "over Velora the hotkey targets the last app tracked")
         expect(hotkey.mayType, "a hotkey take may type")
-        expect(!hotkey.copiesQuietly(veloraInFront: true),
-               "a take started in another app that ends in Velora is not a plain copy")
-
+        expect(!hotkey.copiesQuietly(veloraInFront: true), "a take started in another app that ends in Velora is not a plain copy")
         let overVelora = DictationIntent(delivery: .frontApp, startedInVelora: true)
-        expect(overVelora.copiesQuietly(veloraInFront: true),
-               "a take started and ended over Velora's window is a plain copy")
+        expect(overVelora.copiesQuietly(veloraInFront: true), "a take started and ended over Velora's window is a plain copy")
         expect(!overVelora.copiesQuietly(veloraInFront: false),
                "a take started over Velora that ends in another app goes on to the paste path")
-
         // Home's Stop on a take started in Slack: Velora is in front on
         // purpose, so the take is a plain copy. Back in Slack by the final,
         // it pastes there as usual.
         var stoppedFromHome = hotkey
         stoppedFromHome.stoppedInVelora = true
-        expect(stoppedFromHome.copiesQuietly(veloraInFront: true),
-               "a take stopped from Home with Velora in front is a plain copy")
+        expect(stoppedFromHome.copiesQuietly(veloraInFront: true), "a take stopped from Home with Velora in front is a plain copy")
         expect(!stoppedFromHome.copiesQuietly(veloraInFront: false),
                "a take stopped from Home that ends in its own app goes on to the paste path")
-
         // Spoken commands: a Home take copies "new line" as words.
         let said = "new line"
         let homeCommand = home.voiceCommand(text: said, raw: said, enabled: true)
-        expect(homeCommand == nil,
-               "a Home take presses nothing for \"\(said)\" (got \(String(describing: homeCommand)))")
-        expect(hotkey.voiceCommand(text: said, raw: said, enabled: true) == .pressReturn,
-               "a hotkey take presses Return for \"\(said)\"")
-        expect(hotkey.voiceCommand(text: said, raw: said, enabled: false) == nil,
-               "with spoken commands off, a hotkey take presses nothing")
-
+        expect(homeCommand == nil, "a Home take presses nothing for \"\(said)\" (got \(String(describing: homeCommand)))")
+        expect(hotkey.voiceCommand(text: said, raw: said, enabled: true) == .pressReturn, "a hotkey take presses Return for \"\(said)\"")
+        expect(hotkey.voiceCommand(text: said, raw: said, enabled: false) == nil, "with spoken commands off, a hotkey take presses nothing")
         // History files a Home take under Velora; other takes keep their app.
         let homeRow = home.historyContext(engineContext)
         expect(homeRow?.bundleID == DictationRecord.ownBundleID && homeRow?.appName == "Velora",
                "a Home take's History row names Velora (got \(homeRow?.appName ?? "nil"))")
-        let slackContext = AppContext(bundleID: slack, appName: "Slack")
-        let slackRow = hotkey.historyContext(slackContext)
-        expect(slackRow?.bundleID == slack && slackRow?.appName == "Slack",
-               "a hotkey take's History row names the app it went to")
+        let slackRow = hotkey.historyContext(AppContext(bundleID: slack, appName: "Slack"))
+        expect(slackRow?.bundleID == slack && slackRow?.appName == "Slack", "a hotkey take's History row names the app it went to")
     }
 
     /// A History row filed under Velora (a take started in Velora's own
     /// window) shows and filters as Velora, and has nowhere to paste back
     /// into and no app to name to the engine. A Slack row keeps both.
     private static func testHomeTakeHistoryRow() {
-        let directory = FileManager.default.temporaryDirectory
-            .appendingPathComponent("velora-home-row-\(UUID().uuidString)")
-        try! FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
-        defer { try? FileManager.default.removeItem(at: directory) }
-
-        let home = DictationIntent(delivery: .clipboardOnly, startedInVelora: true)
-        let app = home.historyContext(AppContext(bundleID: nil, appName: nil))
-        let homeRecord = DictationRecord(
-            timestamp: Date(), bundleID: app?.bundleID, appName: app?.appName,
-            raw: "note to self", final: "Note to self.", mode: nil, durationMs: 900, cleanupMs: nil)
-        let slackRecord = DictationRecord(
-            timestamp: Date(), bundleID: "com.tinyspeck.slackmacgap", appName: "Slack",
-            raw: "hi", final: "Hi.", mode: nil, durationMs: 900, cleanupMs: nil)
-
-        let store = HistoryStore(url: directory.appendingPathComponent("history.sqlite3"))
+        let app = DictationIntent(delivery: .clipboardOnly, startedInVelora: true)
+            .historyContext(AppContext(bundleID: nil, appName: nil))
+        func record(_ bundleID: String?, _ appName: String?, _ raw: String, _ final: String) -> DictationRecord {
+            DictationRecord(timestamp: Date(), bundleID: bundleID, appName: appName, raw: raw, final: final,
+                            mode: nil, durationMs: 900, cleanupMs: nil)
+        }
+        let homeRecord = record(app?.bundleID, app?.appName, "note to self", "Note to self.")
+        let slackRecord = record("com.tinyspeck.slackmacgap", "Slack", "hi", "Hi.")
+        let store = HistoryStore(url: scratchFile("home-row", "history.sqlite3"))
         store.insert(homeRecord)
         store.insert(slackRecord)
-        let rows = store.page(limit: 10, offset: 0, search: nil)
-        let names = Set(rows.compactMap(\.appName))
-        expect(names == ["Velora", "Slack"],
-               "History rows name Velora and Slack, never Unknown app (got \(names.sorted()))")
-
+        let names = Set(store.page(limit: 10, offset: 0, search: nil).compactMap(\.appName))
+        expect(names == ["Velora", "Slack"], "History rows name Velora and Slack, never Unknown app (got \(names.sorted()))")
         let found = store.page(limit: 10, offset: 0, search: "Velora")
         expect(found.map(\.final) == ["Note to self."],
                "searching History for Velora finds the Home take (got \(found.map(\.final)))")
-
         expect(homeRecord.targetBundleID == nil && homeRecord.targetAppName == nil,
                "a row filed under Velora has no app to paste into or name to the engine")
-        expect(slackRecord.targetBundleID == "com.tinyspeck.slackmacgap"
-                && slackRecord.targetAppName == "Slack",
+        expect(slackRecord.targetBundleID == "com.tinyspeck.slackmacgap" && slackRecord.targetAppName == "Slack",
                "a Slack row pastes back into Slack and names it to the engine")
     }
 
@@ -14841,26 +14079,16 @@ private final class RecordingOutputVolume: OutputVolumeControlling {
     /// and no permission prompt can appear. The pill stays closed
     /// throughout, so the owner's screen shows nothing.
     private static func testRetryDelivery() {
-        let directory = FileManager.default.temporaryDirectory
-            .appendingPathComponent("velora-retry-\(UUID().uuidString)")
-        try! FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
-        defer { try? FileManager.default.removeItem(at: directory) }
         let fixture = DictionaryRepositoryFixture()
         defer { fixture.remove() }
-
         // Windows this process has on screen, per the window server. Not
         // matched by level: the pill's .floating is any floating panel's
         // level. Anything on screen that wasn't before the test is the
-        // test's own, sampled while the run loop turns and once cleanup is
-        // done.
+        // test's own, sampled while the run loop turns.
         func windowsOnScreen() -> Set<Int> {
-            let windows = CGWindowListCopyWindowInfo([.optionOnScreenOnly], kCGNullWindowID)
-                as? [[String: Any]] ?? []
+            let windows = CGWindowListCopyWindowInfo([.optionOnScreenOnly], kCGNullWindowID) as? [[String: Any]] ?? []
             return Set(windows.compactMap { window -> Int? in
-                guard (window[kCGWindowOwnerPID as String] as? pid_t) == getpid() else {
-                    return nil
-                }
-
+                guard (window[kCGWindowOwnerPID as String] as? pid_t) == getpid() else { return nil }
                 return window[kCGWindowNumber as String] as? Int
             })
         }
@@ -14870,82 +14098,59 @@ private final class RecordingOutputVolume: OutputVolumeControlling {
             pillsSeen = max(pillsSeen, windowsOnScreen().subtracting(before).count)
             return false
         }
-
         let hud = HUDPanel(pillEnabled: { false })
-        let supervisor = EngineSupervisor()
-        let history = HistoryStore(url: directory.appendingPathComponent("history.sqlite3"))
-        let pasteboard = NSPasteboard(name: NSPasteboard.Name(
-            "com.velora.selftest.final.\(UUID().uuidString)"))
         let controller = DictationController(
-            supervisor: supervisor, contextTracker: AppContextTracker(), hud: hud,
-            history: history,
+            supervisor: EngineSupervisor(), contextTracker: AppContextTracker(), hud: hud,
+            history: HistoryStore(url: scratchFile("retry", "history.sqlite3")),
             sounds: SoundPlayer(cues: []), dictionary: makeSyncRepository(fixture),
-            pasteboard: pasteboard, audioMuffle: UnavailableAudioMuffleController())
+            pasteboard: NSPasteboard(name: NSPasteboard.Name("com.velora.selftest.final.\(UUID().uuidString)")),
+            audioMuffle: UnavailableAudioMuffleController())
         var starts = 0
         controller.recordingBlockReason = {
             starts += 1
             return "Selftest: start refused"
         }
-
-        do {
-            // Closed, the pill never orders front: not for the error, and
-            // not for the standby a hidden pill falls back to when it is
-            // kept on screen.
-
-            // The error pill's Retry runs the start a quarter second later.
-            // Wait for that start, not a fixed time: under load the delayed
-            // start can land after any fixed wait, and then into the next
-            // step, where it overwrites that step's delivery.
-            // After the first start, a further 0.3 s (longer than the Retry
-            // delay) gives a second start time to land, so "once" can fail.
-            let retryTimeout: TimeInterval = 3
-            let secondStartWindow: TimeInterval = 0.3
-            func retry() {
-                let startsBefore = starts
-                hud.model.onRetry?()
-                waitUntil(timeout: retryTimeout) {
-                    _ = samplePills()
-                    return starts > startsBefore
-                }
-                waitUntil(timeout: secondStartWindow) {
-                    _ = samplePills()
-                    return starts > startsBefore + 1
-                }
-                expect(starts == startsBefore + 1,
-                       "Retry reaches startRecording once (got \(starts - startsBefore) starts)")
+        // The error pill's Retry runs the start a quarter second later. Wait
+        // for that start, not a fixed time: under load the delayed start can
+        // land after any fixed wait, and then into the next step, where it
+        // overwrites that step's delivery. A further 0.3 s (longer than the
+        // Retry delay) gives a second start time to land, so "once" can fail.
+        // Both waits sample for a pill.
+        func retry() {
+            let startsBefore = starts
+            hud.model.onRetry?()
+            waitUntil(timeout: 3) {
+                _ = samplePills()
+                return starts > startsBefore
             }
-
-            controller.toggleFromHome()
-            waitUntil(timeout: 0.1, samplePills)
-            expect(controller.retryDelivery == .clipboardOnly,
-                   "a refused Home start is remembered as clipboard-only (got \(controller.retryDelivery))")
-            retry()
-            expect(controller.retryDelivery == .clipboardOnly,
-                   "Retry after a refused Home start stays clipboard-only (got \(controller.retryDelivery))")
-
-            // A Home take copies "new line" as words rather than pressing Return.
-            let homeTake = DictationIntent(delivery: controller.retryDelivery, startedInVelora: true)
-            expect(homeTake.voiceCommand(text: "new line", raw: "new line", enabled: true) == nil,
-                   "a take from Home's button skips spoken commands")
-
-            controller.hotkeyDown()
-            controller.hotkeyUp()
-            waitUntil(timeout: 0.1, samplePills)
-            expect(controller.retryDelivery == .frontApp,
-                   "a refused hotkey press after a Home start targets the front app (got \(controller.retryDelivery))")
-            retry()
-            expect(controller.retryDelivery == .frontApp,
-                   "Retry after a refused hotkey press types into the front app (got \(controller.retryDelivery))")
-
-            hud.transition(to: .hidden(.cancel))
-            waitUntil(timeout: 0.1, samplePills)
+            waitUntil(timeout: 0.3) {
+                _ = samplePills()
+                return starts > startsBefore + 1
+            }
+            expect(starts == startsBefore + 1, "Retry reaches startRecording once (got \(starts - startsBefore) starts)")
         }
-
-
-        // The owner's setting is back; the pill must not come back with it.
+        controller.toggleFromHome()
+        expect(controller.retryDelivery == .clipboardOnly,
+               "a refused Home start is remembered as clipboard-only (got \(controller.retryDelivery))")
+        retry()
+        expect(controller.retryDelivery == .clipboardOnly,
+               "Retry after a refused Home start stays clipboard-only (got \(controller.retryDelivery))")
+        // A Home take copies "new line" as words rather than pressing Return.
+        let homeTake = DictationIntent(delivery: controller.retryDelivery, startedInVelora: true)
+        expect(homeTake.voiceCommand(text: "new line", raw: "new line", enabled: true) == nil,
+               "a take from Home's button skips spoken commands")
+        controller.hotkeyDown()
+        controller.hotkeyUp()
+        expect(controller.retryDelivery == .frontApp,
+               "a refused hotkey press after a Home start targets the front app (got \(controller.retryDelivery))")
+        retry()
+        expect(controller.retryDelivery == .frontApp,
+               "Retry after a refused hotkey press types into the front app (got \(controller.retryDelivery))")
+        // Closed, the pill never orders front: not for the error, and not
+        // for the standby a hidden pill falls back to when kept on screen.
+        hud.transition(to: .hidden(.cancel))
         waitUntil(timeout: 0.4, samplePills)
-        expect(pillsSeen == 0,
-               "the refused starts put no pill on the owner's screen (saw \(pillsSeen))")
+        expect(pillsSeen == 0, "the refused starts put no pill on the owner's screen (saw \(pillsSeen))")
     }
 
     private static func testFileRestart() {
@@ -14959,28 +14164,27 @@ private final class RecordingOutputVolume: OutputVolumeControlling {
             }
             func engineSupervisor(_ supervisor: EngineSupervisor, didReceive event: EngineEvent) {}
         }
-        let directory = FileManager.default.temporaryDirectory
-            .appendingPathComponent("velora-file-restart-\(UUID().uuidString)")
-        try! FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
-        defer { try? FileManager.default.removeItem(at: directory) }
+        let directory = scratchDirectory("file-restart")
         let source = directory.appendingPathComponent("speech.wav")
         try! Data("wave".utf8).write(to: source)
         var commands: [[String: Any]] = []
         var completions = 0
         var replacements = 0
+        func fileRequests() -> Int { commands.filter { $0["cmd"] as? String == "transcribe_file" }.count }
+        func sleeper() -> Process {
+            let process = Process()
+            process.executableURL = URL(fileURLWithPath: "/bin/sleep")
+            process.arguments = ["30"]
+            return process
+        }
         let supervisor = EngineSupervisor.forSelftest(
-            commandSink: { commands.append($0) },
-            readyOverride: { true }, restartSink: { replacements += 1 },
+            commandSink: { commands.append($0) }, readyOverride: { true }, restartSink: { replacements += 1 },
             logURL: directory.appendingPathComponent("engine.log"))
         defer { supervisor.stop() }
-        let transcriber = FileTranscriber(
-            supervisor: supervisor, hud: HUDPanel(pillEnabled: { false }),
-            hudIsFree: { false })
+        let transcriber = FileTranscriber(supervisor: supervisor, hud: HUDPanel(pillEnabled: { false }), hudIsFree: { false })
         let observer = Observer(transcriber)
         supervisor.delegate = observer
-        let child = Process()
-        child.executableURL = URL(fileURLWithPath: "/bin/sleep")
-        child.arguments = ["30"]
+        let child = sleeper()
         supervisor.simulateSpawn(firstBootstrap: false, engineRefreshed: false, process: child)
         child.terminationHandler = { [weak supervisor] exited in
             DispatchQueue.main.async { supervisor?.simulateProcessExitForSelftest(exited) }
@@ -14996,87 +14200,70 @@ private final class RecordingOutputVolume: OutputVolumeControlling {
             expect(false, "the restart fixture delivers startup readiness")
             return
         }
-        transcriber.transcribeForAgent(
-            url: source, mode: nil, requestID: UUID()) { _ in completions += 1 }
-        expect(commands.filter { $0["cmd"] as? String == "transcribe_file" }.count == 1,
-               "a file job sends its first request")
+        transcriber.transcribeForAgent(url: source, mode: nil, requestID: UUID()) { _ in completions += 1 }
+        expect(fileRequests() == 1, "a file job sends its first request")
         supervisor.restartForStall()
         // Wait for both exit observation and replacement, regardless of callback timing.
         waitUntil(timeout: 3) { (replacements > 0 && !child.isRunning) || completions > 0 }
-        expect(!child.isRunning && replacements == 1 && completions == 0
-                   && supervisor.restartAttemptsForSelftest == 0,
+        expect(!child.isRunning && replacements == 1 && completions == 0 && supervisor.restartAttemptsForSelftest == 0,
                "a requested process exit immediately replaces the engine without failing its file job "
                    + "(running=\(child.isRunning), replacements=\(replacements), completions=\(completions), "
                    + "attempts=\(supervisor.restartAttemptsForSelftest), states=\(observer.states))")
         expect(!observer.states.contains(where: { if case .degraded = $0 { return true }; return false }),
                "a requested process exit never reports a crash to the file retry")
         supervisor.simulateState(.ready)
-        waitUntil(timeout: 0.1) {
-            commands.filter { $0["cmd"] as? String == "transcribe_file" }.count == 2
-        }
-        expect(commands.filter { $0["cmd"] as? String == "transcribe_file" }.count == 2,
-               "the ready engine receives the file request once more")
+        waitUntil(timeout: 0.1) { fileRequests() == 2 }
+        expect(fileRequests() == 2, "the ready engine receives the file request once more")
         transcriber.handleEngineStateChange(.degraded("crash"))
-        expect(completions == 1 && !transcriber.isTranscribing,
-               "a later ordinary crash retains the existing file failure behavior")
+        expect(completions == 1 && !transcriber.isTranscribing, "a later ordinary crash retains the existing file failure behavior")
         // A replacement that degrades before ready must release the file slot.
-        transcriber.transcribeForAgent(
-            url: source, mode: nil, requestID: UUID()) { _ in completions += 1 }
+        transcriber.transcribeForAgent(url: source, mode: nil, requestID: UUID()) { _ in completions += 1 }
         supervisor.restartForStall()
         transcriber.handleEngineStateChange(.launching)
         transcriber.handleEngineStateChange(.degraded("load failed"))
-        expect(completions == 2 && !transcriber.isTranscribing,
-               "a degraded replacement fails the waiting file job")
+        expect(completions == 2 && !transcriber.isTranscribing, "a degraded replacement fails the waiting file job")
         var cancelledJobs: [String] = []
         for deliverRestart in [true, false] {
             let cancelID = UUID()
             let expectedCompletions = completions + 1
             var cancelledDuringRestart = false
-            transcriber.transcribeForAgent(
-                url: source, mode: nil, requestID: cancelID) { result in
-                    completions += 1
-                    if case .failure(.cancelled) = result { cancelledDuringRestart = true }
-                }
-            expect(transcriber.isTranscribing,
-                   "a new file job starts after replacement failure or cancellation")
+            transcriber.transcribeForAgent(url: source, mode: nil, requestID: cancelID) { result in
+                completions += 1
+                if case .failure(.cancelled) = result { cancelledDuringRestart = true }
+            }
+            expect(transcriber.isTranscribing, "a new file job starts after replacement failure or cancellation")
             if let id = commands.last?["id"] as? String { cancelledJobs.append(id) }
             supervisor.restartForStall()
             if deliverRestart { transcriber.handleEngineStateChange(.launching) }
             transcriber.cancelAgentRequest(cancelID)
             expect(completions == expectedCompletions && cancelledDuringRestart && !transcriber.isTranscribing,
                    "Cancel completes locally with restart notification delivered=\(deliverRestart)")
-            let requestsAfterCancel = commands.filter { $0["cmd"] as? String == "transcribe_file" }.count
+            let requestsAfterCancel = fileRequests()
             transcriber.handleEngineStateChange(.launching)
             transcriber.handleEngineStateChange(.ready)
-            expect(completions == expectedCompletions
-                       && commands.filter { $0["cmd"] as? String == "transcribe_file" }.count == requestsAfterCancel,
+            expect(completions == expectedCompletions && fileRequests() == requestsAfterCancel,
                    "late readiness cannot resend or complete a cancelled file job")
         }
         let completionsBeforeRunningJob = completions
-        let requestsBeforeRunningJob = commands.filter { $0["cmd"] as? String == "transcribe_file" }.count
-        transcriber.transcribeForAgent(
-            url: source, mode: nil, requestID: UUID()) { _ in completions += 1 }
+        let requestsBeforeRunningJob = fileRequests()
+        transcriber.transcribeForAgent(url: source, mode: nil, requestID: UUID()) { _ in completions += 1 }
         let runningJob = commands.last?["id"] as? String
         for id in cancelledJobs {
             transcriber.handle(.transcribeFailed(id: id, error: "cancelled"))
         }
         expect(transcriber.isTranscribing && completions == completionsBeforeRunningJob
-                   && commands.filter { $0["cmd"] as? String == "transcribe_file" }.count == requestsBeforeRunningJob + 1,
+                   && fileRequests() == requestsBeforeRunningJob + 1,
                "a new file job owns its slot and ignores late failures from cancelled jobs")
         transcriber.cancel()
         expect(transcriber.isTranscribing && completions == completionsBeforeRunningJob
-                   && commands.last?["cmd"] as? String == "transcribe_cancel"
-                   && commands.last?["id"] as? String == runningJob,
+                   && commands.last?["cmd"] as? String == "transcribe_cancel" && commands.last?["id"] as? String == runningJob,
                "a running file job sends Cancel and waits for its engine acknowledgement")
         transcriber.handle(.transcribeFailed(id: runningJob, error: "cancelled"))
         expect(!transcriber.isTranscribing && completions == completionsBeforeRunningJob + 1,
                "the engine acknowledgement completes an ordinary cancellation")
         transcriber.cancelForTermination()
         supervisor.delegate = nil
-
-        let replacement = Process()
-        replacement.executableURL = URL(fileURLWithPath: "/bin/sleep")
-        replacement.arguments = ["30"]
+        let replacement = sleeper()
         defer {
             if replacement.isRunning { replacement.terminate(); replacement.waitUntilExit() }
         }
@@ -15095,25 +14282,18 @@ private final class RecordingOutputVolume: OutputVolumeControlling {
     /// Drive finalization through capture and engine events. The fake source
     /// emits PCM but never opens a microphone or sends a socket command.
     private static func testFinalizationFlow() {
-        let directory = FileManager.default.temporaryDirectory
-            .appendingPathComponent("velora-final-\(UUID().uuidString)")
-        try! FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
-        defer { try? FileManager.default.removeItem(at: directory) }
         let fixture = DictionaryRepositoryFixture()
         defer { fixture.remove() }
         let source = FakeMicrophoneSource()
         let capture = AudioCapture(source: source, scheduleStartupCheck: { _, _ in })
         let playback = MediaPlaybackCoordinator(
-            snapshot: { .init(processes: [], playing: []) },
-            postToggle: { false }, schedule: { _, _ in })
+            snapshot: { .init(processes: [], playing: []) }, postToggle: { false }, schedule: { _, _ in })
         var commands: [[String: Any]] = []
         var restarts = 0
         let supervisor = EngineSupervisor.forSelftest(
-            commandSink: { commands.append($0) },
-            readyOverride: { true }, restartSink: { restarts += 1 })
-        let history = HistoryStore(url: directory.appendingPathComponent("history.sqlite3"))
-        let pasteboard = NSPasteboard(name: NSPasteboard.Name(
-            "com.velora.selftest.final.\(UUID().uuidString)"))
+            commandSink: { commands.append($0) }, readyOverride: { true }, restartSink: { restarts += 1 })
+        let history = HistoryStore(url: scratchFile("final", "history.sqlite3"))
+        let pasteboard = NSPasteboard(name: NSPasteboard.Name("com.velora.selftest.final.\(UUID().uuidString)"))
         var clock = Date()
         var maxSeconds = 3_600.0
         var secureInput = true
@@ -15132,147 +14312,119 @@ private final class RecordingOutputVolume: OutputVolumeControlling {
             recordingLimit: { maxSeconds }, now: { clock },
             scheduleGrace: { delay, action in
                 graceActions.append(action)
-                let timer = Timer.scheduledTimer(withTimeInterval: delay, repeats: false) {
-                    _ in action()
-                }
+                let timer = Timer.scheduledTimer(withTimeInterval: delay, repeats: false) { _ in action() }
                 graceTimers.append(timer)
                 return timer
             })
         // A secure field refuses capture before any audio or engine start.
         controller.toggleFromHome()
-        expect(source.starts.isEmpty && commands.isEmpty,
-               "secure input refuses fake capture and engine start")
+        expect(source.starts.isEmpty && commands.isEmpty, "secure input refuses fake capture and engine start")
         secureInput = false
-        let format = AVAudioFormat(
-            commonFormat: .pcmFormatFloat32, sampleRate: 16_000,
-            channels: 1, interleaved: false)!
+        let format = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: 16_000, channels: 1, interleaved: false)!
         let buffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: 1600)!
         buffer.frameLength = 1600
         for index in 0..<1600 { buffer.floatChannelData![0][index] = 0.1 }
-
+        func lastSession(_ cmd: String) -> String? { commands.last { $0["cmd"] as? String == cmd }?["session"] as? String }
+        func count(_ cmd: String) -> Int { commands.filter { $0["cmd"] as? String == cmd }.count }
+        func inHistory(_ session: String) -> Bool { history.recent(limit: 10).contains { $0.sessionID == session } }
+        /// Starts capture `index` and feeds it PCM, which makes capture ready.
+        func feed(_ index: Int) {
+            source.starts[index].completion(.success(()))
+            source.starts[index].onBuffer(buffer)
+        }
+        func deliverFinal(_ session: String, _ text: String, audio: String? = nil, failedWindows: Int = 0, failedS: Double = 0) {
+            controller.handleEngineEvent(.final(
+                session: session, text: text, raw: text, mode: nil, cleanupMs: nil, cleanupWallMs: nil,
+                cleanupApplied: false, totalMs: nil, audio: audio, autoStopped: false,
+                failedWindowCount: failedWindows, failedWindowS: failedS))
+        }
+        func progress(_ session: String, _ stage: String, _ completed: Int, _ total: Int, stallAfterS: Double) {
+            controller.handleEngineEvent(.finalizeProgress(
+                session: session, stage: stage, completed: completed, total: total, stallAfterS: stallAfterS))
+        }
+        /// Moves the clock past the 20-second grace floor and lets a press check the watchdog.
+        func pastGrace(_ seconds: TimeInterval = 21) {
+            clock.addTimeInterval(seconds)
+            controller.hotkeyDown()
+        }
         func startTake() -> String {
             let before = source.starts.count
             controller.toggleFromHome()
             expect(source.starts.count == before + 1, "Home starts fake capture")
             guard source.starts.count > before else { return "" }
-            source.starts[before].completion(.success(()))
-            source.starts[before].onBuffer(buffer)
-            expect(waitUntil(timeout: 2) { controller.phase == .recording(locked: true) },
-                   "PCM makes capture ready")
-            return commands.last { $0["cmd"] as? String == "start" }?["session"] as? String ?? ""
+            feed(before)
+            expect(waitUntil(timeout: 2) { controller.phase == .recording(locked: true) }, "PCM makes capture ready")
+            return lastSession("start") ?? ""
         }
-
         func stopTake(_ session: String) {
             let before = source.stops.count
             controller.toggleFromHome()
             expect(source.stops.count == before + 1, "Home stops capture")
             if source.stops.count > before { source.stops[before]() }
-            expect(waitUntil(timeout: 2) {
-                commands.last { $0["cmd"] as? String == "stop" }?["session"] as? String == session
-            }, "capture drain sends stop")
+            expect(waitUntil(timeout: 2) { lastSession("stop") == session }, "capture drain sends stop")
         }
-
         let first = startTake()
         stopTake(first)
         let stopCount = commands.count
-        controller.handleEngineEvent(.finalizeProgress(
-            session: "foreign", stage: "cleanup", completed: 1, total: 2, stallAfterS: 80))
-        expect(hud.model.transcribeProgress == "Transcribing…",
-               "foreign progress does not change this take")
-        clock.addTimeInterval(21)
+        progress("foreign", "cleanup", 1, 2, stallAfterS: 80)
+        expect(hud.model.transcribeProgress == "Transcribing…", "foreign progress does not change this take")
         // The press prewarms the engine (`warm`); it never stops or cancels one.
-        let warms = { commands.filter { $0["cmd"] as? String == "warm" }.count }
-        let warmsBefore = warms()
-        controller.hotkeyDown()
-        expect(graceActions.count == 1 && commands.count - (warms() - warmsBefore) == stopCount,
+        let warmsBefore = count("warm")
+        pastGrace()
+        expect(graceActions.count == 1 && commands.count - (count("warm") - warmsBefore) == stopCount,
                "silent stop expires at the 20-second floor without deleting audio")
-        controller.handleEngineEvent(.final(
-            session: first, text: "Final words", raw: "Final words",
-            mode: nil, cleanupMs: nil, cleanupWallMs: nil,
-            cleanupApplied: false, totalMs: nil, audio: nil,
-            autoStopped: false, failedWindowCount: 0, failedWindowS: 0))
-        expect(waitUntil(timeout: 2) {
-            history.recent(limit: 1).first?.sessionID == first
-        }, "a final inside grace reaches History")
+        deliverFinal(first, "Final words")
+        expect(waitUntil(timeout: 2) { history.recent(limit: 1).first?.sessionID == first }, "a final inside grace reaches History")
         let deliveredCount = pasteboard.changeCount
-        controller.handleEngineEvent(.final(
-            session: first, text: "Duplicate", raw: "Duplicate",
-            mode: nil, cleanupMs: nil, cleanupWallMs: nil,
-            cleanupApplied: false, totalMs: nil, audio: nil,
-            autoStopped: false, failedWindowCount: 0, failedWindowS: 0))
-        expect(pasteboard.changeCount == deliveredCount
-               && history.recent(limit: 10).filter { $0.sessionID == first }.count == 1,
+        deliverFinal(first, "Duplicate")
+        expect(pasteboard.changeCount == deliveredCount && history.recent(limit: 10).filter { $0.sessionID == first }.count == 1,
                "replayed final inserts once and keeps one History row")
         if !graceActions.isEmpty { graceActions[0]() }
         expect(restarts == 0, "a final inside grace prevents restart")
-
         let frozen = startTake()
         let hourStops = source.stops.count
-        controller.handleEngineEvent(.recordingAutoStopped(
-            session: frozen, durationS: 3_600, limitS: 3_600))
+        controller.handleEngineEvent(.recordingAutoStopped(session: frozen, durationS: 3_600, limitS: 3_600))
         expect(controller.phase == .transcribing && source.stops.count == hourStops + 1,
                "one-hour engine stop moves capture into finalization")
         if source.stops.count > hourStops { source.stops[hourStops]() }
-        clock.addTimeInterval(21)
-        controller.hotkeyDown()
-        expect(graceActions.count == 2,
-               "a one-hour take with no engine progress expires at 20 seconds")
+        pastGrace()
+        expect(graceActions.count == 2, "a one-hour take with no engine progress expires at 20 seconds")
         if graceActions.count > 1 { graceActions[1]() }
         expect(restarts == 1, "an unconfirmed freeze restarts the engine")
-        controller.handleEngineEvent(.interruptedDictation(
-            session: frozen, audio: "frozen.flac", durationS: 3_600))
-        expect(waitUntil(timeout: 2) {
-            history.recent(limit: 2).contains { $0.sessionID == frozen && $0.final.isEmpty }
-        }, "the restarted engine's spool enters History once")
-        expect(commands.last?["cmd"] as? String == "reprocess",
-               "the interrupted row asks the new engine to reprocess")
-
+        controller.handleEngineEvent(.interruptedDictation(session: frozen, audio: "frozen.flac", durationS: 3_600))
+        expect(waitUntil(timeout: 2) { history.recent(limit: 2).contains { $0.sessionID == frozen && $0.final.isEmpty } },
+               "the restarted engine's spool enters History once")
+        expect(commands.last?["cmd"] as? String == "reprocess", "the interrupted row asks the new engine to reprocess")
         let next = startTake()
         expect(!next.isEmpty && next != frozen, "new dictation starts after recovery")
         stopTake(next)
-        controller.handleEngineEvent(.finalizeProgress(
-            session: next, stage: "stt", completed: 100, total: 200,
-            stallAfterS: 20))
-        expect(!hud.model.showsMultiStepProgress
-               && HUDView.accessibilityStatus(for: hud.model) == "Transcribing",
+        progress(next, "stt", 100, 200, stallAfterS: 20)
+        expect(!hud.model.showsMultiStepProgress && HUDView.accessibilityStatus(for: hud.model) == "Transcribing",
                "50-second take keeps its live preview and VoiceOver label")
         for stage in ["cleanup_load", "recovery"] {
-            controller.handleEngineEvent(.finalizeProgress(
-                session: next, stage: stage, completed: 0, total: 1,
-                stallAfterS: 80))
-            expect(!hud.model.showsMultiStepProgress
-                   && hud.model.transcribeProgress == "Transcribing…"
-                   && HUDView.accessibilityStatus(for: hud.model) == "Transcribing",
+            progress(next, stage, 0, 1, stallAfterS: 80)
+            expect(!hud.model.showsMultiStepProgress && hud.model.transcribeProgress == "Transcribing…"
+                       && HUDView.accessibilityStatus(for: hud.model) == "Transcribing",
                    "\(stage) leaves short dictation's pill and VoiceOver unchanged")
             if stage == "cleanup_load" { renderWritingLoadShots(hud.model, stage: "warm-writing") }
         }
-        controller.handleEngineEvent(.finalizeProgress(
-            session: next, stage: "cleanup_load", completed: 0, total: 1,
-            stallAfterS: 205.25))
+        // The label waits out DictationController.cleanupLabelDelay (1 s).
+        progress(next, "cleanup_load", 0, 1, stallAfterS: 205.25)
         expect(waitUntil(timeout: 2) {
-            hud.model.showsMultiStepProgress && hud.model.transcribeProgress == "Loading writing model…"
-        }, "short dictation names a cold writing load after the delay")
+                   hud.model.showsMultiStepProgress && hud.model.transcribeProgress == "Loading writing model…"
+               },
+               "short dictation names a cold writing load after the delay")
         renderWritingLoadShots(hud.model, stage: "cold-writing")
         let graceBeforeRetry = graceActions.count
-        controller.handleEngineEvent(.finalizeProgress(
-            session: next, stage: "stt_retry", completed: 1, total: 2,
-            stallAfterS: 80))
-        clock.addTimeInterval(50)
-        controller.hotkeyDown()
-        expect(graceActions.count == graceBeforeRetry,
-               "retry progress re-arms the app watchdog for a slow healthy retry")
-        controller.handleEngineEvent(.final(
-            session: next, text: "New words", raw: "New words",
-            mode: nil, cleanupMs: nil, cleanupWallMs: nil,
-            cleanupApplied: false, totalMs: nil, audio: "next.flac",
-            autoStopped: false, failedWindowCount: 1, failedWindowS: 37.5))
-        expect(waitUntil(timeout: 2) {
-            history.recent(limit: 3).contains { $0.sessionID == next }
-        }, "new dictation completes after engine replacement")
+        progress(next, "stt_retry", 1, 2, stallAfterS: 80)
+        pastGrace(50)
+        expect(graceActions.count == graceBeforeRetry, "retry progress re-arms the app watchdog for a slow healthy retry")
+        deliverFinal(next, "New words", audio: "next.flac", failedWindows: 1, failedS: 37.5)
+        expect(waitUntil(timeout: 2) { history.recent(limit: 3).contains { $0.sessionID == next } },
+               "new dictation completes after engine replacement")
         let gapRow = history.recent(limit: 3).first { $0.sessionID == next }
-        expect(gapRow?.failedWindowCount == 1 && gapRow?.failedWindowS == 37.5
-               && gapRow?.audioPath == "next.flac"
-               && gapRow.map { HistoryJournal.gapNote($0)?.contains("Retry from saved audio") == true } == true,
+        expect(gapRow?.failedWindowCount == 1 && gapRow?.failedWindowS == 37.5 && gapRow?.audioPath == "next.flac"
+                   && gapRow.map { HistoryJournal.gapNote($0)?.contains("Retry from saved audio") == true } == true,
                "a partial final keeps its gap in History for Retry")
         if case .notice(_, let message) = hud.model.state {
             expect(message.contains("Copied to clipboard") && message.contains("38 seconds"),
@@ -15280,163 +14432,103 @@ private final class RecordingOutputVolume: OutputVolumeControlling {
         } else {
             expect(false, "a partial final shows the missing audio in the pill")
         }
-
         let sleepy = startTake()
         stopTake(sleepy)
         let sleepGrace = graceActions.count
         let workspaceCenter = NSWorkspace.shared.notificationCenter
         workspaceCenter.post(name: NSWorkspace.willSleepNotification, object: nil)
-        clock.addTimeInterval(21)
-        controller.hotkeyDown()
-        expect(graceActions.count == sleepGrace,
-               "the real sleep notification suspends the watchdog")
+        pastGrace()
+        expect(graceActions.count == sleepGrace, "the real sleep notification suspends the watchdog")
         workspaceCenter.post(name: NSWorkspace.didWakeNotification, object: nil)
-        clock.addTimeInterval(21)
-        controller.hotkeyDown()
-        expect(graceActions.count == sleepGrace + 1,
-               "the real wake notification re-arms the watchdog")
-        controller.handleEngineEvent(.final(
-            session: sleepy, text: "After wake", raw: "After wake",
-            mode: nil, cleanupMs: nil, cleanupWallMs: nil,
-            cleanupApplied: false, totalMs: nil, audio: nil,
-            autoStopped: false, failedWindowCount: 0, failedWindowS: 0))
-
+        pastGrace()
+        expect(graceActions.count == sleepGrace + 1, "the real wake notification re-arms the watchdog")
+        deliverFinal(sleepy, "After wake")
         let cancelled = startTake()
         stopTake(cancelled)
         let beforeCancel = commands.count
         controller.cancel()
-        expect(commands.count == beforeCancel + 1
-               && commands.last?["cmd"] as? String == "cancel",
+        expect(commands.count == beforeCancel + 1 && commands.last?["cmd"] as? String == "cancel",
                "Esc sends cancel for the finalizing session")
         let startsDuringGrace = source.starts.count
         controller.toggleFromHome()
-        expect(source.starts.count == startsDuringGrace,
-               "a cancel grace refuses a new microphone start")
-        expect(graceTimers.last?.isValid == true,
-               "the cancel grace arms a real timer")
+        expect(source.starts.count == startsDuringGrace, "a cancel grace refuses a new microphone start")
+        expect(graceTimers.last?.isValid == true, "the cancel grace arms a real timer")
         supervisor.simulateSpawn(firstBootstrap: false, engineRefreshed: false)
         controller.handleEngineStateChange(.launching)
-        expect(graceTimers.last?.isValid == false,
-               "an engine exit invalidates the armed cancel timer")
+        expect(graceTimers.last?.isValid == false, "an engine exit invalidates the armed cancel timer")
         let afterExit = startTake()
         stopTake(afterExit)
         graceActions.last?()
         expect(restarts == 1, "an old cancel grace cannot restart a new engine")
-        controller.handleEngineEvent(.final(
-            session: afterExit, text: "After exit", raw: "After exit",
-            mode: nil, cleanupMs: nil, cleanupWallMs: nil,
-            cleanupApplied: false, totalMs: nil, audio: nil,
-            autoStopped: false, failedWindowCount: 0, failedWindowS: 0))
-        expect(waitUntil(timeout: 2) {
-            history.recent(limit: 10).contains { $0.sessionID == afterExit }
-        }, "the take after an engine exit reaches History")
-        controller.handleEngineEvent(.final(
-            session: cancelled, text: "Must not land", raw: "Must not land",
-            mode: nil, cleanupMs: nil, cleanupWallMs: nil,
-            cleanupApplied: false, totalMs: nil, audio: nil,
-            autoStopped: false, failedWindowCount: 0, failedWindowS: 0))
-        expect(!history.recent(limit: 10).contains { $0.sessionID == cancelled },
-               "Esc prevents a late final from inserting or creating a row")
-
+        deliverFinal(afterExit, "After exit")
+        expect(waitUntil(timeout: 2) { inHistory(afterExit) }, "the take after an engine exit reaches History")
+        deliverFinal(cancelled, "Must not land")
+        expect(!inHistory(cancelled), "Esc prevents a late final from inserting or creating a row")
         let graceCancelled = startTake()
         stopTake(graceCancelled)
-        clock.addTimeInterval(21)
-        controller.hotkeyDown()
+        pastGrace()
         let beforeGraceEsc = commands.count
         controller.cancel()
-        expect(commands.count == beforeGraceEsc + 1
-               && commands.last?["cmd"] as? String == "cancel",
+        expect(commands.count == beforeGraceEsc + 1 && commands.last?["cmd"] as? String == "cancel",
                "Esc during late-final grace deletes the spool")
         graceActions.last?()
         expect(restarts == 2, "unconfirmed grace Esc restarts the engine")
-        controller.handleEngineEvent(.final(
-            session: graceCancelled, text: "Must not land", raw: "Must not land",
-            mode: nil, cleanupMs: nil, cleanupWallMs: nil,
-            cleanupApplied: false, totalMs: nil, audio: nil,
-            autoStopped: false, failedWindowCount: 0, failedWindowS: 0))
-        expect(!history.recent(limit: 10).contains { $0.sessionID == graceCancelled },
-               "Esc during grace cannot insert a late final")
-
+        deliverFinal(graceCancelled, "Must not land")
+        expect(!inHistory(graceCancelled), "Esc during grace cannot insert a late final")
         // The sample cap can fire before AudioCapture reports PCM readiness.
         // Its start callback must still stop this exact take once ready.
         maxSeconds = 0.05
         let startsBeforeLimit = source.starts.count
         let stopsBeforeLimit = source.stops.count
         controller.toggleFromHome()
-        expect(source.starts.count == startsBeforeLimit + 1,
-               "short cap starts fake capture")
-        if source.starts.count > startsBeforeLimit {
-            source.starts[startsBeforeLimit].completion(.success(()))
-            source.starts[startsBeforeLimit].onBuffer(buffer)
-        }
+        expect(source.starts.count == startsBeforeLimit + 1, "short cap starts fake capture")
+        if source.starts.count > startsBeforeLimit { feed(startsBeforeLimit) }
         expect(waitUntil(timeout: 2) { source.stops.count > stopsBeforeLimit },
                "limit firing during startup stops capture after PCM readiness")
         if source.stops.count > stopsBeforeLimit { source.stops[stopsBeforeLimit]() }
-        let limited = commands.last { $0["cmd"] as? String == "start" }?["session"] as? String
-        expect(waitUntil(timeout: 2) {
-            commands.last { $0["cmd"] as? String == "stop" }?["session"] as? String == limited
-        }, "limit callback sends stop for the original session")
+        let limited = lastSession("start")
+        expect(waitUntil(timeout: 2) { lastSession("stop") == limited }, "limit callback sends stop for the original session")
         controller.cancel()
         controller.handleEngineStateChange(.launching)
         let recoveredID = history.recent(limit: 10).first { $0.sessionID == frozen }?.id
         maxSeconds = 3_600
         if recoveredID != nil {
-            controller.handleEngineEvent(.interruptedDictation(
-                session: frozen, audio: "frozen.flac", durationS: 3_600))
             let peer = "frozen-peer"
-            controller.handleEngineEvent(.interruptedDictation(
-                session: peer, audio: "frozen-peer.flac", durationS: 3_600))
+            func interrupted() {
+                controller.handleEngineEvent(.interruptedDictation(session: frozen, audio: "frozen.flac", durationS: 3_600))
+                controller.handleEngineEvent(.interruptedDictation(session: peer, audio: "frozen-peer.flac", durationS: 3_600))
+            }
+            interrupted()
             for attempt in 1...2 {
                 let waiting = startTake()
                 stopTake(waiting)
                 let beforeRestart = restarts
                 if attempt == 1 {
-                    controller.handleEngineEvent(.recoveryBusy(
-                        session: waiting, id: recoveredID))
+                    controller.handleEngineEvent(.recoveryBusy(session: waiting, id: recoveredID))
                 } else {
                     let beforeGrace = graceActions.count
-                    clock.addTimeInterval(21)
-                    controller.hotkeyDown()
-                    expect(graceActions.count == beforeGrace + 1,
-                           "recovery attempt \(attempt) arms the real stall grace")
+                    pastGrace()
+                    expect(graceActions.count == beforeGrace + 1, "recovery attempt \(attempt) arms the real stall grace")
                     graceActions.last?()
                 }
-                expect(restarts == beforeRestart + 1,
-                       "recovery stall \(attempt) replaces the engine")
+                expect(restarts == beforeRestart + 1, "recovery stall \(attempt) replaces the engine")
                 controller.handleEngineStateChange(.launching)
-                let beforeRecovery = commands.filter {
-                    $0["cmd"] as? String == "reprocess"
-                }.count
-                controller.handleEngineEvent(.interruptedDictation(
-                    session: frozen, audio: "frozen.flac", durationS: 3_600))
-                controller.handleEngineEvent(.interruptedDictation(
-                    session: peer, audio: "frozen-peer.flac", durationS: 3_600))
-                let afterRecovery = commands.filter {
-                    $0["cmd"] as? String == "reprocess"
-                }.count
-                expect(afterRecovery == beforeRecovery + (attempt == 1 ? 2 : 0),
+                let beforeRecovery = count("reprocess")
+                interrupted()
+                expect(count("reprocess") == beforeRecovery + (attempt == 1 ? 2 : 0),
                        "both rows stop auto recovery after two stalled engines")
             }
-            maxSeconds = 3_600
             let live = startTake()
             expect(!live.isEmpty, "live dictation starts after the recovery cap")
             stopTake(live)
-            controller.handleEngineEvent(.final(
-                session: live, text: "Live still works", raw: "Live still works",
-                mode: nil, cleanupMs: nil, cleanupWallMs: nil,
-                cleanupApplied: false, totalMs: nil, audio: nil,
-                autoStopped: false, failedWindowCount: 0, failedWindowS: 0))
+            deliverFinal(live, "Live still works")
         }
-
         // Simulate a focus handoff without activating either real app.
         let target = NSWorkspace.shared.runningApplications.first {
-            $0.bundleIdentifier != nil
-                && $0.processIdentifier != ProcessInfo.processInfo.processIdentifier
+            $0.bundleIdentifier != nil && $0.processIdentifier != ProcessInfo.processInfo.processIdentifier
         }
-        let realGetter = class_getInstanceMethod(
-            NSWorkspace.self, #selector(getter: NSWorkspace.frontmostApplication))
-        let fakeGetter = class_getInstanceMethod(
-            NSWorkspace.self, #selector(NSWorkspace.veloraTestFrontmost))
+        let realGetter = class_getInstanceMethod(NSWorkspace.self, #selector(getter: NSWorkspace.frontmostApplication))
+        let fakeGetter = class_getInstanceMethod(NSWorkspace.self, #selector(NSWorkspace.veloraTestFrontmost))
         if let target, let realGetter, let fakeGetter {
             selftestFrontmost = target
             method_exchangeImplementations(realGetter, fakeGetter)
@@ -15447,22 +14539,14 @@ private final class RecordingOutputVolume: OutputVolumeControlling {
             let before = source.starts.count
             controller.toggleFromMenu()
             expect(source.starts.count == before + 1, "focus take starts fake capture")
-            if source.starts.count > before {
-                source.starts[before].completion(.success(()))
-                source.starts[before].onBuffer(buffer)
-            }
-            expect(waitUntil(timeout: 2) { controller.phase == .recording(locked: true) },
-                   "focus take captures PCM")
-            let focusSession = commands.last { $0["cmd"] as? String == "start" }?["session"] as? String ?? ""
+            if source.starts.count > before { feed(before) }
+            expect(waitUntil(timeout: 2) { controller.phase == .recording(locked: true) }, "focus take captures PCM")
+            let focusSession = lastSession("start") ?? ""
             let stoppedBefore = source.stops.count
             controller.toggleFromMenu()
             if source.stops.count > stoppedBefore { source.stops[stoppedBefore]() }
             selftestFrontmost = NSRunningApplication.current
-            controller.handleEngineEvent(.final(
-                session: focusSession, text: "Partial words", raw: "Partial words",
-                mode: nil, cleanupMs: nil, cleanupWallMs: nil,
-                cleanupApplied: false, totalMs: nil, audio: nil,
-                autoStopped: false, failedWindowCount: 1, failedWindowS: 12.5))
+            deliverFinal(focusSession, "Partial words", failedWindows: 1, failedS: 12.5)
             if case .error(let message) = hud.model.state {
                 let fallback = Permissions.accessibilityGranted && TextInserter.canPostEvents
                     ? "Focus changed. Copied" : "Needs Accessibility. Copied"
@@ -15471,9 +14555,7 @@ private final class RecordingOutputVolume: OutputVolumeControlling {
             } else {
                 expect(false, "partial final shows a fallback and gap warning")
             }
-            expect(waitUntil(timeout: 2) {
-                history.recent(limit: 10).contains { $0.sessionID == focusSession }
-            }, "partial focus final reaches History")
+            expect(waitUntil(timeout: 2) { inHistory(focusSession) }, "partial focus final reaches History")
             let focusRow = history.recent(limit: 10).first { $0.sessionID == focusSession }
             expect(focusRow.map { HistoryJournal.gapNote($0)?.contains("13 seconds") == true } == true,
                    "focus fallback keeps the gap in History")
@@ -15494,34 +14576,25 @@ private final class RecordingOutputVolume: OutputVolumeControlling {
             var copied = 0
             var posted = 0
         }
-
         func deliver(
-            _ intent: DictationIntent, veloraInFront: Bool, into responder: NSResponder,
-            alreadyRecorded: Bool = false
+            _ intent: DictationIntent, veloraInFront: Bool = true, into responder: NSResponder, alreadyRecorded: Bool = false
         ) -> (OwnWindowFinal.Outcome, Tally) {
             let tally = Tally()
             let observer = NotificationCenter.default.addObserver(
-                forName: .veloraDictationInserted, object: nil, queue: nil
-            ) { _ in tally.posted += 1 }
+                forName: .veloraDictationInserted, object: nil, queue: nil) { _ in tally.posted += 1 }
             defer { NotificationCenter.default.removeObserver(observer) }
-
             let outcome = OwnWindowFinal.deliver(
-                "hello", intent: intent, veloraInFront: veloraInFront,
-                historyAlreadyRecorded: alreadyRecorded,
+                "hello", intent: intent, veloraInFront: veloraInFront, historyAlreadyRecorded: alreadyRecorded,
                 typeIntoOwnWindow: { TextInserter.insert("hello", mode: nil, into: responder) },
-                recordHistory: { tally.history += 1 },
-                typed: { tally.typed += 1 },
-                copied: { tally.copied += 1 })
+                recordHistory: { tally.history += 1 }, typed: { tally.typed += 1 }, copied: { tally.copied += 1 })
             return (outcome, tally)
         }
-
         let home = DictationIntent(delivery: .clipboardOnly, startedInVelora: true)
         let overVelora = DictationIntent(delivery: .frontApp, startedInVelora: true)
         let fromSlack = DictationIntent(delivery: .frontApp, startedInVelora: false)
         let readOnly = NSTextView()
         readOnly.isEditable = false
         let hosting = NSHostingView(rootView: Text("Home"))
-
         let copies: [(String, DictationIntent, NSResponder)] = [
             ("a Home take over a read-only text view", home, readOnly),
             ("a Home take over SwiftUI's hosting view", home, hosting),
@@ -15529,54 +14602,45 @@ private final class RecordingOutputVolume: OutputVolumeControlling {
             ("a take started over Velora on SwiftUI's hosting view", overVelora, hosting),
         ]
         for (name, intent, responder) in copies {
-            let (outcome, tally) = deliver(intent, veloraInFront: true, into: responder)
+            let (outcome, tally) = deliver(intent, into: responder)
             expect(outcome == .copied, "\(name) is a plain copy (got \(outcome))")
             expect(tally.history == 1, "\(name) records History once (got \(tally.history))")
-            expect(tally.copied == 1 && tally.typed == 0,
-                   "\(name) shows the copied notice, not the inserted check")
+            expect(tally.copied == 1 && tally.typed == 0, "\(name) shows the copied notice, not the inserted check")
             expect(tally.posted == 0, "\(name) posts no inserted notification")
         }
-
-        let (_, recorded) = deliver(home, veloraInFront: true, into: readOnly, alreadyRecorded: true)
-        expect(recorded.history == 0,
-               "a take History already holds is not recorded again (got \(recorded.history))")
-
-        // A Home take never types, not into Slack and not into a field of
-        // Velora's own.
+        let (_, recorded) = deliver(home, into: readOnly, alreadyRecorded: true)
+        expect(recorded.history == 0, "a take History already holds is not recorded again (got \(recorded.history))")
+        // A Home take never types, not into Slack and not into a field of Velora's own.
         let field = NSTextView()
         for veloraInFront in [false, true] {
             let (outcome, tally) = deliver(home, veloraInFront: veloraInFront, into: field)
             expect(outcome == .copied && tally.posted == 0 && field.string.isEmpty,
                    "a Home take ending \(veloraInFront ? "over Velora's field" : "in Slack") is only copied (got \(outcome), \"\(field.string)\")")
         }
-
         // Onboarding's try-it box still takes a take started over Velora.
         let tryIt = NSTextView()
-        let (typed, typedTally) = deliver(overVelora, veloraInFront: true, into: tryIt)
+        let (typed, typedTally) = deliver(overVelora, into: tryIt)
         expect(typed == .typed && tryIt.string == "hello",
                "a take over Velora types into its focused field (got \(typed), \"\(tryIt.string)\")")
         expect(typedTally.history == 1 && typedTally.posted == 1 && typedTally.copied == 0,
                "a typed own-window take records History once and posts the inserted notification")
-
-        let (warned, warnedTally) = deliver(fromSlack, veloraInFront: true, into: readOnly)
+        let (warned, warnedTally) = deliver(fromSlack, into: readOnly)
         expect(warned == .targetApp,
                "a take started in Slack that ends in Velora goes on to the Focus changed warning (got \(warned))")
         expect(warnedTally.history == 0 && warnedTally.copied == 0 && warnedTally.posted == 0,
                "the paste path, not the own-window branch, records and reports that take")
-
         // A take meant for Slack never types into a Velora field that
         // happens to be focused when it ends.
         let focusedField = NSTextView()
-        let (external, externalTally) = deliver(fromSlack, veloraInFront: true, into: focusedField)
+        let (external, externalTally) = deliver(fromSlack, into: focusedField)
         expect(external == .targetApp && focusedField.string.isEmpty,
                "a take started in Slack leaves Velora's focused field empty (got \(external), \"\(focusedField.string)\")")
         expect(externalTally.history == 0 && externalTally.typed == 0 && externalTally.posted == 0,
                "a take started in Slack goes on to the Focus changed warning, not the inserted check")
-
         // Home's Stop on that take: a plain copy, still never typed there.
         var stoppedFromHome = fromSlack
         stoppedFromHome.stoppedInVelora = true
-        let (stopped, stoppedTally) = deliver(stoppedFromHome, veloraInFront: true, into: focusedField)
+        let (stopped, stoppedTally) = deliver(stoppedFromHome, into: focusedField)
         expect(stopped == .copied && focusedField.string.isEmpty,
                "a Slack take stopped from Home is copied, not typed (got \(stopped), \"\(focusedField.string)\")")
         expect(stoppedTally.history == 1 && stoppedTally.copied == 1 && stoppedTally.posted == 0,
@@ -15587,12 +14651,12 @@ private final class RecordingOutputVolume: OutputVolumeControlling {
     /// The window harness seeds fixtures only into a fresh scratch home it
     /// made itself. A caller-set home naming the real home, an unmarked or
     /// nested directory, a home another run made, or one holding stores is
-    /// refused.
+    /// refused. Homes sit at the top of the temporary directory, so not in
+    /// `scratchRoot`.
     private static func testWindowSnapshotHome() {
         let fm = FileManager.default
         let temporary = URL(fileURLWithPath: NSTemporaryDirectory())
         let realHome = WindowSnapshot.realHome
-        let me = getpid()
         func scratch() -> URL {
             temporary.appendingPathComponent("velora-window-snapshot-selftest-\(UUID().uuidString)")
         }
@@ -15605,12 +14669,9 @@ private final class RecordingOutputVolume: OutputVolumeControlling {
                 try? fm.removeItem(at: url)
             }
         }
-
         func accepts(_ url: URL, parent: pid_t = getpid()) -> Bool {
-            WindowSnapshot.isHarnessHome(
-                url, realHome: realHome, temporaryDirectory: temporary, ownerPID: parent)
+            WindowSnapshot.isHarnessHome(url, realHome: realHome, temporaryDirectory: temporary, ownerPID: parent)
         }
-
         do {
             try WindowSnapshot.makeScratchHome(at: home)
             try fm.createDirectory(at: unmarked, withIntermediateDirectories: false)
@@ -15620,15 +14681,12 @@ private final class RecordingOutputVolume: OutputVolumeControlling {
             expect(false, "the harness makes its scratch homes (\(error))")
             return
         }
-
         expect(accepts(home), "a fresh home the harness made is accepted")
         expect(!accepts(realHome), "the real home is refused")
-        expect(!accepts(home, parent: me + 1), "a home another run made is refused")
+        expect(!accepts(home, parent: getpid() + 1), "a home another run made is refused")
         expect(!accepts(unmarked), "an unmarked directory is refused")
         expect(!accepts(nested), "a home below the top of the temporary directory is refused")
-
-        let modes = home.appendingPathComponent(".velora/modes")
-        try? fm.createDirectory(at: modes, withIntermediateDirectories: true)
+        try? fm.createDirectory(at: home.appendingPathComponent(".velora/modes"), withIntermediateDirectories: true)
         expect(accepts(home), "seeded built-in modes keep a home fresh")
         fm.createFile(atPath: home.appendingPathComponent(".velora/history.sqlite").path, contents: Data())
         expect(!accepts(home), "a home that already holds stores is refused")
@@ -15639,17 +14697,32 @@ private final class RecordingOutputVolume: OutputVolumeControlling {
     /// in the key window, as in Finder: grey in an inactive window, and in
     /// a key window whose focus is elsewhere.
     private static func testSidebarFocus() {
-        let cases: [(Bool, ControlActiveState, SidebarFocus)] = [
-            (true, .key, .focused),
-            (true, .active, .inactive),
-            (true, .inactive, .inactive),
-            (false, .key, .inactive),
+        let cases: [((listFocused: Bool, window: ControlActiveState), SidebarFocus)] = [
+            ((true, .key), .focused), ((true, .active), .inactive), ((true, .inactive), .inactive), ((false, .key), .inactive),
         ]
-        for (listFocused, window, expected) in cases {
-            let focus = SidebarFocus(listFocused: listFocused, window: window)
-            expect(focus == expected,
-                   "list focused \(listFocused) in a \(window) window is \(expected) (got \(focus))")
+        expectTable("sidebar focus", cases) { SidebarFocus(listFocused: $0.listFocused, window: $0.window) }
+    }
+
+    /// Sends a key-down straight to `window`, the path a real keypress takes
+    /// once AppKit routes it there.
+    private static func shellPressKey(
+        _ window: NSWindow, _ key: (code: Int, character: Int), flags: NSEvent.ModifierFlags = []
+    ) {
+        let text = String(UnicodeScalar(UInt32(key.character)).map(Character.init) ?? " ")
+        guard let event = NSEvent.keyEvent(
+            with: .keyDown, location: .zero, modifierFlags: flags, timestamp: ProcessInfo.processInfo.systemUptime,
+            windowNumber: window.windowNumber, context: nil, characters: text, charactersIgnoringModifiers: text,
+            isARepeat: false, keyCode: UInt16(key.code)) else {
+            return
         }
+        window.sendEvent(event)
+    }
+
+    /// Tabs into a transparent shell window and waits for AppKit to move
+    /// first responder off the window itself.
+    private static func shellTabIn(_ window: NSWindow) {
+        window.selectNextKeyView(nil)
+        waitUntil(timeout: 1) { window.firstResponder !== window && window.firstResponder != nil }
     }
 
     /// ↑ and ↓ step through the main sidebar in order and stop at its
@@ -15659,69 +14732,39 @@ private final class RecordingOutputVolume: OutputVolumeControlling {
         for (index, pane) in panes.enumerated() {
             let below = panes[min(index + 1, panes.count - 1)]
             let above = panes[max(index - 1, 0)]
-            expect(pane.moved(.down) == below,
-                   "↓ from \(pane.title) selects \(below.title) (got \(pane.moved(.down).title))")
-            expect(pane.moved(.up) == above,
-                   "↑ from \(pane.title) selects \(above.title) (got \(pane.moved(.up).title))")
-            expect(pane.moved(.left) == pane && pane.moved(.right) == pane,
-                   "← and → keep \(pane.title) selected")
+            expect(pane.moved(.down) == below, "↓ from \(pane.title) selects \(below.title) (got \(pane.moved(.down).title))")
+            expect(pane.moved(.up) == above, "↑ from \(pane.title) selects \(above.title) (got \(pane.moved(.up).title))")
+            expect(pane.moved(.left) == pane && pane.moved(.right) == pane, "← and → keep \(pane.title) selected")
         }
-
         // The real sidebar in a transparent shell window: Tab lands on it
-        // and the arrow keys walk the panes.
+        // and the arrow keys walk the panes, one row per press.
         let selection = MainWindowSelection()
-        let fixture = DictionaryRepositoryFixture()
+        let (model, fixture) = settingsModelFixture(supervisor: nil)
         defer { fixture.remove() }
-        let repository = makeSyncRepository(fixture)
-        let model = SettingsModel(
-            supervisor: nil, dictionary: repository,
-            dictionarySync: ICloudDictionarySync(
-                repository: repository, transport: FakeDictionarySyncTransport(),
-                identityURL: fixture.directory.appendingPathComponent("identity")))
         let window = MainWindowController.makeShellWindow(
-            rootView: WindowShell {
-                MainSidebar(selection: selection, supervisor: nil, model: model)
-            } detail: {
-                Color.clear
-            },
-            title: "Selftest", size: NSSize(width: 1180, height: 760),
-            minimumSize: NSSize(width: 960, height: 620))
+            rootView: WindowShell { MainSidebar(selection: selection, supervisor: nil, model: model) } detail: { Color.clear },
+            title: "Selftest", size: NSSize(width: 1180, height: 760), minimumSize: NSSize(width: 960, height: 620))
         window.alphaValue = 0
         defer { window.close() }
         window.orderFrontRegardless()
-        waitUntil(timeout: 0.4) { false }
-        window.selectNextKeyView(nil)
-        waitUntil(timeout: 0.2) { false }
-
-        func press(_ key: Int, _ character: Int) {
-            let text = String(UnicodeScalar(UInt32(character)).map(Character.init) ?? " ")
-            guard let event = NSEvent.keyEvent(
-                with: .keyDown, location: .zero, modifierFlags: [.numericPad, .function],
-                timestamp: ProcessInfo.processInfo.systemUptime,
-                windowNumber: window.windowNumber, context: nil,
-                characters: text, charactersIgnoringModifiers: text,
-                isARepeat: false, keyCode: UInt16(key)) else {
-                return
+        settle(0.4)
+        shellTabIn(window)
+        // SwiftUI moves focus into the list a beat after AppKit's responder.
+        settle(0.2)
+        func walk(_ key: (code: Int, character: Int), through steps: [MainPane]) {
+            for pane in steps {
+                shellPressKey(window, key, flags: [.numericPad, .function])
+                waitUntil(timeout: 1) { selection.current == pane }
             }
-            window.sendEvent(event)
-            waitUntil(timeout: 0.2) { false }
         }
-        let downArrow = (key: 125, character: NSDownArrowFunctionKey)
-        let upArrow = (key: 126, character: NSUpArrowFunctionKey)
-
-        press(downArrow.key, downArrow.character)
-        expect(selection.current == .history,
-               "Tab then ↓ in the sidebar selects History (got \(selection.current.title))")
-        for _ in 0..<5 {
-            press(downArrow.key, downArrow.character)
-        }
+        walk((125, NSDownArrowFunctionKey), through: [.history])
+        expect(selection.current == .history, "Tab then ↓ in the sidebar selects History (got \(selection.current.title))")
+        // The fifth ↓ lands on Settings again: the list stops at its end.
+        walk((125, NSDownArrowFunctionKey), through: Array(panes.dropFirst(2)) + [.settings])
         expect(selection.current == .settings,
                "↓ walks the sidebar down through all six rows to Settings (got \(selection.current.title))")
-        for _ in 0..<5 {
-            press(upArrow.key, upArrow.character)
-        }
-        expect(selection.current == .modes,
-               "↑ walks the sidebar back to Modes (got \(selection.current.title))")
+        walk((126, NSUpArrowFunctionKey), through: Array(panes.dropLast().reversed()))
+        expect(selection.current == .modes, "↑ walks the sidebar back to Modes (got \(selection.current.title))")
         window.orderOut(nil)
     }
 
@@ -15736,13 +14779,14 @@ private final class RecordingOutputVolume: OutputVolumeControlling {
         final class Probe {
             var opened: [String] = []
             var returnFocus: String?
+            var frames: [String: CGRect] = [:]
         }
-        final class Frames {
-            var byID: [String: CGRect] = [:]
-        }
+        let downArrow = (code: 125, character: NSDownArrowFunctionKey)
+        let returnKey = (code: 36, character: 13)
+        let space = (code: 49, character: 32)
         let rows = [Row(id: "a"), Row(id: "b"), Row(id: "c")]
-
-        func host(_ probe: Probe, rows: [Row], height: CGFloat = 400, frames: Frames = Frames()) -> NSWindow {
+        /// The list in a transparent shell window, given time to show and lay out.
+        func host(_ probe: Probe, rows: [Row], height: CGFloat = 400) -> NSWindow {
             let list = MeetingRowList(
                 label: "Meetings", items: rows,
                 returnFocus: Binding(get: { probe.returnFocus }, set: { probe.returnFocus = $0 })
@@ -15751,89 +14795,68 @@ private final class RecordingOutputVolume: OutputVolumeControlling {
             } row: { row in
                 Text(row.id)
                     .frame(maxWidth: .infinity, minHeight: 42, alignment: .leading)
-                    .onGeometryChange(for: CGRect.self) { $0.frame(in: .global) } action: {
-                        frames.byID[row.id] = $0
-                    }
+                    .onGeometryChange(for: CGRect.self) { $0.frame(in: .global) } action: { probe.frames[row.id] = $0 }
             }
             let window = MainWindowController.makeShellWindow(
                 rootView: list, title: "Selftest", size: NSSize(width: 600, height: height),
                 minimumSize: NSSize(width: 300, height: 150))
             window.alphaValue = 0
             window.orderFrontRegardless()
-            waitUntil(timeout: 0.4) { false }
+            settle(0.4)
             return window
         }
-
-        func press(
-            _ window: NSWindow, key: Int, character: Int, flags: NSEvent.ModifierFlags = [],
-            settle: TimeInterval = 0.2
-        ) {
-            let text = String(UnicodeScalar(UInt32(character)).map(Character.init) ?? " ")
-            guard let event = NSEvent.keyEvent(
-                with: .keyDown, location: .zero, modifierFlags: flags,
-                timestamp: ProcessInfo.processInfo.systemUptime,
-                windowNumber: window.windowNumber, context: nil,
-                characters: text, charactersIgnoringModifiers: text,
-                isARepeat: false, keyCode: UInt16(key)) else {
-                return
-            }
-            window.sendEvent(event)
-            waitUntil(timeout: settle) { false }
+        /// Presses Return or Space and waits for the list to open a meeting.
+        func open(_ window: NSWindow, _ probe: Probe, with key: (code: Int, character: Int)) {
+            let count = probe.opened.count
+            shellPressKey(window, key)
+            waitUntil(timeout: 1) { probe.opened.count > count }
         }
-        let downArrow = (key: 125, character: NSDownArrowFunctionKey)
-        let returnKey = (key: 36, character: 13)
-        let space = (key: 49, character: 32)
-
+        func close(_ window: NSWindow) {
+            window.orderOut(nil)
+            window.close()
+        }
+        // Focus moves with no state to watch, so each ↓ waits a fixed time.
+        func down(_ window: NSWindow, settle wait: TimeInterval = 0.2) {
+            shellPressKey(window, downArrow, flags: [.numericPad, .function])
+            settle(wait)
+        }
         let probe = Probe()
         let window = host(probe, rows: rows)
-        window.selectNextKeyView(nil)
-        waitUntil(timeout: 0.2) { false }
-        press(window, key: returnKey.key, character: returnKey.character)
-        expect(probe.opened == ["a"],
-               "Tab focuses the first meeting and Return opens it (opened \(probe.opened))")
-        press(window, key: downArrow.key, character: downArrow.character, flags: [.numericPad, .function])
-        press(window, key: space.key, character: space.character)
-        expect(probe.opened == ["a", "b"],
-               "↓ focuses the next meeting and Space opens it (opened \(probe.opened))")
-        window.orderOut(nil)
-        window.close()
-
+        shellTabIn(window)
+        open(window, probe, with: returnKey)
+        expect(probe.opened == ["a"], "Tab focuses the first meeting and Return opens it (opened \(probe.opened))")
+        down(window)
+        open(window, probe, with: space)
+        expect(probe.opened == ["a", "b"], "↓ focuses the next meeting and Space opens it (opened \(probe.opened))")
+        close(window)
         let returning = Probe()
         returning.returnFocus = "c"
         let back = host(returning, rows: rows)
-        press(back, key: returnKey.key, character: returnKey.character)
-        expect(returning.opened == ["c"],
-               "the list focuses the meeting just closed (opened \(returning.opened))")
-        expect(returning.returnFocus == nil,
-               "the list clears the focus request once it has used it")
-        back.orderOut(nil)
-        back.close()
-
-        // A list taller than its window: ↓ to the last row scrolls it into
-        // view.
+        open(back, returning, with: returnKey)
+        expect(returning.opened == ["c"], "the list focuses the meeting just closed (opened \(returning.opened))")
+        expect(returning.returnFocus == nil, "the list clears the focus request once it has used it")
+        close(back)
+        // A list taller than its window: ↓ to the last row scrolls it into view.
         let longRows = (0..<40).map { Row(id: "row \($0)") }
         let lastID = longRows[longRows.count - 1].id
         let scrolling = Probe()
-        let frames = Frames()
-        let short = host(scrolling, rows: longRows, height: 200, frames: frames)
+        let short = host(scrolling, rows: longRows, height: 200)
         let visibleHeight = short.contentView?.bounds.height ?? 0
-        expect((frames.byID[lastID]?.minY ?? 0) > visibleHeight,
-               "the last of 40 rows starts below a 200 pt window")
-        short.selectNextKeyView(nil)
-        waitUntil(timeout: 0.2) { false }
-        for _ in 1..<longRows.count {
-            press(short, key: downArrow.key, character: downArrow.character,
-                  flags: [.numericPad, .function], settle: 0.03)
+        func lastVisible() -> Bool {
+            let frame = scrolling.frames[lastID] ?? .zero
+            return frame.minY >= 0 && frame.maxY <= visibleHeight
         }
-        waitUntil(timeout: 0.4) { false }
-        let lastFrame = frames.byID[lastID] ?? .zero
-        expect(lastFrame.minY >= 0 && lastFrame.maxY <= visibleHeight,
-               "↓ to the last row scrolls it into view (frame \(lastFrame), window \(visibleHeight) pt)")
-        press(short, key: returnKey.key, character: returnKey.character)
-        expect(scrolling.opened == [lastID],
-               "↓ walks focus to the last row (opened \(scrolling.opened))")
-        short.orderOut(nil)
-        short.close()
+        expect((scrolling.frames[lastID]?.minY ?? 0) > visibleHeight, "the last of 40 rows starts below a 200 pt window")
+        shellTabIn(short)
+        for _ in 1..<longRows.count {
+            down(short, settle: 0.03)
+        }
+        waitUntil(timeout: 1, lastVisible)
+        expect(lastVisible(),
+               "↓ to the last row scrolls it into view (frame \(scrolling.frames[lastID] ?? .zero), window \(visibleHeight) pt)")
+        open(short, scrolling, with: returnKey)
+        expect(scrolling.opened == [lastID], "↓ walks focus to the last row (opened \(scrolling.opened))")
+        close(short)
     }
 
     /// The sidebar's engine line names the state, not the machinery:
@@ -15848,8 +14871,7 @@ private final class RecordingOutputVolume: OutputVolumeControlling {
         let uvMissing = "uv not found. Install it from https://astral.sh/uv"
         let model = "Loading the speech model…"
         let download = "Downloading the speech model (1.6 GB): 42%"
-        let cases: [(state: EngineSupervisor.State, loading: String?, waited: TimeInterval,
-                     caption: String, detail: String?)] = [
+        let cases: [(state: EngineSupervisor.State, loading: String?, waited: TimeInterval, caption: String, detail: String?)] = [
             (.launching, nil, 0, "Starting…", nil),
             (.connecting, nil, wait - 1, "Starting…", nil),
             (.launching, model, wait * 10, "Loading models…", nil),
@@ -15863,24 +14885,20 @@ private final class RecordingOutputVolume: OutputVolumeControlling {
             (.degraded(uvMissing), model, wait * 10, "Problem", uvMissing),
         ]
         for item in cases {
-            let caption = EngineStatusLine.caption(
-                state: item.state, loading: item.loading, waited: item.waited, version: "9.9.9")
-            let detail = EngineStatusLine.detail(
-                state: item.state, loading: item.loading, waited: item.waited)
+            let caption = EngineStatusLine.caption(state: item.state, loading: item.loading, waited: item.waited, version: "9.9.9")
+            let detail = EngineStatusLine.detail(state: item.state, loading: item.loading, waited: item.waited)
             expect(caption == item.caption && detail == item.detail,
                    "the engine line reads \(item.caption) / \(item.detail ?? "no detail") (\(item.state), "
-                   + "loading \(item.loading ?? "none"), waited \(Int(item.waited)) s; "
-                   + "got \(caption) / \(detail ?? "no detail"))")
+                       + "loading \(item.loading ?? "none"), waited \(Int(item.waited)) s; "
+                       + "got \(caption) / \(detail ?? "no detail"))")
         }
     }
 
     private static func testEngineCrashOwnership() {
         let supervisor = EngineSupervisor()
-        expect(!supervisor.crashOwnedProcessForSelftest(),
-               "crash harness refuses a supervisor with no owned child")
+        expect(!supervisor.crashOwnedProcessForSelftest(), "crash harness refuses a supervisor with no owned child")
         supervisor.simulateSpawn(firstBootstrap: false, engineRefreshed: false)
-        expect(!supervisor.crashOwnedProcessForSelftest(),
-               "launching state alone never authorizes a process-group kill")
+        expect(!supervisor.crashOwnedProcessForSelftest(), "launching state alone never authorizes a process-group kill")
     }
 
     /// An update keeps the venv: uv may need longer than startupWait to sync.
@@ -15894,32 +14912,23 @@ private final class RecordingOutputVolume: OutputVolumeControlling {
             model.refresh(now: pastWait)
             return (supervisor, model.caption)
         }
-
         let (updated, updating) = caption(firstBootstrap: false, engineRefreshed: true)
-        expect(updating == "Updating engine…",
-               "an updated engine's start reads Updating engine… past startupWait (got \(updating))")
-
+        expect(updating == "Updating engine…", "an updated engine's start reads Updating engine… past startupWait (got \(updating))")
         // First run keeps its setup message, which the line calls loading.
-        let (_, firstRun) = caption(firstBootstrap: true, engineRefreshed: true)
-        expect(firstRun == "Loading models…",
-               "a first-run start reads Loading models… past startupWait (got \(firstRun))")
-
-        // No update and no report: still a stall.
-        let (_, quiet) = caption(firstBootstrap: false, engineRefreshed: false)
+        let firstRun = caption(firstBootstrap: true, engineRefreshed: true).1
+        expect(firstRun == "Loading models…", "a first-run start reads Loading models… past startupWait (got \(firstRun))")
+        let quiet = caption(firstBootstrap: false, engineRefreshed: false).1
         expect(quiet == "Problem", "a quiet start without an update reads as a problem (got \(quiet))")
-
         // Ready ends the update, so a later respawn is a plain start again.
         updated.engineClient(updated.client, didReceive: .ready(setupComplete: false, sttModel: nil))
         updated.simulateSpawn(firstBootstrap: false, engineRefreshed: false)
         expect(updated.loadingStatus == nil,
-               "a respawn after the updated engine was ready shows no update status "
-               + "(got \(updated.loadingStatus ?? "none"))")
+               "a respawn after the updated engine was ready shows no update status (got \(updated.loadingStatus ?? "none"))")
     }
 
-    /// A crash takes a ready engine to degraded with no loading or status
-    /// reply, so the supervisor posts its state change and the line leaves
-    /// "Ready" for the reason at once, without polling.
-    /// Poll only while disconnected; an EOF re-arms external-engine recovery.
+    /// Poll only while disconnected; an EOF re-arms external-engine
+    /// recovery. The reconnect timer fires every 0.5 s, so a 0.7 s wait
+    /// shows whether it polls.
     private static func testEngineReconnectPolling() {
         var attempts = 0
         var connected = false
@@ -15934,27 +14943,21 @@ private final class RecordingOutputVolume: OutputVolumeControlling {
         defer { supervisor.stop() }
         // Inspect the timer only in the test; production state stays private.
         func pollIsArmed() -> Bool {
-            let timer = Mirror(reflecting: supervisor).children.first {
-                $0.label == "connectTimer"
-            }?.value as? Timer
-            return timer?.isValid == true
+            (Mirror(reflecting: supervisor).children.first { $0.label == "connectTimer" }?.value as? Timer)?.isValid == true
         }
         supervisor.start()
         expect(attempts == 1, "connection attempts immediately on start")
         expect(!pollIsArmed(), "connected engine disarms its reconnect timer")
         waitUntil(timeout: 0.7) { attempts > 1 }
         expect(attempts == 1, "connected engine makes no repeat connection attempts")
-
         // EOF must resume retries even when no owned Process can report exit.
         connected = false
         accepts = false
         supervisor.engineClientDidDisconnect(supervisor.client)
         expect(attempts == 2, "external EOF attempts reconnect immediately")
-        expect(waitUntil(timeout: 0.7) { attempts > 2 },
-               "failed reconnect continues probing")
+        expect(waitUntil(timeout: 0.7) { attempts > 2 }, "failed reconnect continues probing")
         accepts = true
-        expect(waitUntil(timeout: 0.7) { connected },
-               "reconnect picks up a replacement engine")
+        expect(waitUntil(timeout: 0.7) { connected }, "reconnect picks up a replacement engine")
         expect(!pollIsArmed(), "successful reconnect disarms its timer")
         let afterReconnect = attempts
         waitUntil(timeout: 0.7) { attempts > afterReconnect }
@@ -15967,110 +14970,78 @@ private final class RecordingOutputVolume: OutputVolumeControlling {
 
     /// Byte retention also covers a child that emits no newlines at all.
     private static func testEngineLogBounds() {
-        let directory = FileManager.default.temporaryDirectory
-            .appendingPathComponent("velora-engine-log-\(UUID().uuidString)")
-        try! FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
-        defer { try? FileManager.default.removeItem(at: directory) }
-        let url = directory.appendingPathComponent("engine.log")
+        let directory = scratchDirectory("engine-log")
+        func logging(_ name: String, max: Int) -> (EngineSupervisor, URL) {
+            let url = directory.appendingPathComponent(name)
+            return (EngineSupervisor.forSelftest(commandSink: { _ in }, readyOverride: { true }, restartSink: {},
+                                                 logURL: url, logMaxBytes: max), url)
+        }
+        func contents(_ url: URL) -> Data? { try? Data(contentsOf: url) }
+        func run(_ supervisor: EngineSupervisor, _ script: String) -> Process {
+            let process = Process()
+            process.executableURL = URL(fileURLWithPath: "/bin/sh")
+            process.arguments = ["-c", script]
+            supervisor.simulateSpawn(firstBootstrap: false, engineRefreshed: false, process: process)
+            try! process.run()
+            return process
+        }
         let capacity = 64
-        let supervisor = EngineSupervisor.forSelftest(
-            commandSink: { _ in }, readyOverride: { true }, restartSink: {},
-            logURL: url, logMaxBytes: capacity)
+        let (supervisor, url) = logging("engine.log", max: capacity)
         defer { supervisor.stop() }
         let first = Data(repeating: 65, count: capacity)
         let second = Data(repeating: 66, count: capacity)
         let tail = Data("crash-tail".utf8)
         supervisor.simulateSpawn(firstBootstrap: false, engineRefreshed: false, output: first)
         supervisor.simulateSpawn(firstBootstrap: false, engineRefreshed: false, output: second + tail)
-        expect((try? Data(contentsOf: url)) == tail,
-               "active engine log retains newest tail after oversized output")
-        expect((try? Data(contentsOf: url.appendingPathExtension("1"))) == second,
-               "previous engine log retains one bounded preceding chunk")
-
+        expect(contents(url) == tail, "active engine log retains newest tail after oversized output")
+        expect(contents(url.appendingPathExtension("1")) == second, "previous engine log retains one bounded preceding chunk")
         // A final stderr write is drained even when the process exits immediately.
-        let process = Process()
-        process.executableURL = URL(fileURLWithPath: "/bin/sh")
-        process.arguments = ["-c", "printf stdout; printf stderr >&2"]
-        supervisor.simulateSpawn(firstBootstrap: false, engineRefreshed: false, process: process)
-        try! process.run()
+        let process = run(supervisor, "printf stdout; printf stderr >&2")
         expect(waitUntil(timeout: 2) { !process.isRunning }, "log child exits")
-        expect(waitUntil(timeout: 2) {
-            (try? Data(contentsOf: url)) == tail + Data("stdoutstderr".utf8)
-        }, "pipe preserves terminal stdout and stderr")
-
+        expect(waitUntil(timeout: 2) { contents(url) == tail + Data("stdoutstderr".utf8) },
+               "pipe preserves terminal stdout and stderr")
         // Existing oversized files retain their newest bytes on upgrade.
         let oldURL = directory.appendingPathComponent("old.log")
         let oldOutput = first + second + tail
         try! oldOutput.write(to: oldURL)
         try! oldOutput.write(to: oldURL.appendingPathExtension("1"))
-        let upgraded = EngineSupervisor.forSelftest(
-            commandSink: { _ in }, readyOverride: { true }, restartSink: {},
-            logURL: oldURL, logMaxBytes: capacity)
+        let upgraded = logging("old.log", max: capacity).0
         defer { upgraded.stop() }
         for file in [oldURL, oldURL.appendingPathExtension("1")] {
-            expect((try? Data(contentsOf: file)) == oldOutput.suffix(capacity),
-                   "upgrade bounds existing log while retaining its tail")
+            expect(contents(file) == oldOutput.suffix(capacity), "upgrade bounds existing log while retaining its tail")
         }
-
         // Pipe pressure cannot strand a child that writes a large line.
-        let largeURL = directory.appendingPathComponent("large.log")
         let pipeCapacity = 32_768
-        let large = EngineSupervisor.forSelftest(
-            commandSink: { _ in }, readyOverride: { true }, restartSink: {},
-            logURL: largeURL, logMaxBytes: pipeCapacity)
+        let (large, largeURL) = logging("large.log", max: pipeCapacity)
         defer { large.stop() }
-        let verbose = Process()
-        verbose.executableURL = URL(fileURLWithPath: "/bin/sh")
-        verbose.arguments = ["-c", "/bin/dd if=/dev/zero bs=\(pipeCapacity) count=8 2>/dev/null; printf large-tail >&2"]
-        large.simulateSpawn(firstBootstrap: false, engineRefreshed: false, process: verbose)
-        try! verbose.run()
-        expect(waitUntil(timeout: 2) { !verbose.isRunning },
-               "continuous pipe drain lets a verbose child exit")
-        expect(waitUntil(timeout: 2) {
-            (try? Data(contentsOf: largeURL)) == Data("large-tail".utf8)
-        }, "oversized pipe output preserves the final tail")
-        expect((try? Data(contentsOf: largeURL.appendingPathExtension("1")))?.count == pipeCapacity,
+        let verbose = run(large, "/bin/dd if=/dev/zero bs=\(pipeCapacity) count=8 2>/dev/null; printf large-tail >&2")
+        expect(waitUntil(timeout: 2) { !verbose.isRunning }, "continuous pipe drain lets a verbose child exit")
+        expect(waitUntil(timeout: 2) { contents(largeURL) == Data("large-tail".utf8) },
+               "oversized pipe output preserves the final tail")
+        expect(contents(largeURL.appendingPathExtension("1"))?.count == pipeCapacity,
                "oversized pipe output keeps its predecessor bounded")
-
         // Quit keeps the child's shutdown diagnostic before closing its pipe.
-        let quitting = Process()
-        quitting.executableURL = URL(fileURLWithPath: "/bin/sh")
-        quitting.arguments = ["-c", "trap 'printf term-tail; exit 0' TERM; printf ready; while :; do sleep 0.1; done"]
-        large.simulateSpawn(firstBootstrap: false, engineRefreshed: false, process: quitting)
-        try! quitting.run()
-        expect(waitUntil(timeout: 2) {
-            (try? Data(contentsOf: largeURL))?.suffix(5) == Data("ready".utf8)
-        }, "shutdown fixture starts before termination")
+        let quitting = run(large, "trap 'printf term-tail; exit 0' TERM; printf ready; while :; do sleep 0.1; done")
+        expect(waitUntil(timeout: 2) { contents(largeURL)?.suffix(5) == Data("ready".utf8) },
+               "shutdown fixture starts before termination")
         large.stop()
         // The shell can emit its own signal diagnostic between these markers.
-        let shutdownData = (try? Data(contentsOf: largeURL)) ?? Data()
-        let shutdownPrefix = Data("large-tailready".utf8)
+        let shutdownData = contents(largeURL) ?? Data()
         let shutdownTail = Data("term-tail".utf8)
-        expect(shutdownData.starts(with: shutdownPrefix)
-               && shutdownData.suffix(shutdownTail.count) == shutdownTail
-               && quitting.terminationStatus == EXIT_SUCCESS,
+        expect(shutdownData.starts(with: Data("large-tailready".utf8))
+                   && shutdownData.suffix(shutdownTail.count) == shutdownTail && quitting.terminationStatus == EXIT_SUCCESS,
                "quit drains terminal output before closing the pipe")
-
         // Rotation keeps UTF-8 scalars intact even when separate reads split one.
         let prefix = Data(repeating: 65, count: capacity - 1)
         for (index, scalar) in ["é", "🍃"].enumerated() {
             let encoded = Data(scalar.utf8)
             for split in [false, true] {
-                let unicodeURL = directory.appendingPathComponent("unicode-\(index)-\(split).log")
-                let unicode = EngineSupervisor.forSelftest(
-                    commandSink: { _ in }, readyOverride: { true }, restartSink: {},
-                    logURL: unicodeURL, logMaxBytes: capacity)
-                if split {
-                    unicode.simulateSpawn(firstBootstrap: false, engineRefreshed: false,
-                                          output: prefix + encoded.prefix(1))
-                    unicode.simulateSpawn(firstBootstrap: false, engineRefreshed: false,
-                                          output: Data(encoded.dropFirst()))
-                } else {
-                    unicode.simulateSpawn(firstBootstrap: false, engineRefreshed: false,
-                                          output: prefix + encoded)
+                let (unicode, unicodeURL) = logging("unicode-\(index)-\(split).log", max: capacity)
+                let outputs = split ? [prefix + encoded.prefix(1), Data(encoded.dropFirst())] : [prefix + encoded]
+                for output in outputs {
+                    unicode.simulateSpawn(firstBootstrap: false, engineRefreshed: false, output: output)
                 }
-                expect((try? Data(contentsOf: unicodeURL)) == encoded
-                       && (try? Data(contentsOf: unicodeURL.appendingPathExtension("1"))) == prefix,
+                expect(contents(unicodeURL) == encoded && contents(unicodeURL.appendingPathExtension("1")) == prefix,
                        "rotation preserves complete \(scalar) across split=\(split)")
                 unicode.stop()
             }
@@ -16078,14 +15049,14 @@ private final class RecordingOutputVolume: OutputVolumeControlling {
         let unicodeOld = directory.appendingPathComponent("unicode-old.log")
         let alignedTail = Data(repeating: 90, count: capacity - 1)
         try! (prefix + Data("é".utf8) + alignedTail).write(to: unicodeOld)
-        let unicodeUpgrade = EngineSupervisor.forSelftest(
-            commandSink: { _ in }, readyOverride: { true }, restartSink: {},
-            logURL: unicodeOld, logMaxBytes: capacity)
-        expect((try? Data(contentsOf: unicodeOld)) == alignedTail,
-               "upgrade skips a leading partial UTF-8 scalar")
+        let unicodeUpgrade = logging("unicode-old.log", max: capacity).0
+        expect(contents(unicodeOld) == alignedTail, "upgrade skips a leading partial UTF-8 scalar")
         unicodeUpgrade.stop()
     }
 
+    /// A crash takes a ready engine to degraded with no loading or status
+    /// reply, so the supervisor posts its state change and the line leaves
+    /// "Ready" for the reason at once, without polling.
     private static func testEngineStatusFollowsState() {
         let supervisor = EngineSupervisor()
         let model = EngineStatusModel(supervisor: supervisor, version: "9.9.9")
@@ -16096,18 +15067,15 @@ private final class RecordingOutputVolume: OutputVolumeControlling {
             posted.append((note.object as? EngineSupervisor)?.state ?? .stopped)
         }
         defer { NotificationCenter.default.removeObserver(observer) }
-
         // Past the old one-second poll, so a poll can't pass for the post.
         let settle: TimeInterval = 1.5
         supervisor.simulateState(.ready)
         waitUntil(timeout: settle) { model.caption == "Ready · 9.9.9" }
         expect(model.caption == "Ready · 9.9.9", "the line reads Ready once ready (got \(model.caption))")
-
         let reason = "Engine stopped (status 9). Restarting in 2s"
         supervisor.simulateState(.degraded(reason))
         waitUntil(timeout: settle) { model.detail == reason }
-        expect(posted == [.ready, .degraded(reason)],
-               "ready → degraded posts veloraEngineStateChanged (got \(posted))")
+        expect(posted == [.ready, .degraded(reason)], "ready → degraded posts veloraEngineStateChanged (got \(posted))")
         expect(model.caption == "Problem" && model.detail == reason && model.state == .degraded(reason),
                "a crash after ready turns the line to a Problem with the reason (got \(model.caption) / \(model.detail ?? "none"))")
     }
@@ -16117,20 +15085,11 @@ private final class RecordingOutputVolume: OutputVolumeControlling {
     /// instead of a selection no row matches.
     private static func testHomeMicrophoneChooser() {
         let devices = [AudioInputDevices.Device(uid: "usb", name: "Studio Mic", id: 1)]
-        expect(HomeMicrophone.value(selected: nil, devices: devices) == "System Default",
-               "no chosen mic reads System Default")
-        expect(HomeMicrophone.value(selected: "usb", devices: devices) == "Studio Mic",
-               "a connected chosen mic reads its name")
-        expect(HomeMicrophone.unplugged(selected: "usb", devices: devices) == nil,
-               "a connected chosen mic needs no extra row")
-        expect(HomeMicrophone.unplugged(selected: nil, devices: devices) == nil,
-               "System Default needs no extra row")
-
-        let value = HomeMicrophone.value(selected: "gone", devices: devices)
-        expect(value == "Microphone Not Connected",
-               "an unplugged chosen mic reads Microphone Not Connected (got \(value))")
-        expect(HomeMicrophone.unplugged(selected: "gone", devices: devices) == "gone",
-               "an unplugged chosen mic keeps a row tagged with its id, so the menu checks it")
+        let values: [(String?, String)] = [(nil, "System Default"), ("usb", "Studio Mic"), ("gone", "Microphone Not Connected")]
+        expectTable("the chooser reads the chosen mic", values) { HomeMicrophone.value(selected: $0, devices: devices) }
+        // Only an unplugged chosen mic keeps a row tagged with its id, so the menu checks it.
+        let extraRows: [(String?, String?)] = [("usb", nil), (nil, nil), ("gone", "gone")]
+        expectTable("the chooser's extra unplugged row", extraRows) { HomeMicrophone.unplugged(selected: $0, devices: devices) }
     }
 
     /// Home's microphone rows select through the chooser's own binding:
@@ -16141,12 +15100,9 @@ private final class RecordingOutputVolume: OutputVolumeControlling {
         typealias Row = HomeMicrophoneRows.Row
         expect(HomeMicrophoneRows.systemDefault == Row(title: "System Default", uid: nil),
                "the first row is System Default, selecting no microphone id")
-
         let unpluggedRows = HomeMicrophoneRows.choices(selected: "usb-gone", devices: [builtin])
-        expect(unpluggedRows == [
-                   Row(title: "MacBook Pro Microphone", uid: "builtin"),
-                   Row(title: HomeMicrophone.unpluggedRowTitle, uid: "usb-gone"),
-               ],
+        expect(unpluggedRows == [Row(title: "MacBook Pro Microphone", uid: "builtin"),
+                                 Row(title: HomeMicrophone.unpluggedRowTitle, uid: "usb-gone")],
                "an unplugged chosen mic keeps its own row after the connected ones (got \(unpluggedRows))")
         let connectedRows = HomeMicrophoneRows.choices(selected: "builtin", devices: [builtin])
         expect(connectedRows == [Row(title: "MacBook Pro Microphone", uid: "builtin")],
@@ -16174,40 +15130,31 @@ private final class RecordingOutputVolume: OutputVolumeControlling {
         // warning names the layout's own key.
         if let azerty = keyboardLayoutData(id: "com.apple.keylayout.French") {
             let azertyPane = commandHotkey(18).conflictWarning(layoutData: azerty)
-            expect(azertyPane != nil,
-                   "on AZERTY a ⌘1 shortcut warns as ⌘1, not ⌘& (got \(String(describing: azertyPane)))")
+            expect(azertyPane != nil, "on AZERTY a ⌘1 shortcut warns as ⌘1, not ⌘& (got \(String(describing: azertyPane)))")
             let kVKANSIQ: Int64 = 12
-            expect(Hotkey(keyCode: kVKANSIQ, modifiers: 0, isModifierOnly: false)
-                       .conflictWarning(layoutData: azerty)
-                       != nil,
+            expect(Hotkey(keyCode: kVKANSIQ, modifiers: 0, isModifierOnly: false).conflictWarning(layoutData: azerty) != nil,
                    "on AZERTY a bare typing-key warning names the key AZERTY types there")
         } else {
             print("  skip: AZERTY warning checks (French layout not installed)")
         }
         let kVKANSI7: Int64 = 26
-        expect(commandHotkey(kVKANSI7).conflictWarning == nil,
-               "⌘7 opens no pane, so it carries no warning")
-
-        // An armed recorder: bare Esc and Return cancel; anything else records.
-        expect(HotkeyRecorderView.captureOutcome(keyCode: 36, modifiers: 0) == .cancel,
-               "a bare Return cancels the recorder like Esc instead of recording ↩")
-        expect(HotkeyRecorderView.captureOutcome(keyCode: 53, modifiers: 0) == .cancel,
-               "a bare Esc cancels the recorder")
+        expect(commandHotkey(kVKANSI7).conflictWarning == nil, "⌘7 opens no pane, so it carries no warning")
+        // An armed recorder: bare Esc, Return and keypad Enter cancel; anything else records.
         let kVKANSIKeypadEnter: Int64 = 76
-        expect(HotkeyRecorderView.captureOutcome(keyCode: kVKANSIKeypadEnter, modifiers: 0) == .cancel,
-               "a bare keypad Enter cancels the recorder like Return")
-        expect(HotkeyRecorderView.captureOutcome(
-                   keyCode: 36, modifiers: CGEventFlags.maskCommand.rawValue)
-                   == .record(commandHotkey(36)),
-               "⌘Return is still a recordable shortcut")
+        let outcomes: [((keyCode: Int64, modifiers: UInt64), HotkeyRecorderView.CaptureOutcome)] = [
+            ((36, 0), .cancel), ((53, 0), .cancel), ((kVKANSIKeypadEnter, 0), .cancel),
+            ((36, CGEventFlags.maskCommand.rawValue), .record(commandHotkey(36))),
+        ]
+        expectTable("the armed recorder's outcome", outcomes) {
+            HotkeyRecorderView.captureOutcome(keyCode: $0.keyCode, modifiers: $0.modifiers)
+        }
     }
 
     /// An installed keyboard layout's key map, enabled or not, without
     /// switching the owner's input source. Nil when it isn't installed.
     private static func keyboardLayoutData(id: String) -> Data? {
         let filter = [kTISPropertyInputSourceID as String: id] as CFDictionary
-        guard let sources = TISCreateInputSourceList(filter, true)?.takeRetainedValue()
-                as? [TISInputSource],
+        guard let sources = TISCreateInputSourceList(filter, true)?.takeRetainedValue() as? [TISInputSource],
               let source = sources.first,
               let layout = TISGetInputSourceProperty(source, kTISPropertyUnicodeKeyLayoutData)
         else { return nil }
