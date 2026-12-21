@@ -25,6 +25,8 @@ extension Selftest {
         testRuleOfferLedger()
         testRuleWriter()
         testRetryReplaceVerdict()
+        testRetryNeverReplacesAnotherOccurrence()
+        testModeAutoSendFollowsTheFinalMode()
         testContextCapturePolicy()
         testClipboardFreshnessIgnoresOwnWrites()
         testCapsuleEdgesAreClean()
@@ -631,22 +633,24 @@ extension Selftest {
     // MARK: - Retry
 
     private static func testRetryReplaceVerdict() {
+        // The range is where the text went in, read at insert time.
         func verdict(
             _ value: String?, inserted: String = "hello there", same: Bool = true,
-            front: String? = "com.app", target: String? = "com.app"
+            front: String? = "com.app", target: String? = "com.app", at location: Int? = 0
         ) -> InsertedSpan.Verdict {
             InsertedSpan.verdict(
                 targetBundleID: target, frontBundleID: front, sameField: same,
-                fieldValue: value, inserted: inserted)
+                fieldValue: value, inserted: inserted,
+                anchor: location.map { NSRange(location: $0, length: (inserted as NSString).length) })
         }
         expect(verdict("hello there") == .replace(NSRange(location: 0, length: 11)),
                "a field holding exactly the inserted text is replaced")
-        expect(verdict("Dear Sam, hello there. Thanks") == .replace(NSRange(location: 10, length: 11)),
-               "the inserted text is found inside a longer field")
-        expect(verdict("😀 hello there") == .replace(NSRange(location: 3, length: 11)),
+        expect(verdict("Dear Sam, hello there. Thanks", at: 10) == .replace(NSRange(location: 10, length: 11)),
+               "the inserted text is replaced where it went in, inside a longer field")
+        expect(verdict("😀 hello there", at: 3) == .replace(NSRange(location: 3, length: 11)),
                "the range counts UTF-16 units")
-        expect(verdict("hello there, hello there") == .copy(.ambiguous),
-               "text that appears twice is not guessed at")
+        expect(verdict("hello there, hello there", at: 13) == .replace(NSRange(location: 13, length: 11)),
+               "with the same words twice, only the inserted ones are replaced")
         expect(verdict("hello thre") == .copy(.fieldChanged),
                "text the user has edited is not replaced")
         expect(verdict("") == .copy(.fieldChanged), "an emptied field is not replaced")
@@ -667,6 +671,102 @@ extension Selftest {
         expect(window.isOpen(at: now) && window.isOpen(at: now.addingTimeInterval(4.9))
                && !window.isOpen(at: now.addingTimeInterval(5.1)),
                "the Retry window lasts five seconds")
+    }
+
+    /// Codex review, High: Retry searched the whole field for the inserted
+    /// words, so deleting them while Retry ran let it overwrite the same
+    /// words somewhere else in the document.
+    private static func testRetryNeverReplacesAnotherOccurrence() {
+        let inserted = "see you at five"
+        let length = (inserted as NSString).length
+        func verdict(_ value: String, anchor: NSRange?) -> InsertedSpan.Verdict {
+            InsertedSpan.verdict(
+                targetBundleID: "com.app", frontBundleID: "com.app", sameField: true,
+                fieldValue: value, inserted: inserted, anchor: anchor)
+        }
+        // The document already said it once; the dictation added it at the end.
+        let before = "Notes: see you at five. Reply: "
+        let after = before + inserted
+        let anchor = InsertedSpan.anchor(
+            fieldValue: after, caret: NSRange(location: (after as NSString).length, length: 0),
+            inserted: inserted)
+        expect(anchor == NSRange(location: (before as NSString).length, length: length),
+               "the text that ends at the caret is the insertion, not the earlier same words (got \(String(describing: anchor)))")
+        expect(verdict(after, anchor: anchor) == .replace(anchor!),
+               "untouched, the insertion is replaced where it went in")
+        // The user deletes the dictated words while Retry runs.
+        expect(verdict(before, anchor: anchor) == .copy(.fieldChanged),
+               "after the insertion is deleted, the earlier same words are never replaced")
+        // …or types ahead of it, so everything moved.
+        expect(verdict("PS. " + after, anchor: anchor) == .copy(.fieldChanged),
+               "text that moved is not chased")
+        expect(verdict(after, anchor: nil) == .copy(.unanchored),
+               "with no recorded place, the field is not searched at all")
+        expect(verdict(after, anchor: NSRange(location: 0, length: length + 3)) == .copy(.fieldChanged)
+               && verdict(after, anchor: NSRange(location: 400, length: length)) == .copy(.fieldChanged),
+               "a range of the wrong size or past the end replaces nothing")
+
+        // Where the insertion is, read at insert time.
+        func anchorOf(_ value: String?, caret: Int?, _ text: String = inserted) -> NSRange? {
+            InsertedSpan.anchor(
+                fieldValue: value, caret: caret.map { NSRange(location: $0, length: 0) }, inserted: text)
+        }
+        expect(anchorOf("x " + inserted + " ", caret: length + 3) == NSRange(location: 2, length: length),
+               "a space typed after the insertion still ends it at the caret")
+        expect(anchorOf("x " + inserted, caret: nil) == NSRange(location: 2, length: length),
+               "with no caret, a single occurrence is the insertion")
+        expect(anchorOf(inserted + " and " + inserted, caret: nil) == nil,
+               "with no caret and the words twice, the place is unknown")
+        expect(anchorOf(inserted + " and more", caret: (inserted + " and more" as NSString).length)
+               == NSRange(location: 0, length: length),
+               "a caret that is not at the insertion falls back to the single occurrence")
+        expect(anchorOf(inserted + " x " + inserted + " tail", caret: (inserted + " x " + inserted + " tail" as NSString).length) == nil,
+               "a caret elsewhere and the words twice: unknown")
+        expect(anchorOf(nil, caret: 0) == nil && anchorOf("anything", caret: 0, "") == nil
+               && anchorOf("no such words", caret: 3) == nil,
+               "an unreadable field, nothing inserted, or text not there: unknown")
+    }
+
+    /// Codex review, High: a take started in an auto-send mode and switched
+    /// back to the app's own mode still pressed Send.
+    private static func testModeAutoSendFollowsTheFinalMode() {
+        let modes = [
+            ModeChoice(name: "Default"),
+            ModeChoice(name: "Chat", autoSend: true),
+            ModeChoice(name: "Note"),
+        ]
+        func choice(_ name: String?) -> ModeChoice? {
+            modes.first { $0.name.caseInsensitiveCompare(name ?? "") == .orderedSame }
+        }
+        var state = ModeSwitchState()
+        state.autoMode = "Default"
+        expect(state.stopMode == nil, "a take nobody named leaves the mode to the engine")
+        expect(state.modeAutoSends(reported: "Chat", choice: choice),
+               "an app that resolves to an auto-send mode on its own still sends")
+        expect(!state.modeAutoSends(reported: "Note", choice: choice)
+               && !state.modeAutoSends(reported: nil, choice: choice)
+               && !state.modeAutoSends(reported: "Gone", choice: choice),
+               "a mode without auto-send, no mode, or an unknown one never sends")
+
+        // Started in Chat by its shortcut.
+        state.override = "Chat"
+        state.named = true
+        expect(state.stopMode == "Chat" && state.modeAutoSends(reported: "chat", choice: choice),
+               "a take that ends in the auto-send mode it was started in sends")
+        // Switched back to the app's own mode before stopping.
+        state.override = nil
+        expect(state.stopMode == "Default",
+               "stop names the app's own mode once the take was named, so the engine drops Chat")
+        expect(!state.modeAutoSends(reported: "Chat", choice: choice),
+               "a final the engine still ran in Chat does not send after switching away")
+        expect(!state.modeAutoSends(reported: "Default", choice: choice),
+               "…and the mode it ended in does not auto-send")
+        // Switched from a plain mode to the auto-send one: that is the final mode.
+        state.override = "Chat"
+        expect(state.modeAutoSends(reported: "Chat", choice: choice),
+               "switching to an auto-send mode sends, as picked")
+        state.endTake()
+        expect(!state.named && state.stopMode == nil, "the next take starts unnamed")
     }
 
     // MARK: - Context
@@ -1150,7 +1250,8 @@ extension Selftest {
     /// Takes one take through the real controller and returns what happened,
     /// in order: engine commands, capture, and cues.
     private static func runOrderedTake(
-        soundsOn: Bool, pickAfterStart: Bool = false
+        soundsOn: Bool, pickAfterStart: Bool = false, startIn: ModeChoice? = nil,
+        backToAuto: Bool = false
     ) -> (events: [String], commands: [[String: Any]]) {
         let directory = scratchDirectory("order")
         defer { try? FileManager.default.removeItem(at: directory) }
@@ -1162,9 +1263,10 @@ extension Selftest {
         let supervisor = EngineSupervisor.forSelftest(
             commandSink: { commands.append($0); events.append("cmd:\($0["cmd"] as? String ?? "?")") },
             readyOverride: { true }, restartSink: {})
+        let hud = HUDPanel(pillEnabled: { false })
         let controller = DictationController(
             supervisor: supervisor, contextTracker: AppContextTracker(),
-            hud: HUDPanel(pillEnabled: { false }),
+            hud: hud,
             history: HistoryStore(url: directory.appendingPathComponent("history.sqlite3")),
             sounds: sounds,
             dictionary: DictionaryRepository(
@@ -1182,6 +1284,8 @@ extension Selftest {
                 postToggle: { false }, schedule: { _, _ in }),
             audioMuffle: UnavailableAudioMuffleController(),
             micAuthorized: { true }, secureInputActive: { false }, recordingLimit: { 3_600 })
+        // A mode picked on the idle pill: the next take starts in it.
+        if let startIn { hud.model.onStripPick?(startIn.id) }
         controller.hotkeyDown()
         guard let started = source.starts.first, let feed = source.buffers.first else {
             return (events, commands)
@@ -1206,6 +1310,17 @@ extension Selftest {
                 pickedMode = order[index].name
             }
         }
+        if backToAuto {
+            // Back to the mode this app gets on its own.
+            let context = commands.last { $0["cmd"] as? String == "start" }?["context"] as? [String: Any]
+            let auto = ModeRuleStore.shared.resolve(bundleID: context?["bundle_id"] as? String)?.mode.name
+            let order = ModeRuleStore.shared.switchOrder
+            if let index = order.firstIndex(where: {
+                $0.name.caseInsensitiveCompare(auto ?? "") == .orderedSame }), index < 9 {
+                controller.modeSwitchKey(.digit(index + 1))
+                autoMode = order[index].name
+            }
+        }
         controller.hotkeyUp()           // a tap locks the take on…
         controller.hotkeyDown()         // …and the next press ends it
         _ = waitUntil(timeout: 2) { events.contains("cmd:stop") }
@@ -1215,6 +1330,30 @@ extension Selftest {
     }
 
     private static var pickedMode: String?
+    private static var autoMode: String?
+
+    /// Codex review, High: a take started in a picked mode and switched back
+    /// to the app's own mode sent no mode on `stop`, so the engine kept the
+    /// mode from `start` (and its auto-send).
+    private static func testSwitchBackToAutoRidesOnStop() {
+        // One of the first two modes is not the mode this app gets on its own.
+        for candidate in ModeRuleStore.shared.switchOrder.prefix(2) {
+            autoMode = nil
+            let take = runOrderedTake(soundsOn: false, startIn: candidate, backToAuto: true)
+            let start = take.commands.first { $0["cmd"] as? String == "start" }
+            guard let startedIn = (start?["context"] as? [String: Any])?["mode"] as? String else {
+                continue  // the candidate was the app's own mode: no pick
+            }
+            expect(startedIn == candidate.name, "the take starts in the picked mode")
+            let stop = take.commands.last { $0["cmd"] as? String == "stop" }
+            expect(autoMode != nil && autoMode != startedIn,
+                   "the app's own mode is another mode (got \(String(describing: autoMode)))")
+            expect(stop?["mode"] as? String == autoMode,
+                   "switching back sends the app's own mode on stop, replacing the one from start (got \(String(describing: stop?["mode"])))")
+            return
+        }
+        expect(false, "the packaged modes give a mode other than the app's own to start in")
+    }
 
     /// A mode chosen while the key is held rides on `stop`, once; a take with
     /// no choice sends no mode at all, so the engine resolves it as always.
@@ -1239,6 +1378,7 @@ extension Selftest {
 
     private static func testReleaseCueOrder() {
         testModePickRidesOnStop()
+        testSwitchBackToAutoRidesOnStop()
         let events = runOrderedTake(soundsOn: true).events
         func index(_ name: String) -> Int? { events.firstIndex(of: name) }
         expect(index("cmd:warm") != nil && index("cmd:start") != nil && index("capture.start") != nil,

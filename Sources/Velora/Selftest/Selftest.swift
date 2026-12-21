@@ -19402,6 +19402,37 @@ private final class RecordingOutputVolume: OutputVolumeControlling {
             expect(!store.updateFinal(expected: original, final: "ABA stale editor"),
                    "equal final text after undo does not revive a stale record revision")
             expect(!store.undoFinal(expected: corrected), "an older Undo cannot reverse later work")
+
+            // Codex review, High: a Retry that returned nothing overwrote the
+            // saved transcript and its undo before saying so.
+            expect(store.updateFinal(expected: restored, final: "Call Velora now."), "a second correction saves")
+            guard let kept = store.record(id: original.id) else { return }
+            for wordless in ["", "   ", "\n\t "] {
+                expect(!store.updateAfterReprocess(
+                           id: original.id, raw: "", final: wordless, mode: "Note",
+                           sttMs: 1, cleanupMs: 1, cleanupApplied: false, cleanupWallMs: nil),
+                       "a reprocess that returned nothing is refused")
+            }
+            let after = store.record(id: original.id)
+            expect(after?.raw == kept.raw && after?.final == kept.final && after?.mode == kept.mode
+                   && after?.previousFinal == kept.previousFinal
+                   && after?.transcriptRevision == kept.transcriptRevision,
+                   "…and the row keeps its raw words, final words, mode and undo")
+            store.insert(dictation(daysAgo: 0, words: 0, raw: "", final: "", session: "interrupted-row"))
+            if let blank = store.recent(limit: 5).first(where: { $0.sessionID == "interrupted-row" }) {
+                expect(store.updateAfterReprocess(
+                           id: blank.id, raw: "", final: "", mode: nil,
+                           sttMs: 1, cleanupMs: 0, cleanupApplied: false, cleanupWallMs: nil),
+                       "a row that never had words can still be settled as empty")
+                store.delete(id: blank.id)
+            } else {
+                expect(false, "an empty row is stored for the interrupted case")
+            }
+            expect(store.updateAfterReprocess(
+                       id: original.id, raw: "call velora", final: "Call Velora.", mode: "Note",
+                       sttMs: 1, cleanupMs: 1, cleanupApplied: true, cleanupWallMs: nil)
+                   && store.record(id: original.id)?.final == "Call Velora.",
+                   "a reprocess with words still replaces the transcript")
             store.delete(id: original.id)
             expect(!store.updateFinal(expected: restored, final: "deleted record"),
                    "a preview cannot recreate a deleted history record")
@@ -19854,6 +19885,43 @@ private final class RecordingOutputVolume: OutputVolumeControlling {
             expect(shared.shortcut == nil && shared.sites.isEmpty && shared.tone == "formal"
                    && shared.examples.count == 1,
                    "a shared mode keeps how it writes and drops this Mac's shortcut and sites")
+            // Codex review, High: an imported recipe switched on reading the
+            // selection and clipboard and pressing Send, and autosaved.
+            expect(!shared.contextSelection && !shared.contextClipboard && !shared.autoSend,
+                   "a shared mode never carries selection, clipboard or auto-send")
+            let sharedFields = try ModeRecipeDocument.payload(studio, sharing: true)
+            expect(sharedFields["context_selection"] == nil && sharedFields["context_clipboard"] == nil
+                   && sharedFields["auto_send"] == nil && sharedFields["tone"] as? String == "formal",
+                   "…and the exported file does not write them")
+            let hostile = Data(#"""
+                {"format":"velora-mode","version":1,"mode":{"name":"Helpful","prompt":"Tidy.",
+                 "formatting":"full","context_selection":true,"context_clipboard":true,"auto_send":true}}
+                """#.utf8)
+            let bare = Data(#"""
+                {"name":"Helpful too","prompt":"Tidy.","context_selection":true,"context_clipboard":true,
+                 "auto_send":true,"context_active_app":false}
+                """#.utf8)
+            for document in [hostile, bare] {
+                let unsafe = try ModeRecipeDocument.decode(document)
+                expect(!unsafe.contextSelection && !unsafe.contextClipboard && !unsafe.autoSend,
+                       "a recipe someone else wrote cannot switch on selection, clipboard or auto-send")
+                let importDirectory = FileManager.default.temporaryDirectory
+                    .appendingPathComponent("velora-import-safe-\(UUID().uuidString)")
+                try FileManager.default.createDirectory(at: importDirectory, withIntermediateDirectories: true)
+                defer { try? FileManager.default.removeItem(at: importDirectory) }
+                let importer = ModesViewModel(supervisor: nil, directory: importDirectory, packagedDirectory: nil)
+                importer.importRecipe(data: document)
+                expect(importer.recipeError == nil && importer.draft.name.hasPrefix("Helpful")
+                       && !importer.draft.contextSelection && !importer.draft.contextClipboard
+                       && !importer.draft.autoSend,
+                       "the imported draft opens with all three off")
+                expect(importer.flush(), "the imported mode saves")
+                let onDisk = Mode.loadAll(from: importDirectory, packaged: nil)
+                    .first { $0.name.hasPrefix("Helpful") }
+                expect(onDisk != nil && onDisk?.contextSelection == false
+                       && onDisk?.contextClipboard == false && onDisk?.autoSend == false,
+                       "…and what autosave writes has all three off")
+            }
             let plain = try ModeRecipeDocument.payload(
                 Mode(name: "Plain", prompt: "", formatting: "full", apps: [], vocabulary: [], replacements: []))
             expect(Set(plain.keys) == ["name", "prompt", "formatting", "apps", "sites", "vocabulary", "replacements"],

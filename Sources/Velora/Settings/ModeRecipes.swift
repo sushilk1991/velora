@@ -238,14 +238,19 @@ enum ModeRecipeDocument {
             }
         }
         // A shared recipe carries how the mode writes, never where it runs or
-        // which key starts it: those belong to the Mac it was made on.
+        // which key starts it: those belong to the Mac it was made on. It also
+        // never switches on reading the selection or the clipboard, or pressing
+        // Send: someone else's file does not decide what leaves this Mac. Each
+        // is one switch in the editor for whoever imports it.
         return Mode(name: name, prompt: prompt, formatting: formatting,
                     apps: preservingAssignments ? apps : [], vocabulary: vocabulary, replacements: replacements,
                     sites: preservingAssignments ? sites : [], steps: steps,
                     kind: kind, icon: icon, tone: tone, options: options, examples: examples,
-                    contextActiveApp: contextActiveApp, contextSelection: contextSelection,
-                    contextClipboard: contextClipboard,
-                    shortcut: preservingAssignments ? shortcut : nil, autoSend: autoSend)
+                    contextActiveApp: contextActiveApp,
+                    contextSelection: preservingAssignments && contextSelection,
+                    contextClipboard: preservingAssignments && contextClipboard,
+                    shortcut: preservingAssignments ? shortcut : nil,
+                    autoSend: preservingAssignments && autoSend)
     }
 
     /// Validation runs before saving, exporting, or trying a draft. Sharing
@@ -281,9 +286,9 @@ enum ModeRecipeDocument {
             fields["examples"] = mode.examples.map { ["input": $0.input, "output": $0.output] }
         }
         if !mode.contextActiveApp { fields["context_active_app"] = false }
-        if mode.contextSelection { fields["context_selection"] = true }
-        if mode.contextClipboard { fields["context_clipboard"] = true }
-        if mode.autoSend { fields["auto_send"] = true }
+        if !sharing, mode.contextSelection { fields["context_selection"] = true }
+        if !sharing, mode.contextClipboard { fields["context_clipboard"] = true }
+        if !sharing, mode.autoSend { fields["auto_send"] = true }
         if !sharing, let shortcut = mode.shortcut, !shortcut.isEmpty { fields["shortcut"] = shortcut }
         return fields
     }

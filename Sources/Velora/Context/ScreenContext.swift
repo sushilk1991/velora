@@ -2777,6 +2777,13 @@ enum ScreenContext {
         axString(element, kAXValueAttribute)
     }
 
+    /// The element's selected range (a caret has length 0), in UTF-16 units.
+    static func selectedRange(of element: AXUIElement) -> NSRange? {
+        axRange(element, kAXSelectedTextRangeAttribute).map {
+            NSRange(location: $0.location, length: $0.length)
+        }
+    }
+
     /// The frontmost app's current text selection, for Safe Voice Edit.
     /// Returns the exact string, element, and range identity so the caller can
     /// verify the selection has not moved before pasting the replacement.

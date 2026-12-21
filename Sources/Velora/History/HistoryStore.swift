@@ -460,7 +460,9 @@ final class HistoryStore {
     }
 
     /// Rewrites a row after a `reprocess` produced a better transcript. Runs
-    /// synchronously so the caller can refresh the list right after.
+    /// synchronously so the caller can refresh the list right after. A result
+    /// with no words never replaces a transcript that has some: the row is
+    /// left as it was and this returns false.
     @discardableResult
     func updateAfterReprocess(
         id: Int64, raw: String, final: String, mode: String?,
@@ -480,13 +482,17 @@ final class HistoryStore {
                         finalization_ms = NULL, quality_state = NULL,
                         failed_window_count = 0, failed_window_s = 0,
                         transcript_revision = transcript_revision + 1, previous_final = NULL
-                    WHERE id = ? AND (? IS NULL OR transcript_revision = ?);
+                    WHERE id = ? AND (? IS NULL OR transcript_revision = ?)
+                        AND (? = 0 OR TRIM(COALESCE(final, ''),
+                                           ' ' || char(9) || char(10) || char(13)) = '');
                     """
                 var stmt: OpaquePointer?
                 guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else {
                     return false
                 }
                 defer { sqlite3_finalize(stmt) }
+                let wordless = final.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                sqlite3_bind_int(stmt, 11, wordless ? 1 : 0)
                 bindText(stmt, 1, raw)
                 bindText(stmt, 2, final)
                 bindText(stmt, 3, mode)

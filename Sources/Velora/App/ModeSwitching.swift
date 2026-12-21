@@ -169,6 +169,9 @@ struct RetryWindow {
     let inputBaseline: UInt64
     /// The field the text went into, read when the text went in.
     var element: AXUIElement?
+    /// Where in that field the text sits, read while nothing had been typed
+    /// or clicked since. Retry replaces this range and no other; nil copies.
+    var anchor: NSRange?
 
     func isOpen(at now: Date) -> Bool { now < expires }
 
@@ -203,6 +206,9 @@ struct ModeSwitchState {
     /// A pick for THIS dictation only: made on the strip while recording, or
     /// by a mode's own shortcut. Cleared when the take ends.
     var override: String?
+    /// True once this take's mode was named to the engine at its start or
+    /// changed on the strip. From then on `stop` names the mode it ends in.
+    var named = false
     /// A pick made on the idle pill; the next dictation takes it.
     var pendingPick: String?
     /// What the chip said before the language suffix and a model fallback.
@@ -218,9 +224,24 @@ struct ModeSwitchState {
 
     var effective: String? { override ?? autoMode }
 
+    /// The mode `stop` names. Switching back to the app's own mode clears
+    /// `override`, but the engine still holds the mode the take started in,
+    /// so the mode the take ends in is always sent once one was named.
+    var stopMode: String? { named ? effective : nil }
+
+    /// Whether a final cleaned in `reported` may press Send for its mode. A
+    /// take whose mode was picked sends only when the engine ran the mode the
+    /// take ended in: switching away from an auto-send mode never sends.
+    func modeAutoSends(reported: String?, choice: (String?) -> ModeChoice?) -> Bool {
+        guard let ran = choice(reported), ran.autoSend else { return false }
+        guard named else { return true }
+        return choice(effective)?.name == ran.name
+    }
+
     /// Forgets the one-dictation state. Called when a take starts and when it ends.
     mutating func endTake() {
         override = nil
+        named = false
         routeSuffix = nil
         routeFallback = false
         captured = []

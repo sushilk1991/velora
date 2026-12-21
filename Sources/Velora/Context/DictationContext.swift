@@ -168,7 +168,7 @@ enum DictationContextCapture {
 /// retry in another mode can replace exactly that and nothing else.
 enum InsertedSpan {
     enum Verdict: Equatable {
-        /// The inserted text sits exactly once in the field, at this UTF-16 range.
+        /// The inserted text still sits where it went in, at this UTF-16 range.
         case replace(NSRange)
         case copy(Reason)
     }
@@ -176,30 +176,57 @@ enum InsertedSpan {
     enum Reason: String, Equatable {
         case focusMoved
         case fieldChanged
-        case ambiguous
+        /// Where the text went in was never established.
+        case unanchored
         case unreadable
     }
 
-    /// Decides from what the field holds now. Pure, so the rules are tested
-    /// without an app.
+    /// Where `inserted` sits in the field it just went into, read before any
+    /// key or click. The text that ends at the caret (whitespace after it
+    /// allowed) is the insertion; without a caret, a single occurrence is.
+    /// Nil when neither says where it is. Pure.
+    static func anchor(fieldValue: String?, caret: NSRange?, inserted: String) -> NSRange? {
+        guard let fieldValue, !inserted.isEmpty else { return nil }
+        let field = fieldValue as NSString
+        if let caret, caret.length == 0, caret.location >= 0, caret.location <= field.length {
+            let before = field.range(
+                of: inserted, options: .backwards,
+                range: NSRange(location: 0, length: caret.location))
+            if before.location != NSNotFound {
+                let end = before.location + before.length
+                let gap = field.substring(with: NSRange(location: end, length: caret.location - end))
+                if gap.allSatisfy(\.isWhitespace) { return before }
+            }
+        }
+        let first = field.range(of: inserted)
+        guard first.location != NSNotFound else { return nil }
+        let afterFirst = first.location + first.length
+        let rest = field.range(
+            of: inserted, options: [],
+            range: NSRange(location: afterFirst, length: field.length - afterFirst))
+        return rest.location == NSNotFound ? first : nil
+    }
+
+    /// Decides from what the field holds now. The text is replaced only where
+    /// it went in (`anchor`) and only while that range still holds exactly it.
+    /// The field is never searched: after an edit, the same words elsewhere
+    /// are the user's own. Pure, so the rules are tested without an app.
     static func verdict(
         targetBundleID: String?, frontBundleID: String?, sameField: Bool,
-        fieldValue: String?, inserted: String
+        fieldValue: String?, inserted: String, anchor: NSRange?
     ) -> Verdict {
         guard let targetBundleID, targetBundleID == frontBundleID, sameField else {
             return .copy(.focusMoved)
         }
         guard let fieldValue else { return .copy(.unreadable) }
         guard !inserted.isEmpty else { return .copy(.fieldChanged) }
+        guard let anchor else { return .copy(.unanchored) }
         let field = fieldValue as NSString
-        let first = field.range(of: inserted)
-        guard first.location != NSNotFound else { return .copy(.fieldChanged) }
-        let afterFirst = first.location + first.length
-        let rest = field.range(
-            of: inserted, options: [],
-            range: NSRange(location: afterFirst, length: field.length - afterFirst))
-        guard rest.location == NSNotFound else { return .copy(.ambiguous) }
-        return .replace(first)
+        guard anchor.location >= 0, anchor.length == (inserted as NSString).length,
+              anchor.location + anchor.length <= field.length,
+              field.substring(with: anchor) == inserted
+        else { return .copy(.fieldChanged) }
+        return .replace(anchor)
     }
 
     /// Selects `range` in `element`. The caller proves the selection landed.

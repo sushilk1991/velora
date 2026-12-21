@@ -2876,10 +2876,11 @@ final class DictationController: NSObject {
         if !glossary.isEmpty {
             stopCmd["entities"] = glossary.map { $0.payload }
         }
-        // A mode picked during the take: the engine cleans the whole take in
-        // it. Only this dictation; the next resolves on its own.
-        if let pick = modeSwitch.override {
-            stopCmd["mode"] = pick
+        // A take whose mode was named or switched ends in the mode on its
+        // chip: the engine cleans the whole take in it, including a switch
+        // back to the app's own mode. Only this dictation.
+        if let mode = modeSwitch.stopMode {
+            stopCmd["mode"] = mode
         }
         let stoppedSession = sessionID
         lockModeChip()
@@ -3771,7 +3772,8 @@ final class DictationController: NSObject {
         // What this take was dictated in, read before anything can end it.
         let pickedMode = modeSwitch.override
         let modeAutoSends = ordinaryDictationSession == sessionID
-            && ModeRuleStore.shared.choice(named: mode)?.autoSend == true
+            && modeSwitch.modeAutoSends(
+                reported: mode, choice: ModeRuleStore.shared.choice(named:))
 
         if let request = externalRequest, request.session == sessionID {
             let durationMs = recordingDurationMs ?? elapsedRecordingMs
@@ -5654,6 +5656,7 @@ extension DictationController {
         if ordinary, let pick, let choice = rules.choice(named: pick),
            choice.name.caseInsensitiveCompare(resolution?.mode.name ?? "") != .orderedSame {
             modeSwitch.override = choice.name
+            modeSwitch.named = true
         }
         let effective = rules.choice(named: modeSwitch.override) ?? resolution?.mode
         let capture = ordinary
@@ -5764,6 +5767,8 @@ extension DictationController {
         guard isModeSwitchEligible, let choice = ModeRuleStore.shared.choice(named: name) else { return }
         let isAuto = choice.name.caseInsensitiveCompare(modeSwitch.autoMode ?? "") == .orderedSame
         modeSwitch.override = isAuto ? nil : choice.name
+        // Re-picking the app's own mode on a take nobody named changes nothing.
+        modeSwitch.named = modeSwitch.named || !isAuto
         if let previous = hud.model.sessionContext {
             let site: String? = modeSwitch.override == nil ? modeSwitch.autoSite : nil
             hud.model.sessionContext = previous.with(
@@ -5792,6 +5797,11 @@ extension DictationController {
         guard let window = modeSwitch.retry,
               UserInputActivity.selectionSnapshot() == window.inputBaseline
         else { return }
+        // A field that had not shown the text yet (Chromium answers late) is
+        // read once more here: still nothing typed or clicked since.
+        if window.anchor == nil, let element = window.element {
+            modeSwitch.retry?.anchor = Self.retryAnchor(in: element, inserted: window.inserted)
+        }
         openRetryStrip()
     }
 
@@ -5888,10 +5898,19 @@ extension DictationController {
             session: session, bundleID: context?.bundleID, appName: context?.appName,
             inserted: inserted, mode: mode ?? modeSwitch.effective,
             expires: now().addingTimeInterval(RetryWindow.duration),
-            inputBaseline: UserInputActivity.selectionSnapshot(), element: element)
+            inputBaseline: UserInputActivity.selectionSnapshot(), element: element,
+            anchor: element.flatMap { Self.retryAnchor(in: $0, inserted: inserted) })
         DispatchQueue.main.asyncAfter(deadline: .now() + RetryWindow.duration + 0.05) { [weak self] in
             self?.expireRetry(session: session)
         }
+    }
+
+    /// Where `inserted` sits in `element` right now. Only asked while no key
+    /// or click has followed the insertion.
+    private static func retryAnchor(in element: AXUIElement, inserted: String) -> NSRange? {
+        InsertedSpan.anchor(
+            fieldValue: ScreenContext.stringValue(of: element),
+            caret: ScreenContext.selectedRange(of: element), inserted: inserted)
     }
 
     private func expireRetry(session: String) {
@@ -5956,22 +5975,24 @@ extension DictationController {
         showNotice(symbol: "arrow.triangle.2.circlepath", message: "Retrying in \(name)…")
     }
 
-    /// The retried text replaces the inserted text only if the field still
-    /// holds exactly that, once; otherwise it is copied and the notice says so.
+    /// The retried text replaces the inserted text only where it went in and
+    /// only while that range still holds exactly it; otherwise it is copied
+    /// and the notice says so. A result with no words changes nothing.
     fileprivate func applyRetryResult(
         id: Int64, raw: String, text: String, mode: String?,
         sttMs: Int, cleanupMs: Int, cleanupApplied: Bool, cleanupWallMs: Int?
     ) {
         guard let pending = modeSwitch.pendingRetry, pending.historyID == id else { return }
         modeSwitch.pendingRetry = nil
-        history.updateAfterReprocess(
-            id: id, raw: raw, final: text, mode: mode ?? pending.mode,
-            sttMs: sttMs, cleanupMs: cleanupMs, cleanupApplied: cleanupApplied,
-            cleanupWallMs: cleanupWallMs)
+        // Nothing came back: History keeps the transcript it has.
         guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
             showNotice(symbol: "exclamationmark.triangle", message: "Retry returned nothing")
             return
         }
+        history.updateAfterReprocess(
+            id: id, raw: raw, final: text, mode: mode ?? pending.mode,
+            sttMs: sttMs, cleanupMs: cleanupMs, cleanupApplied: cleanupApplied,
+            cleanupWallMs: cleanupWallMs)
         let window = pending.window
         let copied = {
             self.inserter.copyToClipboard(text)
@@ -5989,7 +6010,8 @@ extension DictationController {
         let verdict = InsertedSpan.verdict(
             targetBundleID: bundleID, frontBundleID: front?.bundleIdentifier,
             sameField: CFEqual(element, focused),
-            fieldValue: ScreenContext.stringValue(of: focused), inserted: window.inserted)
+            fieldValue: ScreenContext.stringValue(of: focused), inserted: window.inserted,
+            anchor: window.anchor)
         guard case .replace(let range) = verdict, InsertedSpan.select(range, in: element) else {
             copied()
             return
