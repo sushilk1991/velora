@@ -226,6 +226,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         // (AppActivation), the menu bar must show real menus.
         MainMenu.install(target: self, hotkeys: globalHotkeys)
         SettingsModel.applyAppearance(config.appearance)
+        EngineQuery.shared.supervisor = supervisor
 
         onboardedBeforeLaunch = config.onboardingComplete
         config.ensureVeloraDirectory()

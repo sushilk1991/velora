@@ -15,9 +15,28 @@ struct Mode: Identifiable, Equatable {
     var apps: [String]
     var vocabulary: [String]
     var replacements: [Replacement]
+    /// Website rules: a domain, a URL prefix, or a bare word found in the
+    /// host ("claude.ai", "github.com/pulls", "figma"). A site rule beats an
+    /// app rule. Stored normalized (`Mode.normalizedSite`).
     var sites: [String] = []
     /// nil keeps standard formatting; an explicit list runs only these rules.
     var steps: [String]?
+    /// What the mode is for: picks its default icon and its template.
+    var kind: String = "custom"
+    /// An SF Symbol name chosen by the user; nil uses the kind's symbol.
+    var icon: String?
+    var tone: String = "neutral"  // "casual" | "neutral" | "formal"
+    /// Switches from `Mode.optionKeys`; a missing key is off.
+    var options: [String: Bool] = [:]
+    /// Spoken → Output pairs the writing model follows (at most 8).
+    var examples: [Example] = []
+    var contextActiveApp: Bool = true
+    var contextSelection: Bool = false
+    var contextClipboard: Bool = false
+    /// "Start recording in this mode" hotkey, as `Hotkey.modeShortcutString`.
+    var shortcut: String?
+    /// Press Return after the text is inserted.
+    var autoSend: Bool = false
     /// Built-ins (Default, Raw) are protected from deletion.
     var isProtected: Bool = false
     /// The file this mode lives in ("a" for a.json, "Work" for Work.json),
@@ -33,6 +52,83 @@ struct Mode: Identifiable, Equatable {
         let id = UUID()
         var key: String
         var value: String
+    }
+
+    struct Example: Identifiable, Equatable {
+        let id = UUID()
+        var input: String
+        var output: String
+
+        static func == (lhs: Example, rhs: Example) -> Bool {
+            lhs.input == rhs.input && lhs.output == rhs.output
+        }
+    }
+
+    static let tones = ["casual", "neutral", "formal"]
+    static let kinds = ["default", "message", "email", "note", "code", "agent", "raw", "custom"]
+    /// `instruction`: the text is a prompt for an AI. `exact_identifiers`:
+    /// commands, flags and paths stay as spoken. `literal_symbols`: spoken
+    /// symbol names become the symbols.
+    static let optionKeys = ["instruction", "exact_identifiers", "literal_symbols"]
+    static let maximumExamples = 8
+    static let maximumSites = 64
+
+    func option(_ key: String) -> Bool { options[key] ?? false }
+
+    /// The kind a file without a `kind` field has, from its name. Mirrors
+    /// `_KIND_BY_NAME` in the engine's config.py.
+    static func kind(forName name: String) -> String {
+        switch name.lowercased() {
+        case "default": return "default"
+        case "message": return "message"
+        case "email": return "email"
+        case "note": return "note"
+        case "code", "terminal": return "code"
+        case "agent": return "agent"
+        case "raw": return "raw"
+        default: return "custom"
+        }
+    }
+
+    /// A website rule as stored and matched: lowercased, no scheme, no
+    /// `www.`, no query or fragment, no trailing slash; nil when unusable.
+    /// Mirrors `normalize_site_rule` in the engine's config.py.
+    static func normalizedSite(_ value: String) -> String? {
+        var rule = value.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if let scheme = rule.range(of: "://") { rule = String(rule[scheme.upperBound...]) }
+        for separator in ["?", "#"] {
+            if let cut = rule.range(of: separator) { rule = String(rule[..<cut.lowerBound]) }
+        }
+        if rule.hasPrefix("www.") { rule.removeFirst(4) }
+        while rule.hasSuffix("/") { rule.removeLast() }
+        guard !rule.isEmpty, rule.unicodeScalars.count <= 200,
+              !rule.unicodeScalars.contains(where: { $0.properties.isWhitespace || $0.value < 0x20 })
+        else { return nil }
+        return rule
+    }
+
+    /// Whether `rule` covers the detected site slug or page URL. Mirrors
+    /// `site_rule_matches` in the engine's config.py.
+    static func siteRule(_ rule: String, matchesSlug slug: String?, url: String?) -> Bool {
+        if let slug, rule == slug.lowercased() { return true }
+        guard var page = url?.lowercased(), !page.isEmpty else { return false }
+        if let scheme = page.range(of: "://") { page = String(page[scheme.upperBound...]) }
+        for separator in ["?", "#"] {
+            if let cut = page.range(of: separator) { page = String(page[..<cut.lowerBound]) }
+        }
+        let slash = page.firstIndex(of: "/")
+        var host = String(slash.map { page[..<$0] } ?? page[...])
+        let path = slash.map { String(page[$0...]) } ?? ""
+        if let port = host.firstIndex(of: ":") { host = String(host[..<port]) }
+        if host.hasPrefix("www.") { host.removeFirst(4) }
+        let ruleSlash = rule.firstIndex(of: "/")
+        let ruleHost = String(ruleSlash.map { rule[..<$0] } ?? rule[...])
+        let rulePath = ruleSlash.map { String(rule[$0...]) } ?? ""
+        if !ruleHost.contains(".") {
+            return rulePath.isEmpty && host.contains(ruleHost)
+        }
+        guard host == ruleHost || host.hasSuffix("." + ruleHost) else { return false }
+        return path.hasPrefix(rulePath)
     }
 
     /// File stems of the built-ins marked protected (the list's lock).
@@ -65,6 +161,8 @@ struct Mode: Identifiable, Equatable {
 
     /// The mode's list glyph: quiet and monochrome, one per known name.
     var symbol: String {
+        if let icon, !icon.isEmpty { return icon }
+        if kind == "agent" { return "sparkles" }
         switch name.lowercased() {
         case "message": return "bubble.left"
         case "email": return "envelope"

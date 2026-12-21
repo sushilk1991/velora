@@ -1417,7 +1417,8 @@ final class AppConfig {
         }
     }
 
-    private func engineConfigPayload() -> [String: Any]? {
+    /// The engine's config.json as last written, or nil when unreadable.
+    func engineConfigPayload() -> [String: Any]? {
         Self.engineConfigLock.lock()
         defer { Self.engineConfigLock.unlock() }
         guard let data = try? Data(contentsOf: engineConfigStorageURL) else { return nil }
@@ -1832,6 +1833,7 @@ final class AppConfig {
         writeEngineConfig()
     }
 
+    @discardableResult
     private static func updateEngineConfig(
         at url: URL,
         _ mutation: (inout [String: Any]) -> Void
@@ -1884,6 +1886,47 @@ final class AppConfig {
         } catch {
             NSLog("Velora: failed to write config.json: \(error)")
             return false
+        }
+    }
+
+    // MARK: - Writing backend
+
+    /// Where cleanup runs. These keys live only in the engine's config.json,
+    /// so a hand edit of that file is honoured and nothing re-projects over
+    /// it. After a change, send the engine `reload_config`.
+    struct WritingBackend: Equatable {
+        /// "local" (on this Mac, the default), "ollama", or "cli".
+        var backend = "local"
+        /// The Ollama tag to use; empty lets the engine pick the recommended one.
+        var ollamaModel = ""
+        /// "claude", "codex", "pi", or "gemini".
+        var cli = ""
+
+        static let backends = ["local", "ollama", "cli"]
+        static let clis = ["claude", "codex", "pi", "gemini"]
+    }
+
+    var writingBackend: WritingBackend {
+        get {
+            var value = WritingBackend()
+            guard let payload = engineConfigPayload() else { return value }
+            if let backend = payload["cleanup_backend"] as? String,
+               WritingBackend.backends.contains(backend) { value.backend = backend }
+            if let model = payload["cleanup_ollama_model"] as? String, model.count <= 256 {
+                value.ollamaModel = model
+            }
+            if let cli = payload["cleanup_cli"] as? String, WritingBackend.clis.contains(cli) {
+                value.cli = cli
+            }
+            return value
+        }
+        set {
+            Self.updateEngineConfig(at: engineConfigStorageURL) { payload in
+                payload["cleanup_backend"] =
+                    WritingBackend.backends.contains(newValue.backend) ? newValue.backend : "local"
+                payload["cleanup_ollama_model"] = newValue.ollamaModel
+                payload["cleanup_cli"] = WritingBackend.clis.contains(newValue.cli) ? newValue.cli : ""
+            }
         }
     }
 

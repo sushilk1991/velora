@@ -31,6 +31,43 @@ struct Hotkey: Codable, Equatable {
     var isModifierOnly: Bool
 }
 
+// MARK: - Mode shortcuts
+
+extension Hotkey {
+    /// A mode file's `shortcut` value: the held modifiers, then the key code
+    /// ("ctrl+key18" is ⌃1). Exact and layout-independent, and readable
+    /// enough to hand-edit. A bare modifier cannot start a mode.
+    var modeShortcutString: String? {
+        guard !isModifierOnly else { return nil }
+        var parts: [String] = []
+        if modifiers & CGEventFlags.maskControl.rawValue != 0 { parts.append("ctrl") }
+        if modifiers & CGEventFlags.maskAlternate.rawValue != 0 { parts.append("opt") }
+        if modifiers & CGEventFlags.maskShift.rawValue != 0 { parts.append("shift") }
+        if modifiers & CGEventFlags.maskCommand.rawValue != 0 { parts.append("cmd") }
+        parts.append("key\(keyCode)")
+        return parts.joined(separator: "+")
+    }
+
+    init?(modeShortcut: String) {
+        var flags: UInt64 = 0
+        var code: Int64?
+        for part in modeShortcut.lowercased().split(separator: "+") {
+            switch part {
+            case "ctrl": flags |= CGEventFlags.maskControl.rawValue
+            case "opt": flags |= CGEventFlags.maskAlternate.rawValue
+            case "shift": flags |= CGEventFlags.maskShift.rawValue
+            case "cmd": flags |= CGEventFlags.maskCommand.rawValue
+            default:
+                guard part.hasPrefix("key"), code == nil, let value = Int64(part.dropFirst(3)),
+                      (0...127).contains(value) else { return nil }
+                code = value
+            }
+        }
+        guard let code else { return nil }
+        self.init(keyCode: code, modifiers: flags, isModifierOnly: false)
+    }
+}
+
 // MARK: - Well-known values
 
 extension Hotkey {

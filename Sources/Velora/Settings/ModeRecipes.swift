@@ -87,7 +87,11 @@ enum ModeRecipeDocument {
             // Existing mode JSON is also shareable, without an export step.
             fields = document
         }
-        try knownKeys(fields, allowed: ["name", "prompt", "formatting", "apps", "sites", "steps", "vocabulary", "replacements"], label: "mode")
+        try knownKeys(fields, allowed: [
+            "name", "prompt", "formatting", "apps", "sites", "steps", "vocabulary", "replacements",
+            "kind", "icon", "tone", "options", "examples", "context_active_app", "context_selection",
+            "context_clipboard", "shortcut", "auto_send",
+        ], label: "mode")
         let name = try string(fields, "name", maximum: maximumNameCharacters, required: true)
             .trimmingCharacters(in: .whitespacesAndNewlines)
         guard !name.isEmpty else { throw invalid("Give the recipe a name.") }
@@ -97,10 +101,56 @@ enum ModeRecipeDocument {
             throw invalid("Formatting must be off, light, or full.")
         }
         let apps = try strings(fields, "apps", maximumCount: 256, maximumLength: 256)
-        let sites = try strings(fields, "sites", maximumCount: Mode.knownSites.count, maximumLength: 32)
-        guard Set(sites).count == sites.count, sites.allSatisfy({ Mode.knownSites.contains($0) }) else {
-            throw invalid("Sites must be a unique list of recognized site names.")
+        let rawSites = try strings(fields, "sites", maximumCount: Mode.maximumSites, maximumLength: 2_048)
+        let sites = rawSites.compactMap(Mode.normalizedSite)
+        guard sites.count == rawSites.count, Set(sites).count == sites.count else {
+            throw invalid("Sites must be a unique list of at most \(Mode.maximumSites) domains or URL parts.")
         }
+        let kind = try string(fields, "kind", maximum: 16, fallback: Mode.kind(forName: name))
+        guard Mode.kinds.contains(kind) else { throw invalid("This mode has an unknown kind.") }
+        let tone = try string(fields, "tone", maximum: 16, fallback: "neutral")
+        guard Mode.tones.contains(tone) else { throw invalid("Tone must be casual, neutral, or formal.") }
+        var icon: String?
+        if fields["icon"] != nil, !(fields["icon"] is NSNull) {
+            let symbol = try string(fields, "icon", maximum: 64)
+            guard !symbol.isEmpty, symbol.unicodeScalars.allSatisfy({
+                $0.isASCII && (CharacterSet.alphanumerics.contains($0) || "._-".unicodeScalars.contains($0))
+            }) else { throw invalid("The icon must be a symbol name.") }
+            icon = symbol
+        }
+        var options: [String: Bool] = [:]
+        if let value = fields["options"] {
+            guard let table = value as? [String: Any],
+                  Set(table.keys).isSubset(of: Set(Mode.optionKeys)) else {
+                throw invalid("Options must be on/off switches.")
+            }
+            for (key, flag) in table { options[key] = try boolean(flag, key) }
+        }
+        var examples: [Mode.Example] = []
+        if let value = fields["examples"] {
+            guard let list = value as? [[String: Any]], list.count <= Mode.maximumExamples else {
+                throw invalid("A mode can have at most \(Mode.maximumExamples) examples.")
+            }
+            for example in list {
+                guard Set(example.keys) == ["input", "output"],
+                      let input = example["input"] as? String, let output = example["output"] as? String,
+                      !input.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+                      !output.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+                      input.unicodeScalars.count <= 2_000, output.unicodeScalars.count <= 2_000 else {
+                    throw invalid("Each example needs spoken words and the output you want, at most 2,000 characters each.")
+                }
+                examples.append(Mode.Example(input: input, output: output))
+            }
+        }
+        var shortcut: String?
+        if fields["shortcut"] != nil, !(fields["shortcut"] is NSNull) {
+            shortcut = try string(fields, "shortcut", maximum: 64)
+            if shortcut?.isEmpty == true { shortcut = nil }
+        }
+        let contextActiveApp = try fields["context_active_app"].map { try boolean($0, "context_active_app") } ?? true
+        let contextSelection = try fields["context_selection"].map { try boolean($0, "context_selection") } ?? false
+        let contextClipboard = try fields["context_clipboard"].map { try boolean($0, "context_clipboard") } ?? false
+        let autoSend = try fields["auto_send"].map { try boolean($0, "auto_send") } ?? false
         var steps: [String]?
         if fields["steps"] != nil {
             let list = try strings(fields, "steps", maximumCount: Mode.processingSteps.count, maximumLength: 32)
@@ -126,9 +176,15 @@ enum ModeRecipeDocument {
                 replacements.append(Mode.Replacement(key: key, value: value))
             }
         }
+        // A shared recipe carries how the mode writes, never where it runs or
+        // which key starts it: those belong to the Mac it was made on.
         return Mode(name: name, prompt: prompt, formatting: formatting,
                     apps: preservingAssignments ? apps : [], vocabulary: vocabulary, replacements: replacements,
-                    sites: preservingAssignments ? sites : [], steps: steps)
+                    sites: preservingAssignments ? sites : [], steps: steps,
+                    kind: kind, icon: icon, tone: tone, options: options, examples: examples,
+                    contextActiveApp: contextActiveApp, contextSelection: contextSelection,
+                    contextClipboard: contextClipboard,
+                    shortcut: preservingAssignments ? shortcut : nil, autoSend: autoSend)
     }
 
     /// Validation runs before saving, exporting, or trying a draft. Sharing
@@ -153,6 +209,21 @@ enum ModeRecipeDocument {
             "vocabulary": mode.vocabulary, "replacements": replacements,
         ]
         if let steps = mode.steps { fields["steps"] = steps }
+        // Written only when they differ from the default, so a mode that
+        // uses none of them stays readable by an older Velora.
+        if mode.kind != Mode.kind(forName: mode.name) { fields["kind"] = mode.kind }
+        if let icon = mode.icon, !icon.isEmpty { fields["icon"] = icon }
+        if mode.tone != "neutral" { fields["tone"] = mode.tone }
+        let options = mode.options.filter(\.value)
+        if !options.isEmpty { fields["options"] = options }
+        if !mode.examples.isEmpty {
+            fields["examples"] = mode.examples.map { ["input": $0.input, "output": $0.output] }
+        }
+        if !mode.contextActiveApp { fields["context_active_app"] = false }
+        if mode.contextSelection { fields["context_selection"] = true }
+        if mode.contextClipboard { fields["context_clipboard"] = true }
+        if mode.autoSend { fields["auto_send"] = true }
+        if !sharing, let shortcut = mode.shortcut, !shortcut.isEmpty { fields["shortcut"] = shortcut }
         return fields
     }
 
@@ -172,6 +243,13 @@ enum ModeRecipeDocument {
         guard unknown.isEmpty else {
             throw invalid("Unsupported \(label) fields: \(unknown.joined(separator: ", ")). Recipes contain instructions and text rules only.")
         }
+    }
+
+    private static func boolean(_ value: Any, _ key: String) throws -> Bool {
+        guard let number = value as? NSNumber, CFGetTypeID(number) == CFBooleanGetTypeID() else {
+            throw invalid("\(key) must be true or false.")
+        }
+        return number.boolValue
     }
 
     private static func string(

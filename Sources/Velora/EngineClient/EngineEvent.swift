@@ -57,7 +57,10 @@ enum EngineEvent {
         session: String, text: String, raw: String, mode: String?,
         cleanupMs: Int?, cleanupWallMs: Int?, cleanupApplied: Bool,
         totalMs: Int?, audio: String?, autoStopped: Bool,
-        failedWindowCount: Int, failedWindowS: Double)
+        failedWindowCount: Int, failedWindowS: Double,
+        /// Context kinds the mode put in front of the writing model:
+        /// "app", "selection", "clipboard". Empty when no model ran.
+        contextUsed: [String] = [])
 
     /// Graceful-termination acknowledgement after the engine sealed the
     /// active spool. This never carries text and is never inserted.
@@ -154,6 +157,10 @@ enum EngineEvent {
     /// Response to key-down `warm` (V-02).
     case warmed(started: Bool, reason: String)
 
+    /// The answer to a one-shot question sent through `EngineQuery`:
+    /// `dictionary_tested`, `cleanup_backends`, `cleanup_benchmark`.
+    case reply(name: String, id: String, payload: [String: Any])
+
     /// Anything this client version doesn't know; ignored but logged.
     case unknown([String: Any])
 
@@ -231,7 +238,8 @@ enum EngineEvent {
                 audio: object["audio"] as? String,
                 autoStopped: object["auto_stopped"] as? Bool ?? false,
                 failedWindowCount: object["failed_window_count"] as? Int ?? 0,
-                failedWindowS: (object["failed_window_s"] as? NSNumber)?.doubleValue ?? 0)
+                failedWindowS: (object["failed_window_s"] as? NSNumber)?.doubleValue ?? 0,
+                contextUsed: object["context_used"] as? [String] ?? [])
         case "interrupted":
             return .interrupted(
                 session: object["session"] as? String ?? "",
@@ -447,6 +455,9 @@ enum EngineEvent {
                 reason: object["reason"] as? String ?? "")
         case "status":
             return .status(object)
+        case "dictionary_tested", "cleanup_backends", "cleanup_benchmark":
+            guard let id = object["id"] as? String else { return .unknown(object) }
+            return .reply(name: object["event"] as? String ?? "", id: id, payload: object)
         default:
             return .unknown(object)
         }

@@ -3275,7 +3275,7 @@ final class DictationController: NSObject {
         case .final(
             let session, let text, let raw, let mode, let cleanupMs,
             let cleanupWallMs, let cleanupApplied, let totalMs, let audio,
-            let autoStopped, let gapCount, let gapSeconds
+            let autoStopped, let gapCount, let gapSeconds, _
         ):
             if let idx = inFlightSendSegments.firstIndex(where: { $0.session == session }) {
                 let segment = inFlightSendSegments.remove(at: idx)

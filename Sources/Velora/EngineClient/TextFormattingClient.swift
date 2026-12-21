@@ -123,6 +123,9 @@ final class TextFormattingClient {
     }
 
     static func modePayload(_ mode: Mode) -> [String: Any] {
+        // The saved-file shape, so a preview runs the mode exactly as a
+        // dictation would: tone, switches, examples and context included.
+        if let payload = try? ModeRecipeDocument.payload(mode) { return payload }
         var replacements: [String: String] = [:]
         for item in mode.replacements { replacements[item.key] = item.value }
         var payload: [String: Any] = ["name": mode.name, "prompt": mode.prompt, "formatting": mode.formatting,

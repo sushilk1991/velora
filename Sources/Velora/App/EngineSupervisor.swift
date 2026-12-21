@@ -11,6 +11,8 @@ extension Notification.Name {
     static let veloraEngineReprocessActivity = Notification.Name("VeloraEngineReprocessActivity")
     static let veloraEngineReprocessSnapshot = Notification.Name("VeloraEngineReprocessSnapshot")
     static let veloraEngineTextFormatted = Notification.Name("VeloraEngineTextFormatted")
+    /// A reply to an `EngineQuery` request; userInfo carries `id` and `payload`.
+    static let veloraEngineReply = Notification.Name("VeloraEngineReply")
     static let veloraEngineMeetingSubtitles = Notification.Name("VeloraEngineMeetingSubtitles")
     /// First-run setup progress changed. `userInfo["status"]` is the display
     /// string ("Downloading the speech model (1.6 GB): 42%") and
@@ -789,6 +791,9 @@ final class EngineSupervisor: NSObject, EngineClientDelegate {
             NotificationCenter.default.post(name: .veloraEngineMeetingSubtitles, object: event)
         case .textFormatted, .textFormatFailed:
             NotificationCenter.default.post(name: .veloraEngineTextFormatted, object: event)
+        case .reply(_, let id, let payload):
+            NotificationCenter.default.post(
+                name: .veloraEngineReply, object: nil, userInfo: ["id": id, "payload": payload])
         default:
             break
         }

@@ -5116,7 +5116,7 @@ enum Selftest {
         if case .final(
             let session, let text, let raw, _, _, let cleanupWallMs,
             let applied, let totalMs, let audio, let autoStopped,
-            let failedCount, let failedSeconds
+            let failedCount, let failedSeconds, _
         ) = final {
             expect(session == "s1" && text == "Hello." && raw == "Hello.", "final fields parse")
             expect(
@@ -20032,9 +20032,52 @@ private final class RecordingOutputVolume: OutputVolumeControlling {
                 #"{"name":"Invalid","steps":null}"#,
                 #"{"name":"Raw","steps":[]}"#,
                 #"{"name":"Invalid","formatting":"off","steps":[]}"#,
-                #"{"name":"Invalid","sites":["arbitrary-site"]}"#,
+                #"{"name":"Invalid","sites":["two words"]}"#,
                 #"{"name":"Invalid","sites":["gmail","gmail"]}"#,
+                #"{"name":"Invalid","sites":["claude.ai","https://www.Claude.ai/"]}"#,
+                #"{"name":"Invalid","tone":"angry"}"#,
+                #"{"name":"Invalid","kind":"robot"}"#,
+                #"{"name":"Invalid","options":{"made_up":true}}"#,
+                #"{"name":"Invalid","examples":[{"input":"a"}]}"#,
+                #"{"name":"Invalid","auto_send":"yes"}"#,
             ]
+            let v2 = Data(#"""
+                {"name":"Prompts","kind":"agent","tone":"formal","icon":"sparkles",
+                 "options":{"instruction":true},"examples":[{"input":"fix the the bug","output":"Fix the bug."}],
+                 "context_active_app":false,"context_selection":true,"context_clipboard":true,
+                 "shortcut":"ctrl+key18","auto_send":true,"sites":["https://www.Claude.ai/","github.com/pulls?q=1"]}
+                """#.utf8)
+            let studio = try ModeRecipeDocument.decode(v2, preservingAssignments: true)
+            expect(studio.kind == "agent" && studio.tone == "formal" && studio.icon == "sparkles"
+                   && studio.option("instruction") && !studio.option("literal_symbols")
+                   && studio.examples == [Mode.Example(input: "fix the the bug", output: "Fix the bug.")]
+                   && !studio.contextActiveApp && studio.contextSelection && studio.contextClipboard
+                   && studio.shortcut == "ctrl+key18" && studio.autoSend
+                   && studio.sites == ["claude.ai", "github.com/pulls"],
+                   "mode v2 fields decode and website rules are normalized")
+            let saved = try ModeRecipeDocument.payload(studio)
+            expect(try ModeRecipeDocument.decode(
+                    JSONSerialization.data(withJSONObject: saved), preservingAssignments: true) == studio,
+                   "mode v2 fields survive a save")
+            let shared = try ModeRecipeDocument.decode(ModeRecipeDocument.encode(studio))
+            expect(shared.shortcut == nil && shared.sites.isEmpty && shared.tone == "formal"
+                   && shared.examples.count == 1,
+                   "a shared mode keeps how it writes and drops this Mac's shortcut and sites")
+            let plain = try ModeRecipeDocument.payload(
+                Mode(name: "Plain", prompt: "", formatting: "full", apps: [], vocabulary: [], replacements: []))
+            expect(Set(plain.keys) == ["name", "prompt", "formatting", "apps", "sites", "vocabulary", "replacements"],
+                   "a mode that uses no v2 field saves the same keys as before")
+            expect(Mode.siteRule("x.com", matchesSlug: nil, url: "https://mobile.x.com/home")
+                   && !Mode.siteRule("x.com", matchesSlug: nil, url: "https://www.netflix.com/")
+                   && Mode.siteRule("github.com/pulls", matchesSlug: nil, url: "https://github.com/pulls/mine")
+                   && !Mode.siteRule("github.com/pulls", matchesSlug: nil, url: "https://github.com/issues")
+                   && Mode.siteRule("figma", matchesSlug: nil, url: "https://www.figma.com/file/1")
+                   && Mode.siteRule("gmail", matchesSlug: "gmail", url: nil),
+                   "website rules match hosts, subdomains, paths and legacy names like the engine")
+            let combo = Hotkey(keyCode: 18, modifiers: CGEventFlags.maskControl.rawValue, isModifierOnly: false)
+            expect(combo.modeShortcutString == "ctrl+key18" && Hotkey(modeShortcut: "ctrl+key18") == combo
+                   && Hotkey.rightOption.modeShortcutString == nil && Hotkey(modeShortcut: "ctrl+") == nil,
+                   "a mode shortcut round-trips and a bare modifier cannot be one")
             for document in invalid {
                 do { _ = try ModeRecipeDocument.decode(Data(document.utf8)); expect(false, "malformed advanced rule rejected") }
                 catch { expect(true, "malformed advanced rule rejected") }
