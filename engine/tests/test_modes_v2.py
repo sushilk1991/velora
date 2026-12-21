@@ -242,6 +242,18 @@ def test_agent_in_a_chat_app_is_ordinary_cleanup(config):
     assert gate.rewrite is False  # keeps the speaker's words: the copy guard stays on
 
 
+def test_agent_in_a_code_editor_keeps_a_short_line_free_of_a_trailing_period(config):
+    # Zed moved from Code to Agent: a dictated command must not gain a period.
+    gate = run_gate("git status", config, bundle_id="dev.zed.Zed")
+    assert gate.mode.name == "Agent" and gate.category == "code"
+    assert formatting.postprocess("git status.", gate) == "git status"
+    assert formatting.postprocess("make test now", gate) == "make test now"
+    prompt = run_gate(LONG, config, bundle_id="dev.zed.Zed")
+    assert formatting.postprocess(LONG, prompt).endswith(".")       # a prompt is prose
+    chat = run_gate("thanks that works", config, bundle_id="com.anthropic.claudefordesktop")
+    assert formatting.postprocess("Thanks, that works", chat) == "Thanks, that works."
+
+
 # ---- the on-device student only sees what it was trained on ----
 
 def test_native_student_declines_v2_features(config):

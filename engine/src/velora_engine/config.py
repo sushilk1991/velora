@@ -711,7 +711,9 @@ class Config:
         table = self.data.get(key)
         if not isinstance(table, dict) or not mode_name:
             return None
-        return table.get(mode_name.strip().casefold())
+        # The app writes the lowercased name; the two differ for "ß".
+        name = mode_name.strip()
+        return table.get(name.casefold(), table.get(name.lower()))
 
     def mode_vocabulary(self, mode: Mode | None) -> list[str]:
         """Words that apply only in `mode`: its Dictionary scope, then the

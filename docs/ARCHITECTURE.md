@@ -299,6 +299,9 @@ fixed sample through the named backend (or the saved one) without changing
 settings; `text` may supply a different sample. `recommended` is the model to
 preselect: a known fast cloud model when pulled, else the first cloud model,
 else the first local one. Embedding-only models are left out of `models`.
+With `cleanup_backend` `ollama` and no `cleanup_ollama_model` saved, a
+dictation uses the first local model or cleans on the Mac: a cloud model is
+used only when it was chosen by name.
 
 ## Action Mode
 

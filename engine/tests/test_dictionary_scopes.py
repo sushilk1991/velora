@@ -144,13 +144,52 @@ def test_replacements_apply_in_a_mode_with_cleanup_off(config):
     assert run_gate("open cloud code", config, explicit_mode="Raw").text == "open Claude Code"
 
 
-def test_short_prose_in_a_terminal_gets_replacements_but_a_command_does_not(config):
-    config.data["replacements"]["git"] = "GIT"
-    prose = run_gate("fix the valora build", config, bundle_id="com.googlecode.iterm2")
-    assert prose.use_llm is False and prose.text == "fix the Velora build"
-    for command in ("git status", "cd valora", "open valora", "npm run valora --watch", "valora"):
-        gate = run_gate(command, config, bundle_id="com.googlecode.iterm2")
-        assert gate.text == command, command
+COMMANDS = ("git status", "cd valora", "open valora", "npm run valora --watch", "valora",
+            "pytest valora", "ollama run cloud code", "adb shell valora", "git commit valora")
+
+
+@pytest.mark.parametrize("bundle", ["com.googlecode.iterm2", "com.apple.Terminal", "com.superlogical.rex"])
+@pytest.mark.parametrize("cleanup_enabled", [True, False])
+def test_a_command_line_in_a_terminal_is_never_rewritten(config, bundle, cleanup_enabled):
+    # Terminal mode and Agent-in-a-terminal alike, with cleanup on or off:
+    # no allowlist of commands decides this, the terminal does.
+    config.data["cleanup_enabled"] = cleanup_enabled
+    config.data["replacements"].update({"git": "GIT", "cloud": "Claude"})
+    for command in COMMANDS:
+        gate = run_gate(command, config, bundle_id=bundle)
+        assert gate.use_llm is False and gate.text == command, (bundle, command)
+        assert postprocess(gate.text, gate).rstrip(".") == command or not cleanup_enabled
+
+
+def test_prose_in_a_terminal_still_gets_replacements(config):
+    prose = "please open cloud code and fix the valora build"
+    gate = run_gate(prose, config, bundle_id="com.googlecode.iterm2")
+    assert gate.use_llm is True and gate.reason == "smart_terminal"
+    assert gate.text == "please open Claude Code and fix the Velora build"
+    config.data["cleanup_enabled"] = False
+    assert run_gate(prose, config, bundle_id="com.googlecode.iterm2").text == (
+        "please open Claude Code and fix the Velora build")
+
+
+@pytest.mark.parametrize("rules, heard, wanted", [
+    ({"ana": "Ana Smith"}, "ask ana about the plan", "ask Ana Smith about the plan"),
+    ({"claude": "Claude Code"}, "open claude now", "open Claude Code now"),
+    ({"c++": "C++ lang"}, "i write c++ daily", "i write C++ lang daily"),
+    ({"a": "b", "b": "c"}, "ping a b", "ping b c"),                       # no chaining
+    ({"ana": "Ana Smith"}, "ask ana smith about it", "ask Ana Smith about it"),
+])
+def test_rules_apply_once_across_the_before_and_after_passes(config, rules, heard, wanted):
+    config.data["replacements"] = rules
+    config.data["mode_replacements"] = {}
+    filler = " and then we should all talk about what happens next week in the office"
+    gate = run_gate(heard + filler, config, explicit_mode="Default")
+    assert gate.use_llm is True and gate.text == wanted + filler
+    # A model that copies its input must not have the rules fire on it again.
+    assert postprocess(gate.text, gate) == wanted + filler + "."
+    # The model-free path (cleanup off) is one pass too.
+    config.data["cleanup_enabled"] = False
+    off = run_gate(heard, config, explicit_mode="Default")
+    assert postprocess(off.text, off).rstrip(".") == wanted
 
 
 def test_deterministic_fallback_still_applies_replacements(config):

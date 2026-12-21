@@ -667,9 +667,9 @@ async def test_long_cleanup_pieces(engine, monkeypatch):
         calls.append(text)
         return postprocess(text, gate)
 
-    def replace_once(text, rules):
+    def replace_once(text, rules, *settled):
         replacements.append(text)
-        return replace(text, rules)
+        return replace(text, rules, *settled)
 
     monkeypatch.setattr(formatting, "postprocess", once)
     monkeypatch.setattr(formatting, "apply_replacements", replace_once)

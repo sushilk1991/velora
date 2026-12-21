@@ -287,13 +287,21 @@ class RemoteCleanup:
             "clis": clis,
         }
 
-    async def ollama_model(self, configured: str) -> tuple[str | None, bool]:
-        """(model to call, whether it is a cloud model). An unset model picks
-        the recommended one from the installed tags."""
+    async def ollama_model(self, configured: str, *, allow_cloud: bool = False
+                           ) -> tuple[str | None, bool]:
+        """(model to call, whether it is a cloud model).
+
+        With no model saved, a dictation only ever picks a model that runs
+        on this Mac: words leave the machine for a cloud model the user
+        chose by name, never for one picked on their behalf. `allow_cloud`
+        is for the speed test, which sends a fixed sample sentence.
+        """
         if self._models is None:
             await self.detect()
         models = self._models or []
-        name = configured or recommended_ollama_model(models)
+        name = configured or (
+            recommended_ollama_model(models) if allow_cloud
+            else next((model["name"] for model in models if not model["cloud"]), None))
         cloud = next((model["cloud"] for model in models if model["name"] == name),
                      is_cloud_model({"name": name or ""}))
         return name, cloud

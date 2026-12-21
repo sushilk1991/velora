@@ -4969,11 +4969,15 @@ class Engine:
                                      ms=int((time.perf_counter() - started) * 1000),
                                      error=None if result.applied else (result.reason or "failed"))
                 else:
+                    target = model
                     if backend == "ollama":
-                        model_name, _cloud = await self.remote.ollama_model(model)
-                        reply["model"] = model_name or ""
+                        # A fixed sample sentence: the recommended model may
+                        # be a cloud one. Name it so the run cannot re-pick.
+                        target, _cloud = await self.remote.ollama_model(model, allow_cloud=True)
+                        target = target or ""
+                        reply["model"] = target
                     result = await self.remote.run(
-                        backend, model, STATIC_SYSTEM_PROMPT, sample,
+                        backend, target, STATIC_SYSTEM_PROMPT, sample,
                         timeout_s=remote_timeout_s(backend, sample))
                     reply.update(ok=result.ok, text=result.text if result.ok else "",
                                  ms=result.ms, error=None if result.ok else result.reason)

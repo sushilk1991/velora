@@ -176,9 +176,16 @@ async def test_one_connection_serves_every_request(remote, ollama):
     assert ollama.connections == 1
 
 
-async def test_an_unset_model_uses_the_recommended_one(remote, ollama):
+async def test_an_unset_model_never_picks_a_cloud_model_for_a_dictation(remote, ollama):
+    # Words go to a cloud model only when the user chose it by name.
     assert (await remote.run("ollama", "", "S", LONG, timeout_s=5)).ok
-    assert ollama.chats()[0]["model"] == "deepseek-v4.1-flash:1214-cloud"
+    assert ollama.chats()[0]["model"] == "qwen3.5:4b"
+    assert await remote.ollama_model("") == ("qwen3.5:4b", False)
+    assert await remote.ollama_model("", allow_cloud=True) == ("deepseek-v4.1-flash:1214-cloud", True)
+    assert await remote.ollama_model("glm-5.3-flash:cloud") == ("glm-5.3-flash:cloud", True)
+    remote._models = [m for m in remote._models if m["cloud"]]      # only cloud models pulled
+    result = await remote.run("ollama", "", "S", LONG, timeout_s=5)
+    assert (result.ok, result.reason) == (False, "ollama_no_model")  # → cleaned on this Mac
 
 
 async def test_a_model_without_think_support_is_retried_without_it(remote, ollama):
@@ -451,7 +458,8 @@ async def test_benchmark_command_times_a_backend_without_changing_settings(engin
     calls = []
     stub_remote(eng, RemoteResult("So I was thinking.", True, 640), calls)
 
-    async def ollama_model(configured):
+    async def ollama_model(configured, allow_cloud=False):
+        assert allow_cloud
         return configured or "picked:cloud", True
     eng.remote.ollama_model = ollama_model
     eng.cleanup = LocalCleanup()
@@ -462,7 +470,7 @@ async def test_benchmark_command_times_a_backend_without_changing_settings(engin
     reply = await client.recv_event("cleanup_benchmark")
     assert (reply["id"], reply["backend"], reply["model"]) == ("b1", "ollama", "picked:cloud")
     assert (reply["ok"], reply["ms"], reply["text"], reply["error"]) == (True, 640, "So I was thinking.", None)
-    assert calls[0][3] == remote_cleanup.BENCHMARK_SAMPLE
+    assert calls[0][3] == remote_cleanup.BENCHMARK_SAMPLE and calls[0][1] == "picked:cloud"
 
     await client.send_json({"cmd": "benchmark_cleanup", "id": "b2", "backend": "local"})
     reply = await client.recv_event("cleanup_benchmark")

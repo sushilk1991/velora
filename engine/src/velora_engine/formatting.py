@@ -128,27 +128,6 @@ _TERMINAL_SHORT_COMMAND_RE = re.compile(
 )
 
 
-# First words that make a short terminal line a command rather than spoken
-# words. The Dictionary leaves such a line alone: a rule for "git" or "node"
-# must never rewrite the command itself.
-_SHELL_COMMANDS = frozenset(
-    "alias awk brew bun bundle cargo cat cd chmod chown claude clear code codex "
-    "composer cp curl cut deno diff docker dotnet du echo env exit export find "
-    "fzf gcloud gem gh git go gradle grep head helm history htop ifconfig java "
-    "jq kill killall kubectl less ln ls make man mkdir mv nano netstat node npm "
-    "npx nvm open pbcopy pbpaste php ping pip pip3 pnpm ps pwd python python3 "
-    "rg rm rmdir rsync ruby scp sed sh source ssh sudo swift tail tar terraform "
-    "tmux top touch tree uv vi vim wc wget which xargs xcodebuild yarn zip zsh".split()
-)
-
-
-def _terminal_line_is_command(text: str) -> bool:
-    """A single word, shell syntax, or a line that opens with a shell command."""
-    words = text.split()
-    return (len(words) < 2 or _TERMINAL_SHELL_SYNTAX_RE.search(text) is not None
-            or words[0].casefold() in _SHELL_COMMANDS)
-
-
 def _short_terminal_is_prose(text: str) -> bool:
     """Return true only for unmistakably prose-shaped short Terminal input."""
     if (
@@ -422,7 +401,8 @@ def _phrase_key(text: str) -> str:
 
 
 def apply_replacements_traced(
-    text: str, replacements: dict[str, str]
+    text: str, replacements: dict[str, str],
+    settled: tuple[str, ...] | list[str] = (),
 ) -> tuple[str, tuple[tuple[str, str], ...]]:
     """Apply Dictionary replacements and report which rules fired.
 
@@ -430,10 +410,29 @@ def apply_replacements_traced(
     so a rule never rewrites another rule's output. The written form is used
     verbatim, except that an all-lowercase one keeps a capital the matched
     text had (a sentence start).
+
+    `settled` names written forms an earlier pass already produced. Where
+    one stands in the text it is left as it is, so a second pass cannot fire
+    inside it ("ana" → "Ana Smith" must not become "Ana Smith Smith") or
+    chain through it ("a" → "b" then "b" → "c").
     """
-    table = {_phrase_key(heard): (heard, written)
-             for heard, written in replacements.items() if heard.strip()}
-    pattern = _replacement_pattern([heard for heard, _ in table.values()])
+    table: dict[str, tuple[str | None, str]] = {
+        _phrase_key(heard): (heard, written)
+        for heard, written in replacements.items() if heard.strip()}
+    # A written form that contains its own heard phrase ("ana" → "Ana Smith")
+    # is settled wherever it already stands, in any pass.
+    for key, (heard, written) in list(table.items()):
+        settled_key = _phrase_key(written)
+        if key not in settled_key or settled_key in table:
+            continue  # cheap test first: most rules do not contain themselves
+        own = _replacement_pattern([heard])
+        if own is not None and own.search(written):
+            table[settled_key] = (None, written)
+    for written in settled:
+        if written.strip():
+            table[_phrase_key(written)] = (None, written)
+    pattern = _replacement_pattern(
+        [heard if heard is not None else written for heard, written in table.values()])
     if pattern is None or not text:
         return text, ()
     fired: dict[str, tuple[str, str]] = {}
@@ -444,6 +443,8 @@ def apply_replacements_traced(
         if rule is None:
             return matched
         heard, written = rule
+        if heard is None:
+            return written if _phrase_key(matched) == _phrase_key(written) and not written.islower() else matched
         if matched != written:
             fired.setdefault(heard, (heard, written))
         # "Valora" at a sentence start keeps its capital; "NPM" is the term
@@ -455,9 +456,10 @@ def apply_replacements_traced(
     return pattern.sub(_sub, text), tuple(fired.values())
 
 
-def apply_replacements(text: str, replacements: dict[str, str]) -> str:
+def apply_replacements(text: str, replacements: dict[str, str],
+                       settled: tuple[str, ...] | list[str] = ()) -> str:
     """Apply Dictionary replacements: whole-phrase, case-insensitive."""
-    return apply_replacements_traced(text, replacements)[0]
+    return apply_replacements_traced(text, replacements, settled)[0]
 
 
 def protect_spellings(text: str, written_forms: tuple[str, ...] | list[str]) -> str:
@@ -1108,6 +1110,10 @@ def run_gate(
                     r"(?<![\w-])(?:u+m+|u+h+|uhm+|erm+)(?![\w-]),?\s*", "",
                     protected[index], flags=re.IGNORECASE)
             text = _tidy_whitespace("".join(protected))
+        if (category == "terminal" and len(text.split()) < SMART_TERMINAL_MIN_WORDS
+                and not _short_terminal_is_prose(text)):
+            # A short line in a terminal may be a command: no rule touches it.
+            replacements = {}
         text, fired = apply_replacements_traced(text, replacements)
         return GateResult(
             Mode(name="Raw", formatting="off"), category, False,
@@ -1197,18 +1203,16 @@ def run_gate(
             # no tag injection or filler deletion may alter a shell command.
             # Explicit "new line/paragraph" voice controls remain supported.
             # Whisper commonly appends one sentence period, so retain the
-            # established shell-safety strip. Dictionary replacements are the
-            # user's own rules and apply to spoken words ("fix the valora
-            # build"), but a command line stays byte-for-byte.
+            # established shell-safety strip. No Dictionary replacement runs
+            # here: anything that reaches this branch may be a command, and a
+            # rule for "valora" must not rewrite `cd valora`. Prose in a
+            # terminal took the smart path above, where replacements apply.
             out = _tidy_whitespace(apply_spoken_commands(text))
-            fired: tuple[tuple[str, str], ...] = ()
-            if not _terminal_line_is_command(out):
-                out, fired = apply_replacements_traced(out, replacements)
             out = re.sub(r"(?<!\.)\.$", "", out)
             return GateResult(
                 mode, category, False, "formatting_off", out, None,
-                replacements, entities=entities or [],
-                auto_punctuation=config.auto_punctuation, fired=fired)
+                {}, entities=entities or [],
+                auto_punctuation=config.auto_punctuation)
         # Regex-level tidy only: spacing + spoken newline commands + replacements.
         out = _tidy_whitespace(apply_spoken_commands(text))
         out, fired = apply_replacements_traced(out, replacements)
@@ -1309,15 +1313,24 @@ def build_prefill_prompt_candidates(
 def postprocess(text: str, gate: GateResult) -> str:
     """Deterministic pass over LLM output and its punctuation contract."""
     out = _tidy_whitespace(decode_breaks(text))
-    out = apply_replacements(out, gate.replacements)
-    out = protect_spellings(out, [written for _, written in gate.fired])
+    # The rules already ran on the words the model read. This pass catches a
+    # heard phrase the model brought back; what the first pass wrote is settled.
+    written_forms = [written for _, written in gate.fired]
+    out = apply_replacements(out, gate.replacements, written_forms)
+    out = protect_spellings(out, written_forms)
     mode_name = gate.mode.name.lower()
-    if mode_name == "code":
+    if mode_name == "code" or (
+        gate.mode.kind == "agent" and gate.category == "code"
+        and len(out.split()) < SMART_TERMINAL_MIN_WORDS and "\n" not in out.strip()
+    ):
         # Code mode now runs the LLM (light), so the shell-safety strip that used
         # to live only in the formatting-off branch must apply here too: a
         # trailing period breaks a dictated command. The resolved mode—not the
         # target app's broad category—owns this policy, so an explicit prose
         # mode in a terminal still behaves like prose.
+        # An Agent mode in a code editor (Zed moved there from Code in 0.44)
+        # keeps the strip for a short line, which may be a command for the
+        # editor's terminal; a longer prompt keeps its punctuation.
         out = re.sub(r"(?<!\.)\.$", "", out)
     elif _is_chat(gate.mode, gate.category):
         out = strip_chat_trailing_period(out)
