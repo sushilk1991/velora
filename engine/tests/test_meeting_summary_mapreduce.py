@@ -1,7 +1,6 @@
 """Long meetings are condensed, never truncated: head and tail survive whole."""
 from __future__ import annotations
 
-import json
 from types import SimpleNamespace
 
 import pytest
@@ -14,7 +13,8 @@ from velora_engine.meeting_notes import (
     with_omission_note,
 )
 
-from test_server import connect, engine  # noqa: F401
+from test_meetings import NotesModel, notes_failure, notes_ready, notes_reply, open_client
+from test_server import engine  # noqa: F401
 
 
 def transcript(minutes: int = 120, filler: str = "filler ") -> str:
@@ -82,43 +82,28 @@ def test_compose_requires_one_digest_per_middle_chunk():
 
 async def test_long_meeting_notes_carry_the_omission_note_to_the_app(engine):
     eng, sock = engine
-    condense_calls = {"n": 0}
-    map_payloads: list[str] = []
+    condense_calls: list = []
 
-    class Cleanup:
-        loaded = True
-        unhealthy = False
+    def answer(call):
+        if "Compress this middle section" in call.prompt:
+            condense_calls.append(call)
+            if len(condense_calls) == 2:
+                return notes_failure("length")
+            return SimpleNamespace(
+                applied=True, text="They reviewed the quarter's spend.", reason=None)
+        return notes_reply("Launch approved; spend reviewed.", ["Approve launch budget"],
+                           ["Sam sends the signed contract by Friday"])
 
-        async def cleanup(self, raw, system_prompt, **kwargs):
-            if "Compress this middle section" in system_prompt:
-                condense_calls["n"] += 1
-                if condense_calls["n"] == 2:
-                    return SimpleNamespace(
-                        applied=False, text=raw, reason="length")
-                return SimpleNamespace(
-                    applied=True, text="They reviewed the quarter's spend.", reason=None)
-            map_payloads.append(raw)
-            return SimpleNamespace(applied=True, text=json.dumps({
-                "summary": "Launch approved; spend reviewed.",
-                "decisions": ["Approve launch budget"],
-                "action_items": ["Sam sends the signed contract by Friday"],
-            }))
-
-    eng.cleanup = Cleanup()
-    client = await connect(sock)
-    await client.recv_event("ready")
-    await client.send_json({"cmd": "meeting_notes", "id": "long", "meeting_id": "longmeeting",
-                            "transcript": transcript()})
-    await client.recv_event("meeting_notes_accepted")
-    ready = await client.recv_event("meeting_notes_ready")
+    eng.cleanup = model = NotesModel(answer)
+    ready = await notes_ready(await open_client(sock), transcript())
 
     assert ready["partial"] is True
     assert ready["summary"].startswith("Launch approved; spend reviewed.")
     assert "could not be condensed" in ready["summary"]
     assert ready["action_items"] == ["Sam sends the signed contract by Friday"]
-    assert condense_calls["n"] > 1
+    assert len(condense_calls) > 1
     # The head and the tail reached the model verbatim; the raw middle did not.
-    payload = "\n".join(map_payloads)
+    payload = "\n".join(call.raw for call in model.calls if call not in condense_calls)
     assert "OPENING: the launch budget is approved." in payload
     assert "ACTION: Sam sends the signed contract by Friday." in payload
     assert "middle discussion 60" not in payload

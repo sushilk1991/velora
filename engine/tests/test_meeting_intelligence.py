@@ -1,4 +1,14 @@
 """Chapters cite real transcript blocks; no synthetic word timestamps."""
+
+# The imported engine fixture shares its name with test arguments.
+# ruff: noqa: F811
+
+import asyncio
+from types import SimpleNamespace
+
+from test_meetings import NotesModel, notes_failed, notes_ready, notes_reply, open_client
+from test_server import engine  # noqa: F401
+
 from velora_engine.meeting_intelligence import chapters_in_chunk, prepare_passages, validate_chapters
 from velora_engine.meeting_notes import parse_notes_json, merge_notes
 
@@ -59,7 +69,6 @@ def test_optional_chapters_survive_map_merge_but_legacy_notes_keep_contract():
     assert parse_notes_json(legacy[:-1] + ',"chapters":"bad"}') is None
 
 
-
 def test_untrusted_chapter_keys_and_titles_are_ignored():
     assert validate_chapters([
         {"title": "Bad", "start_key": ["me:0"], "end_key": "me:0"},
@@ -67,82 +76,6 @@ def test_untrusted_chapter_keys_and_titles_are_ignored():
         {"title": "x" * 161, "start_key": "me:0", "end_key": "me:0"},
     ], passages()) == []
     assert prepare_passages([dict(passages()[0], key="../../outside")]) == []
-
-# Use the isolated engine fixture, including its temporary VELORA_HOME.
-import asyncio
-import json
-from types import SimpleNamespace
-from test_server import connect, engine  # noqa: F401
-
-
-async def test_note_model_proposes_semantic_chapters_with_verified_sources(engine):
-    eng, sock = engine
-    seen = []
-
-    class Cleanup:
-        loaded = True
-        unhealthy = False
-
-        async def cleanup(self, raw, system_prompt, **kwargs):
-            seen.append((raw, system_prompt))
-            return SimpleNamespace(applied=True, text=json.dumps({
-                "summary": "Launch approved; onboarding needs simplification.",
-                "decisions": ["Approve launch budget"], "action_items": [],
-                "chapters": [
-                    {"title": "Launch approval", "start_key": "me:0", "end_key": "them:0"},
-                    {"title": "Unsupported", "start_key": "invented", "end_key": "invented"},
-                    {"title": "Onboarding", "start_key": "me:1", "end_key": "me:1"},
-                ],
-            }))
-
-    eng.cleanup = Cleanup()
-    client = await connect(sock)
-    await client.recv_event("ready")
-    await client.send_json({"cmd": "meeting_notes", "id": "chapters", "meeting_id": "meeting",
-                            "transcript": "A real meeting.", "passages": passages()})
-    await client.recv_event("meeting_notes_accepted")
-    ready = await client.recv_event("meeting_notes_ready")
-    assert [c["title"] for c in ready["chapters"]] == ["Launch approval", "Onboarding"]
-    assert ready["chapters"][0]["startText"] == passages()[0]["text"]
-    assert "[@me:0]" in seen[0][0]
-    assert "never fixed time intervals" in seen[0][1]
-    assert not eng._meeting_notes_running
-
-
-async def test_cancelled_chapter_generation_has_no_ready_result(engine):
-    eng, sock = engine
-    entered, release = asyncio.Event(), asyncio.Event()
-
-    class Cleanup:
-        loaded = True
-        unhealthy = False
-
-        async def cleanup(self, raw, system_prompt, **kwargs):
-            entered.set()
-            await release.wait()
-            return SimpleNamespace(applied=True, text=json.dumps({
-                "summary": "S", "decisions": [], "action_items": [],
-                "chapters": [{"title": "Launch", "start_key": "me:0", "end_key": "them:0"}],
-            }))
-
-    eng.cleanup = Cleanup()
-    client = await connect(sock)
-    await client.recv_event("ready")
-    await client.send_json({"cmd": "meeting_notes", "id": "cancel-chapters", "meeting_id": "meeting",
-                            "transcript": "A real meeting.", "passages": passages()})
-    await client.recv_event("meeting_notes_accepted")
-    await asyncio.wait_for(entered.wait(), timeout=2)
-    await client.send_json({"cmd": "meeting_notes_cancel", "id": "cancel-chapters"})
-    # The command must be processed before the in-flight model returns.
-    for _ in range(100):
-        if eng._meeting_notes_cancel:
-            break
-        await asyncio.sleep(0.01)
-    assert eng._meeting_notes_cancel
-    release.set()
-    failed = await client.recv_event("meeting_notes_failed")
-    assert failed["code"] == "cancelled"
-    assert not eng._meeting_notes_running
 
 
 def test_adjacent_same_topics_merge_without_duplicate_checkpoint_chapters():
@@ -162,51 +95,58 @@ def test_model_chapters_must_cite_only_the_chunk_it_saw():
         {"title": "Launch", "start_key": "me:0", "end_key": "me:0"}]
 
 
-async def test_foreground_preemption_retries_same_chapter_context(engine):
+# ---- over the wire, on the isolated engine fixture ----
+
+_LAUNCH = {"title": "Launch", "start_key": "me:0", "end_key": "them:0"}
+
+
+async def test_cancelled_chapter_generation_has_no_ready_result(engine):
     eng, sock = engine
-    calls = []
+    entered, release = asyncio.Event(), asyncio.Event()
 
-    class Cleanup:
-        loaded = True
-        unhealthy = False
+    async def answer(_call):
+        entered.set()
+        await release.wait()
+        return notes_reply("S", chapters=[_LAUNCH])
 
-        async def cleanup(self, raw, system_prompt, **kwargs):
-            calls.append(raw)
-            if len(calls) == 1:
-                eng._meeting_notes_preempt.set()
-            return SimpleNamespace(applied=True, text=json.dumps({
-                "summary": "Launch approved", "decisions": [], "action_items": [],
-                "chapters": [{"title": "Launch", "start_key": "me:0", "end_key": "them:0"}],
-            }))
-
-    eng.cleanup = Cleanup()
-    client = await connect(sock)
-    await client.recv_event("ready")
-    await client.send_json({"cmd": "meeting_notes", "id": "preempt", "meeting_id": "meeting",
+    eng.cleanup = NotesModel(answer)
+    client = await open_client(sock)
+    await client.send_json({"cmd": "meeting_notes", "id": "cancel-chapters", "meeting_id": "m",
                             "transcript": "A real meeting.", "passages": passages()})
     await client.recv_event("meeting_notes_accepted")
-    ready = await client.recv_event("meeting_notes_ready")
-    assert len(calls) == 2 and calls[0] == calls[1]
+    await asyncio.wait_for(entered.wait(), timeout=2)
+    await client.send_json({"cmd": "meeting_notes_cancel", "id": "cancel-chapters"})
+    # The command must be processed before the in-flight model returns.
+    for _ in range(100):
+        if eng._meeting_notes_cancel:
+            break
+        await asyncio.sleep(0.01)
+    assert eng._meeting_notes_cancel
+    release.set()
+    failed = await client.recv_event("meeting_notes_failed")
+    assert failed["code"] == "cancelled"
+    assert not eng._meeting_notes_running
+
+
+async def test_foreground_preemption_retries_same_chapter_context(engine):
+    eng, sock = engine
+
+    def answer(call):
+        if call.n == 1:
+            eng._meeting_notes_preempt.set()
+        return notes_reply("Launch approved", chapters=[_LAUNCH])
+
+    eng.cleanup = model = NotesModel(answer)
+    ready = await notes_ready(await open_client(sock), "A real meeting.", passages=passages())
+    assert len(model.calls) == 2 and model.calls[0].raw == model.calls[1].raw
     assert len(ready["chapters"]) == 1
     assert not eng._meeting_notes_running
 
 
 async def test_chapter_schema_error_still_reports_notes_failure(engine):
     eng, sock = engine
-
-    class Cleanup:
-        loaded = True
-        unhealthy = False
-
-        async def cleanup(self, raw, system_prompt, **kwargs):
-            return SimpleNamespace(applied=True, text='{"summary":42,"chapters":[]}')
-
-    eng.cleanup = Cleanup()
-    client = await connect(sock)
-    await client.recv_event("ready")
-    await client.send_json({"cmd": "meeting_notes", "id": "invalid", "meeting_id": "meeting",
-                            "transcript": "A real meeting.", "passages": passages()})
-    await client.recv_event("meeting_notes_accepted")
-    failed = await client.recv_event("meeting_notes_failed")
+    eng.cleanup = NotesModel(lambda _call: SimpleNamespace(
+        applied=True, text='{"summary":42,"chapters":[]}'))
+    failed = await notes_failed(await open_client(sock), "A real meeting.", passages=passages())
     assert failed["code"] == "generation_failed"
     assert not eng._meeting_notes_running

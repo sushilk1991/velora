@@ -4,12 +4,11 @@
 # ruff: noqa: F811
 
 import asyncio
-import types
-import sys
 
 import numpy as np
 import soundfile as sf
 
+from test_meeting_media_errors import fake_converted_track
 from test_server import connect, engine  # noqa: F401
 
 from velora_engine import server as server_mod
@@ -65,10 +64,7 @@ async def _run_long(engine, tmp_path, monkeypatch):
         return " ".join(words)
 
     monkeypatch.setattr(server_mod, "load_meeting_media", load_track)
-    monkeypatch.setattr(
-        server_mod, "transcribe_clip",
-        decode,
-    )
+    monkeypatch.setattr(server_mod, "transcribe_clip", decode)
     client = await connect(sock)
     await client.recv_event("ready")
 
@@ -111,70 +107,18 @@ async def _run_long(engine, tmp_path, monkeypatch):
     client.close()
 
 
-def test_long_caf_is_accepted(tmp_path, monkeypatch):
-    """App-owned duration is not a permanent unsupported-audio reason."""
-    root = tmp_path / "meetings"
-    root.mkdir()
-    source = root / "me.caf"
-    duration_s = 5 * 3600
-    rate = 48_000
-    # A real CAF header and sparse PCM exercise the physical frame count.
-    sf.write(str(source), np.zeros(1, dtype=np.float32), rate,
-             format="CAF", subtype="FLOAT")
-    raw = bytearray(source.read_bytes())
-    data = raw.index(b"data")
-    raw[data + 4:data + 12] = (-1).to_bytes(8, "big", signed=True)
-    source.write_bytes(raw)
-    with source.open("r+b") as output:
-        output.truncate(data + 16 + duration_s * rate * 4)
-    converted = tmp_path / "converted.caf"
-    sf.write(str(converted), np.zeros(media.SAMPLE_RATE, dtype=np.float32),
-             media.SAMPLE_RATE, format="CAF", subtype="PCM_16")
-    expected = media.MeetingAudio(converted)
-    durations = []
-
-    def convert(_source, seconds, **_kwargs):
-        durations.append(seconds)
-        return expected
-
-    monkeypatch.setattr(media, "_convert_meeting", convert)
-    assert media.load_meeting_media(str(source), meeting_root=root, cancel=lambda: False) is expected
-    assert durations == [duration_s]
-    expected.close()
-
-
 async def test_slice_read_retries(engine, tmp_path, monkeypatch):
     """A SoundFile read error during decode keeps the track eligible for Retry."""
     _eng, sock = engine
+    reads = []
 
-    class BrokenSource:
-        samplerate = server_mod.SAMPLE_RATE
-        channels = 1
+    def read(length):
+        reads.append(length)
+        if len(reads) > 2:
+            raise OSError("temporary read fault")
+        return np.full(length, 0.1, dtype=np.float32)
 
-        def __init__(self):
-            self.reads = 0
-
-        def __len__(self):
-            return 2 * server_mod.SAMPLE_RATE
-
-        def seek(self, _position):
-            pass
-
-        def read(self, length, **_kwargs):
-            self.reads += 1
-            if self.reads > 2:
-                raise OSError("temporary read fault")
-            return np.full(length, 0.1, dtype=np.float32)
-
-        def close(self):
-            pass
-
-    converted = tmp_path / "converted.caf"
-    converted.write_bytes(b"converted")
-    monkeypatch.setitem(sys.modules, "soundfile", types.SimpleNamespace(
-        SoundFile=lambda *_args, **_kw: BrokenSource(),
-    ))
-    track = media.MeetingAudio(converted)
+    track, _closed = fake_converted_track(tmp_path, monkeypatch, read, seconds=2)
     monkeypatch.setattr(server_mod, "load_meeting_media", lambda *_args, **_kw: track)
     client = await connect(sock)
     await client.recv_event("ready")

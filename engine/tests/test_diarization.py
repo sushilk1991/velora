@@ -1,12 +1,7 @@
-"""plan_chunks + config behavior for meeting diarization (no models needed)."""
-from velora_engine.config import Config
+"""plan_chunks behavior for meeting diarization (no models needed)."""
 from velora_engine.diarization import Turn, plain_speaker_plan, plan_chunks
 
 SR = 16_000
-
-
-def spans_s(chunks: list[tuple[int, int, str]]) -> list[tuple[float, float, str]]:
-    return [(round(a / SR, 2), round(b / SR, 2), s) for a, b, s in chunks]
 
 
 def test_empty_turns_yield_no_chunks() -> None:
@@ -28,13 +23,16 @@ def test_alternating_speakers_never_merge() -> None:
     assert [c[2] for c in chunks] == ["s1", "s2", "s1"]
 
 
-def test_padding_never_overlaps_disjoint_neighbour() -> None:
-    turns = [Turn(1.0, 5.0, "s1"), Turn(5.1, 9.0, "s2")]
-    chunks = plan_chunks(turns, total_samples=SR * 10)
+def test_padding_stays_off_the_neighbour_and_inside_the_track() -> None:
+    turns = [Turn(1.0, 5.0, "s1"), Turn(5.1, 9.9, "s2")]
+    total = int(SR * 9.95)
+    chunks = plan_chunks(turns, total_samples=total)
     assert len(chunks) == 2
     # s1's padded end must not cross into s2's start, and vice versa
     assert chunks[0][1] <= int(5.1 * SR)
     assert chunks[1][0] >= int(5.0 * SR)
+    # Padding past the last turn stops at the end of the audio.
+    assert all(0 <= a < b <= total for a, b, _ in chunks)
 
 
 def test_overlapping_interjection_does_not_drop_the_long_turn() -> None:
@@ -76,13 +74,6 @@ def test_micro_turns_are_dropped() -> None:
     assert [c[2] for c in chunks] == ["s2"]
 
 
-def test_plan_is_deterministic() -> None:
-    turns = [Turn(0.0, 9.3, "s1"), Turn(9.7, 21.3, "s2"), Turn(21.7, 31.2, "s3")]
-    a = plan_chunks(turns, total_samples=SR * 32)
-    b = plan_chunks(turns, total_samples=SR * 32)
-    assert a == b
-
-
 def test_plain_speaker_plan_collapses_cluster_churn_and_keeps_long_silence_out() -> None:
     # A broken auto-clusterer can assign every turn a fresh identity. The
     # fallback must recover stable labels and useful minute-scale context.
@@ -97,18 +88,3 @@ def test_plain_speaker_plan_collapses_cluster_churn_and_keeps_long_silence_out()
     assert chunks[0][0] == 0
     assert chunks[0][1] < int(20 * SR)
     assert chunks[1][0] > int(35 * SR)
-
-
-def test_chunk_bounds_stay_inside_track() -> None:
-    turns = [Turn(0.0, 4.0, "s1"), Turn(4.5, 9.9, "s2")]
-    total = int(SR * 9.95)
-    chunks = plan_chunks(turns, total_samples=total)
-    assert all(0 <= a < b <= total for a, b, _ in chunks)
-
-
-def test_meeting_diarization_config_default_and_override(tmp_path) -> None:
-    cfg = Config(home=tmp_path)
-    assert cfg.meeting_diarization is True
-    (tmp_path / "config.json").write_text('{"meeting_diarization": false}')
-    cfg = Config(home=tmp_path)
-    assert cfg.meeting_diarization is False

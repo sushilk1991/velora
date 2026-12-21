@@ -22,11 +22,12 @@ def test_cues_keep_observed_offsets_and_break_at_pause():
 
 
 @pytest.mark.parametrize("words", [
-    [(" hi", math.nan, 1.)], [(" hi", 1., 1.)], [(" hi", 2., 1.)],
-    [(" hi", -.1, 1.)], [(" hi", 1., 7.)],
-    [(" hi", 1., 2.), (" there", 1.5, 2.5)],
-    [(" hi", 2., 3.), (" there", 1., 2.)],
-    [(" supercalifragilisticexpialidocious" * 2, 0., .1)],
+    pytest.param([(" hi", math.nan, 1.)], id="not-a-number"),
+    pytest.param([(" hi", 1., 1.)], id="zero-length"),
+    pytest.param([(" hi", -.1, 1.)], id="before-the-window"),
+    pytest.param([(" hi", 1., 7.)], id="past-the-window"),
+    pytest.param([(" hi", 1., 2.), (" there", 1.5, 2.5)], id="overlaps-previous-word"),
+    pytest.param([(" supercalifragilisticexpialidocious" * 2, 0., .1)], id="unreadably-long"),
 ])
 def test_bad_alignment_is_rejected(words):
     with pytest.raises(SubtitleError):

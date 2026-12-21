@@ -5,6 +5,7 @@
 
 import asyncio
 import contextlib
+import inspect
 import json
 import os
 import shutil
@@ -19,10 +20,15 @@ from unittest.mock import AsyncMock, Mock
 
 import numpy as np
 import pytest
+import soundfile as sf
 
 from test_server import AUDIO, connect, engine, local_transfers  # noqa: F401 — fixture reuse
 
-from velora_engine import media
+from velora_engine import diarization, media, models
+from velora_engine import server as server_mod
+from velora_engine.cleanup import CleanupResult
+from velora_engine.config import Config
+from velora_engine.diarization import Turn
 from velora_engine.media import MeetingAudio, SAMPLE_RATE
 from velora_engine.meeting_notes import (
     MAX_MERGED_NOTE_ITEMS,
@@ -33,35 +39,37 @@ from velora_engine.meeting_notes import (
     merge_notes,
     parse_notes_json,
 )
-from velora_engine.config import Config
 from velora_engine.server import Engine
-from velora_engine import server as server_mod
 
 _REAL_CONVERT_MEETING = media._convert_meeting
+_MAP_TOKENS = server_mod.MEETING_NOTES_MAP_MAX_TOKENS
+_REDUCE_TOKENS = server_mod.MEETING_NOTES_REDUCE_MAX_TOKENS
+
+
+# ---- fixtures and audio helpers ----
 
 
 @pytest.fixture
 def chunked_notes(monkeypatch):
-    """Force the section map/reduce path these tests exercise directly.
-
-    Without it a short transcript fits the single whole-meeting notes call.
-    """
+    """Force the section map/reduce path; a short transcript otherwise fits
+    the single whole-meeting notes call."""
     monkeypatch.setattr(server_mod, "MEETING_NOTES_SINGLE_PASS_MAX_BYTES", 0)
 
 
 def _fixture_track(pcm: np.ndarray, directory: Path) -> MeetingAudio:
     """Return the same converted-file type that production meeting jobs own."""
-    import soundfile as sf
-
     path = directory / f"converted-{os.urandom(8).hex()}.caf"
     sf.write(str(path), pcm, SAMPLE_RATE, format="CAF", subtype="PCM_16")
     return MeetingAudio(path)
 
 
+def _steady_track(directory: Path) -> MeetingAudio:
+    return _fixture_track(np.full(2 * SAMPLE_RATE, 0.2, dtype=np.float32), directory)
+
+
 @pytest.fixture(autouse=True)
 def convert_protocol_caf(monkeypatch, tmp_path):
     """Exercise real meeting validation and reads with a local CAF converter."""
-    import soundfile as sf
 
     def convert(src, _duration, *, cancel, timeout_s=None):
         if cancel():
@@ -75,8 +83,6 @@ def convert_protocol_caf(monkeypatch, tmp_path):
 
 def _write_caf(path, seconds: float = 2.0) -> Path:
     """Write a Velora-owned 16 kHz track under the test meeting root."""
-    import soundfile as sf
-
     root = Path(os.environ["VELORA_HOME"]) / "meetings"
     root.mkdir(parents=True, exist_ok=True)
     source = root / Path(path).with_suffix(".caf").name
@@ -86,326 +92,269 @@ def _write_caf(path, seconds: float = 2.0) -> Path:
     return source
 
 
-async def test_meeting_transcribe_emits_durable_segment_cursor(engine, tmp_path, monkeypatch):
+# ---- wire helpers (the other meeting test files import the public ones) ----
+
+
+async def open_client(sock):
+    """Connect and consume the `ready` snapshot."""
+    client = await connect(sock)
+    await client.recv_event("ready")
+    return client
+
+
+async def events_until(client, *names, timeout: float = 5.0) -> list[dict]:
+    """Every `meeting_*` event up to and including the first one in `names`."""
+    events: list[dict] = []
+    while not events or events[-1]["event"] not in names:
+        event = await client.recv(timeout)
+        assert event["event"] != "error", event
+        if event["event"].startswith("meeting_"):
+            events.append(event)
+    return events
+
+
+def _kinds(events: list[dict]) -> list[str]:
+    return [event["event"] for event in events]
+
+
+def _named(events: list[dict], name: str) -> list[dict]:
+    return [event for event in events if event["event"] == name]
+
+
+_TRACK_DONE = ["meeting_transcribe_accepted", "meeting_transcribe_started",
+               "meeting_segment", "meeting_transcribe_progress", "meeting_transcribed"]
+_TRACK_FAILED = ["meeting_transcribe_accepted", "meeting_transcribe_failed"]
+
+
+def _track_job(job, path, speaker="me", start_chunk=0, meeting=None) -> dict:
+    return {"path": str(path), "id": job, "meeting_id": meeting or job,
+            "speaker": speaker, "start_chunk": start_chunk}
+
+
+async def _transcribe(client, job, path, *, timeout: float = 5.0, **fields) -> list[dict]:
+    """Send one track job; return its events, the terminal one last."""
+    await client.send_json({"cmd": "meeting_transcribe", **_track_job(job, path, **fields)})
+    return await events_until(
+        client, "meeting_transcribed", "meeting_transcribe_failed", timeout=timeout)
+
+
+async def _run_track(eng, job, *, speaker="me", path="/synthetic/track.caf") -> list[dict]:
+    """Run one track job in-process; return every payload it sent."""
+    eng._send = AsyncMock()
+    await eng._run_meeting_transcribe(_track_job(job, path, speaker))
+    return [call.args[0] for call in eng._send.await_args_list]
+
+
+def _loads(monkeypatch, track) -> None:
+    monkeypatch.setattr(server_mod, "load_meeting_media", lambda *_a, **_k: track)
+
+
+# ---- notes helpers ----
+
+
+def notes_reply(summary: str, decisions=(), actions=(), **extra) -> SimpleNamespace:
+    return SimpleNamespace(applied=True, text=json.dumps({
+        "summary": summary, "decisions": list(decisions),
+        "action_items": list(actions), **extra,
+    }))
+
+
+def notes_failure(reason: str) -> SimpleNamespace:
+    return SimpleNamespace(applied=False, text="", reason=reason)
+
+
+class NotesModel:
+    """A loaded cleanup model answered by `answer(call)`, sync or async.
+
+    Each call is recorded with `raw`, `prompt`, `kwargs`, its 1-based `n`, and
+    `reducing`: it asked for the reducer's token ceiling (in the chunked path
+    that is exactly the reduce calls).
+    """
+
+    loaded = True
+    unhealthy = False
+
+    def __init__(self, answer, **attrs):
+        self.answer = answer
+        self.calls: list[SimpleNamespace] = []
+        vars(self).update(attrs)
+
+    async def cleanup(self, raw, system_prompt, **kwargs):
+        call = SimpleNamespace(
+            raw=raw, prompt=system_prompt, kwargs=kwargs, n=len(self.calls) + 1,
+            reducing=kwargs.get("max_tokens") == _REDUCE_TOKENS)
+        self.calls.append(call)
+        result = self.answer(call)
+        return await result if inspect.isawaitable(result) else result
+
+
+async def request_notes(client, transcript, *, job="notes", **fields) -> list[dict]:
+    """Send one notes job for meeting "m"; return its events, the terminal one last."""
+    await client.send_json({"cmd": "meeting_notes", "id": job, "meeting_id": "m",
+                            "transcript": transcript, **fields})
+    return await events_until(client, "meeting_notes_ready", "meeting_notes_failed")
+
+
+async def notes_ready(client, transcript, **fields) -> dict:
+    events = await request_notes(client, transcript, **fields)
+    assert events[0]["event"] == "meeting_notes_accepted", events[0]
+    assert events[-1]["event"] == "meeting_notes_ready", events[-1]
+    return events[-1]
+
+
+async def notes_failed(client, transcript, **fields) -> dict:
+    events = await request_notes(client, transcript, **fields)
+    assert events[0]["event"] == "meeting_notes_accepted", events[0]
+    assert events[-1]["event"] == "meeting_notes_failed", events[-1]
+    return events[-1]
+
+
+async def _run_notes(eng, transcript) -> list[dict]:
+    """Run one notes job in-process; return every payload it sent."""
+    eng._send = AsyncMock()
+    eng._meeting_notes_running = True
+    await eng._run_meeting_notes({"id": "notes", "meeting_id": "m", "transcript": transcript})
+    return [call.args[0] for call in eng._send.await_args_list]
+
+
+def _sections(letters: str) -> str:
+    """One 3,000-character line per letter: each is its own map section."""
+    return "\n".join(letter * 3_000 for letter in letters)
+
+
+def _section_reply(call) -> SimpleNamespace:
+    return notes_reply(f"Section {call.raw[:1]}.")
+
+
+def _passages(count: int) -> list[dict]:
+    return [{"key": f"me:{index}", "text": f"Line {index} of the meeting.",
+             "start_ms": index * 1_000, "end_ms": index * 1_000 + 900}
+            for index in range(count)]
+
+
+def _section_passages(letters: str) -> list[dict]:
+    """One ~3,000-character passage per letter: each is its own map section."""
+    return [{"key": f"me:{index}", "text": letter * 2_990,
+             "start_ms": index * 60_000, "end_ms": index * 60_000 + 59_000}
+            for index, letter in enumerate(letters)]
+
+
+def _section_letter(raw: str) -> str:
+    return raw.split("] ", 1)[1][:1]
+
+
+# ---- transcription ----
+
+
+async def test_meeting_transcribe_emits_durable_segment_cursor(engine, monkeypatch):
     monkeypatch.setenv("VELORA_FAKE_STT_TEXT", "my meeting update")
     eng, sock = engine
     clip = _write_caf("me.wav")
-    client = await connect(sock)
-    await client.recv_event("ready")
-    await client.send_json({
-        "cmd": "meeting_transcribe", "id": "job", "meeting_id": "meeting-1",
-        "speaker": "me", "path": str(clip), "start_chunk": 0,
-    })
+    client = await open_client(sock)
 
-    accepted = await client.recv_event("meeting_transcribe_accepted")
-    assert accepted["id"] == "job"
-    started = await client.recv_event("meeting_transcribe_started")
-    assert started["chunks"] == 1
-    segment = await client.recv_event("meeting_segment")
-    assert segment == {
-        "event": "meeting_segment",
-        "id": "job",
-        "meeting_id": "meeting-1",
-        "speaker": "me",
-        "chunk_index": 0,
-        "start_ms": 0,
-        "end_ms": 2000,
-        "text": "my meeting update",
+    events = await _transcribe(client, "job", clip, meeting="meeting-1")
+    assert _kinds(events) == _TRACK_DONE
+    assert events[0]["id"] == "job"
+    assert events[1]["chunks"] == 1
+    assert events[2] == {
+        "event": "meeting_segment", "id": "job", "meeting_id": "meeting-1", "speaker": "me",
+        "chunk_index": 0, "start_ms": 0, "end_ms": 2000, "text": "my meeting update",
     }
-    await client.recv_event("meeting_transcribe_progress")
-    done = await client.recv_event("meeting_transcribed")
-    assert done["meeting_id"] == "meeting-1"
-    assert done["silent"] is False
+    assert events[-1]["meeting_id"] == "meeting-1"
+    assert events[-1]["silent"] is False
     assert not eng._transcribing
 
     # Relaunch recovery can ask for chunk 1. The engine decodes metadata but
     # emits no duplicate segment before completing the already-finished track.
-    await client.send_json({
-        "cmd": "meeting_transcribe", "id": "resume", "meeting_id": "meeting-1",
-        "speaker": "me", "path": str(clip), "start_chunk": 1,
-    })
-    await client.recv_event("meeting_transcribe_accepted")
-    resumed = await client.recv_event("meeting_transcribe_started")
-    assert resumed["start_chunk"] == 1
-    done = await client.recv_event("meeting_transcribed")
-    assert done["id"] == "resume"
+    events = await _transcribe(client, "resume", clip, meeting="meeting-1", start_chunk=1)
+    assert _kinds(events) == [
+        "meeting_transcribe_accepted", "meeting_transcribe_started", "meeting_transcribed"]
+    assert events[1]["start_chunk"] == 1
+    assert events[-1]["id"] == "resume"
 
 
 async def test_meeting_transcribe_uses_app_owned_source_limit(engine, tmp_path, monkeypatch):
-    from velora_engine import server as server_mod
-
     seen = {}
 
     def fake_load(path, *, meeting_root, cancel=None, failure_path=None, **_kwargs):
-        seen["path"] = path
-        seen["meeting_root"] = meeting_root
+        seen.update(path=path, meeting_root=meeting_root)
         return _fixture_track(np.tile(AUDIO, 3), tmp_path)
 
     monkeypatch.setattr(server_mod, "load_meeting_media", fake_load)
     monkeypatch.setenv("VELORA_FAKE_STT_TEXT", "meeting words")
-    _eng, sock = engine
-    client = await connect(sock)
-    await client.recv_event("ready")
-    await client.send_json({
-        "cmd": "meeting_transcribe", "id": "large",
-        "meeting_id": "meeting-large", "speaker": "me",
-        "path": "/app-owned/meeting.caf", "start_chunk": 0,
-    })
+    eng, sock = engine
 
-    await client.recv_event("meeting_transcribe_accepted")
-    await client.recv_event("meeting_transcribe_started")
-    await client.recv_event("meeting_segment")
-    await client.recv_event("meeting_transcribe_progress")
-    await client.recv_event("meeting_transcribed")
+    events = await _transcribe(await open_client(sock), "large", "/app-owned/meeting.caf")
 
-    assert seen["path"] == "/app-owned/meeting.caf"
-    assert seen["meeting_root"] == _eng.config.home / "meetings"
+    assert _kinds(events) == _TRACK_DONE
+    assert seen == {"path": "/app-owned/meeting.caf",
+                    "meeting_root": eng.config.home / "meetings"}
 
 
-async def test_dense_remote_track_skips_expensive_diarization(
-    engine, tmp_path, monkeypatch, caplog
+@pytest.mark.parametrize("max_track_s,logged", [
+    pytest.param(None, "skipping CPU plan for 43% active track", id="dense"),
+    pytest.param(5, "skipping CPU plan for 10s long track", id="long-before-activity-scan"),
+])
+async def test_remote_track_skips_diarization_it_cannot_afford(
+    engine, monkeypatch, caplog, max_track_s, logged
 ):
-    from velora_engine import diarization as diar_mod
-    from velora_engine import server as server_mod
-
-    monkeypatch.setenv("VELORA_FAKE_STT_TEXT", "dense meeting words")
-    monkeypatch.setattr(diar_mod, "available", lambda: True)
-    monkeypatch.setattr(
-        diar_mod,
-        "ensure_models",
-        lambda: pytest.fail("dense track must skip diarization models"),
-    )
-    monkeypatch.setattr(server_mod, "speech_window_fraction", lambda _pcm: 0.43)
+    """A dense track, and a long one before its activity is even scanned,
+    never load the diarization models."""
+    monkeypatch.setenv("VELORA_FAKE_STT_TEXT", "meeting words")
+    monkeypatch.setattr(diarization, "available", lambda: True)
+    monkeypatch.setattr(diarization, "ensure_models",
+                        lambda: pytest.fail("track must skip diarization models"))
+    if max_track_s is None:
+        monkeypatch.setattr(server_mod, "speech_window_fraction", lambda _pcm: 0.43)
+    else:
+        monkeypatch.setattr(server_mod, "_DIARIZATION_MAX_TRACK_S", max_track_s)
+        monkeypatch.setattr(server_mod, "speech_window_fraction",
+                            lambda _pcm: pytest.fail("long track must skip the activity scan"))
     caplog.set_level("INFO", logger="velora.server")
     _eng, sock = engine
-    clip = _write_caf("dense-them.wav", seconds=10.0)
-    client = await connect(sock)
-    await client.recv_event("ready")
-    await client.send_json({
-        "cmd": "meeting_transcribe", "id": "dense",
-        "meeting_id": "meeting-dense", "speaker": "them",
-        "path": str(clip), "start_chunk": 0,
-    })
 
-    await client.recv_event("meeting_transcribe_accepted")
-    await client.recv_event("meeting_transcribe_started")
-    await client.recv_event("meeting_segment")
-    await client.recv_event("meeting_transcribe_progress")
-    await client.recv_event("meeting_transcribed")
+    events = await _transcribe(await open_client(sock), "skip",
+                               _write_caf("them.wav", seconds=10.0), speaker="them")
 
-    assert any(
-        "diarization: meeting-dense skipping CPU plan for 43% active track"
-        in record.message
-        for record in caplog.records
-    )
+    assert _kinds(events) == _TRACK_DONE
+    assert any(f"diarization: skip {logged}" in record.message for record in caplog.records)
 
 
-async def test_long_remote_track_skips_diarization_before_activity_scan(
-    engine, tmp_path, monkeypatch, caplog
-):
-    from velora_engine import diarization as diar_mod
-    from velora_engine import server as server_mod
+@pytest.mark.parametrize("seconds,turns", [
+    pytest.param(10.0, [Turn(0.0, 4.0, "s1"), Turn(4.6, 9.5, "s2")], id="two-clusters"),
+    pytest.param(2.0, [Turn(0.0, 2.0, "s1")], id="one-speaker"),
+    pytest.param(10.0, [Turn(i * 2.0, i * 2.0 + 1.5, f"s{i + 1}") for i in range(5)],
+                 id="five-plausible-clusters"),
+    pytest.param(12.0, [Turn(float(i), i + 0.8, f"s{i + 1}") for i in range(12)],
+                 id="cluster-explosion"),
+    pytest.param(2.0, RuntimeError("onnx exploded"), id="diarizer-raises"),
+])
+async def test_diarized_remote_track_stays_one_them_chunk(engine, monkeypatch, seconds, turns):
+    """Audio clusters shape chunking but cannot establish identity, however
+    many there are; a diarizer crash still transcribes the track."""
 
-    monkeypatch.setenv("VELORA_FAKE_STT_TEXT", "long meeting words")
-    monkeypatch.setattr(diar_mod, "available", lambda: True)
-    monkeypatch.setattr(server_mod, "_DIARIZATION_MAX_TRACK_S", 5)
-    monkeypatch.setattr(
-        server_mod,
-        "speech_window_fraction",
-        lambda _pcm: pytest.fail("long track must skip the activity scan"),
-    )
-    monkeypatch.setattr(
-        diar_mod,
-        "ensure_models",
-        lambda: pytest.fail("long track must skip diarization models"),
-    )
-    caplog.set_level("INFO", logger="velora.server")
-    _eng, sock = engine
-    clip = _write_caf("long-them.wav", seconds=10.0)
-    client = await connect(sock)
-    await client.recv_event("ready")
-    await client.send_json({
-        "cmd": "meeting_transcribe", "id": "long",
-        "meeting_id": "meeting-long", "speaker": "them",
-        "path": str(clip), "start_chunk": 0,
-    })
-
-    await client.recv_event("meeting_transcribe_accepted")
-    await client.recv_event("meeting_transcribe_started")
-    await client.recv_event("meeting_segment")
-    await client.recv_event("meeting_transcribe_progress")
-    await client.recv_event("meeting_transcribed")
-
-    assert any(
-        "diarization: meeting-long skipping CPU plan for 10s long track"
-        in record.message
-        for record in caplog.records
-    )
-
-
-async def test_meeting_transcribe_keeps_audio_only_clusters_labeled_them(
-    engine, tmp_path, monkeypatch
-):
-    """Audio clusters improve speech chunking but cannot establish identity."""
-    from velora_engine import diarization as diar_mod
-    from velora_engine import server as server_mod
-    from velora_engine.diarization import Turn
+    def diarize(_pcm):
+        if isinstance(turns, Exception):
+            raise turns
+        return turns
 
     monkeypatch.setenv("VELORA_FAKE_STT_TEXT", "diarized words")
-    monkeypatch.setattr(diar_mod, "available", lambda: True)
-    monkeypatch.setattr(diar_mod, "ensure_models", lambda: None)
+    monkeypatch.setattr(diarization, "available", lambda: True)
+    monkeypatch.setattr(diarization, "ensure_models", lambda: None)
     monkeypatch.setattr(server_mod, "speech_window_fraction", lambda _pcm: 0.4)
-    monkeypatch.setattr(
-        diar_mod, "diarize",
-        lambda pcm: [Turn(0.0, 4.0, "s1"), Turn(4.6, 9.5, "s2")])
+    monkeypatch.setattr(diarization, "diarize", diarize)
     _eng, sock = engine
-    clip = _write_caf("them.wav", seconds=10.0)
-    client = await connect(sock)
-    await client.recv_event("ready")
-    await client.send_json({
-        "cmd": "meeting_transcribe", "id": "djob", "meeting_id": "meeting-d",
-        "speaker": "them", "path": str(clip), "start_chunk": 0,
-    })
-    await client.recv_event("meeting_transcribe_accepted")
-    started = await client.recv_event("meeting_transcribe_started")
-    assert started["chunks"] == 1
-    assert started["speaker"] == "them"
 
-    segment = await client.recv_event("meeting_segment")
-    assert segment["speaker"] == "them"
-    assert segment["chunk_index"] == 0
-    assert segment["start_ms"] == 0
-    assert segment["end_ms"] >= 9500
-    await client.recv_event("meeting_transcribe_progress")
-    done = await client.recv_event("meeting_transcribed")
-    assert done["chunks"] == 1
+    events = await _transcribe(await open_client(sock), "them",
+                               _write_caf("them.wav", seconds), speaker="them")
 
-
-async def test_meeting_transcribe_single_speaker_falls_back_to_them(
-    engine, tmp_path, monkeypatch
-):
-    from velora_engine import diarization as diar_mod
-    from velora_engine import server as server_mod
-    from velora_engine.diarization import Turn
-
-    monkeypatch.setenv("VELORA_FAKE_STT_TEXT", "solo caller")
-    monkeypatch.setattr(diar_mod, "available", lambda: True)
-    monkeypatch.setattr(diar_mod, "ensure_models", lambda: None)
-    monkeypatch.setattr(server_mod, "speech_window_fraction", lambda _pcm: 0.4)
-    monkeypatch.setattr(diar_mod, "diarize", lambda pcm: [Turn(0.0, 2.0, "s1")])
-    _eng, sock = engine
-    clip = _write_caf("them.wav")
-    client = await connect(sock)
-    await client.recv_event("ready")
-    await client.send_json({
-        "cmd": "meeting_transcribe", "id": "sjob", "meeting_id": "meeting-s",
-        "speaker": "them", "path": str(clip), "start_chunk": 0,
-    })
-    await client.recv_event("meeting_transcribe_accepted")
-    await client.recv_event("meeting_transcribe_started")
-    segment = await client.recv_event("meeting_segment")
-    assert segment["speaker"] == "them"  # 1:1 call reads as plain Them
-
-
-async def test_meeting_transcribe_five_clusters_still_uses_stable_them(
-    engine, tmp_path, monkeypatch
-):
-    """Plausible-looking cluster counts still do not establish identity."""
-    from velora_engine import diarization as diar_mod
-    from velora_engine import server as server_mod
-    from velora_engine.diarization import Turn
-
-    monkeypatch.setenv("VELORA_FAKE_STT_TEXT", "stable five-cluster words")
-    monkeypatch.setattr(diar_mod, "available", lambda: True)
-    monkeypatch.setattr(diar_mod, "ensure_models", lambda: None)
-    monkeypatch.setattr(server_mod, "speech_window_fraction", lambda _pcm: 0.4)
-    monkeypatch.setattr(
-        diar_mod,
-        "diarize",
-        lambda pcm: [
-            Turn(float(index * 2), float(index * 2) + 1.5, f"s{index + 1}")
-            for index in range(5)
-        ],
-    )
-    _eng, sock = engine
-    clip = _write_caf("five-clusters.wav", seconds=10.0)
-    client = await connect(sock)
-    await client.recv_event("ready")
-    await client.send_json({
-        "cmd": "meeting_transcribe", "id": "five", "meeting_id": "meeting-five",
-        "speaker": "them", "path": str(clip), "start_chunk": 0,
-    })
-    await client.recv_event("meeting_transcribe_accepted")
-    started = await client.recv_event("meeting_transcribe_started")
-    assert started["chunks"] == 1
-    segment = await client.recv_event("meeting_segment")
-    assert segment["speaker"] == "them"
-    assert segment["text"] == "stable five-cluster words"
-
-
-async def test_meeting_transcribe_implausible_clusters_fall_back_to_them(
-    engine, tmp_path, monkeypatch
-):
-    """Cluster explosions must not become hundreds of tiny speaker chunks."""
-    from velora_engine import diarization as diar_mod
-    from velora_engine import server as server_mod
-    from velora_engine.diarization import Turn
-
-    monkeypatch.setenv("VELORA_FAKE_STT_TEXT", "stable words")
-    monkeypatch.setattr(diar_mod, "available", lambda: True)
-    monkeypatch.setattr(diar_mod, "ensure_models", lambda: None)
-    monkeypatch.setattr(server_mod, "speech_window_fraction", lambda _pcm: 0.4)
-    monkeypatch.setattr(
-        diar_mod,
-        "diarize",
-        lambda pcm: [
-            Turn(float(index), float(index) + 0.8, f"s{index + 1}")
-            for index in range(12)
-        ],
-    )
-    _eng, sock = engine
-    clip = _write_caf("clustered.wav", seconds=12.0)
-    client = await connect(sock)
-    await client.recv_event("ready")
-    await client.send_json({
-        "cmd": "meeting_transcribe", "id": "cjob", "meeting_id": "meeting-c",
-        "speaker": "them", "path": str(clip), "start_chunk": 0,
-    })
-    await client.recv_event("meeting_transcribe_accepted")
-    started = await client.recv_event("meeting_transcribe_started")
-    assert started["chunks"] == 1
-    segment = await client.recv_event("meeting_segment")
-    assert segment["speaker"] == "them"
-    assert segment["text"] == "stable words"
-
-
-async def test_meeting_transcribe_diarization_failure_falls_back(
-    engine, tmp_path, monkeypatch
-):
-    from velora_engine import diarization as diar_mod
-    from velora_engine import server as server_mod
-
-    def boom(pcm):
-        raise RuntimeError("onnx exploded")
-
-    monkeypatch.setenv("VELORA_FAKE_STT_TEXT", "still transcribed")
-    monkeypatch.setattr(diar_mod, "available", lambda: True)
-    monkeypatch.setattr(diar_mod, "ensure_models", lambda: None)
-    monkeypatch.setattr(server_mod, "speech_window_fraction", lambda _pcm: 0.4)
-    monkeypatch.setattr(diar_mod, "diarize", boom)
-    _eng, sock = engine
-    clip = _write_caf("them.wav")
-    client = await connect(sock)
-    await client.recv_event("ready")
-    await client.send_json({
-        "cmd": "meeting_transcribe", "id": "fjob", "meeting_id": "meeting-f",
-        "speaker": "them", "path": str(clip), "start_chunk": 0,
-    })
-    await client.recv_event("meeting_transcribe_accepted")
-    await client.recv_event("meeting_transcribe_started")
-    segment = await client.recv_event("meeting_segment")
-    assert segment["speaker"] == "them"
-    assert segment["text"] == "still transcribed"
+    assert _kinds(events) == _TRACK_DONE
+    _accepted, started, segment, _progress, done = events
+    assert started["chunks"] == done["chunks"] == 1
+    assert started["speaker"] == segment["speaker"] == "them"
+    assert (segment["chunk_index"], segment["start_ms"]) == (0, 0)
+    assert segment["end_ms"] >= seconds * 1000 - 500
+    assert segment["text"] == "diarized words"
 
 
 async def test_meeting_glossary_excludes_auto_mined_terms(engine) -> None:
@@ -422,79 +371,52 @@ async def test_meeting_glossary_excludes_auto_mined_terms(engine) -> None:
 async def test_old_meeting_plan_version_is_rejected(engine, tmp_path) -> None:
     eng, _sock = engine
     plan = tmp_path / "old-plan.json"
-    plan.write_text(json.dumps({
-        "version": 2,
-        "spans": [[0, 16_000, "s1"]],
-    }))
+    plan.write_text(json.dumps({"version": 2, "spans": [[0, 16_000, "s1"]]}))
     assert eng._load_meeting_plan(plan, 32_000) is None
 
 
-async def test_v3_plan_resumes_exactly(
-    engine, tmp_path, monkeypatch
-):
+async def test_v3_plan_resumes_exactly(engine, tmp_path, monkeypatch):
     """A mid-track v3 cursor decodes each remaining sample range once."""
-    import soundfile as sf
-
     eng, sock = engine
     clip = _write_caf("resume-v3.caf", seconds=6)
-    source_pcm, _rate = sf.read(str(clip), dtype="float32")
     converted = tmp_path / "v3-converted.caf"
-    sf.write(str(converted), source_pcm, SAMPLE_RATE,
+    sf.write(str(converted), sf.read(str(clip), dtype="float32")[0], SAMPLE_RATE,
              format="CAF", subtype="PCM_16")
     expected_pcm, _rate = sf.read(str(converted), dtype="float32")
-    ranges = []
-    reader_threads = []
-    decoded = []
+    track = MeetingAudio(converted)
+    real_read = track.read
+    reads, decoded = [], []
 
-    class TrackingAudio(MeetingAudio):
-        def read(self, start, end, *, cancel=None):
-            ranges.append((start, end))
-            reader_threads.append(threading.current_thread())
-            return super().read(start, end, cancel=cancel)
-
-    track = TrackingAudio(converted)
-    monkeypatch.setattr(
-        __import__("velora_engine.server", fromlist=["load_meeting_media"]),
-        "load_meeting_media", lambda *_args, **_kwargs: track)
+    def read(start, end, *, cancel=None):
+        reads.append((start, end, threading.current_thread()))
+        return real_read(start, end, cancel=cancel)
 
     def decode(_stt, chunk):
         decoded.append(chunk.copy())
         return f"chunk-{len(decoded)}"
 
-    monkeypatch.setattr(
-        __import__("velora_engine.server", fromlist=["transcribe_clip"]),
-        "transcribe_clip", decode)
-    spans = [
-        (0, 2 * SAMPLE_RATE),
-        (2 * SAMPLE_RATE, 4 * SAMPLE_RATE),
-        (4 * SAMPLE_RATE, 6 * SAMPLE_RATE),
-    ]
+    monkeypatch.setattr(track, "read", read)
+    _loads(monkeypatch, track)
+    monkeypatch.setattr(server_mod, "transcribe_clip", decode)
+    spans = [(0, 2 * SAMPLE_RATE), (2 * SAMPLE_RATE, 4 * SAMPLE_RATE),
+             (4 * SAMPLE_RATE, 6 * SAMPLE_RATE)]
     plan = eng._meeting_plan_path("resume-v3", "me")
     plan.parent.mkdir(parents=True, exist_ok=True)
-    plan.write_text(json.dumps({
-        "version": 3,
-        "spans": [[a, b, "me"] for a, b in spans],
-    }))
-    client = await connect(sock)
-    await client.recv_event("ready")
-    await client.send_json({
-        "cmd": "meeting_transcribe", "id": "v3", "meeting_id": "resume-v3",
-        "speaker": "me", "path": str(clip), "start_chunk": 1,
-    })
-    await client.recv_event("meeting_transcribe_accepted")
-    started = await client.recv_event("meeting_transcribe_started")
+    plan.write_text(json.dumps({"version": 3, "spans": [[a, b, "me"] for a, b in spans]}))
+    client = await open_client(sock)
+
+    events = await _transcribe(client, "resume-v3", clip, start_chunk=1)
+
+    (started,) = _named(events, "meeting_transcribe_started")
     assert started["restarted"] is False
     assert started["start_chunk"] == 1
-    segments = [await client.recv_event("meeting_segment") for _ in spans[1:]]
-    assert [event["chunk_index"] for event in segments] == [1, 2]
-    done = await client.recv_event("meeting_transcribed")
-    assert done["chunks"] == len(spans)
-    assert ranges[-2:] == spans[1:]
-    assert all(thread is not threading.main_thread() for thread in reader_threads[-2:])
+    assert [event["chunk_index"] for event in _named(events, "meeting_segment")] == [1, 2]
+    assert events[-1]["chunks"] == len(spans)
+    assert [(start, end) for start, end, _thread in reads[-2:]] == spans[1:]
+    assert all(thread is not threading.main_thread() for _s, _e, thread in reads[-2:])
     assert len(decoded) == 2
     for chunk, (start, end) in zip(decoded, spans[1:], strict=True):
         assert np.array_equal(chunk, expected_pcm[start:end])
-    assert np.array_equal(np.concatenate(decoded), expected_pcm[spans[1][0]:])
     client.close()
 
 
@@ -516,13 +438,9 @@ async def test_cancel_stops_conversion(engine, monkeypatch):
         raise AssertionError("cancel did not reach converter")
 
     monkeypatch.setattr(media, "_convert_meeting", stalled_convert)
-    client = await connect(sock)
-    await client.recv_event("ready")
+    client = await open_client(sock)
     await client.send_json({
-        "cmd": "meeting_transcribe", "id": "convert-cancel",
-        "meeting_id": "convert-cancel", "speaker": "me",
-        "path": str(clip), "start_chunk": 0,
-    })
+        "cmd": "meeting_transcribe", **_track_job("convert-cancel", clip)})
     await client.recv_event("meeting_transcribe_accepted")
     assert await asyncio.to_thread(started.wait, 2)
     await client.send_json({"cmd": "meeting_transcribe_cancel", "id": "convert-cancel"})
@@ -532,67 +450,46 @@ async def test_cancel_stops_conversion(engine, monkeypatch):
     client.close()
 
 
-async def test_meeting_resume_without_cached_plan_restarts_track(
-    engine, tmp_path, monkeypatch, caplog
-):
+async def test_meeting_resume_without_cached_plan_restarts_track(engine, monkeypatch, caplog):
     """A resume cursor whose chunk plan is gone (crash before the cache was
-    written, or an upgraded install) must restart from zero and say so —
-    silently emitting `meeting_transcribed` with nothing would truncate the
-    transcript."""
+    written, or an upgraded install) must restart from zero and say so:
+    a silent `meeting_transcribed` with nothing would truncate the transcript."""
     caplog.set_level("INFO", logger="velora.server")
     monkeypatch.setenv("VELORA_FAKE_STT_TEXT", "recovered words")
     _eng, sock = engine
     clip = _write_caf("them.wav")
-    client = await connect(sock)
-    await client.recv_event("ready")
-    await client.send_json({
-        "cmd": "meeting_transcribe", "id": "r1", "meeting_id": "meeting-lost-plan",
-        "speaker": "them", "path": str(clip), "start_chunk": 5,
-    })
-    await client.recv_event("meeting_transcribe_accepted")
+    client = await open_client(sock)
+
     # Loading and planning a restarted remote track can exceed the generic
     # five-second protocol timeout under branch-coverage instrumentation.
-    # This assertion is about restart correctness, not startup latency.
-    started = await client.recv_event("meeting_transcribe_started", timeout=15)
-    assert started["restarted"] is True
-    assert started["start_chunk"] == 0
-    segment = await client.recv_event("meeting_segment")
-    assert segment["chunk_index"] == 0
-    assert segment["text"] == "recovered words"
-    await client.recv_event("meeting_transcribed")
+    events = await _transcribe(client, "r1", clip, meeting="lost-plan", speaker="them",
+                               start_chunk=5, timeout=15)
+    assert _kinds(events) == _TRACK_DONE
+    assert (events[1]["restarted"], events[1]["start_chunk"]) == (True, 0)
+    assert (events[2]["chunk_index"], events[2]["text"]) == (0, "recovered words")
 
-    # Now the plan is cached — a legit resume past the end completes quietly.
-    await client.send_json({
-        "cmd": "meeting_transcribe", "id": "r2", "meeting_id": "meeting-lost-plan",
-        "speaker": "them", "path": str(clip), "start_chunk": 1,
-    })
-    await client.recv_event("meeting_transcribe_accepted")
-    resumed = await client.recv_event("meeting_transcribe_started")
-    assert resumed["restarted"] is False
-    assert resumed["start_chunk"] == 1
-    done = await client.recv_event("meeting_transcribed")
-    assert done["id"] == "r2"
+    # Now the plan is cached: a legit resume past the end completes quietly.
+    events = await _transcribe(client, "r2", clip, meeting="lost-plan", speaker="them",
+                               start_chunk=1)
+    assert _kinds(events) == [
+        "meeting_transcribe_accepted", "meeting_transcribe_started", "meeting_transcribed"]
+    assert (events[1]["restarted"], events[1]["start_chunk"]) == (False, 1)
+    assert events[-1]["id"] == "r2"
     assert any(
-        "meeting transcription done meeting-lost-plan/them" in record.message
+        "meeting transcription done lost-plan/them" in record.message
         and "0/1 chunks processed this attempt" in record.message
         for record in caplog.records
     )
 
 
-async def test_meeting_transcribe_rejects_invalid_channel(engine, tmp_path):
+async def test_meeting_transcribe_rejects_invalid_channel(engine):
     """An argument error names the job: MeetingProcessor only settles work on
     an id-matched event, so a bare `error` left the track waiting forever."""
     _eng, sock = engine
-    clip = _write_caf("clip.wav")
-    client = await connect(sock)
-    await client.recv_event("ready")
-    await client.send_json({
-        "cmd": "meeting_transcribe", "id": "bad-channel", "meeting_id": "m",
-        "speaker": "Alice", "path": str(clip),
-    })
-    failed = await client.recv_event("meeting_transcribe_failed")
-    assert failed["id"] == "bad-channel"
-    assert failed["meeting_id"] == "m"
+    (failed,) = await _transcribe(await open_client(sock), "bad-channel",
+                                  _write_caf("clip.wav"), meeting="m", speaker="Alice")
+    assert failed["event"] == "meeting_transcribe_failed"
+    assert (failed["id"], failed["meeting_id"]) == ("bad-channel", "m")
     assert failed["code"] == "invalid_arguments"
     assert "speaker must be 'me' or 'them'" in failed["error"]
 
@@ -601,225 +498,160 @@ async def test_meeting_transcribe_names_unusable_audio(engine, tmp_path, monkeyp
     """The app skips a track only when its file can never be transcribed.
     Every other failure is transient and retries the whole job, so a
     rejected or empty file needs its own code."""
-    from velora_engine import server as server_mod
-
-    def rejecting_load(path, *, meeting_root, cancel=None, failure_path=None, **_kwargs):
-        raise ValueError("unsupported meeting audio format")
-
     _eng, sock = engine
-    client = await connect(sock)
-    await client.recv_event("ready")
-    monkeypatch.setattr(server_mod, "load_meeting_media", rejecting_load)
-    await client.send_json({
-        "cmd": "meeting_transcribe", "id": "rejected", "meeting_id": "m",
-        "speaker": "them", "path": str(tmp_path / "them.caf"),
-    })
-    rejected = await client.recv_event("meeting_transcribe_failed")
-    assert rejected["code"] == "unsupported_audio"
+    client = await open_client(sock)
+    for outcome, code, error in (
+        (ValueError("unsupported meeting audio format"), "unsupported_audio", "unsupported"),
+        # Could not be read this time (converter timeout, full disk, still
+        # being written): retried by the app, never skipped.
+        (server_mod.TransientMediaError("meeting audio conversion timed out"),
+         "audio_load_failed", "timed out"),
+        # A blip of audio is valid but holds no speech; it has its own issue.
+        (np.zeros(SAMPLE_RATE // 10, dtype=np.float32), "too_short", "short"),
+    ):
+        def load(path, *, meeting_root, cancel=None, failure_path=None, **_kwargs):
+            if isinstance(outcome, Exception):
+                raise outcome
+            return _fixture_track(outcome, tmp_path)
 
-    # A file that could not be read this time (converter timeout, full
-    # disk, still being written) is retried by the app, never skipped.
-    def unreadable_now(path, *, meeting_root, cancel=None, failure_path=None, **_kwargs):
-        raise server_mod.TransientMediaError("meeting audio conversion timed out")
-
-    monkeypatch.setattr(server_mod, "load_meeting_media", unreadable_now)
-    await client.send_json({
-        "cmd": "meeting_transcribe", "id": "transient", "meeting_id": "m",
-        "speaker": "them", "path": str(tmp_path / "them.caf"),
-    })
-    transient = await client.recv_event("meeting_transcribe_failed")
-    assert transient["code"] == "audio_load_failed"
-    assert "timed out" in transient["error"]
-
-    # A blip of audio is valid but holds no speech; it has its own issue.
-    monkeypatch.setattr(
-        server_mod, "load_meeting_media",
-                lambda path, *, meeting_root, cancel=None, failure_path=None, **_kwargs: _fixture_track(
-            np.zeros(SAMPLE_RATE // 10, dtype=np.float32), tmp_path))
-    await client.send_json({
-        "cmd": "meeting_transcribe", "id": "short", "meeting_id": "m",
-        "speaker": "them", "path": str(tmp_path / "them.caf"),
-    })
-    short = await client.recv_event("meeting_transcribe_failed")
-    assert short["code"] == "too_short"
-
-
-async def test_meeting_notes_invalid_arguments_name_the_job(engine):
-    _eng, sock = engine
-    client = await connect(sock)
-    await client.recv_event("ready")
-    await client.send_json({
-        "cmd": "meeting_notes", "id": "blank-notes", "meeting_id": "m",
-        "transcript": "   ",
-    })
-    failed = await client.recv_event("meeting_notes_failed")
-    assert failed["id"] == "blank-notes"
-    assert failed["meeting_id"] == "m"
-    assert failed["code"] == "invalid_arguments"
-    assert "transcript" in failed["error"]
+        monkeypatch.setattr(server_mod, "load_meeting_media", load)
+        events = await _transcribe(client, code, tmp_path / "them.caf", speaker="them")
+        assert _kinds(events) == _TRACK_FAILED
+        assert events[-1]["code"] == code
+        assert error in events[-1]["error"]
 
 
 # Exact zeros, and ±1 LSB dither: both within one 16-bit step, the line
 # the app's silent-mic alert also draws (MeetingPCMLevel.isSilent).
-@pytest.mark.parametrize("frame_pair", [b"\x00\x00" * 2, b"\x01\x00\xff\xff"])
-async def test_meeting_transcribed_flags_digitally_silent_track(
-    engine, tmp_path, monkeypatch, frame_pair
-):
+@pytest.mark.parametrize("frame_pair", [b"\x00\x00" * 2, b"\x01\x00\xff\xff"],
+                         ids=["exact-zeros", "one-lsb-dither"])
+async def test_meeting_transcribed_flags_digitally_silent_track(engine, monkeypatch, frame_pair):
     """A microphone that delivers exact zeros (lid-closed built-in mic, a
-    muted interface) used to finish as an ordinary empty track. The app needs
-    the flag to tell the user their side was never heard.
-
-    Whisper hallucinates on digital silence ("Thank you."), so the fake
+    muted interface) must be flagged so the app can say that side was never
+    heard. Whisper hallucinates "Thank you." on digital silence, so the fake
     returns text too: a silent track must never reach STT or emit lines."""
     monkeypatch.setenv("VELORA_FAKE_STT_TEXT", "Thank you.")
-    import soundfile as sf
-
     root = Path(os.environ["VELORA_HOME"]) / "meetings"
     root.mkdir(parents=True, exist_ok=True)
     silent = root / "me.caf"
-    sf.write(
-        str(silent), np.frombuffer(frame_pair * SAMPLE_RATE, dtype="<i2"),
-        SAMPLE_RATE, format="CAF", subtype="PCM_16",
-    )
+    sf.write(str(silent), np.frombuffer(frame_pair * SAMPLE_RATE, dtype="<i2"),
+             SAMPLE_RATE, format="CAF", subtype="PCM_16")
     _eng, sock = engine
-    client = await connect(sock)
-    await client.recv_event("ready")
-    await client.send_json({
-        "cmd": "meeting_transcribe", "id": "silent", "meeting_id": "m-silent",
-        "speaker": "me", "path": str(silent), "start_chunk": 0,
-    })
-    events = []
-    while not events or events[-1]["event"] != "meeting_transcribed":
-        events.append(await client.recv())
-    assert "meeting_segment" not in [event["event"] for event in events]
+
+    events = await _transcribe(await open_client(sock), "silent", silent)
+
+    assert "meeting_segment" not in _kinds(events)
+    assert events[-1]["event"] == "meeting_transcribed"
     assert events[-1]["silent"] is True
 
 
-async def test_meeting_busy_failures_have_stable_codes(engine, tmp_path):
+async def test_meeting_busy_failures_have_stable_codes(engine):
     eng, sock = engine
-    clip = _write_caf("clip.wav")
-    client = await connect(sock)
-    await client.recv_event("ready")
+    client = await open_client(sock)
     eng._reprocessing = True
-    await client.send_json({
-        "cmd": "meeting_transcribe", "id": "busy-track", "meeting_id": "m",
-        "speaker": "me", "path": str(clip),
-    })
-    failed = await client.recv_event("meeting_transcribe_failed")
-    assert failed["code"] == "busy"
+    (failed,) = await _transcribe(client, "busy-track", _write_caf("clip.wav"))
+    assert (failed["event"], failed["code"]) == ("meeting_transcribe_failed", "busy")
     eng._reprocessing = False
 
     eng._transcribing = True
-    await client.send_json({
-        "cmd": "meeting_notes", "id": "busy-notes", "meeting_id": "m",
-        "transcript": "[00:00] Me: update",
-    })
-    failed = await client.recv_event("meeting_notes_failed")
-    assert failed["code"] == "busy"
+    (failed,) = await request_notes(client, "[00:00] Me: update")
+    assert (failed["event"], failed["code"]) == ("meeting_notes_failed", "busy")
     eng._transcribing = False
 
 
-async def test_meeting_notes_fail_honestly_without_cleanup_model(engine):
-    eng, sock = engine
-    eng.cleanup = None
-    client = await connect(sock)
-    await client.recv_event("ready")
-    transcript = "[00:00] Me: We should ship Friday.\n[00:05] Them: I agree."
-    await client.send_json({
-        "cmd": "meeting_notes", "id": "notes", "meeting_id": "m1",
-        "transcript": transcript,
-    })
-    await client.recv_event("meeting_notes_accepted")
-    failed = await client.recv()
-    assert failed["event"] == "meeting_notes_failed"
-    assert failed["code"] == "generation_failed"
-    assert "model" in failed["error"].lower()
-    assert not eng._meeting_notes_running
+# ---- cleanup-model startup and shutdown lifecycle ----
 
 
-def _local_cleanup(cleanup, source):
-    # Lifecycle doubles must accept and verify the coordinator's local source.
-    def construct(model_id, *, local_model_path):
-        assert model_id == cleanup.model_id
-        assert local_model_path == str(source)
-        return cleanup
+class _StartupCleanup:
+    """A cleanup worker whose load and close each wait for the test."""
 
-    return construct
+    unhealthy = False
+    model_id = "test/startup-lifecycle"
+
+    def __init__(self, *, loaded: bool = False, load_fails: bool = False):
+        self.loaded, self.load_fails = loaded, load_fails
+        self.load_started, self.allow_load = asyncio.Event(), asyncio.Event()
+        self.close_started, self.allow_close = asyncio.Event(), asyncio.Event()
+        self.close_calls = self.calls = 0
+
+    async def load_async(self, _prompt):
+        self.load_started.set()
+        await self.allow_load.wait()
+        if self.load_fails:
+            raise RuntimeError("fixture load failure")
+        self.loaded = True
+
+    async def aclose(self):
+        self.close_calls += 1
+        self.close_started.set()
+        await self.allow_close.wait()
+
+    async def cleanup(self, raw, system_prompt, **kwargs):
+        self.calls += 1
+        return notes_reply("Recovered after model warm-up.")
 
 
-async def test_meeting_notes_wait_for_real_cleanup_startup_lifecycle(
-    home, monkeypatch
-):
-    from velora_engine import models
-    from velora_engine import server as server_mod
-
-    allow_model_ready = asyncio.Event()
-    load_started = asyncio.Event()
-
-    class LoadingCleanup:
-        loaded = False
-        unhealthy = False
-        calls = 0
-        model_id = "test/meeting-notes"
-
-        async def load_async(self, _prompt):
-            load_started.set()
-            await allow_model_ready.wait()
-            self.loaded = True
-
-        async def aclose(self):
-            return None
-
-        async def cleanup(self, raw, system_prompt, **kwargs):
-            self.calls += 1
-            return SimpleNamespace(
-                applied=True,
-                text=json.dumps({
-                    "summary": "Recovered after model warm-up.",
-                    "decisions": [],
-                    "action_items": [],
-                }),
-            )
-
+def _startup_engine(home, monkeypatch, cleanup) -> Engine:
+    """An engine whose configured cleanup model loads through `cleanup`."""
     config = Config(home)
     config.data.update({
-        "cleanup_enabled": True,
-        "cleanup_model": LoadingCleanup.model_id,
-        "save_audio": False,
-    })
+        "cleanup_enabled": True, "cleanup_model": cleanup.model_id, "save_audio": False})
     config.save()
-    cleanup = LoadingCleanup()
     eng = Engine(config, parent_pid=None, hard_exit=Mock())
     eng._stt_call = AsyncMock(return_value=None)
-    eng._prune_superseded_models = AsyncMock(return_value=None)
     monkeypatch.setattr(server_mod, "fake_stt_enabled", lambda: False)
     monkeypatch.setattr(models, "is_cached", lambda _model_id: True)
-    monkeypatch.setattr(eng, "_new_cleanup_process", _local_cleanup(cleanup, home))
 
-    sock_dir = Path(tempfile.mkdtemp(prefix="velora-meeting-startup-"))
-    sock = sock_dir / "e.sock"
-    task = asyncio.create_task(eng.serve(sock))
+    def construct(model_id, *, local_model_path):
+        # Lifecycle doubles must accept and verify the coordinator's local source.
+        assert (model_id, local_model_path) == (cleanup.model_id, str(home))
+        return cleanup
+
+    monkeypatch.setattr(eng, "_new_cleanup_process", construct)
+    return eng
+
+
+@contextlib.asynccontextmanager
+async def _serving(eng, *doubles):
+    """Serve on a short socket path; on exit release `doubles` and shut down."""
+    sock_dir = Path(tempfile.mkdtemp(prefix="velora-meeting-"))
+    task = asyncio.create_task(eng.serve(sock_dir / "e.sock"))
     try:
+        yield sock_dir / "e.sock", task
+    finally:
+        for double in doubles:
+            double.allow_load.set()
+            double.allow_close.set()
+        eng.shutdown.set()
+        with contextlib.suppress(asyncio.CancelledError):
+            await asyncio.wait_for(task, 5)
+        shutil.rmtree(sock_dir, ignore_errors=True)
+
+
+async def test_meeting_notes_wait_for_real_cleanup_startup_lifecycle(home, monkeypatch):
+    cleanup = _StartupCleanup()
+    cleanup.allow_close.set()
+    eng = _startup_engine(home, monkeypatch, cleanup)
+    eng._prune_superseded_models = AsyncMock(return_value=None)
+    async with _serving(eng, cleanup) as (sock, _task):
         for _ in range(100):
             if sock.exists():
                 break
             await asyncio.sleep(0.01)
-        client = await connect(sock)
-        await client.recv_event("ready")
-        await asyncio.wait_for(load_started.wait(), 2)
+        client = await open_client(sock)
+        await asyncio.wait_for(cleanup.load_started.wait(), 2)
         assert eng.cleanup is None
         assert eng._cleanup_loading is cleanup
 
         await client.send_json({
-            "cmd": "meeting_notes", "id": "startup-notes",
-            "meeting_id": "m-startup",
+            "cmd": "meeting_notes", "id": "startup-notes", "meeting_id": "m-startup",
             "transcript": "[00:00] Me: Resume these saved notes on launch.",
         })
         await client.recv_event("meeting_notes_accepted")
         await asyncio.sleep(0.15)
         assert cleanup.calls == 0
 
-        allow_model_ready.set()
+        cleanup.allow_load.set()
         ready = await client.recv_event("meeting_notes_ready")
         assert ready["summary"] == "Recovered after model warm-up."
         assert cleanup.calls == 1
@@ -828,78 +660,31 @@ async def test_meeting_notes_wait_for_real_cleanup_startup_lifecycle(
         assert not eng._meeting_notes_running
         client.close()
         await client.writer.wait_closed()
-    finally:
-        allow_model_ready.set()
-        eng.shutdown.set()
-        with contextlib.suppress(asyncio.CancelledError):
-            await asyncio.wait_for(task, 5)
-        shutil.rmtree(sock_dir, ignore_errors=True)
 
 
 async def test_cleanup_startup_replacement_and_failure_close_only_their_worker(
     home, monkeypatch
 ):
-    from velora_engine import models
-    from velora_engine import server as server_mod
-
-    class Cleanup:
-        loaded = False
-        unhealthy = False
-        model_id = "test/startup-lifecycle"
-
-        def __init__(self, *, failure: bool = False):
-            self.failure = failure
-            self.allow_load = asyncio.Event()
-            self.load_started = asyncio.Event()
-            self.close_calls = 0
-
-        async def load_async(self, _prompt):
-            self.load_started.set()
-            await self.allow_load.wait()
-            if self.failure:
-                raise RuntimeError("fixture load failure")
-            self.loaded = True
-
-        async def aclose(self):
-            self.close_calls += 1
-
-    async def configured_engine(cleanup):
-        config = Config(home)
-        config.data.update({
-            "cleanup_enabled": True,
-            "cleanup_model": Cleanup.model_id,
-            "save_audio": False,
-        })
-        config.save()
-        eng = Engine(config, parent_pid=None, hard_exit=Mock())
-        eng._stt_call = AsyncMock(return_value=None)
-        eng._prune_superseded_models = AsyncMock(return_value=None)
-        monkeypatch.setattr(eng, "_new_cleanup_process", _local_cleanup(cleanup, home))
-        return eng
-
-    monkeypatch.setattr(server_mod, "fake_stt_enabled", lambda: False)
-    monkeypatch.setattr(models, "is_cached", lambda _model_id: True)
-
-    superseded = Cleanup()
-    eng = await configured_engine(superseded)
+    superseded = _StartupCleanup()
+    superseded.allow_close.set()
+    eng = _startup_engine(home, monkeypatch, superseded)
+    eng._prune_superseded_models = AsyncMock(return_value=None)
     load = asyncio.create_task(eng._load_models())
     await superseded.load_started.wait()
-    replacement = Cleanup()
-    replacement.loaded = True
+    replacement = _StartupCleanup(loaded=True)
     eng.cleanup = replacement
     superseded.allow_load.set()
     await load
     assert eng.cleanup is replacement
     assert eng._cleanup_loading is None
-    assert superseded.close_calls == 1
-    assert replacement.close_calls == 0
+    assert (superseded.close_calls, replacement.close_calls) == (1, 0)
 
-    failed = Cleanup(failure=True)
-    failed_eng = await configured_engine(failed)
-    failed_load = asyncio.create_task(failed_eng._load_models())
-    await failed.load_started.wait()
+    failed = _StartupCleanup(load_fails=True)
     failed.allow_load.set()
-    await failed_load
+    failed.allow_close.set()
+    failed_eng = _startup_engine(home, monkeypatch, failed)
+    failed_eng._prune_superseded_models = AsyncMock(return_value=None)
+    await failed_eng._load_models()
     assert failed_eng.cleanup is None
     assert failed_eng._cleanup_loading is None
     assert failed_eng.setup_complete is True
@@ -907,46 +692,9 @@ async def test_cleanup_startup_replacement_and_failure_close_only_their_worker(
 
 
 async def test_serve_waits_for_loading_cleanup_to_close_on_shutdown(home, monkeypatch):
-    from velora_engine import models
-    from velora_engine import server as server_mod
-
-    class LoadingCleanup:
-        loaded = False
-        unhealthy = False
-        model_id = "test/shutdown-loading-cleanup"
-
-        def __init__(self):
-            self.load_started = asyncio.Event()
-            self.close_started = asyncio.Event()
-            self.allow_close = asyncio.Event()
-            self.close_calls = 0
-
-        async def load_async(self, _prompt):
-            self.load_started.set()
-            await asyncio.Event().wait()
-
-        async def aclose(self):
-            self.close_calls += 1
-            self.close_started.set()
-            await self.allow_close.wait()
-
-    config = Config(home)
-    config.data.update({
-        "cleanup_enabled": True,
-        "cleanup_model": LoadingCleanup.model_id,
-        "save_audio": False,
-    })
-    config.save()
-    cleanup = LoadingCleanup()
-    eng = Engine(config, parent_pid=None, hard_exit=Mock())
-    eng._stt_call = AsyncMock(return_value=None)
-    monkeypatch.setattr(server_mod, "fake_stt_enabled", lambda: False)
-    monkeypatch.setattr(models, "is_cached", lambda _model_id: True)
-    monkeypatch.setattr(eng, "_new_cleanup_process", _local_cleanup(cleanup, home))
-
-    sock_dir = Path(tempfile.mkdtemp(prefix="velora-cleanup-shutdown-"))
-    task = asyncio.create_task(eng.serve(sock_dir / "e.sock"))
-    try:
+    cleanup = _StartupCleanup()  # its load never finishes
+    eng = _startup_engine(home, monkeypatch, cleanup)
+    async with _serving(eng, cleanup) as (_sock, task):
         await asyncio.wait_for(cleanup.load_started.wait(), 2)
         assert eng._cleanup_loading is cleanup
         eng.shutdown.set()
@@ -958,71 +706,16 @@ async def test_serve_waits_for_loading_cleanup_to_close_on_shutdown(home, monkey
         assert cleanup.close_calls == 1
         assert eng.cleanup is None
         assert eng._cleanup_loading is None
-    finally:
-        cleanup.allow_close.set()
-        eng.shutdown.set()
-        if not task.done():
-            await asyncio.wait_for(task, 2)
-        shutil.rmtree(sock_dir, ignore_errors=True)
 
 
 async def test_replaced_startup_cleanup_closes_once_when_shutdown_interrupts_close(
     home, monkeypatch
 ):
-    from velora_engine import models
-    from velora_engine import server as server_mod
-
-    class StartupCleanup:
-        loaded = False
-        unhealthy = False
-        model_id = "test/replaced-startup-shutdown"
-
-        def __init__(self):
-            self.load_started = asyncio.Event()
-            self.allow_load = asyncio.Event()
-            self.close_started = asyncio.Event()
-            self.allow_close = asyncio.Event()
-            self.close_calls = 0
-
-        async def load_async(self, _prompt):
-            self.load_started.set()
-            await self.allow_load.wait()
-            self.loaded = True
-
-        async def aclose(self):
-            self.close_calls += 1
-            self.close_started.set()
-            await self.allow_close.wait()
-
-    class ReplacementCleanup:
-        loaded = True
-        unhealthy = False
-        model_id = "test/replacement"
-
-        def __init__(self):
-            self.close_calls = 0
-
-        async def aclose(self):
-            self.close_calls += 1
-
-    config = Config(home)
-    config.data.update({
-        "cleanup_enabled": True,
-        "cleanup_model": StartupCleanup.model_id,
-        "save_audio": False,
-    })
-    config.save()
-    startup = StartupCleanup()
-    replacement = ReplacementCleanup()
-    eng = Engine(config, parent_pid=None, hard_exit=Mock())
-    eng._stt_call = AsyncMock(return_value=None)
-    monkeypatch.setattr(server_mod, "fake_stt_enabled", lambda: False)
-    monkeypatch.setattr(models, "is_cached", lambda _model_id: True)
-    monkeypatch.setattr(eng, "_new_cleanup_process", _local_cleanup(startup, home))
-
-    sock_dir = Path(tempfile.mkdtemp(prefix="velora-cleanup-replaced-shutdown-"))
-    task = asyncio.create_task(eng.serve(sock_dir / "e.sock"))
-    try:
+    startup = _StartupCleanup()
+    replacement = _StartupCleanup(loaded=True)
+    replacement.allow_close.set()
+    eng = _startup_engine(home, monkeypatch, startup)
+    async with _serving(eng, startup) as (_sock, task):
         await asyncio.wait_for(startup.load_started.wait(), 2)
         eng.cleanup = replacement
         startup.allow_load.set()
@@ -1035,506 +728,35 @@ async def test_replaced_startup_cleanup_closes_once_when_shutdown_interrupts_clo
 
         startup.allow_close.set()
         await asyncio.wait_for(task, 2)
-        assert startup.close_calls == 1
-        assert replacement.close_calls == 1
+        assert (startup.close_calls, replacement.close_calls) == (1, 1)
         assert eng.cleanup is None
         assert eng._cleanup_loading is None
-    finally:
-        startup.allow_load.set()
-        startup.allow_close.set()
-        eng.shutdown.set()
-        if not task.done():
-            await asyncio.wait_for(task, 2)
-        shutil.rmtree(sock_dir, ignore_errors=True)
 
 
-async def test_meeting_notes_model_failure_is_not_reported_as_ready(engine):
-    eng, sock = engine
-
-    class TimedOutCleanup:
-        loaded = True
-        unhealthy = False
-
-        async def cleanup(self, raw, system_prompt, **kwargs):
-            return SimpleNamespace(
-                applied=False, text=raw, reason="timeout_hard")
-
-    eng.cleanup = TimedOutCleanup()
-    client = await connect(sock)
-    await client.recv_event("ready")
-    transcript = "[00:00] Me: We should ship Friday.\n[00:05] Them: I agree."
-    await client.send_json({
-        "cmd": "meeting_notes", "id": "timed-out", "meeting_id": "m-timeout",
-        "transcript": transcript,
-    })
-    await client.recv_event("meeting_notes_accepted")
-    failed = await client.recv()
-    assert failed["event"] == "meeting_notes_failed"
-    assert failed["code"] == "generation_failed"
-    assert "timeout_hard" in failed["error"]
-    assert not eng._meeting_notes_running
+# ---- notes: one whole-meeting call ----
 
 
 async def test_meeting_notes_return_strict_structured_output(engine):
+    """A meeting that fits the single-pass budget is one whole-meeting call
+    with the reducer's output ceiling and the long deadline."""
     eng, sock = engine
+    eng.cleanup = model = NotesModel(lambda _call: notes_reply(
+        "The launch was approved.", ["Ship Friday"], ["Me: run release QA"]))
 
-    class FakeCleanup:
-        loaded = True
-        unhealthy = False
+    ready = await notes_ready(
+        await open_client(sock),
+        "[00:00] Them: The launch is approved. [00:03] Me: I will run QA.")
 
-        async def cleanup(self, raw, system_prompt, **kwargs):
-            # A meeting that fits the single-pass budget is one whole-meeting
-            # call with the reducer's output ceiling and the long deadline.
-            assert kwargs["check_ratio"] is False
-            assert kwargs["cancel_event"] is eng._meeting_notes_preempt
-            assert kwargs["timeout_ms"] == server_mod.MEETING_NOTES_SINGLE_PASS_TIMEOUT_MS
-            assert kwargs["max_tokens"] == server_mod.MEETING_NOTES_REDUCE_MAX_TOKENS
-            return SimpleNamespace(
-                applied=True,
-                text=json.dumps({
-                    "summary": "The launch was approved.",
-                    "decisions": ["Ship Friday"],
-                    "action_items": ["Me: run release QA"],
-                }),
-            )
-
-    eng.cleanup = FakeCleanup()
-    client = await connect(sock)
-    await client.recv_event("ready")
-    await client.send_json({
-        "cmd": "meeting_notes", "id": "structured", "meeting_id": "m2",
-        "transcript": "[00:00] Them: The launch is approved. [00:03] Me: I will run QA.",
-    })
-    await client.recv_event("meeting_notes_accepted")
-    ready = await client.recv_event("meeting_notes_ready")
+    (call,) = model.calls
+    assert call.kwargs == {
+        "check_ratio": False, "cancel_event": eng._meeting_notes_preempt,
+        "timeout_ms": server_mod.MEETING_NOTES_SINGLE_PASS_TIMEOUT_MS,
+        "max_tokens": _REDUCE_TOKENS,
+    }
     assert ready["summary"] == "The launch was approved."
     assert ready["decisions"] == ["Ship Friday"]
     assert ready["action_items"] == ["Me: run release QA"]
     assert ready["partial"] is False
-
-
-async def test_meeting_notes_keep_other_chunks_when_one_chunk_fails(engine, chunked_notes):
-    """One section that times out even after its bounded retry used to throw
-    away every other section's notes. Keep them and flag the notes partial."""
-    eng, sock = engine
-
-    class OneBadChunkCleanup:
-        loaded = True
-        unhealthy = False
-        calls: list[str] = []
-
-        async def cleanup(self, raw, system_prompt, **kwargs):
-            if kwargs["max_tokens"] == server_mod.MEETING_NOTES_REDUCE_MAX_TOKENS:
-                self.calls.append("reduce")
-                return SimpleNamespace(
-                    applied=True,
-                    text=json.dumps({
-                        "summary": "Sections A and C.",
-                        "decisions": [],
-                        "action_items": [],
-                    }),
-                )
-            self.calls.append(raw[:1])
-            if raw.startswith("B"):
-                return SimpleNamespace(
-                    applied=False, text=raw, reason="timeout_hard")
-            return SimpleNamespace(
-                applied=True,
-                text=json.dumps({
-                    "summary": f"Section {raw[:1]}.",
-                    "decisions": [],
-                    "action_items": [],
-                }),
-            )
-
-    cleanup = OneBadChunkCleanup()
-    eng.cleanup = cleanup
-    client = await connect(sock)
-    await client.recv_event("ready")
-    await client.send_json({
-        "cmd": "meeting_notes", "id": "partial", "meeting_id": "m-partial",
-        "transcript": "\n".join(letter * 3_000 for letter in "ABC"),
-    })
-    await client.recv_event("meeting_notes_accepted")
-    ready = await client.recv_event("meeting_notes_ready")
-
-    assert ready["partial"] is True
-    assert ready["summary"] == "Sections A and C."
-    assert cleanup.calls == ["A", "B", "B", "C", "reduce"]
-    assert not eng._meeting_notes_running
-
-
-def _section_notes(letter: str) -> SimpleNamespace:
-    return SimpleNamespace(
-        applied=True,
-        text=json.dumps({
-            "summary": f"Section {letter}.", "decisions": [], "action_items": [],
-        }),
-    )
-
-
-async def test_meeting_notes_restart_when_the_model_goes_away_after_some_sections(
-    engine, chunked_notes,
-):
-    """A model that goes away mid-meeting (its worker died and is
-    recovering) fails every later section too. Notes from the sections
-    before it are a fragment, not the meeting's notes: restart the engine
-    and let the app requeue the whole notes job, as with no sections done."""
-    eng, _sock = engine
-
-    class ModelLostCleanup:
-        loaded = True
-        unhealthy = False
-        recovering = False
-        calls: list[str] = []
-
-        async def cleanup(self, raw, system_prompt, **kwargs):
-            self.calls.append(raw[:1])
-            if raw.startswith("A"):
-                return _section_notes("A")
-            self.recovering = True
-            return SimpleNamespace(applied=False, text=raw, reason="llm_recovering")
-
-    cleanup = ModelLostCleanup()
-    eng.cleanup = cleanup
-    eng._send = AsyncMock()
-    eng._meeting_notes_running = True
-
-    await eng._run_meeting_notes({
-        "id": "lost", "meeting_id": "m-lost",
-        "transcript": "\n".join(letter * 3_000 for letter in "ABC"),
-    })
-
-    sent = [call.args[0]["event"] for call in eng._send.await_args_list]
-    assert cleanup.calls == ["A", "B"]
-    assert eng.shutdown.is_set()
-    assert "meeting_notes_ready" not in sent
-    assert "meeting_notes_failed" not in sent
-    assert not eng._meeting_notes_running
-
-
-async def test_meeting_notes_fail_when_the_model_is_gone_and_cannot_restart(engine, chunked_notes):
-    """A model that is not loaded and not recovering cannot be brought
-    back by a restart either. Fail the notes job for Retry Notes instead of
-    shipping the sections before the outage as the meeting's notes."""
-    eng, sock = engine
-
-    class ModelGoneCleanup:
-        loaded = True
-        unhealthy = False
-        calls: list[str] = []
-
-        async def cleanup(self, raw, system_prompt, **kwargs):
-            self.calls.append(raw[:1])
-            if raw.startswith("A"):
-                return _section_notes("A")
-            return SimpleNamespace(applied=False, text=raw, reason="llm_not_loaded")
-
-    cleanup = ModelGoneCleanup()
-    eng.cleanup = cleanup
-    client = await connect(sock)
-    await client.recv_event("ready")
-    await client.send_json({
-        "cmd": "meeting_notes", "id": "gone", "meeting_id": "m-gone",
-        "transcript": "\n".join(letter * 3_000 for letter in "ABC"),
-    })
-    await client.recv_event("meeting_notes_accepted")
-    failed = await client.recv_event("meeting_notes_failed")
-
-    assert failed["code"] == "generation_failed"
-    assert "llm_not_loaded" in failed["error"]
-    assert cleanup.calls == ["A", "B"]
-    assert not eng.shutdown.is_set()
-
-
-async def test_meeting_notes_keep_recovered_pieces_when_a_later_piece_fails(engine, chunked_notes):
-    """A failed section is retried as smaller pieces. A piece that fails
-    after others succeeded must not throw the recovered pieces away."""
-    eng, sock = engine
-
-    class LaterPieceFailsCleanup:
-        loaded = True
-        unhealthy = False
-        calls: list[int] = []
-
-        async def cleanup(self, raw, system_prompt, **kwargs):
-            self.calls.append(len(raw))
-            if len(self.calls) == 2:
-                return _section_notes("one")
-            return SimpleNamespace(applied=False, text=raw, reason="timeout_hard")
-
-    cleanup = LaterPieceFailsCleanup()
-    eng.cleanup = cleanup
-    client = await connect(sock)
-    await client.recv_event("ready")
-    await client.send_json({
-        "cmd": "meeting_notes", "id": "pieces", "meeting_id": "m-pieces",
-        "transcript": "x" * 3_999,
-    })
-    await client.recv_event("meeting_notes_accepted")
-    ready = await client.recv_event("meeting_notes_ready")
-
-    assert cleanup.calls == [3_999, 2_000, 1_999]
-    assert ready["partial"] is True
-    assert ready["summary"] == "Section one."
-
-
-async def test_meeting_notes_keep_going_after_a_streak_of_section_failures(engine, chunked_notes):
-    """A section that times out says nothing about the next one, so a
-    streak of failed sections must not cost the sections after it. The
-    streak only caps the cost: after MEETING_NOTES_MAX_CONSECUTIVE_FAILURES
-    in a row, each section gets one attempt and no split retry."""
-    from velora_engine import server as server_mod
-
-    eng, sock = engine
-
-    class StreakCleanup:
-        loaded = True
-        unhealthy = False
-        calls: list[str] = []
-        reduce_input = ""
-
-        async def cleanup(self, raw, system_prompt, **kwargs):
-            if kwargs["max_tokens"] == server_mod.MEETING_NOTES_REDUCE_MAX_TOKENS:
-                self.calls.append("reduce")
-                self.reduce_input = raw
-                return _section_notes("A and F")
-            self.calls.append(raw[:1])
-            if raw[:1] in "AF":
-                return _section_notes(raw[:1])
-            return SimpleNamespace(applied=False, text=raw, reason="timeout_hard")
-
-    cleanup = StreakCleanup()
-    eng.cleanup = cleanup
-    client = await connect(sock)
-    await client.recv_event("ready")
-    await client.send_json({
-        "cmd": "meeting_notes", "id": "streak", "meeting_id": "m-streak",
-        "transcript": "\n".join(letter * 3_000 for letter in "ABCDEF"),
-    })
-    await client.recv_event("meeting_notes_accepted")
-    ready = await client.recv_event("meeting_notes_ready")
-
-    assert server_mod.MEETING_NOTES_MAX_CONSECUTIVE_FAILURES == 3
-    # B-D each get a split retry; E, past the streak, gets one attempt.
-    assert cleanup.calls == [
-        "A", "B", "B", "C", "C", "D", "D", "E", "F", "reduce"]
-    assert "Section F." in cleanup.reduce_input
-    assert ready["partial"] is True
-
-
-async def test_meeting_notes_content_failures_keep_the_split_retry(engine, chunked_notes):
-    """Only deadline and malformed-output failures count toward the streak.
-    A section the model answered with unusable content costs no timeout, so
-    three of them in a row must not take the split retry from a later
-    section that timed out once."""
-    from velora_engine import server as server_mod
-
-    eng, sock = engine
-
-    class ContentThenTimeoutCleanup:
-        loaded = True
-        unhealthy = False
-        calls: list[str] = []
-        reduce_input = ""
-        timed_out = False
-
-        async def cleanup(self, raw, system_prompt, **kwargs):
-            if kwargs["max_tokens"] == server_mod.MEETING_NOTES_REDUCE_MAX_TOKENS:
-                self.calls.append("reduce")
-                self.reduce_input = raw
-                return _section_notes("A, E and F")
-            self.calls.append(raw[:1])
-            if raw[:1] in "BCD":
-                return SimpleNamespace(applied=False, text=raw, reason="empty_output")
-            if raw[:1] == "E" and not self.timed_out:
-                self.timed_out = True
-                return SimpleNamespace(applied=False, text=raw, reason="timeout_hard")
-            return _section_notes(raw[:1])
-
-    cleanup = ContentThenTimeoutCleanup()
-    eng.cleanup = cleanup
-    client = await connect(sock)
-    await client.recv_event("ready")
-    await client.send_json({
-        "cmd": "meeting_notes", "id": "content", "meeting_id": "m-content",
-        "transcript": "\n".join(letter * 3_000 for letter in "ABCDEF"),
-    })
-    await client.recv_event("meeting_notes_accepted")
-    ready = await client.recv_event("meeting_notes_ready")
-
-    # B-D fail on content and get no split retry; E still gets one, as
-    # two smaller pieces.
-    assert cleanup.calls == ["A", "B", "C", "D", "E", "E", "E", "F", "reduce"]
-    assert "Section E." in cleanup.reduce_input
-    assert ready["partial"] is True
-
-
-async def test_meeting_notes_streak_counts_timeouts_the_split_recovered(engine, chunked_notes):
-    """The streak caps what a slow model costs. A section whose first
-    attempt timed out cost that timeout even when its split retry
-    recovered, so it counts; resetting there gave every section of a slow
-    meeting a timeout plus a split."""
-    from velora_engine import server as server_mod
-
-    eng, sock = engine
-
-    class SlowFirstAttemptCleanup:
-        loaded = True
-        unhealthy = False
-        calls: list[str] = []
-
-        async def cleanup(self, raw, system_prompt, **kwargs):
-            if kwargs["max_tokens"] == server_mod.MEETING_NOTES_REDUCE_MAX_TOKENS:
-                self.calls.append("reduce")
-                return _section_notes("A to C")
-            self.calls.append(raw[:1])
-            # Whole sections time out; the smaller split pieces finish.
-            if len(raw) > server_mod.MEETING_NOTES_RETRY_CHUNK_CHARS:
-                return SimpleNamespace(applied=False, text=raw, reason="timeout_hard")
-            return _section_notes(raw[:1])
-
-    cleanup = SlowFirstAttemptCleanup()
-    eng.cleanup = cleanup
-    client = await connect(sock)
-    await client.recv_event("ready")
-    await client.send_json({
-        "cmd": "meeting_notes", "id": "slow", "meeting_id": "m-slow",
-        "transcript": "\n".join(letter * 3_000 for letter in "ABCD"),
-    })
-    await client.recv_event("meeting_notes_accepted")
-    ready = await client.recv_event("meeting_notes_ready")
-
-    # A-C each time out and recover as two pieces; D, past the streak,
-    # gets one attempt.
-    assert cleanup.calls == [
-        "A", "A", "A", "B", "B", "B", "C", "C", "C", "D", "reduce"]
-    assert ready["partial"] is True
-
-
-async def test_meeting_notes_output_limit_keeps_every_split_retry(engine, chunked_notes):
-    """A detailed custom prompt can push every full section past the map
-    token cap while its halves fit. Hitting that cap costs no timeout, so it
-    must not build the streak: in 0.24.2 every section got its split retry,
-    and the notes must not come out partial."""
-    from velora_engine import server as server_mod
-
-    eng, sock = engine
-
-    class LongAnswerCleanup:
-        loaded = True
-        unhealthy = False
-        calls: list[str] = []
-        reduce_input = ""
-
-        async def cleanup(self, raw, system_prompt, **kwargs):
-            if kwargs["max_tokens"] == server_mod.MEETING_NOTES_REDUCE_MAX_TOKENS:
-                self.calls.append("reduce")
-                self.reduce_input = raw
-                return _section_notes("A to E")
-            self.calls.append(raw[:1])
-            if len(raw) > server_mod.MEETING_NOTES_RETRY_CHUNK_CHARS:
-                return SimpleNamespace(applied=False, text=raw, reason="length")
-            return _section_notes(raw[:1])
-
-    cleanup = LongAnswerCleanup()
-    eng.cleanup = cleanup
-    client = await connect(sock)
-    await client.recv_event("ready")
-    await client.send_json({
-        "cmd": "meeting_notes", "id": "long", "meeting_id": "m-long",
-        "transcript": "\n".join(letter * 3_000 for letter in "ABCDE"),
-    })
-    await client.recv_event("meeting_notes_accepted")
-    ready = await client.recv_event("meeting_notes_ready")
-
-    assert cleanup.calls == [
-        letter for letter in "ABCDE" for _ in range(3)] + ["reduce"]
-    assert all(f"Section {letter}." in cleanup.reduce_input for letter in "ABCDE")
-    assert ready["partial"] is False
-
-
-async def test_meeting_notes_multi_chunk_reduce_failure_keeps_valid_map_notes(engine, chunked_notes):
-    eng, sock = engine
-
-    class ReduceFailureCleanup:
-        loaded = True
-        unhealthy = False
-        calls = 0
-
-        async def cleanup(self, raw, system_prompt, **kwargs):
-            self.calls += 1
-            if self.calls <= 2:
-                assert len(raw) <= 4_000
-                assert kwargs["max_tokens"] == server_mod.MEETING_NOTES_MAP_MAX_TOKENS
-            if self.calls == 1:
-                return SimpleNamespace(
-                    applied=True,
-                    text=json.dumps({
-                        "summary": "First section.",
-                        "decisions": ["Ship Friday"],
-                        "action_items": ["Run QA", "A2", "A3", "A4", "A5"],
-                    }),
-                )
-            if self.calls == 2:
-                return SimpleNamespace(
-                    applied=True,
-                    text=json.dumps({
-                        "summary": "Second section.",
-                        "decisions": ["ship friday"],
-                        "action_items": ["Deploy", "A7", "A8", "A9", "A10"],
-                    }),
-                )
-            reduced_input = json.loads(raw)
-            assert kwargs["max_tokens"] == server_mod.MEETING_NOTES_REDUCE_MAX_TOKENS
-            assert isinstance(reduced_input, dict)
-            assert set(reduced_input) == {"summary", "decisions", "action_items"}
-            # Nothing is cut before the reducer reads it: the old merge kept
-            # the first 8 in section order and lost the meeting's end.
-            assert len(reduced_input["action_items"]) == 10
-            return SimpleNamespace(
-                applied=False, text=raw, reason="timeout_hard")
-
-    cleanup = ReduceFailureCleanup()
-    eng.cleanup = cleanup
-    client = await connect(sock)
-    await client.recv_event("ready")
-    await client.send_json({
-        "cmd": "meeting_notes", "id": "multi", "meeting_id": "m-multi",
-        "transcript": "x" * 4_001,
-    })
-    await client.recv_event("meeting_notes_accepted")
-    ready = await client.recv_event("meeting_notes_ready")
-    assert cleanup.calls == 3
-    assert ready["summary"] == "First section. Second section."
-    assert ready["decisions"] == ["Ship Friday"]
-    assert ready["action_items"] == [
-        "Run QA", "A2", "A3", "A4", "A5", "Deploy", "A7", "A8", "A9", "A10",
-    ]
-
-
-def _passages(count: int, speaker: str = "me") -> list[dict]:
-    return [{"key": f"{speaker}:{index}", "text": f"Line {index} of the meeting.",
-             "start_ms": index * 1_000, "end_ms": index * 1_000 + 900}
-            for index in range(count)]
-
-
-def _section_passages(letters: str) -> list[dict]:
-    """One ~3,000-character passage per letter: each is its own map section."""
-    return [{"key": f"me:{index}", "text": letter * 2_990,
-             "start_ms": index * 60_000, "end_ms": index * 60_000 + 59_000}
-            for index, letter in enumerate(letters)]
-
-
-def _section_letter(raw: str) -> str:
-    return raw.split("] ", 1)[1][:1]
-
-
-def _notes(summary: str, decisions=(), actions=(), **extra) -> SimpleNamespace:
-    return SimpleNamespace(applied=True, text=json.dumps({
-        "summary": summary, "decisions": list(decisions),
-        "action_items": list(actions), **extra,
-    }))
 
 
 async def test_meeting_notes_single_pass_reads_the_whole_meeting_with_chapters(engine):
@@ -1542,41 +764,27 @@ async def test_meeting_notes_single_pass_reads_the_whole_meeting_with_chapters(e
     passage. It returns up to 20 items per array and whole-meeting chapters
     validated against the real passages."""
     eng, sock = engine
-    calls: list[tuple[str, str, dict]] = []
+    eng.cleanup = model = NotesModel(lambda _call: notes_reply(
+        "Whole meeting.", [f"D{i}" for i in range(12)], [f"A{i}" for i in range(15)],
+        chapters=[
+            {"title": "Opening", "start_key": "me:0", "end_key": "me:29"},
+            {"title": "Closing", "start_key": "me:30", "end_key": "me:59"},
+            {"title": "Invented", "start_key": "me:900", "end_key": "me:901"},
+        ]))
 
-    class SinglePassCleanup:
-        loaded = True
-        unhealthy = False
+    ready = await notes_ready(await open_client(sock), "unused when passages are present",
+                              passages=_passages(60))
 
-        async def cleanup(self, raw, system_prompt, **kwargs):
-            calls.append((raw, system_prompt, kwargs))
-            return _notes(
-                "Whole meeting.", [f"D{i}" for i in range(12)], [f"A{i}" for i in range(15)],
-                chapters=[
-                    {"title": "Opening", "start_key": "me:0", "end_key": "me:29"},
-                    {"title": "Closing", "start_key": "me:30", "end_key": "me:59"},
-                    {"title": "Invented", "start_key": "me:900", "end_key": "me:901"},
-                ])
-
-    eng.cleanup = SinglePassCleanup()
-    client = await connect(sock)
-    await client.recv_event("ready")
-    await client.send_json({
-        "cmd": "meeting_notes", "id": "single", "meeting_id": "m-single",
-        "transcript": "unused when passages are present", "passages": _passages(60),
-    })
-    await client.recv_event("meeting_notes_accepted")
-    ready = await client.recv_event("meeting_notes_ready")
-
-    assert len(calls) == 1
-    raw, prompt, kwargs = calls[0]
-    assert raw.startswith("[@me:0] Line 0") and raw.endswith("[@me:59] Line 59 of the meeting.")
-    assert kwargs["timeout_ms"] == server_mod.MEETING_NOTES_SINGLE_PASS_TIMEOUT_MS
-    assert kwargs["max_tokens"] == server_mod.MEETING_NOTES_REDUCE_MAX_TOKENS + 512
-    assert "from this meeting transcript" in prompt and "topic chapters" in prompt
+    (call,) = model.calls
+    assert call.raw.startswith("[@me:0] Line 0")
+    assert call.raw.endswith("[@me:59] Line 59 of the meeting.")
+    assert call.kwargs["timeout_ms"] == server_mod.MEETING_NOTES_SINGLE_PASS_TIMEOUT_MS
+    assert call.kwargs["max_tokens"] == _REDUCE_TOKENS + 512
+    assert "from this meeting transcript" in call.prompt and "topic chapters" in call.prompt
     assert ready["decisions"] == [f"D{i}" for i in range(12)]
     assert ready["action_items"] == [f"A{i}" for i in range(15)]
     assert [chapter["title"] for chapter in ready["chapters"]] == ["Opening", "Closing"]
+    assert ready["chapters"][0]["startText"] == "Line 0 of the meeting."
     assert ready["partial"] is False
     assert not eng._meeting_notes_running
 
@@ -1585,665 +793,429 @@ async def test_meeting_notes_malformed_single_pass_falls_back_to_sections(engine
     """Malformed JSON from the one long call (LFM3 does this) costs one call;
     the chunked path still delivers complete notes."""
     eng, sock = engine
-    calls: list[int] = []
 
-    class MalformedOnceCleanup:
-        loaded = True
-        unhealthy = False
+    def answer(call):
+        if call.n == 1:
+            return SimpleNamespace(applied=True, text='{"summary": "cut", "decisions": [')
+        if call.reducing:
+            return notes_reply("Merged.", ["Ship"], ["Run QA", "Deploy"])
+        return notes_reply(f"Section {call.n}.", [], [f"Item {call.n}"])
 
-        async def cleanup(self, raw, system_prompt, **kwargs):
-            calls.append(kwargs["max_tokens"])
-            if len(calls) == 1:
-                return SimpleNamespace(applied=True, text='{"summary": "cut", "decisions": [')
-            if kwargs["max_tokens"] == server_mod.MEETING_NOTES_REDUCE_MAX_TOKENS:
-                return _notes("Merged.", ["Ship"], ["Run QA", "Deploy"])
-            return _notes(f"Section {len(calls)}.", [], [f"Item {len(calls)}"])
+    eng.cleanup = model = NotesModel(answer)
+    ready = await notes_ready(await open_client(sock), _sections("AB"))
 
-    eng.cleanup = MalformedOnceCleanup()
-    client = await connect(sock)
-    await client.recv_event("ready")
-    await client.send_json({
-        "cmd": "meeting_notes", "id": "fallback", "meeting_id": "m-fallback",
-        "transcript": "\n".join(letter * 3_000 for letter in "AB"),
-    })
-    await client.recv_event("meeting_notes_accepted")
-    ready = await client.recv_event("meeting_notes_ready")
-
-    map_tokens = server_mod.MEETING_NOTES_MAP_MAX_TOKENS
-    assert calls == [server_mod.MEETING_NOTES_REDUCE_MAX_TOKENS, map_tokens, map_tokens,
-                     server_mod.MEETING_NOTES_REDUCE_MAX_TOKENS]
+    assert [call.kwargs["max_tokens"] for call in model.calls] == [
+        _REDUCE_TOKENS, _MAP_TOKENS, _MAP_TOKENS, _REDUCE_TOKENS]
     assert ready["summary"] == "Merged."
     assert ready["partial"] is False
 
 
-async def test_meeting_notes_single_pass_model_loss_never_maps_sections(engine):
-    """A lost model fails every section the same way: no chunked retry."""
+@pytest.mark.parametrize("reason,calls", [
+    pytest.param(None, 0, id="no-cleanup-model"),
+    pytest.param("timeout_hard", 5, id="every-attempt-times-out"),
+    # A lost model fails every section the same way: no chunked retry.
+    pytest.param("llm_not_loaded", 1, id="lost-model-never-maps-sections"),
+])
+async def test_meeting_notes_without_a_usable_answer_fail_and_never_report_ready(
+    engine, reason, calls
+):
     eng, sock = engine
-    calls: list[str] = []
+    eng.cleanup = model = NotesModel(lambda _call: notes_failure(reason)) if reason else None
 
-    class GoneCleanup:
-        loaded = True
-        unhealthy = False
+    events = await request_notes(await open_client(sock), _sections("AB"))
 
-        async def cleanup(self, raw, system_prompt, **kwargs):
-            calls.append(raw)
-            return SimpleNamespace(applied=False, text=raw, reason="llm_not_loaded")
-
-    eng.cleanup = GoneCleanup()
-    client = await connect(sock)
-    await client.recv_event("ready")
-    await client.send_json({
-        "cmd": "meeting_notes", "id": "gone-single", "meeting_id": "m-gone-single",
-        "transcript": "\n".join(letter * 3_000 for letter in "AB"),
-    })
-    await client.recv_event("meeting_notes_accepted")
-    failed = await client.recv_event("meeting_notes_failed")
-
-    assert len(calls) == 1
-    assert failed["code"] == "generation_failed"
-    assert "llm_not_loaded" in failed["error"]
+    assert _kinds(events) == ["meeting_notes_accepted", "meeting_notes_failed"]
+    assert events[-1]["code"] == "generation_failed"
+    assert (reason or "model") in events[-1]["error"].lower()
+    assert len(model.calls if model else ()) == calls
+    assert not eng._meeting_notes_running
 
 
 async def test_meeting_notes_past_the_single_pass_budget_map_sections(engine, monkeypatch):
     """Above the byte budget, and on a model whose context cannot hold the
     whole meeting, the first call is already a bounded section."""
     eng, sock = engine
-    monkeypatch.setattr(server_mod, "MEETING_NOTES_SINGLE_PASS_MAX_BYTES", 5_000)
-    first_inputs: list[int] = []
-
-    class SectionCleanup:
-        loaded = True
-        unhealthy = False
-        max_context_tokens = 32_768
-
-        async def cleanup(self, raw, system_prompt, **kwargs):
-            first_inputs.append(len(raw))
-            if kwargs["max_tokens"] == server_mod.MEETING_NOTES_REDUCE_MAX_TOKENS:
-                return _notes("Merged.")
-            return _notes("Section.")
-
-    eng.cleanup = SectionCleanup()
-    client = await connect(sock)
-    await client.recv_event("ready")
-    await client.send_json({
-        "cmd": "meeting_notes", "id": "big", "meeting_id": "m-big",
-        "transcript": "\n".join(letter * 3_000 for letter in "AB"),
-    })
-    await client.recv_event("meeting_notes_accepted")
-    await client.recv_event("meeting_notes_ready")
-    assert first_inputs[0] <= server_mod.MEETING_NOTES_CHUNK_CHARS
-
-    # A small-context model shrinks the budget below the byte ceiling.
-    monkeypatch.setattr(server_mod, "MEETING_NOTES_SINGLE_PASS_MAX_BYTES", 56_000)
-    SectionCleanup.max_context_tokens = 4_096
-    first_inputs.clear()
-    await client.send_json({
-        "cmd": "meeting_notes", "id": "small-ctx", "meeting_id": "m-small-ctx",
-        "transcript": "\n".join(letter * 3_000 for letter in "AB"),
-    })
-    await client.recv_event("meeting_notes_accepted")
-    await client.recv_event("meeting_notes_ready")
-    assert first_inputs[0] <= server_mod.MEETING_NOTES_CHUNK_CHARS
-
-
-async def test_meeting_notes_closing_items_survive_a_long_map_reduce(engine, chunked_notes):
-    """Regression (60-min stress test): 15 sections each found distinct
-    actions; the old merge kept the first 8 in section order, so 14/15 found
-    actions became 1/15 delivered. Every section's items must reach a reducer,
-    and past one reducer's ceiling the groups are reduced again."""
-    eng, sock = engine
-    reducer_inputs: list[dict] = []
-
-    class LongMeetingCleanup:
-        loaded = True
-        unhealthy = False
-
-        async def cleanup(self, raw, system_prompt, **kwargs):
-            if kwargs["max_tokens"] == server_mod.MEETING_NOTES_REDUCE_MAX_TOKENS:
-                merged = json.loads(raw)
-                reducer_inputs.append(merged)
-                # A faithful reducer: keeps the last 20 items, so the test
-                # fails if an early cut had already lost the closing ones.
-                return _notes("Reduced.", merged["decisions"][-20:],
-                              merged["action_items"][-20:])
-            section = _section_letter(raw)
-            key = raw[2:raw.index("]")]
-            return _notes(f"Section {section}.", [f"Decide {section}"],
-                          [f"{section}{n} action" for n in range(4)],
-                          chapters=[{"title": section, "start_key": key, "end_key": key}])
-
-    eng.cleanup = LongMeetingCleanup()
-    client = await connect(sock)
-    await client.recv_event("ready")
-    letters = "ABCDEFGHIJKLMNO"
-    await client.send_json({
-        "cmd": "meeting_notes", "id": "long-items", "meeting_id": "m-long-items",
-        "transcript": "unused", "passages": _section_passages(letters),
-    })
-    await client.recv_event("meeting_notes_accepted")
-    ready = await client.recv_event("meeting_notes_ready")
-
-    # 60 actions: two first-level groups of <= 40, then one final reduce.
-    assert len(reducer_inputs) == 3
-    assert all(len(item["action_items"]) <= 40 for item in reducer_inputs)
-    seen = {action for item in reducer_inputs[:2] for action in item["action_items"]}
-    assert seen == {f"{letter}{n} action" for letter in letters for n in range(4)}
-    assert "chapters" not in reducer_inputs[-1]
-    assert "O3 action" in ready["action_items"]
-    assert "Decide O" in ready["decisions"]
-    # Every section's chapter survives: they never pass through a reducer.
-    assert [chapter["title"] for chapter in ready["chapters"]] == list(letters)
-    assert ready["partial"] is False
-
-
-async def test_meeting_notes_reducer_that_keeps_everything_still_gets_a_final_say(
-        engine, chunked_notes):
-    """Regression (60-min Qwen3.5-4B run): asked for at most 20, the reducer
-    returned all 40 items it read. The parser cut each reply to its first 20,
-    so the closing sections' actions vanished between levels; then two
-    full-length replies could not share a call and were just concatenated."""
-    eng, sock = engine
-    reducer_inputs: list[dict] = []
-
-    class KeepEverythingCleanup:
-        loaded = True
-        unhealthy = False
-
-        async def cleanup(self, raw, system_prompt, **kwargs):
-            if kwargs["max_tokens"] == server_mod.MEETING_NOTES_REDUCE_MAX_TOKENS:
-                merged = json.loads(raw)
-                reducer_inputs.append(merged)
-                return _notes("Reduced.", merged["decisions"], merged["action_items"])
-            section = _section_letter(raw)
-            return _notes(f"Section {section}.", [],
-                          [f"{section}{n} action" for n in range(4)])
-
-    eng.cleanup = KeepEverythingCleanup()
-    client = await connect(sock)
-    await client.recv_event("ready")
-    letters = "ABCDEFGHIJKLMNO"
-    await client.send_json({
-        "cmd": "meeting_notes", "id": "keep-all", "meeting_id": "m-keep-all",
-        "transcript": "unused", "passages": _section_passages(letters),
-    })
-    await client.recv_event("meeting_notes_accepted")
-    ready = await client.recv_event("meeting_notes_ready")
-
-    every_action = [f"{letter}{n} action" for letter in letters for n in range(4)]
-    assert [len(item["action_items"]) for item in reducer_inputs] == [40, 20, 60]
-    assert reducer_inputs[-1]["action_items"] == every_action
-    assert ready["action_items"] == every_action
-    assert ready["partial"] is False
-
-
-async def test_meeting_notes_failed_reducers_keep_every_section_item(engine, chunked_notes):
-    eng, sock = engine
-
-    class NoReducerCleanup:
-        loaded = True
-        unhealthy = False
-
-        async def cleanup(self, raw, system_prompt, **kwargs):
-            if kwargs["max_tokens"] == server_mod.MEETING_NOTES_REDUCE_MAX_TOKENS:
-                return SimpleNamespace(applied=False, text=raw, reason="timeout")
-            section = _section_letter(raw)
-            return _notes(f"Section {section}.", [], [f"{section}{n}" for n in range(4)])
-
-    eng.cleanup = NoReducerCleanup()
-    client = await connect(sock)
-    await client.recv_event("ready")
-    letters = "ABCDEFGHIJKL"
-    await client.send_json({
-        "cmd": "meeting_notes", "id": "no-reduce", "meeting_id": "m-no-reduce",
-        "transcript": "unused", "passages": _section_passages(letters),
-    })
-    await client.recv_event("meeting_notes_accepted")
-    ready = await client.recv_event("meeting_notes_ready")
-    assert ready["action_items"] == [f"{letter}{n}" for letter in letters for n in range(4)]
+    eng.cleanup = model = NotesModel(
+        lambda call: notes_reply("Merged." if call.reducing else "Section."))
+    client = await open_client(sock)
+    for max_bytes, context_tokens in (
+        (5_000, 32_768),
+        # A small-context model shrinks the budget below the byte ceiling.
+        (56_000, 4_096),
+    ):
+        monkeypatch.setattr(server_mod, "MEETING_NOTES_SINGLE_PASS_MAX_BYTES", max_bytes)
+        model.max_context_tokens = context_tokens
+        model.calls.clear()
+        await notes_ready(client, _sections("AB"))
+        assert len(model.calls[0].raw) <= server_mod.MEETING_NOTES_CHUNK_CHARS
 
 
 async def test_meeting_notes_note_a_silent_remote_track(engine):
     """Notes from one side of a call say so, after the model wrote them."""
     eng, sock = engine
-
-    class Cleanup:
-        loaded = True
-        unhealthy = False
-
-        async def cleanup(self, raw, system_prompt, **kwargs):
-            return _notes("I walked through the roadmap.")
-
-    eng.cleanup = Cleanup()
-    client = await connect(sock)
-    await client.recv_event("ready")
+    eng.cleanup = NotesModel(lambda _call: notes_reply("I walked through the roadmap."))
+    client = await open_client(sock)
     for flag, expected in ((True, True), (False, False), ("yes", False)):
-        await client.send_json({
-            "cmd": "meeting_notes", "id": f"remote-{flag}", "meeting_id": "m-remote",
-            "transcript": "[00:00] Me: I walked through the roadmap.",
-            "remote_audio_silent": flag,
-        })
-        await client.recv_event("meeting_notes_accepted")
-        ready = await client.recv_event("meeting_notes_ready")
+        ready = await notes_ready(client, "[00:00] Me: I walked through the roadmap.",
+                                  remote_audio_silent=flag)
         assert ready["summary"].startswith("I walked through the roadmap.")
         assert ready["summary"].endswith(REMOTE_AUDIO_SILENT_NOTE) is expected
 
 
-async def test_meeting_notes_retries_failed_map_as_smaller_pieces(engine, chunked_notes):
+@pytest.mark.parametrize("prompt,opening", [
+    pytest.param(None, "Create faithful meeting notes", id="default-when-absent"),
+    pytest.param("Write terse, bullet-first notes aimed at a founder.",
+                 "Write terse, bullet-first notes", id="custom-leads"),
+    # A completed meeting must never fail over prompt length: Swift bounds by
+    # unicode scalars, and any skew (emoji, combining marks) is truncated here.
+    pytest.param("x" * 9_000, "x" * 8_000 + " Keep the summary to 3-6", id="oversized-truncated"),
+])
+async def test_meeting_notes_prompt_keeps_schema_clause(engine, prompt, opening):
+    """Guidance leads the prompt; the non-editable JSON schema clause rides
+    along so parsing cannot be broken from Settings."""
     eng, sock = engine
+    eng.cleanup = model = NotesModel(lambda _call: notes_reply("Styled notes"))
 
-    class RetryCleanup:
-        loaded = True
-        unhealthy = False
-        calls: list[tuple[int, int]] = []
+    ready = await notes_ready(
+        await open_client(sock), "[00:00] Me: Keep the roadmap focused on retention.",
+        **({} if prompt is None else {"prompt": prompt}))
 
-        async def cleanup(self, raw, system_prompt, **kwargs):
-            self.calls.append((len(raw), kwargs["max_tokens"]))
-            if len(self.calls) == 1:
-                return SimpleNamespace(
-                    applied=False, text=raw, reason="timeout_hard")
-            if kwargs["max_tokens"] == server_mod.MEETING_NOTES_REDUCE_MAX_TOKENS:
-                return SimpleNamespace(
-                    applied=True,
-                    text=json.dumps({
-                        "summary": "Recovered final notes.",
-                        "decisions": ["Keep the bounded retry"],
-                        "action_items": [],
-                    }),
-                )
-            return SimpleNamespace(
-                applied=True,
-                text=json.dumps({
-                    "summary": f"Recovered part {len(self.calls) - 1}.",
-                    "decisions": [],
-                    "action_items": [],
-                }),
-            )
-
-    cleanup = RetryCleanup()
-    eng.cleanup = cleanup
-    client = await connect(sock)
-    await client.recv_event("ready")
-    await client.send_json({
-        "cmd": "meeting_notes", "id": "retry-small", "meeting_id": "m-retry",
-        "transcript": "x" * 3_999,
-    })
-    await client.recv_event("meeting_notes_accepted")
-    await client.recv_event("meeting_notes_progress")
-    ready = await client.recv_event("meeting_notes_ready")
-
-    assert ready["summary"] == "Recovered final notes."
-    map_tokens = server_mod.MEETING_NOTES_MAP_MAX_TOKENS
-    assert cleanup.calls[:3] == [(3_999, map_tokens), (2_000, map_tokens), (1_999, map_tokens)]
-    assert cleanup.calls[3][1] == server_mod.MEETING_NOTES_REDUCE_MAX_TOKENS
+    assert ready["summary"] == "Styled notes"
+    assert model.calls[0].prompt.startswith(opening)
+    assert "Return JSON only with exact keys summary" in model.calls[0].prompt
 
 
-async def test_meeting_notes_retries_short_failed_map_once(engine, chunked_notes):
+@pytest.mark.parametrize("transcript,fields,error", [
+    ("   ", {}, "transcript"),
+    ("[00:00] Me: hi.", {"prompt": 42}, "prompt must be a string"),
+])
+async def test_meeting_notes_invalid_arguments_name_the_job(engine, transcript, fields, error):
     eng, sock = engine
-
-    class RetryCleanup:
-        loaded = True
-        unhealthy = False
-        calls: list[tuple[int, int]] = []
-
-        async def cleanup(self, raw, system_prompt, **kwargs):
-            self.calls.append((len(raw), kwargs["max_tokens"]))
-            if len(self.calls) == 1:
-                return SimpleNamespace(
-                    applied=False, text=raw, reason="timeout_hard")
-            return SimpleNamespace(
-                applied=True,
-                text=json.dumps({
-                    "summary": "Recovered short tail.",
-                    "decisions": [],
-                    "action_items": [],
-                }),
-            )
-
-    cleanup = RetryCleanup()
-    eng.cleanup = cleanup
-    client = await connect(sock)
-    await client.recv_event("ready")
-    await client.send_json({
-        "cmd": "meeting_notes", "id": "retry-tail",
-        "meeting_id": "m-retry-tail", "transcript": "x" * 1_500,
-    })
-    await client.recv_event("meeting_notes_accepted")
-    await client.recv_event("meeting_notes_progress")
-    ready = await client.recv_event("meeting_notes_ready")
-
-    assert ready["summary"] == "Recovered short tail."
-    map_tokens = server_mod.MEETING_NOTES_MAP_MAX_TOKENS
-    assert cleanup.calls == [(1_500, map_tokens), (1_500, map_tokens)]
-
-
-async def test_meeting_notes_unhealthy_worker_restarts_without_failure_event(engine):
-    eng, _sock = engine
-
-    class UnhealthyCleanup:
-        loaded = True
-        unhealthy = False
-        calls = 0
-
-        async def cleanup(self, raw, system_prompt, **kwargs):
-            self.calls += 1
-            self.loaded = False
-            self.unhealthy = True
-            return SimpleNamespace(
-                applied=False, text=raw, reason="timeout_hard")
-
-    cleanup = UnhealthyCleanup()
-    eng.cleanup = cleanup
-    eng._send = AsyncMock()
-    eng._meeting_notes_running = True
-
-    await eng._run_meeting_notes({
-        "id": "unhealthy-notes", "meeting_id": "m-unhealthy",
-        "transcript": "x" * 3_999,
-    })
-
-    sent = [call.args[0] for call in eng._send.await_args_list]
-    assert cleanup.calls == 1
-    assert eng.shutdown.is_set()
-    assert not any(item.get("event") == "meeting_notes_failed" for item in sent)
+    (failed,) = await request_notes(await open_client(sock), transcript, **fields)
+    assert failed["event"] == "meeting_notes_failed"
+    assert (failed["id"], failed["meeting_id"]) == ("notes", "m")
+    assert failed["code"] == "invalid_arguments"
+    assert error in failed["error"]
     assert not eng._meeting_notes_running
 
 
-async def test_meeting_notes_recovering_worker_restarts_without_failure_event(
-    engine, monkeypatch
-):
-    from velora_engine import server as server_mod
+# ---- notes: section map/reduce ----
 
+
+_WHOLE_SECTION = server_mod.MEETING_NOTES_RETRY_CHUNK_CHARS  # a split half is not longer
+
+
+@pytest.mark.parametrize("letters,failure,calls,reduced,partial", [
+    # A section that times out says nothing about the next one. B-D each get
+    # a split retry; E, past the streak, gets one attempt; F is still read.
+    pytest.param("ABCDEF", lambda raw, _seen: "timeout_hard" if raw[0] in "BCDE" else None,
+                 "ABBCCDDEFr", "AF", True, id="streak-caps-cost-not-coverage"),
+    # A section answered with unusable content costs no timeout: B-D get no
+    # split retry and build no streak, so E's one timeout still gets its split.
+    pytest.param("ABCDEF", lambda raw, seen: (
+        "empty_output" if raw[0] in "BCD"
+        else "timeout_hard" if raw[0] == "E" and "E" not in seen else None),
+                 "ABCDEEEFr", "AEF", True, id="content-failures-keep-the-split-retry"),
+    # A first attempt that timed out was paid for even when its split
+    # recovers: A-C count, so D gets one attempt. Resetting there gave every
+    # section of a slow meeting a timeout plus a split.
+    pytest.param("ABCD", lambda raw, _seen: "timeout_hard" if len(raw) > _WHOLE_SECTION else None,
+                 "AAABBBCCCDr", "ABC", True, id="recovered-timeouts-still-count"),
+    # A detailed custom prompt can push every full section past the map token
+    # cap while its halves fit. That costs no timeout either (0.24.2): every
+    # section keeps its split retry and the notes are not partial.
+    pytest.param("ABCDE", lambda raw, _seen: "length" if len(raw) > _WHOLE_SECTION else None,
+                 "AAABBBCCCDDDEEEr", "ABCDE", False, id="output-limit-keeps-every-split-retry"),
+])
+async def test_meeting_notes_section_failures_follow_the_streak_rule(
+    engine, chunked_notes, letters, failure, calls, reduced, partial
+):
+    """One failed section keeps every other section's notes and makes them
+    partial. Only timeouts build the streak; past
+    MEETING_NOTES_MAX_CONSECUTIVE_FAILURES a section gets no split retry."""
+    assert server_mod.MEETING_NOTES_MAX_CONSECUTIVE_FAILURES == 3
+    eng, sock = engine
+    seen: list[str] = []
+
+    def answer(call):
+        if call.reducing:
+            seen.append("r")
+            return notes_reply("Reduced.")
+        reason = failure(call.raw, seen)
+        seen.append(call.raw[0])
+        return notes_failure(reason) if reason else _section_reply(call)
+
+    eng.cleanup = model = NotesModel(answer)
+    ready = await notes_ready(await open_client(sock), _sections(letters))
+
+    assert "".join(seen) == calls
+    reduce_input = json.loads(model.calls[-1].raw)["summary"]
+    assert {letter for letter in letters if f"Section {letter}." in reduce_input} == set(reduced)
+    assert ready["summary"] == "Reduced."
+    assert ready["partial"] is partial
+    assert not eng._meeting_notes_running
+
+
+@pytest.mark.parametrize("size,outcomes,sizes,summary,partial", [
+    pytest.param(3_999, "FOOR", [3_999, 2_000, 1_999], "Reduced.", False,
+                 id="both-halves-recover"),
+    # A piece that fails after another succeeded must not throw that one away.
+    pytest.param(3_999, "FOF", [3_999, 2_000, 1_999], "Section x.", True,
+                 id="later-half-fails-keeps-the-first"),
+    pytest.param(1_500, "FO", [1_500, 1_500], "Section x.", False,
+                 id="short-tail-retried-once-whole"),
+])
+async def test_meeting_notes_retry_a_failed_section_as_smaller_pieces(
+    engine, chunked_notes, size, outcomes, sizes, summary, partial
+):
+    """`outcomes` scripts the calls in order: F times out, O answers, R is
+    the reduce over more than one recovered piece."""
+    eng, sock = engine
+
+    def answer(call):
+        if outcomes[call.n - 1] == "F":
+            return notes_failure("timeout_hard")
+        return notes_reply("Reduced.") if call.reducing else _section_reply(call)
+
+    eng.cleanup = model = NotesModel(answer)
+    events = await request_notes(await open_client(sock), "x" * size)
+
+    assert [call.kwargs["max_tokens"] for call in model.calls] == [
+        _REDUCE_TOKENS if outcome == "R" else _MAP_TOKENS for outcome in outcomes]
+    assert [len(call.raw) for call in model.calls if not call.reducing] == sizes
+    assert ("meeting_notes_progress" in _kinds(events)) is not partial
+    assert events[-1]["event"] == "meeting_notes_ready"
+    assert events[-1]["summary"] == summary
+    assert events[-1]["partial"] is partial
+
+
+@pytest.mark.parametrize("reason,restarts", [
+    # The worker died and is recovering: restart the engine and let the app
+    # requeue the whole notes job, as with no sections done.
+    ("llm_recovering", True),
+    # Not loaded and not recovering: a restart cannot bring it back either.
+    # Fail the job for Retry Notes.
+    ("llm_not_loaded", False),
+])
+async def test_meeting_notes_never_ship_the_sections_before_a_lost_model(
+    engine, chunked_notes, reason, restarts
+):
+    """A model that goes away mid-meeting fails every later section too, so
+    the sections before it are a fragment, not the meeting's notes."""
+    eng, _sock = engine
+
+    def answer(call):
+        if call.raw.startswith("A"):
+            return _section_reply(call)
+        model.recovering = restarts
+        return notes_failure(reason)
+
+    eng.cleanup = model = NotesModel(answer)
+    sent = await _run_notes(eng, _sections("ABC"))
+
+    assert [call.raw[:1] for call in model.calls] == ["A", "B"]
+    assert eng.shutdown.is_set() is restarts
+    assert "meeting_notes_ready" not in _kinds(sent)
+    failures = _named(sent, "meeting_notes_failed")
+    assert len(failures) == (not restarts)
+    for failed in failures:
+        assert failed["code"] == "generation_failed"
+        assert reason in failed["error"]
+    assert not eng._meeting_notes_running
+
+
+@pytest.mark.parametrize("flag", ["unhealthy", "recovering"])
+async def test_meeting_notes_dead_worker_restarts_without_failure_event(
+    engine, monkeypatch, flag
+):
+    """A `meeting_notes_failed` here would lose the automatic resume the
+    restart exists to provide."""
     eng, _sock = engine
     monkeypatch.setattr(server_mod, "MEETING_NOTES_MODEL_READY_WAIT_S", 0.0)
 
-    class RecoveringCleanup:
-        loaded = True
-        unhealthy = False
-        recovering = False
-        calls = 0
+    def answer(_call):
+        model.loaded = False
+        setattr(model, flag, True)
+        return notes_failure("timeout_hard")
 
-        async def cleanup(self, raw, system_prompt, **kwargs):
-            self.calls += 1
-            self.loaded = False
-            self.recovering = True
-            return SimpleNamespace(
-                applied=False, text=raw, reason="timeout_hard")
+    eng.cleanup = model = NotesModel(answer)
+    sent = await _run_notes(eng, "x" * 3_999)
 
-    cleanup = RecoveringCleanup()
-    eng.cleanup = cleanup
-    eng._send = AsyncMock()
-    eng._meeting_notes_running = True
-
-    await eng._run_meeting_notes({
-        "id": "recovering-notes", "meeting_id": "m-recovering",
-        "transcript": "x" * 3_999,
-    })
-
-    sent = [call.args[0] for call in eng._send.await_args_list]
-    assert cleanup.calls == 1
+    assert len(model.calls) == 1
     assert eng.shutdown.is_set()
-    assert not any(item.get("event") == "meeting_notes_failed" for item in sent)
+    assert "meeting_notes_failed" not in _kinds(sent)
     assert not eng._meeting_notes_running
+
+
+async def test_meeting_notes_multi_chunk_reduce_failure_keeps_valid_map_notes(
+    engine, chunked_notes
+):
+    eng, sock = engine
+
+    def answer(call):
+        if call.n == 1:
+            return notes_reply("First section.", ["Ship Friday"],
+                               ["Run QA", "A2", "A3", "A4", "A5"])
+        if call.n == 2:
+            return notes_reply("Second section.", ["ship friday"],
+                               ["Deploy", "A7", "A8", "A9", "A10"])
+        return notes_failure("timeout_hard")
+
+    eng.cleanup = model = NotesModel(answer)
+    ready = await notes_ready(await open_client(sock), "x" * 4_001)
+
+    first, second, reduce = model.calls
+    assert max(len(first.raw), len(second.raw)) <= 4_000
+    assert [call.kwargs["max_tokens"] for call in model.calls] == [
+        _MAP_TOKENS, _MAP_TOKENS, _REDUCE_TOKENS]
+    reduce_input = json.loads(reduce.raw)
+    assert set(reduce_input) == {"summary", "decisions", "action_items"}
+    # Nothing is cut before the reducer reads it: the old merge kept the
+    # first 8 in section order and lost the meeting's end.
+    assert len(reduce_input["action_items"]) == 10
+    assert ready["summary"] == "First section. Second section."
+    assert ready["decisions"] == ["Ship Friday"]
+    assert ready["action_items"] == [
+        "Run QA", "A2", "A3", "A4", "A5", "Deploy", "A7", "A8", "A9", "A10"]
+
+
+_FIFTEEN = "ABCDEFGHIJKLMNO"
+_FIFTEEN_ACTIONS = [f"{letter}{n} action" for letter in _FIFTEEN for n in range(4)]
+
+
+@pytest.mark.parametrize("reducer,final_input", [
+    # Regression (60-min stress test): 15 sections each found distinct
+    # actions; the old merge kept the first 8 in section order, so 14/15 found
+    # actions became 1/15 delivered. This faithful reducer keeps the last 20
+    # it reads, so an early cut that lost the closing items fails the test.
+    pytest.param(lambda items: items[-20:], 40, id="closing-items-survive"),
+    # Regression (60-min Qwen3.5-4B run): asked for at most 20, the reducer
+    # returned all 40 it read. The parser cut each reply to its first 20, so
+    # the closing actions vanished between levels; then two full-length
+    # replies could not share a call and were just concatenated.
+    pytest.param(lambda items: items, 60, id="reducer-that-keeps-everything"),
+    # A failed reducer keeps its group's merge: every item already passed
+    # the strict schema.
+    pytest.param(None, 60, id="every-reducer-fails"),
+])
+async def test_meeting_notes_long_map_reduce_loses_no_section_item(
+    engine, chunked_notes, reducer, final_input
+):
+    """Every section's items reach a reducer; past one reducer's ceiling of
+    40 the groups are reduced again, and the last call has the final say."""
+    eng, sock = engine
+
+    def answer(call):
+        if call.reducing:
+            if reducer is None:
+                return notes_failure("timeout")
+            merged = json.loads(call.raw)
+            return notes_reply("Reduced.", reducer(merged["decisions"]),
+                               reducer(merged["action_items"]))
+        section, key = _section_letter(call.raw), call.raw[2:call.raw.index("]")]
+        return notes_reply(
+            f"Section {section}.", [f"Decide {section}"],
+            [f"{section}{n} action" for n in range(4)],
+            chapters=[{"title": section, "start_key": key, "end_key": key}])
+
+    eng.cleanup = model = NotesModel(answer)
+    ready = await notes_ready(await open_client(sock), "unused",
+                              passages=_section_passages(_FIFTEEN))
+
+    # 60 actions: two first-level groups of <= 40, then one final reduce.
+    reducer_inputs = [json.loads(call.raw) for call in model.calls if call.reducing]
+    assert [len(item["action_items"]) for item in reducer_inputs] == [40, 20, final_input]
+    assert (reducer_inputs[0]["action_items"] + reducer_inputs[1]["action_items"]
+            == _FIFTEEN_ACTIONS)
+    assert reducer_inputs[-1]["action_items"] == _FIFTEEN_ACTIONS[-final_input:]
+    assert not any("chapters" in item for item in reducer_inputs)
+    assert ready["action_items"] == (
+        _FIFTEEN_ACTIONS if final_input == 60 else _FIFTEEN_ACTIONS[-20:])
+    assert "Decide O" in ready["decisions"]
+    # Every section's chapter survives: they never pass through a reducer.
+    assert [chapter["title"] for chapter in ready["chapters"]] == list(_FIFTEEN)
+    assert ready["partial"] is False
+
+
+# ---- notes: cancel, preemption, shutdown ----
 
 
 async def test_meeting_notes_cancel_during_recovery_wait_does_not_restart(engine):
     eng, sock = engine
+    retry_wait_started = asyncio.Event()
 
-    class RecoveringCleanup:
-        unhealthy = False
-        recovering = False
-        calls = 0
-
-        def __init__(self):
-            self._loaded = True
-            self.retry_wait_started = asyncio.Event()
+    class RecoveringModel(NotesModel):
+        down = recovering = False
 
         @property
         def loaded(self):
-            if not self._loaded:
-                self.retry_wait_started.set()
-            return self._loaded
+            if self.down:
+                retry_wait_started.set()
+            return not self.down
 
-        async def cleanup(self, raw, system_prompt, **kwargs):
-            self.calls += 1
-            self._loaded = False
-            self.recovering = True
-            return SimpleNamespace(
-                applied=False, text=raw, reason="timeout_hard")
+    def answer(_call):
+        model.down = model.recovering = True
+        return notes_failure("timeout_hard")
 
-    cleanup = RecoveringCleanup()
-    eng.cleanup = cleanup
-    client = await connect(sock)
-    await client.recv_event("ready")
-    await client.send_json({
-        "cmd": "meeting_notes", "id": "cancel-recovery",
-        "meeting_id": "m-cancel-recovery", "transcript": "x" * 3_999,
-    })
+    eng.cleanup = model = RecoveringModel(answer)
+    client = await open_client(sock)
+    await client.send_json({"cmd": "meeting_notes", "id": "cancel-recovery",
+                            "meeting_id": "m", "transcript": "x" * 3_999})
     await client.recv_event("meeting_notes_accepted")
-    await asyncio.wait_for(cleanup.retry_wait_started.wait(), timeout=2)
-    await client.send_json({
-        "cmd": "meeting_notes_cancel", "id": "cancel-recovery",
-    })
+    await asyncio.wait_for(retry_wait_started.wait(), timeout=2)
+    await client.send_json({"cmd": "meeting_notes_cancel", "id": "cancel-recovery"})
     failed = await client.recv_event("meeting_notes_failed")
 
     assert failed["code"] == "cancelled"
-    assert cleanup.calls == 1
+    assert len(model.calls) == 1
     assert not eng.shutdown.is_set()
     assert not eng._meeting_notes_running
-
-
-async def test_meeting_notes_schema_invalid_output_is_not_reported_as_ready(engine):
-    eng, sock = engine
-
-    class InvalidCleanup:
-        loaded = True
-        unhealthy = False
-
-        async def cleanup(self, raw, system_prompt, **kwargs):
-            return SimpleNamespace(
-                applied=True,
-                text=json.dumps({
-                    "summary": 42,
-                    "decisions": "Ship",
-                    "action_items": [{"raw": "transcript excerpt"}],
-                    "extra": "unexpected",
-                }),
-            )
-
-    eng.cleanup = InvalidCleanup()
-    client = await connect(sock)
-    await client.recv_event("ready")
-    await client.send_json({
-        "cmd": "meeting_notes", "id": "invalid-schema",
-        "meeting_id": "m-invalid", "transcript": "[00:00] Me: update",
-    })
-    await client.recv_event("meeting_notes_accepted")
-    failed = await client.recv()
-    assert failed["event"] == "meeting_notes_failed"
-    assert failed["code"] == "generation_failed"
 
 
 async def test_meeting_notes_cancel_during_reduce_never_emits_ready(engine, chunked_notes):
     eng, sock = engine
     reduce_started = asyncio.Event()
 
-    class CancelDuringReduceCleanup:
-        loaded = True
-        unhealthy = False
-        calls = 0
+    async def answer(call):
+        if call.n <= 2:
+            return notes_reply(f"Section {call.n}.")
+        reduce_started.set()
+        while not call.kwargs["cancel_event"].is_set():
+            await asyncio.sleep(0.01)
+        return notes_failure("cancelled")
 
-        async def cleanup(self, raw, system_prompt, **kwargs):
-            self.calls += 1
-            if self.calls <= 2:
-                return SimpleNamespace(
-                    applied=True,
-                    text=json.dumps({
-                        "summary": f"Section {self.calls}.",
-                        "decisions": [],
-                        "action_items": [],
-                    }),
-                )
-            reduce_started.set()
-            cancel = kwargs["cancel_event"]
-            while not cancel.is_set():
-                await asyncio.sleep(0.01)
-            return SimpleNamespace(applied=False, text=raw, reason="cancelled")
-
-    cleanup = CancelDuringReduceCleanup()
-    eng.cleanup = cleanup
-    client = await connect(sock)
-    await client.recv_event("ready")
-    await client.send_json({
-        "cmd": "meeting_notes", "id": "cancel-reduce",
-        "meeting_id": "m-cancel-reduce", "transcript": "x" * 4_001,
-    })
+    eng.cleanup = model = NotesModel(answer)
+    client = await open_client(sock)
+    await client.send_json({"cmd": "meeting_notes", "id": "cancel-reduce",
+                            "meeting_id": "m", "transcript": "x" * 4_001})
     await client.recv_event("meeting_notes_accepted")
     await asyncio.wait_for(reduce_started.wait(), timeout=2)
-    await client.send_json({
-        "cmd": "meeting_notes_cancel", "id": "cancel-reduce",
-    })
-    failed = await client.recv_event("meeting_notes_failed")
-    assert failed["code"] == "cancelled"
-    assert cleanup.calls == 3
-    assert not eng._meeting_notes_running
+    await client.send_json({"cmd": "meeting_notes_cancel", "id": "cancel-reduce"})
+    events = await events_until(client, "meeting_notes_ready", "meeting_notes_failed")
 
-
-async def test_meeting_notes_custom_prompt_keeps_schema_clause(engine):
-    eng, sock = engine
-    seen_prompts: list[str] = []
-
-    class CapturingCleanup:
-        loaded = True
-        unhealthy = False
-
-        async def cleanup(self, raw, system_prompt, **kwargs):
-            seen_prompts.append(system_prompt)
-            return SimpleNamespace(
-                applied=True,
-                text='{"summary":"Styled notes","decisions":[],"action_items":[]}',
-            )
-
-    eng.cleanup = CapturingCleanup()
-    client = await connect(sock)
-    await client.recv_event("ready")
-    await client.send_json({
-        "cmd": "meeting_notes", "id": "styled", "meeting_id": "m3",
-        "transcript": "[00:00] Me: Keep the roadmap focused on retention.",
-        "prompt": "Write terse, bullet-first notes aimed at a founder.",
-    })
-    await client.recv_event("meeting_notes_accepted")
-    ready = await client.recv_event("meeting_notes_ready")
-    assert ready["summary"] == "Styled notes"
-    # The custom guidance leads the prompt, and the non-editable JSON schema
-    # clause still rides along so parsing cannot be broken from Settings.
-    assert seen_prompts, "the cleanup model never saw a prompt"
-    assert seen_prompts[0].startswith("Write terse, bullet-first notes")
-    assert "Return JSON only with exact keys summary" in seen_prompts[0]
-
-
-async def test_meeting_notes_default_prompt_used_when_absent(engine):
-    eng, sock = engine
-    seen_prompts: list[str] = []
-
-    class CapturingCleanup:
-        loaded = True
-        unhealthy = False
-
-        async def cleanup(self, raw, system_prompt, **kwargs):
-            seen_prompts.append(system_prompt)
-            return SimpleNamespace(
-                applied=True,
-                text='{"summary":"Default notes","decisions":[],"action_items":[]}',
-            )
-
-    eng.cleanup = CapturingCleanup()
-    client = await connect(sock)
-    await client.recv_event("ready")
-    await client.send_json({
-        "cmd": "meeting_notes", "id": "plain", "meeting_id": "m4",
-        "transcript": "[00:00] Me: Nothing custom here.",
-    })
-    await client.recv_event("meeting_notes_accepted")
-    await client.recv_event("meeting_notes_ready")
-    assert seen_prompts[0].startswith("Create faithful meeting notes")
-    assert "Return JSON only with exact keys summary" in seen_prompts[0]
-
-
-async def test_meeting_notes_truncates_oversized_prompt(engine):
-    eng, sock = engine
-    seen_prompts: list[str] = []
-
-    class CapturingCleanup:
-        loaded = True
-        unhealthy = False
-
-        async def cleanup(self, raw, system_prompt, **kwargs):
-            seen_prompts.append(system_prompt)
-            return SimpleNamespace(
-                applied=True,
-                text='{"summary":"Trimmed","decisions":[],"action_items":[]}',
-            )
-
-    eng.cleanup = CapturingCleanup()
-    client = await connect(sock)
-    await client.recv_event("ready")
-    # A completed meeting must never fail over prompt length: Swift bounds by
-    # unicode scalars, but any skew (emoji, combining marks) gets truncated
-    # here instead of rejected.
-    await client.send_json({
-        "cmd": "meeting_notes", "id": "too-big", "meeting_id": "m5",
-        "transcript": "[00:00] Me: hi.", "prompt": "x" * 9_000,
-    })
-    await client.recv_event("meeting_notes_accepted")
-    ready = await client.recv_event("meeting_notes_ready")
-    assert ready["summary"] == "Trimmed"
-    assert seen_prompts
-    assert seen_prompts[0].startswith("x" * 8_000 + " Keep the summary to 3-6")
-    assert "Return JSON only with exact keys summary" in seen_prompts[0]
-
-
-async def test_meeting_notes_rejects_non_string_prompt(engine):
-    eng, sock = engine
-    client = await connect(sock)
-    await client.recv_event("ready")
-    await client.send_json({
-        "cmd": "meeting_notes", "id": "not-a-string", "meeting_id": "m5",
-        "transcript": "[00:00] Me: hi.", "prompt": 42,
-    })
-    failed = await client.recv_event("meeting_notes_failed")
-    assert failed["code"] == "invalid_arguments"
+    assert (events[-1]["event"], events[-1]["code"]) == ("meeting_notes_failed", "cancelled")
+    assert len(model.calls) == 3
     assert not eng._meeting_notes_running
 
 
 async def test_live_dictation_preempts_and_then_resumes_meeting_notes(engine, monkeypatch):
     monkeypatch.setenv("VELORA_FAKE_STT_TEXT", "foreground dictation")
     eng, sock = engine
-    from velora_engine.cleanup import CleanupResult
-
     generation_started = asyncio.Event()
 
-    class PreemptibleCleanup:
-        loaded = True
-        unhealthy = False
-        calls = 0
+    async def answer(call):
+        if call.n == 1:
+            generation_started.set()
+            while not call.kwargs["cancel_event"].is_set():
+                await asyncio.sleep(0.01)
+            return CleanupResult(call.raw, False, 0, "cancelled")
+        if call.raw == "foreground dictation":
+            return CleanupResult(call.raw, True, 1)
+        return CleanupResult(
+            '{"summary":"Resumed notes","decisions":[],"action_items":[]}', True, 1)
 
-        async def cleanup(self, raw, system_prompt, **kwargs):
-            self.calls += 1
-            if self.calls == 1:
-                generation_started.set()
-                cancel = kwargs["cancel_event"]
-                while not cancel.is_set():
-                    await asyncio.sleep(0.01)
-                return CleanupResult(raw, False, 0, "cancelled")
-            if raw == "foreground dictation":
-                return CleanupResult(raw, True, 1)
-            return CleanupResult(
-                '{"summary":"Resumed notes","decisions":[],"action_items":[]}', True, 1)
-
-    cleanup = PreemptibleCleanup()
-    eng.cleanup = cleanup
-    client = await connect(sock)
-    await client.recv_event("ready")
+    eng.cleanup = model = NotesModel(answer)
+    client = await open_client(sock)
     await client.send_json({
         "cmd": "meeting_notes", "id": "preempt", "meeting_id": "m3",
         "transcript": "[00:00] Me: background notes should yield.",
@@ -2259,7 +1231,7 @@ async def test_live_dictation_preempts_and_then_resumes_meeting_notes(engine, mo
 
     ready = await client.recv_event("meeting_notes_ready", timeout=10)
     assert ready["summary"] == "Resumed notes"
-    assert cleanup.calls >= 3
+    assert len(model.calls) >= 3
 
 
 def test_meeting_note_helpers_bound_and_validate_generation():
@@ -2305,9 +1277,7 @@ def test_meeting_note_helpers_bound_and_validate_generation():
 async def test_engine_shutdown_emits_terminal_meeting_failures(engine, tmp_path, monkeypatch):
     eng, sock = engine
     clip = _write_caf("shutdown.wav")
-    client = await connect(sock)
-    await client.recv_event("ready")
-
+    client = await open_client(sock)
     cancel_observed = threading.Event()
 
     def cancelled_convert(_src, _duration, *, cancel):
@@ -2317,15 +1287,11 @@ async def test_engine_shutdown_emits_terminal_meeting_failures(engine, tmp_path,
         return _fixture_track(np.tile(AUDIO, 3), tmp_path)
 
     monkeypatch.setattr(media, "_convert_meeting", cancelled_convert)
-
     eng._send = AsyncMock()
     eng.shutdown.set()
     eng._transcribing = True
     eng._meeting_transcribe_job_id = "shutdown-track"
-    await eng._run_meeting_transcribe({
-        "path": str(clip), "id": "shutdown-track", "meeting_id": "m-shutdown",
-        "speaker": "me", "start_chunk": 0,
-    })
+    await eng._run_meeting_transcribe(_track_job("shutdown-track", clip, meeting="m-shutdown"))
     eng._meeting_notes_running = True
     eng._meeting_notes_job_id = "shutdown-notes"
     await eng._run_meeting_notes({
@@ -2333,8 +1299,7 @@ async def test_engine_shutdown_emits_terminal_meeting_failures(engine, tmp_path,
         "transcript": "[00:00] Me: shutdown test",
     })
 
-    payloads = [call.args[0] for call in eng._send.await_args_list]
-    assert payloads == [
+    assert [call.args[0] for call in eng._send.await_args_list] == [
         {
             "event": "meeting_transcribe_failed", "id": "shutdown-track",
             "meeting_id": "m-shutdown", "speaker": "me",
@@ -2349,6 +1314,27 @@ async def test_engine_shutdown_emits_terminal_meeting_failures(engine, tmp_path,
     assert not eng._transcribing
     assert not eng._meeting_notes_running
     assert cancel_observed.is_set()
+    # Left open, the client holds the already-stopping server for the engine
+    # fixture's whole five-second teardown budget.
+    client.close()
+
+
+async def test_cancelled_client_handler_releases_the_connection(engine):
+    """Process exit cancels a handler that is still reading (the shutdown
+    test above used to reach this only by stalling its teardown); its cleanup
+    must still drop the dead client."""
+    eng, sock = engine
+    client = await open_client(sock)
+    assert eng.writer is not None
+    handler = next(task for task in asyncio.all_tasks()
+                   if task.get_coro().__qualname__.endswith("Engine._on_client"))
+    handler.cancel()
+    await asyncio.gather(handler, return_exceptions=True)
+    assert eng.writer is None
+    client.close()
+
+
+# ---- transcription: job release, stop races, retries ----
 
 
 async def test_terminal_releases_job(engine, monkeypatch):
@@ -2372,10 +1358,7 @@ async def test_terminal_releases_job(engine, monkeypatch):
         eng._transcribing = True
 
     monkeypatch.setattr(eng, "_send", send)
-    await eng._run_meeting_transcribe({
-        "path": str(clip), "id": "first", "meeting_id": "release",
-        "speaker": "me", "start_chunk": 0,
-    })
+    await eng._run_meeting_transcribe(_track_job("first", clip))
     release.assert_not_called()
     eng._transcribing = False
 
@@ -2383,8 +1366,8 @@ async def test_terminal_releases_job(engine, monkeypatch):
 async def test_wedged_close_frees_job(engine, monkeypatch, tmp_path):
     """A blocked reader close cannot keep the next track busy."""
     eng, _sock = engine
-    track = _fixture_track(np.full(2 * SAMPLE_RATE, 0.2, dtype=np.float32), tmp_path)
-    monkeypatch.setattr(server_mod, "load_meeting_media", lambda *_a, **_k: track)
+    track = _steady_track(tmp_path)
+    _loads(monkeypatch, track)
     delivered = asyncio.Event()
     release = threading.Event()
     real_close = track.close
@@ -2403,10 +1386,8 @@ async def test_wedged_close_frees_job(engine, monkeypatch, tmp_path):
     monkeypatch.setattr(eng, "_send", send)
     eng._transcribing = True
     eng._meeting_transcribe_job_id = "wedged"
-    task = asyncio.create_task(eng._run_meeting_transcribe({
-        "path": "/synthetic/track.caf", "id": "wedged",
-        "meeting_id": "wedged", "speaker": "me", "start_chunk": 0,
-    }))
+    task = asyncio.create_task(
+        eng._run_meeting_transcribe(_track_job("wedged", "/synthetic/track.caf")))
     try:
         await asyncio.wait_for(delivered.wait(), 1)
     finally:
@@ -2420,7 +1401,6 @@ async def test_wedged_close_frees_job(engine, monkeypatch, tmp_path):
 async def test_stop_wins_load_race(engine, monkeypatch, stop, code):
     """A decoder verdict returned after stop cannot skip the source."""
     eng, _sock = engine
-    eng._send = AsyncMock()
 
     def reject(*_args, **_kwargs):
         if stop == "shutdown":
@@ -2430,11 +1410,7 @@ async def test_stop_wins_load_race(engine, monkeypatch, stop, code):
         raise ValueError("input rejected")
 
     monkeypatch.setattr(server_mod, "load_meeting_media", reject)
-    await eng._run_meeting_transcribe({
-        "path": "/synthetic/bad.caf", "id": "race", "meeting_id": "race",
-        "speaker": "me", "start_chunk": 0,
-    })
-    events = [call.args[0] for call in eng._send.await_args_list]
+    events = await _run_track(eng, "race", path="/synthetic/bad.caf")
     assert events[-1]["code"] == code
 
 
@@ -2442,12 +1418,10 @@ async def test_stop_wins_load_race(engine, monkeypatch, stop, code):
 async def test_shutdown_stops_diarize(engine, tmp_path, monkeypatch, stop_at):
     """A shutdown during model work or diarization ends the job."""
     eng, _sock = engine
-    eng._send = AsyncMock()
-    track = _fixture_track(np.full(2 * SAMPLE_RATE, 0.2, dtype=np.float32), tmp_path)
-    monkeypatch.setattr(server_mod, "load_meeting_media", lambda *_a, **_k: track)
-    monkeypatch.setattr(server_mod.diarization, "available", lambda: True)
+    _loads(monkeypatch, _steady_track(tmp_path))
+    monkeypatch.setattr(diarization, "available", lambda: True)
     monkeypatch.setattr(server_mod, "speech_window_fraction", lambda _a: 0.3)
-    monkeypatch.setattr(server_mod.diarization, "ensure_models",
+    monkeypatch.setattr(diarization, "ensure_models",
                         eng.shutdown.set if stop_at == "models" else lambda: None)
     calls = []
 
@@ -2458,13 +1432,8 @@ async def test_shutdown_stops_diarize(engine, tmp_path, monkeypatch, stop_at):
         eng.shutdown.set()
         return []
 
-    monkeypatch.setattr(server_mod.diarization, "diarize", diarize)
-
-    await eng._run_meeting_transcribe({
-        "path": "/synthetic/track.caf", "id": "stop", "meeting_id": "stop",
-        "speaker": "them", "start_chunk": 0,
-    })
-    events = [call.args[0] for call in eng._send.await_args_list]
+    monkeypatch.setattr(diarization, "diarize", diarize)
+    events = await _run_track(eng, "stop", speaker="them")
     assert events[-1]["code"] == "engine_shutdown"
     assert len(calls) == (stop_at == "diarize")
     assert not eng._meeting_plan_path("stop", "them").exists()
@@ -2473,21 +1442,16 @@ async def test_shutdown_stops_diarize(engine, tmp_path, monkeypatch, stop_at):
 async def test_diarization_read_retries(engine, tmp_path, monkeypatch):
     """A read fault never pins a plan without diarization."""
     eng, _sock = engine
-    eng._send = AsyncMock()
-    track = _fixture_track(np.full(2 * SAMPLE_RATE, 0.2, dtype=np.float32), tmp_path)
+    track = _steady_track(tmp_path)
     monkeypatch.setattr(track, "peak", lambda *, cancel: 0.2)
 
     def fail_read(_start, _end, *, cancel):
         raise media.TransientMediaError("read fault")
 
     monkeypatch.setattr(track, "read", fail_read)
-    monkeypatch.setattr(server_mod, "load_meeting_media", lambda *_a, **_k: track)
-    monkeypatch.setattr(server_mod.diarization, "available", lambda: True)
-    await eng._run_meeting_transcribe({
-        "path": "/synthetic/track.caf", "id": "read", "meeting_id": "read",
-        "speaker": "them", "start_chunk": 0,
-    })
-    events = [call.args[0] for call in eng._send.await_args_list]
+    _loads(monkeypatch, track)
+    monkeypatch.setattr(diarization, "available", lambda: True)
+    events = await _run_track(eng, "read", speaker="them")
     assert events[-1]["code"] == server_mod.MEETING_AUDIO_LOAD_FAILED
     assert not eng._meeting_plan_path("read", "them").exists()
 
@@ -2495,8 +1459,7 @@ async def test_diarization_read_retries(engine, tmp_path, monkeypatch):
 async def test_shutdown_mid_slice_read(engine, tmp_path, monkeypatch):
     """A server read stopped by shutdown ends as engine_shutdown."""
     eng, _sock = engine
-    eng._send = AsyncMock()
-    track = _fixture_track(np.full(2 * SAMPLE_RATE, 0.2, dtype=np.float32), tmp_path)
+    track = _steady_track(tmp_path)
     original = track.read
     reads = 0
 
@@ -2509,12 +1472,8 @@ async def test_shutdown_mid_slice_read(engine, tmp_path, monkeypatch):
         return original(start, end, cancel=cancel)
 
     monkeypatch.setattr(track, "read", read)
-    monkeypatch.setattr(server_mod, "load_meeting_media", lambda *_a, **_k: track)
-    await eng._run_meeting_transcribe({
-        "path": "/synthetic/track.caf", "id": "slice", "meeting_id": "slice",
-        "speaker": "me", "start_chunk": 0,
-    })
-    events = [call.args[0] for call in eng._send.await_args_list]
+    _loads(monkeypatch, track)
+    events = await _run_track(eng, "slice")
     assert reads > 1
     assert events[-1]["code"] == "engine_shutdown"
 
@@ -2525,22 +1484,16 @@ async def test_skip_then_manual_retry(engine, monkeypatch):
     clip = _write_caf("manual-retry.caf")
     monkeypatch.setattr(media, "_convert_meeting", lambda *_a, **_k: (_ for _ in ()).throw(
         media._CoreAudioFailure("afconvert", 1, "Error: Couldn't open input file ('typ?')")))
-    client = await connect(sock)
-    await client.recv_event("ready")
+    client = await open_client(sock)
     failure_path = eng._meeting_plan_path("manual-retry", "me").with_suffix(
         media.MEETING_FAILURE_SUFFIX)
 
     for attempt, code in enumerate((server_mod.MEETING_AUDIO_LOAD_FAILED,
                                     server_mod.MEETING_UNSUPPORTED_AUDIO,
                                     server_mod.MEETING_AUDIO_LOAD_FAILED)):
-        await client.send_json({
-            "cmd": "meeting_transcribe", "id": f"retry-{attempt}",
-            "meeting_id": "manual-retry", "speaker": "me", "path": str(clip),
-            "start_chunk": 0,
-        })
-        await client.recv_event("meeting_transcribe_accepted")
-        failed = await client.recv_event("meeting_transcribe_failed")
-        assert failed["code"] == code
+        events = await _transcribe(client, f"retry-{attempt}", clip, meeting="manual-retry")
+        assert _kinds(events) == _TRACK_FAILED
+        assert events[-1]["code"] == code
         assert failure_path.exists() is (attempt != 1)
     client.close()
 
@@ -2550,7 +1503,7 @@ async def test_skip_then_manual_retry(engine, monkeypatch):
 @pytest.mark.parametrize("empty,codes", [
     (False, (server_mod.MEETING_AUDIO_LOAD_FAILED, server_mod.MEETING_UNSUPPORTED_AUDIO)),
     (True, (server_mod.MEETING_TRACK_TOO_SHORT,)),
-])
+], ids=["truncated-m4a-two-strikes", "zero-frame-m4a"])
 async def test_corrupt_them_keeps_notes(engine, monkeypatch, empty, codes):
     """A bad legacy track is skipped while the good mic track makes notes."""
     eng, sock = engine
@@ -2559,7 +1512,6 @@ async def test_corrupt_them_keeps_notes(engine, monkeypatch, empty, codes):
     them = me.parent / "them.m4a"
     source = me
     if empty:
-        import soundfile as sf
         source = me.parent / "zero.wav"
         sf.write(str(source), np.empty(0, dtype=np.float32), 48_000)
     subprocess.run(["afconvert", "-f", "m4af", "-d", "aac", str(source), str(them)],
@@ -2568,50 +1520,25 @@ async def test_corrupt_them_keeps_notes(engine, monkeypatch, empty, codes):
         raw = them.read_bytes()
         them.write_bytes(raw[:raw.index(b"moov") - 4])
     originals = [(path.read_bytes(), path.stat().st_mtime_ns) for path in (them, me)]
-
-    class Cleanup:
-        loaded = True
-        unhealthy = False
-
-        async def cleanup(self, _raw, _prompt, **_kwargs):
-            return SimpleNamespace(applied=True, text=json.dumps({
-                "summary": "The release is approved.",
-                "decisions": ["Release approved"], "action_items": [],
-            }))
-
-    eng.cleanup = Cleanup()
+    eng.cleanup = NotesModel(
+        lambda _call: notes_reply("The release is approved.", ["Release approved"]))
     failure_path = eng._meeting_plan_path("two-track", "them").with_suffix(
         media.MEETING_FAILURE_SUFFIX)
-    client = await connect(sock)
-    await client.recv_event("ready")
+    client = await open_client(sock)
+
     for attempt, code in enumerate(codes):
-        await client.send_json({
-            "cmd": "meeting_transcribe", "id": f"them-{attempt}",
-            "meeting_id": "two-track", "speaker": "them", "path": str(them),
-            "start_chunk": 0,
-        })
-        await client.recv_event("meeting_transcribe_accepted")
-        failed = await client.recv_event("meeting_transcribe_failed")
-        assert failed["code"] == code
+        events = await _transcribe(client, f"them-{attempt}", them,
+                                   meeting="two-track", speaker="them")
+        assert _kinds(events) == _TRACK_FAILED
+        assert events[-1]["code"] == code
         if empty:
             assert not failure_path.exists()
 
-    await client.send_json({
-        "cmd": "meeting_transcribe", "id": "me", "meeting_id": "two-track",
-        "speaker": "me", "path": str(me), "start_chunk": 0,
-    })
-    await client.recv_event("meeting_transcribe_accepted")
-    await client.recv_event("meeting_transcribe_started")
-    segment = await client.recv_event("meeting_segment")
-    assert segment["text"] == "The release is approved"
-    await client.recv_event("meeting_transcribed")
+    events = await _transcribe(client, "me", me, meeting="two-track")
+    assert _kinds(events) == _TRACK_DONE
+    assert events[2]["text"] == "The release is approved"
 
-    await client.send_json({
-        "cmd": "meeting_notes", "id": "notes", "meeting_id": "two-track",
-        "transcript": f"[00:00] Me: {segment['text']}",
-    })
-    await client.recv_event("meeting_notes_accepted")
-    ready = await client.recv_event("meeting_notes_ready")
+    ready = await notes_ready(client, f"[00:00] Me: {events[2]['text']}")
     assert ready["summary"] == "The release is approved."
     assert [(path.read_bytes(), path.stat().st_mtime_ns) for path in (them, me)] == originals
     client.close()

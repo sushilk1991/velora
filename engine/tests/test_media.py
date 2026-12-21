@@ -1,15 +1,18 @@
 """File-transcription media decoding + batch splitting (pure + afconvert)."""
 
+import shutil
+import struct
+import sys
 import time
 import types
 import wave
-import shutil
 from pathlib import Path
 
 import numpy as np
 import pytest
 import soundfile as sf
 
+from velora_engine import media
 from velora_engine.media import (
     MAX_DURATION_S,
     MeetingAudio,
@@ -18,6 +21,9 @@ from velora_engine.media import (
     load_meeting_media,
     split_for_batch,
 )
+
+needs_afconvert = pytest.mark.skipif(shutil.which("afconvert") is None,
+                                     reason="afconvert missing")
 
 
 def _tone(seconds: float, freq: float = 440.0, rate: int = SAMPLE_RATE) -> np.ndarray:
@@ -36,12 +42,37 @@ def _write_wav(path: Path, pcm: np.ndarray, rate: int, channels: int = 1) -> Non
         w.writeframes(pcm16.tobytes())
 
 
+def _meeting_caf(tmp_path, pcm=None, *, name="them.caf", subtype="FLOAT", rate=48_000):
+    """A CAF under a meeting root; by default one second of stereo Float32
+    silence, whose metadata passes validation."""
+    root = tmp_path / "meetings"
+    root.mkdir()
+    src = root / name
+    if pcm is None:
+        pcm = np.zeros((rate, 2), dtype=np.float32)
+    sf.write(str(src), pcm, rate, format="CAF", subtype=subtype)
+    return src, root
+
+
+def _load(src, root):
+    return load_meeting_media(str(src), meeting_root=root, cancel=lambda: False)
+
+
 def _expected_track(tmp_path: Path) -> MeetingAudio:
     """Use the production converted-file owner in loader success tests."""
     path = tmp_path / "expected-converted.caf"
     sf.write(str(path), np.zeros(SAMPLE_RATE, dtype=np.float32), SAMPLE_RATE,
              format="CAF", subtype="PCM_16")
     return MeetingAudio(path)
+
+
+def _raise(exc):
+    raise exc
+
+
+def _append_to(path):
+    with path.open("ab") as output:
+        output.write(b"still recording")
 
 
 # ---- split_for_batch ----
@@ -65,18 +96,15 @@ def test_long_clip_splits_at_silence_and_concatenates():
     # Lossless: chunks concatenate to the exact original.
     assert np.array_equal(np.concatenate(chunks), pcm)
     # The first cut lands inside the silent gap, not mid-tone.
-    cut = len(chunks[0])
-    assert 55 * SAMPLE_RATE <= cut <= 57.5 * SAMPLE_RATE
+    assert 55 * SAMPLE_RATE <= len(chunks[0]) <= 57.5 * SAMPLE_RATE
     # No chunk is degenerate.
     assert all(len(c) >= 20 * SAMPLE_RATE for c in chunks)
 
-
-def test_split_handles_constant_audio():
-    # No silence anywhere — still splits, still lossless.
-    pcm = _tone(200.0)
-    chunks = split_for_batch(pcm)
+    # No silence anywhere: still splits, still lossless.
+    steady = _tone(200.0)
+    chunks = split_for_batch(steady)
     assert len(chunks) >= 2
-    assert np.array_equal(np.concatenate(chunks), pcm)
+    assert np.array_equal(np.concatenate(chunks), steady)
 
 
 def test_hour_long_track_chunks_in_linear_time_without_copying(tmp_path):
@@ -97,44 +125,35 @@ def test_hour_long_track_chunks_in_linear_time_without_copying(tmp_path):
     assert elapsed < 5, f"one-hour boundary scan took {elapsed:.2f}s"
 
 
-# ---- load_media ----
+# ---- load_meeting_media ----
 
 
-def test_load_media_missing_file():
-    with pytest.raises(ValueError, match="not found"):
-        load_media("/nonexistent/velora-test.m4a")
-
-
-def test_native_four_hours(tmp_path, monkeypatch):
-    """A sparse four-hour CAF passes the meeting path's duration gate."""
-    import soundfile as sf
-    from velora_engine import media
-
-    root = tmp_path / "meetings"
-    root.mkdir()
-    src = root / "long-meeting.caf"
-    sf.write(str(src), np.zeros((1, 2), dtype=np.float32), 96_000,
-             format="CAF", subtype="FLOAT")
+def test_meeting_path_accepts_a_recording_past_the_file_caps(tmp_path, monkeypatch):
+    """A sparse five-hour CAF is over load_media's 2 GB cap, but an app-owned
+    duration is never a permanent unsupported-audio reason."""
+    duration_s, rate = 5 * 3600, 96_000
+    assert duration_s > MAX_DURATION_S
+    # A real CAF header and sparse PCM exercise the physical frame count.
+    src, root = _meeting_caf(tmp_path, np.zeros((1, 2), dtype=np.float32), rate=rate)
     raw = bytearray(src.read_bytes())
     data = raw.index(b"data")
     raw[data + 4:data + 12] = (-1).to_bytes(8, "big", signed=True)
     src.write_bytes(raw)
     with src.open("r+b") as output:
-        output.truncate(data + 16 + MAX_DURATION_S * 96_000 * 2 * 4)
+        output.truncate(data + 16 + duration_s * rate * 2 * 4)
     expected = _expected_track(tmp_path)
-    monkeypatch.setattr(media, "_convert_meeting", lambda _src, _duration, **_kw: expected)
+    durations = []
+    monkeypatch.setattr(media, "_convert_meeting",
+                        lambda _src, seconds, **_kw: durations.append(seconds) or expected)
 
     with pytest.raises(ValueError, match=r"file too large \(over 2 GB\)"):
         load_media(str(src))
-    track = load_meeting_media(str(src), meeting_root=root, cancel=lambda: False)
-    assert track is expected
-    track.close()
-
+    assert _load(src, root) is expected
+    assert durations == [duration_s]
+    expected.close()
 
 
 def test_load_meeting_media_accepts_legacy_m4a_inside_storage(tmp_path, monkeypatch):
-    from velora_engine import media
-
     meeting_root = tmp_path / "meetings"
     meeting_root.mkdir()
     src = meeting_root / "them.m4a"
@@ -143,116 +162,13 @@ def test_load_meeting_media_accepts_legacy_m4a_inside_storage(tmp_path, monkeypa
     alias.symlink_to(src)
     expected = _expected_track(tmp_path)
     decoded = []
-
-    def fake_load(path, duration, **_kwargs):
-        decoded.append((Path(path), duration))
-        return expected
-
-    monkeypatch.setattr(media, "_convert_meeting", fake_load)
+    monkeypatch.setattr(media, "_convert_meeting", lambda path, duration, **_kwargs: (
+        decoded.append((Path(path), duration)) or expected))
     monkeypatch.setattr(media, "_m4a_duration_s", lambda _src, **_kwargs: 60)
 
-    pcm = load_meeting_media(str(alias), meeting_root=meeting_root, cancel=lambda: False)
-
-    assert pcm is expected
+    assert _load(alias, meeting_root) is expected
     assert decoded == [(src.resolve(), 60)]
-    pcm.close()
-
-
-@pytest.mark.skipif(shutil.which("afconvert") is None, reason="afconvert missing")
-@pytest.mark.parametrize("subtype", ["PCM_16", "PCM_24", "PCM_32", "DOUBLE"])
-def test_load_meeting_media_decodes_device_native_pcm_caf(tmp_path, subtype):
-    """Mic capture writes the input device's native PCM. A USB mic delivers
-    Int16, so the 2026-09-14 meeting failed on "unsupported meeting audio
-    format" although afconvert decodes every one of these subtypes."""
-    import soundfile as sf
-
-    meeting_root = tmp_path / "meetings"
-    meeting_root.mkdir()
-    src = meeting_root / "me.caf"
-    sf.write(
-        str(src), _tone(0.5, rate=48_000), 48_000,
-        format="CAF", subtype=subtype,
-    )
-
-    pcm = load_meeting_media(str(src), meeting_root=meeting_root, cancel=lambda: False)
-    try:
-        assert len(pcm) == SAMPLE_RATE // 2
-        assert pcm.peak(cancel=lambda: False) > 0.25
-    finally:
-        pcm.close()
-
-
-@pytest.mark.skipif(shutil.which("afconvert") is None, reason="afconvert missing")
-def test_caf_metadata_parsed_once(tmp_path, monkeypatch):
-    """The one CAF parse uses the already-open recording handle."""
-    import soundfile as sf
-    from velora_engine import media
-
-    root = tmp_path / "meetings"
-    root.mkdir()
-    src = root / "them.caf"
-    sf.write(str(src), _tone(0.5, rate=48_000), 48_000,
-             format="CAF", subtype="FLOAT")
-    original = media._recover_caf_info
-    sources = []
-
-    def parse(source, size):
-        sources.append(source)
-        return original(source, size)
-
-    monkeypatch.setattr(media, "_recover_caf_info", parse)
-    track = load_meeting_media(str(src), meeting_root=root, cancel=lambda: False)
-    try:
-        assert len(sources) == 1 and sources[0].closed
-        assert len(track) == SAMPLE_RATE // 2
-        assert track.peak(cancel=lambda: False) > 0.25
-    finally:
-        track.close()
-
-
-
-
-
-
-
-def test_caf_rate_guard(tmp_path, monkeypatch):
-    """An implausible CAF rate is rejected before conversion."""
-    import soundfile as sf
-    from velora_engine import media
-
-    root = tmp_path / "meetings"
-    root.mkdir()
-    src = root / "invalid-rate.caf"
-    sf.write(str(src), np.zeros(1, dtype=np.float32), 48_000,
-             format="CAF", subtype="FLOAT")
-    raw = bytearray(src.read_bytes())
-    raw[20:28] = __import__("struct").pack(">d", 768_000.0)
-    src.write_bytes(raw)
-    monkeypatch.setattr(media, "_convert_meeting",
-                        lambda *_a, **_kw: pytest.fail("converter ran"))
-
-    with pytest.raises(ValueError, match="unsupported meeting audio format"):
-        load_meeting_media(str(src), meeting_root=root, cancel=lambda: False)
-
-
-
-def test_no_full_native_read(tmp_path, monkeypatch):
-    """A converter failure never materializes the entire source."""
-    import soundfile as sf
-    from velora_engine import media
-
-    root = tmp_path / "meetings"
-    root.mkdir()
-    src = root / "unreadable.caf"
-    sf.write(str(src), np.zeros(48_000, dtype=np.float32), 48_000,
-             format="CAF", subtype="FLOAT")
-    monkeypatch.setattr(sf, "read", lambda *_a, **_kw: pytest.fail("native read"))
-    monkeypatch.setattr(media, "_convert_meeting",
-                        lambda *_a, **_kw: _raise(ValueError("decode failed")))
-
-    with pytest.raises(media.TransientMediaError, match="could not be converted"):
-        load_meeting_media(str(src), meeting_root=root, cancel=lambda: False)
-
+    expected.close()
 
 
 def test_load_meeting_media_rejects_source_outside_app_storage(tmp_path):
@@ -262,192 +178,161 @@ def test_load_meeting_media_rejects_source_outside_app_storage(tmp_path):
     outside.write_bytes(b"placeholder")
 
     with pytest.raises(ValueError, match="outside Velora storage"):
-        load_meeting_media(str(outside), meeting_root=meeting_root, cancel=lambda: False)
+        _load(outside, meeting_root)
 
 
+@needs_afconvert
+@pytest.mark.parametrize("subtype", ["PCM_16", "PCM_24", "PCM_32", "DOUBLE"])
+def test_load_meeting_media_decodes_device_native_pcm_caf(tmp_path, subtype):
+    """Mic capture writes the input device's native PCM. A USB mic delivers
+    Int16, so the 2026-09-14 meeting failed on "unsupported meeting audio
+    format" although afconvert decodes every one of these subtypes."""
+    src, root = _meeting_caf(tmp_path, _tone(0.5, rate=48_000), subtype=subtype)
+    pcm = _load(src, root)
+    try:
+        assert len(pcm) == SAMPLE_RATE // 2
+        assert pcm.peak(cancel=lambda: False) > 0.25
+    finally:
+        pcm.close()
 
 
-def test_caf_changed_during_parse(tmp_path, monkeypatch):
-    """A growing source is retried after its metadata was read."""
-    import soundfile as sf
-    from velora_engine import media
-
-    root = tmp_path / "meetings"
-    root.mkdir()
-    src = root / "changing.caf"
-    sf.write(str(src), np.zeros(48_000, dtype=np.float32), 48_000,
-             format="CAF", subtype="FLOAT")
+@needs_afconvert
+def test_caf_metadata_parsed_once(tmp_path, monkeypatch):
+    """The one CAF parse uses the already-open recording handle."""
+    src, root = _meeting_caf(tmp_path, _tone(0.5, rate=48_000))
     original = media._recover_caf_info
-
-    def parse(source, size):
-        info = original(source, size)
-        _append_to(src)
-        return info
-
-    monkeypatch.setattr(media, "_recover_caf_info", parse)
-    with pytest.raises(media.TransientMediaError, match="changed during validation"):
-        load_meeting_media(str(src), meeting_root=root, cancel=lambda: False)
-
-
-
-def _valid_meeting_caf(tmp_path, monkeypatch):
-    """A one-second stereo Float32 CAF whose metadata passes validation."""
-    import soundfile as sf
-
-    meeting_root = tmp_path / "meetings"
-    meeting_root.mkdir()
-    src = meeting_root / "them.caf"
-    sf.write(str(src), np.zeros((48_000, 2), dtype=np.float32),
-             48_000, format="CAF", subtype="FLOAT")
-    return src, meeting_root
-
-
-def _raise(exc):
-    raise exc
-
-
-@pytest.mark.parametrize("failure", [
-    __import__("subprocess").TimeoutExpired("afconvert", 600),
-    OSError(28, "No space left on device"),
-    FileNotFoundError(2, "No such file or directory: 'afconvert'"),
-])
-def test_load_meeting_media_reports_a_converter_that_could_not_run_as_transient(
-    tmp_path, monkeypatch, failure
-):
-    """A timeout, a spawn failure or a full temp disk says nothing about
-    the file. Reporting it as unsupported made the app skip a good track
-    for good; a transient error makes it retry."""
-    from velora_engine import media
-
-    src, meeting_root = _valid_meeting_caf(tmp_path, monkeypatch)
-    monkeypatch.setattr(media, "_convert_meeting", lambda _src, _duration, **_kwargs: _raise(failure))
-
-    with pytest.raises(media.TransientMediaError):
-        load_meeting_media(str(src), meeting_root=meeting_root, cancel=lambda: False)
-
-
-def test_load_meeting_media_reports_a_file_changed_during_conversion_as_transient(
-    tmp_path, monkeypatch
-):
-    from velora_engine import media
-
-    expected = _expected_track(tmp_path)
-    src, meeting_root = _valid_meeting_caf(tmp_path, monkeypatch)
-
-    def appending_convert(path, _duration, **_kwargs):
-        with path.open("ab") as output:
-            output.write(b"more")
-        return expected
-
-    monkeypatch.setattr(media, "_convert_meeting", appending_convert)
-
-    with pytest.raises(media.TransientMediaError, match="changed during conversion"):
-        load_meeting_media(str(src), meeting_root=meeting_root, cancel=lambda: False)
-    assert expected._source.closed
-
-
-def test_load_meeting_media_checks_free_disk_before_converting(tmp_path, monkeypatch):
-    """afconvert on a full disk exits non-zero exactly like a decode
-    rejection, so the room for its WAV is checked first."""
-    from velora_engine import media
-
-    src, meeting_root = _valid_meeting_caf(tmp_path, monkeypatch)
-    monkeypatch.setattr(
-        media.shutil, "disk_usage",
-        lambda _path: types.SimpleNamespace(total=1, used=1, free=0))
-    monkeypatch.setattr(
-        media, "_convert_meeting",
-        lambda _src, _duration, **_kwargs: pytest.fail("decoder must not run"),
-    )
-
-    with pytest.raises(media.TransientMediaError, match="disk space"):
-        load_meeting_media(str(src), meeting_root=meeting_root, cancel=lambda: False)
-
-
-def _append_to(path):
-    with path.open("ab") as output:
-        output.write(b"still recording")
-
-
-@pytest.mark.parametrize("mutate", [_append_to, lambda path: path.unlink()])
-def test_caf_parse_change_retries(tmp_path, monkeypatch, mutate):
-    """A malformed header caught mid-write is a transient read."""
-    from velora_engine import media
-
-    src, root = _valid_meeting_caf(tmp_path, monkeypatch)
-
-    def parse(_source, _size):
-        mutate(src)
-        raise ValueError("incomplete CAF header")
-
-    monkeypatch.setattr(media, "_recover_caf_info", parse)
-    with pytest.raises(media.TransientMediaError):
-        load_meeting_media(str(src), meeting_root=root, cancel=lambda: False)
-
-
-
-def test_caf_bad_metadata_retries(tmp_path, monkeypatch):
-    """Changed bytes take precedence over an invalid parsed header."""
-    from velora_engine import media
-
-    src, root = _valid_meeting_caf(tmp_path, monkeypatch)
-    original = media._recover_caf_info
-
-    def parse(source, size):
-        info = original(source, size)
-        _append_to(src)
-        info.samplerate = 0
-        return info
-
-    monkeypatch.setattr(media, "_recover_caf_info", parse)
-    with pytest.raises(media.TransientMediaError):
-        load_meeting_media(str(src), meeting_root=root, cancel=lambda: False)
-
-
-
-def test_caf_read_error_retries(tmp_path, monkeypatch):
-    """EMFILE during an open-handle CAF parse is transient."""
-    from velora_engine import media
-
-    src, root = _valid_meeting_caf(tmp_path, monkeypatch)
+    sources = []
     monkeypatch.setattr(media, "_recover_caf_info",
-                        lambda *_a: _raise(OSError(24, "Too many open files")))
-    with pytest.raises(media.TransientMediaError):
-        load_meeting_media(str(src), meeting_root=root, cancel=lambda: False)
+                        lambda source, size: sources.append(source) or original(source, size))
+    track = _load(src, root)
+    try:
+        assert len(sources) == 1 and sources[0].closed
+        assert len(track) == SAMPLE_RATE // 2
+        assert track.peak(cancel=lambda: False) > 0.25
+    finally:
+        track.close()
 
+
+def test_caf_rate_guard(tmp_path, monkeypatch):
+    """An implausible CAF rate is rejected before conversion."""
+    src, root = _meeting_caf(tmp_path, np.zeros(1, dtype=np.float32))
+    raw = bytearray(src.read_bytes())
+    raw[20:28] = struct.pack(">d", 768_000.0)
+    src.write_bytes(raw)
+    monkeypatch.setattr(media, "_convert_meeting",
+                        lambda *_a, **_kw: pytest.fail("converter ran"))
+
+    with pytest.raises(ValueError, match="unsupported meeting audio format"):
+        _load(src, root)
 
 
 def test_load_meeting_media_keeps_a_stable_unparseable_file_permanent(tmp_path):
     """Only a file that stays put and that libsndfile cannot parse is
     unsupported."""
-    from velora_engine import media
-
-    meeting_root = tmp_path / "meetings"
-    meeting_root.mkdir()
-    src = meeting_root / "them.caf"
+    src, root = _meeting_caf(tmp_path)
     src.write_bytes(b"not a caf file" * 64)
 
     with pytest.raises(ValueError, match="unreadable meeting audio") as rejected:
-        load_meeting_media(str(src), meeting_root=meeting_root, cancel=lambda: False)
+        _load(src, root)
     assert not isinstance(rejected.value, media.TransientMediaError)
 
 
-@pytest.mark.parametrize("mutate", [_append_to, lambda path: path.unlink()])
+@pytest.mark.parametrize("mutate,parsed,match", [
+    pytest.param(_append_to, "valid", "changed during validation", id="grew-after-parse"),
+    # Changed bytes take precedence over an invalid parsed header.
+    pytest.param(_append_to, "zero-rate", None, id="grew-and-header-invalid"),
+    # A malformed header caught mid-write is a transient read.
+    pytest.param(_append_to, ValueError("incomplete CAF header"), None, id="grew-mid-parse"),
+    pytest.param(Path.unlink, ValueError("incomplete CAF header"), None, id="deleted-mid-parse"),
+    pytest.param(None, OSError(24, "Too many open files"), None, id="emfile-on-open-handle"),
+])
+def test_caf_that_changes_or_cannot_be_read_during_validation_retries(
+    tmp_path, monkeypatch, mutate, parsed, match
+):
+    """A recording still being written must never be judged by its header."""
+    src, root = _meeting_caf(tmp_path)
+    original = media._recover_caf_info
+
+    def parse(source, size):
+        info = None if isinstance(parsed, Exception) else original(source, size)
+        if mutate:
+            mutate(src)
+        if info is None:
+            raise parsed
+        if parsed == "zero-rate":
+            info.samplerate = 0
+        return info
+
+    monkeypatch.setattr(media, "_recover_caf_info", parse)
+    with pytest.raises(media.TransientMediaError, match=match):
+        _load(src, root)
+
+
+def test_no_full_native_read(tmp_path, monkeypatch):
+    """A converter failure never materializes the entire source."""
+    src, root = _meeting_caf(tmp_path, np.zeros(48_000, dtype=np.float32))
+    monkeypatch.setattr(sf, "read", lambda *_a, **_kw: pytest.fail("native read"))
+    monkeypatch.setattr(media, "_convert_meeting",
+                        lambda *_a, **_kw: _raise(ValueError("decode failed")))
+
+    with pytest.raises(media.TransientMediaError, match="could not be converted"):
+        _load(src, root)
+
+
+@pytest.mark.parametrize("mutate", [_append_to, Path.unlink], ids=["grew", "deleted"])
 def test_load_meeting_media_reports_a_conversion_failure_on_a_changing_file_as_transient(
     tmp_path, monkeypatch, mutate
 ):
-    from velora_engine import media
-
-    src, meeting_root = _valid_meeting_caf(tmp_path, monkeypatch)
+    src, root = _meeting_caf(tmp_path)
 
     def failing_convert(path, _duration, **_kwargs):
         mutate(path)
         raise ValueError("afconvert failed: 'typ?'")
 
     monkeypatch.setattr(media, "_convert_meeting", failing_convert)
-
     with pytest.raises(media.TransientMediaError):
-        load_meeting_media(str(src), meeting_root=meeting_root, cancel=lambda: False)
+        _load(src, root)
+
+
+def test_load_meeting_media_reports_a_file_changed_during_conversion_as_transient(
+    tmp_path, monkeypatch
+):
+    expected = _expected_track(tmp_path)
+    src, root = _meeting_caf(tmp_path)
+    monkeypatch.setattr(media, "_convert_meeting",
+                        lambda path, _duration, **_kwargs: _append_to(path) or expected)
+
+    with pytest.raises(media.TransientMediaError, match="changed during conversion"):
+        _load(src, root)
+    assert expected._source.closed
+
+
+def test_load_meeting_media_checks_free_disk_before_converting(tmp_path, monkeypatch):
+    """afconvert on a full disk exits non-zero exactly like a decode
+    rejection, so the room for its WAV is checked first."""
+    src, root = _meeting_caf(tmp_path)
+    monkeypatch.setattr(media.shutil, "disk_usage",
+                        lambda _path: types.SimpleNamespace(total=1, used=1, free=0))
+    monkeypatch.setattr(media, "_convert_meeting",
+                        lambda _src, _duration, **_kwargs: pytest.fail("decoder must not run"))
+
+    with pytest.raises(media.TransientMediaError, match="disk space"):
+        _load(src, root)
+
+
+# ---- load_media ----
+
+
+def test_load_media_missing_file():
+    with pytest.raises(ValueError, match="not found"):
+        load_media("/nonexistent/velora-test.m4a")
+
+
+def test_load_media_rejects_garbage(tmp_path):
+    src = tmp_path / "notaudio.m4a"
+    src.write_bytes(b"this is not audio at all" * 100)
+    with pytest.raises(ValueError):
+        load_media(str(src))
 
 
 def test_load_media_wav_resamples_to_16k_mono(tmp_path):
@@ -465,10 +350,6 @@ def test_load_media_wav_resamples_to_16k_mono(tmp_path):
 def test_soundfile_fallback_streams_resampling_without_full_file_read(
     tmp_path, monkeypatch
 ):
-    import soundfile as sf
-
-    from velora_engine import media
-
     src = tmp_path / "clip.flac"
     mono = _tone(3.0, rate=48_000)
     sf.write(str(src), np.column_stack([mono, mono * 0.5]), 48_000)
@@ -500,9 +381,7 @@ def test_soundfile_fallback_streams_resampling_without_full_file_read(
             return self.source.read(frames, *args, **kwargs)
 
     monkeypatch.setattr(
-        media, "_load_via_afconvert",
-        lambda _src: (_ for _ in ()).throw(ValueError("force fallback")),
-    )
+        media, "_load_via_afconvert", lambda _src: _raise(ValueError("force fallback")))
     monkeypatch.setattr(media, "_SOUNDFILE_SOURCE_BLOCK_BYTES", 64 * 1024)
     monkeypatch.setattr(sf, "SoundFile", TrackedSoundFile)
     monkeypatch.setattr(
@@ -530,74 +409,37 @@ def test_soundfile_fallback_streams_resampling_without_full_file_read(
     np.testing.assert_allclose(pcm, expected, atol=1e-6)
 
 
-def test_load_media_rejects_garbage(tmp_path):
-    src = tmp_path / "notaudio.m4a"
-    src.write_bytes(b"this is not audio at all" * 100)
-    with pytest.raises(ValueError):
-        load_media(str(src))
-
-
-def test_soundfile_rejects_long_header_before_reading_payload(tmp_path, monkeypatch):
-    from velora_engine import media
-
-    src = tmp_path / "long.flac"
-    src.write_bytes(b"placeholder")
-    read_called = False
-
-    def fail_if_read(*_args, **_kwargs):
-        nonlocal read_called
-        read_called = True
-        raise AssertionError("payload must not be read")
-
-    fake = types.SimpleNamespace(
-        info=lambda _path: types.SimpleNamespace(
-            frames=(MAX_DURATION_S + 1) * 48_000,
-            samplerate=48_000,
-            channels=2,
-        ),
-        read=fail_if_read,
-    )
-    monkeypatch.setitem(__import__("sys").modules, "soundfile", fake)
-
-    with pytest.raises(ValueError, match="longer than 4 hours"):
-        media._load_via_soundfile(src)
-    assert not read_called
-
-
-def test_soundfile_rejects_excessive_channel_count_before_opening(
-    tmp_path, monkeypatch
+@pytest.mark.parametrize("frames,channels,match", [
+    ((MAX_DURATION_S + 1) * 48_000, 2, "longer than 4 hours"),
+    (48_000, 9, "unsupported audio channel count"),
+])
+def test_soundfile_rejects_from_the_header_before_decoding(
+    tmp_path, monkeypatch, frames, channels, match
 ):
-    from velora_engine import media
-
-    src = tmp_path / "many-channels.flac"
+    src = tmp_path / "header-only.flac"
     src.write_bytes(b"placeholder")
-
     fake = types.SimpleNamespace(
         info=lambda _path: types.SimpleNamespace(
-            frames=48_000,
-            samplerate=48_000,
-            channels=9,
-        ),
+            frames=frames, samplerate=48_000, channels=channels),
+        read=lambda *_args, **_kwargs: pytest.fail("payload must not be read"),
         SoundFile=lambda *_args, **_kwargs: pytest.fail("decoder must not open"),
     )
-    monkeypatch.setitem(__import__("sys").modules, "soundfile", fake)
+    monkeypatch.setitem(sys.modules, "soundfile", fake)
 
-    with pytest.raises(ValueError, match="unsupported audio channel count"):
+    with pytest.raises(ValueError, match=match):
         media._load_via_soundfile(src)
 
 
 def test_read_wav_16k_keeps_decoded_samples_from_truncated_container(tmp_path):
     # A crash mid-write can cut the payload mid-sample. The reader must keep
     # every fully decoded sample instead of raising on the odd trailing byte.
-    from velora_engine.media import _read_wav_16k
-
     src = tmp_path / "whole.wav"
     _write_wav(src, _tone(1.0), rate=SAMPLE_RATE)
     data = src.read_bytes()
     truncated = tmp_path / "truncated.wav"
     truncated.write_bytes(data[: len(data) - 3])  # odd byte count in payload
 
-    pcm = _read_wav_16k(truncated)
+    pcm = media._read_wav_16k(truncated)
     assert pcm.dtype == np.float32
     assert pcm.base is None
     # All but the last (half-cut) sample survive.
@@ -606,8 +448,6 @@ def test_read_wav_16k_keeps_decoded_samples_from_truncated_container(tmp_path):
 
 
 def test_read_wav_16k_rejects_absurd_declared_length_before_allocating(tmp_path):
-    from velora_engine.media import _read_wav_16k
-
     src = tmp_path / "huge.wav"
     _write_wav(src, _tone(0.1), rate=SAMPLE_RATE)
     data = bytearray(src.read_bytes())
@@ -617,4 +457,4 @@ def test_read_wav_16k_rejects_absurd_declared_length_before_allocating(tmp_path)
     data[40:44] = absurd.to_bytes(4, "little")
     src.write_bytes(bytes(data))
     with pytest.raises(ValueError):
-        _read_wav_16k(src)
+        media._read_wav_16k(src)
