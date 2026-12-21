@@ -1,12 +1,9 @@
 """The shipped engine installs from wheels on every Python uv may choose.
 
-The app bundles pyproject.toml and uv.lock but not .python-version, so
-`uv run` builds the engine venv on the first interpreter it finds: Homebrew's
-python3 or a managed download. A version the lock has no wheel for fails the
-install, the engine exits 2 on every restart, and Settings › Models waits on
-"Connecting to the model engine…" forever:
-
-    uv run ─▶ CPython 3.15 ─▶ mlx 0.31.2: no cp315 wheel ─▶ exit 2 ─▶ restart
+The app bundles pyproject.toml and uv.lock but not .python-version, so `uv run`
+builds the venv on the first interpreter it finds. A version the lock has no
+wheel for (CPython 3.15 and mlx 0.31.2) failed the install: the engine exited 2
+on every restart and Settings › Models waited on the engine forever.
 """
 import tomllib
 from pathlib import Path

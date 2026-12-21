@@ -1,12 +1,15 @@
 """Regression coverage for catalog file selectors through the whole pipeline."""
 import hashlib
+import sys
+from pathlib import Path
 from types import SimpleNamespace
 
 import huggingface_hub
 import pytest
+from huggingface_hub.errors import LocalEntryNotFoundError
 
 from velora_engine import download_worker as worker, models
-from velora_engine.download_cache import _Cache, _File, _Manifest, _check_manifest
+from velora_engine.download_cache import _File, _Manifest, _check_manifest
 from velora_engine.downloads import DownloadCoordinator
 
 IDS = (models.COHERE_NANO_MODEL, models.TRANSCRIBE_CPP_Q8_MODEL)
@@ -14,7 +17,6 @@ IDS = (models.COHERE_NANO_MODEL, models.TRANSCRIBE_CPP_Q8_MODEL)
 
 @pytest.mark.parametrize("model", IDS)
 async def test_coordinator_accepts_registered_file_selector(model, tmp_path, monkeypatch):
-    import sys
     monkeypatch.setattr(DownloadCoordinator, "_command", lambda *args: [
         sys.executable, "-c",
         'import json; print(json.dumps({"event":"result","path":"/cache/model","revision":"' +
@@ -69,8 +71,6 @@ def test_worker_maps_repo_at_every_hub_boundary(model, tmp_path, monkeypatch):
     monkeypatch.setattr(huggingface_hub, "get_hf_file_metadata", lambda *a, **k:
                         SimpleNamespace(commit_hash=revision, size=len(payload),
                                         location="https://example.test/weights", etag=digest))
-    from huggingface_hub.errors import LocalEntryNotFoundError
-
     def legacy_import(repo, name, **kwargs):
         assert repo == repo_id and name == filename
         calls.append("legacy-import")
@@ -86,7 +86,6 @@ def test_worker_maps_repo_at_every_hub_boundary(model, tmp_path, monkeypatch):
 
     monkeypatch.setattr(worker, "_transfer_file", transfer)
     path, commit = worker._run(model, tmp_path, False, lambda _: None)
-    from pathlib import Path
     assert Path(path).read_bytes() == payload
     assert commit == revision
     assert calls == ["manifest", "legacy-import", "url"]
@@ -125,5 +124,5 @@ def test_owned_manifest_cannot_weaken_shipped_pin(model):
         _Manifest(model, valid.revision, (_File(file.name, 9, "0" * 64, "sha256"),)),
         _Manifest(model, valid.revision, (file, file)),
     ):
-        with pytest.raises(ValueError):
+        with pytest.raises(ValueError, match="pinned"):
             _check_manifest(bad)

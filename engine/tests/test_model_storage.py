@@ -1,5 +1,6 @@
 """Deletion is engine-coordinated, owner-scoped and excludes acquisition."""
 import asyncio
+import fcntl
 import hashlib
 import json
 import threading
@@ -9,6 +10,7 @@ import pytest
 from velora_engine import model_storage, models
 from velora_engine.download_cache import _Cache, _File, _Manifest
 from velora_engine.downloads import DownloadCoordinator, DownloadError
+from velora_engine.native_runtime import native_model_dir
 
 MODEL = "mlx-community/parakeet-tdt-0.6b-v3"
 
@@ -68,9 +70,6 @@ def test_remove_rejects_paths_and_symlink_escape(tmp_path):
 
 
 def test_remove_native_lfm3_weights_only_under_the_download_lock(tmp_path):
-    import fcntl
-    from velora_engine.native_runtime import native_model_dir
-
     home = tmp_path / "velora"
     owned = native_model_dir(home)
     owned.mkdir(parents=True)
@@ -93,8 +92,6 @@ def test_remove_native_lfm3_weights_only_under_the_download_lock(tmp_path):
 
 
 def test_remove_native_lfm3_refuses_a_symlinked_weights_file(tmp_path):
-    from velora_engine.native_runtime import native_model_dir
-
     home = tmp_path / "velora"
     owned = native_model_dir(home)
     owned.mkdir(parents=True)
