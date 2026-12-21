@@ -331,6 +331,17 @@ else
   echo "WARNING: native worker not found — LFM3 Fast will be unavailable in this bundle"
 fi
 
+# Ship the native Qwen3-ASR decoder in the same directory, built from source
+# for every bundle. The engine compiles decoder.metal when it loads the model,
+# so the shader source travels beside the library (qwen3_metal.py finds both
+# through VELORA_NATIVE_BINARY_DIR). Without them Qwen3-ASR still decodes on MLX.
+mkdir -p "$NATIVE_DIR"
+METAL_QWEN3_LIB="$NATIVE_DIR/libmetal_qwen3.dylib"
+native/metal_qwen3/build.sh "$METAL_QWEN3_LIB" >/dev/null
+cp native/metal_qwen3/decoder.metal "$NATIVE_DIR/decoder.metal"
+chmod 755 "$METAL_QWEN3_LIB"
+chmod 644 "$NATIVE_DIR/decoder.metal"
+
 printf 'APPL????' > "$APP/Contents/PkgInfo"
 
 if [[ "${VELORA_DISTRIBUTION:-0}" == "1" ]]; then
@@ -366,6 +377,10 @@ if [[ -f "$NATIVE_DIR/velora-cleanup-native" ]]; then
   chmod 644 "$NATIVE_DIR/manifest.json"
   "$NATIVE_DIR/velora-cleanup-native" --selftest >/dev/null
 fi
+# Like uv and the worker, the decoder library is sealed as a resource, so it
+# needs its own signature before the outer seal. Then load the signed bytes.
+codesign "${SIGN_ARGS[@]}" "$METAL_QWEN3_LIB"
+python3 -c 'import ctypes, sys; ctypes.CDLL(sys.argv[1]).qasr_destroy(None)' "$METAL_QWEN3_LIB"
 codesign "${SIGN_ARGS[@]}" "${APP_SIGN_ARGS[@]}" --identifier "$APP_BUNDLE_ID" "$APP"
 codesign --verify --deep --strict --verbose=2 "$APP"
 if [[ "${VELORA_DISTRIBUTION:-0}" == "1" ]]; then
