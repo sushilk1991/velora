@@ -333,7 +333,6 @@ enum Selftest {
         testHomeMicrophoneRows()
         testHotkeyRecorderConflicts()
         testAudioInputDeviceResolution()
-        testMicrophoneCaptureDeviceSelection()
         testMicrophoneResolveLadder()
         testMicrophoneAlternateAndExclusions()
         testMicrophoneRouteSettle()
@@ -357,30 +356,7 @@ enum Selftest {
         testAudioCaptureSampleLimit()
         testAudioCaptureMixesStereoToMono()
         testAudioCaptureRapidRestart()
-        testMediaPlaybackNoop()
-        testMediaPlaybackUnknownStateFailsClosed()
-        testMediaPlaybackPauseResume()
-        testMediaPlaybackEarlyStop()
-        testMediaPlaybackFailedPause()
-        testMediaPlaybackUserOverride()
-        testMediaPlaybackAmbiguousPlayers()
-        testMediaPlaybackPausedBrowserBlocksDedicatedPause()
-        testMediaPlaybackMisdirectedToggleRollsBack()
-        testMediaPlaybackUnsupportedOutput()
-        testMediaPlaybackActiveInput()
-        testMediaPlaybackUnrelatedSystemInput()
-        testMediaPlaybackUnsupportedOutputOnRestore()
-        testMediaPlaybackTerminationRestore()
-        testMediaPlaybackActionRestore()
-        testMediaPlaybackPendingActionRestore()
-        testMediaPlaybackPendingActionMisdirection()
-        testMediaPlaybackTerminationDuringVerification()
-        testMediaPlaybackRapidRestart()
-        testMediaPlaybackMisdirectedRestoreRollsBack()
-        testMediaPlaybackPausedBrowserBlocksDedicatedRestore()
-        testMediaPlaybackMisdirectedRestoreRollsBackOnTermination()
-        testMediaPlaybackPausedBrowserFailsClosed()
-        testMediaPlaybackSupportedPlayers()
+        testMediaPlayback()
         testMediaSnapshotCompleteness()
         testInsertionBoundary()
         testInsertionContinuation()
@@ -12094,559 +12070,326 @@ enum Selftest {
 
     // MARK: - Microphone selection
 
+    /// The mic picker hides the HAL's private default-device aggregate (user
+    /// report: "CADefaultDeviceAggregate-43981-0" was selectable) and blank
+    /// names. The name backstop matches only the generated form; the
+    /// private-aggregate flag stays the authoritative filter.
     private static func testAudioInputDeviceResolution() {
-        // The mic picker must not show the HAL's private default-device
-        // aggregate (user report: "CADefaultDeviceAggregate-43981-0" appeared
-        // as a selectable mic). Real device names pass; internal identifiers
-        // and empties are hidden.
-        expect(
-            AudioInputDevices.isInternalDeviceName("CADefaultDeviceAggregate-43981-0"),
-            "the private default-device aggregate is hidden from the mic picker")
-        expect(
-            AudioInputDevices.isInternalDeviceName("CADefaultDeviceAggregate-7-2"),
-            "any generated CADefaultDeviceAggregate-<pid>-<n> instance is hidden")
-        expect(
-            AudioInputDevices.isInternalDeviceName("   ") && AudioInputDevices.isInternalDeviceName(""),
-            "a blank device name is treated as internal, never shown")
-        expect(
-            !AudioInputDevices.isInternalDeviceName("MacBook Pro Microphone")
-                && !AudioInputDevices.isInternalDeviceName("Sushil's AirPods Pro")
-                && !AudioInputDevices.isInternalDeviceName("External USB Mic"),
-            "real microphone names are shown")
-        // The backstop matches only the generated form — a real device whose
-        // name merely starts with that string is NOT hidden (review finding);
-        // the private-aggregate flag remains the authoritative filter.
-        expect(
-            !AudioInputDevices.isInternalDeviceName("CADefaultDeviceAggregate Pro")
-                && !AudioInputDevices.isInternalDeviceName("CADefaultDeviceAggregate-mic"),
-            "the name backstop does not over-match legitimate names")
+        expectTable("hidden from the mic picker", [
+            ("CADefaultDeviceAggregate-43981-0", true), ("CADefaultDeviceAggregate-7-2", true),
+            ("   ", true), ("", true),
+            ("MacBook Pro Microphone", false), ("Sushil's AirPods Pro", false), ("External USB Mic", false),
+            ("CADefaultDeviceAggregate Pro", false), ("CADefaultDeviceAggregate-mic", false),
+        ]) { AudioInputDevices.isInternalDeviceName($0) }
     }
 
-    /// The four behaviours the old two-step policy promised, now stated
-    /// against the ladder itself: a chosen device stays independent of the
-    /// output route, an unplugged choice falls back, an empty uid never
-    /// matches, and the only connected input is usable with no default.
-    private static func testMicrophoneCaptureDeviceSelection() {
-        func selected(
-            persistedUID: String?, availableUIDs: [String], defaultUID: String?
-        ) -> String? {
-            MicrophoneSelection.resolve(MicrophoneSelection.Ladder(
-                chosenUID: persistedUID,
-                systemDefaultUID: defaultUID,
-                connectedUIDs: availableUIDs))?.uid
-        }
-        expect(
-            selected(
-                persistedUID: "BuiltInMicrophoneDevice",
-                availableUIDs: ["AirPods:input", "BuiltInMicrophoneDevice"],
-                defaultUID: "AirPods:input") == "BuiltInMicrophoneDevice",
-            "a chosen built-in microphone stays independent from AirPods system output")
-        expect(
-            selected(
-                persistedUID: "DisconnectedUSBMic",
-                availableUIDs: ["AirPods:input", "BuiltInMicrophoneDevice"],
-                defaultUID: "AirPods:input") == "AirPods:input",
-            "a disconnected chosen microphone falls back to the current default")
-        expect(
-            selected(
-                persistedUID: nil,
-                availableUIDs: ["BuiltInMicrophoneDevice", "AirPods:input"],
-                defaultUID: "AirPods:input") == "AirPods:input",
-            "no persisted mic follows the system default")
-        expect(
-            selected(
-                persistedUID: "",
-                availableUIDs: ["", "BuiltInMicrophoneDevice", "AirPods:input"],
-                defaultUID: "AirPods:input") == "AirPods:input",
-            "an empty persisted UID follows the system default, never matches a device")
-        expect(
-            selected(
-                persistedUID: nil,
-                availableUIDs: ["BuiltInMicrophoneDevice"],
-                defaultUID: nil) == "BuiltInMicrophoneDevice",
-            "microphone capture can use the only available input when no default is reported")
-    }
-
-    /// The resolve ladder: chosen → system default → last used → recent
-    /// choice → first connected, with exclusions honoured and a defined answer
-    /// when the user has excluded everything.
+    /// The resolve ladder: chosen → system default → last used → recent choice
+    /// → first connected, with exclusions skipped step by step, an empty uid
+    /// never matching, and a defined answer when everything is excluded. The
+    /// last step guesses, so it guesses wired; every step above it is a stated
+    /// preference and ignores the transport.
     private static func testMicrophoneResolveLadder() {
-        func resolve(_ ladder: MicrophoneSelection.Ladder) -> MicrophoneResolution? {
-            MicrophoneSelection.resolve(ladder)
+        typealias Ladder = MicrophoneSelection.Ladder
+        func at(_ uid: String, _ step: MicSelectionStep) -> MicrophoneResolution? {
+            MicrophoneResolution(uid: uid, step: step)
         }
-
-        let all = ["builtin", "usb", "airpods"]
-        expect(
-            resolve(.init(
-                chosenUID: "usb", systemDefaultUID: "airpods",
-                connectedUIDs: all)) == MicrophoneResolution(uid: "usb", step: .chosen),
-            "a connected chosen microphone wins over the system default")
-        expect(
-            resolve(.init(
-                chosenUID: "unplugged", systemDefaultUID: "airpods",
-                connectedUIDs: all)) == MicrophoneResolution(uid: "airpods", step: .systemDefault),
-            "an unplugged choice falls back to the system default")
-        expect(
-            resolve(.init(
-                chosenUID: "unplugged", systemDefaultUID: "gone",
-                lastUsedUID: "usb", connectedUIDs: all)) == MicrophoneResolution(uid: "usb", step: .lastUsed),
-            "with no choice and no default, the last microphone that worked is used")
-        expect(
-            resolve(.init(
-                lastUsedUID: "gone", recentUIDs: ["gone", "airpods"],
-                connectedUIDs: all)) == MicrophoneResolution(uid: "airpods", step: .recentChoice),
-            "a previous explicit choice is preferred over the first connected device")
-        expect(
-            resolve(.init(connectedUIDs: all)) == MicrophoneResolution(uid: "builtin", step: .firstConnected),
-            "with nothing remembered, the first connected microphone is used")
-        expect(
-            resolve(.init(excludedUIDs: ["builtin"], connectedUIDs: all))
-                == MicrophoneResolution(uid: "usb", step: .firstConnected),
-            "an excluded microphone is never auto-selected")
-        expect(
-            resolve(.init(
-                chosenUID: "builtin", excludedUIDs: ["builtin"],
-                connectedUIDs: all)) == MicrophoneResolution(uid: "usb", step: .firstConnected),
-            "excluding the chosen microphone moves selection off it")
-        expect(
-            resolve(.init(
-                chosenUID: "usb", systemDefaultUID: "usb",
-                lastUsedUID: "airpods", excludedUIDs: ["usb"],
-                connectedUIDs: all)) == MicrophoneResolution(uid: "airpods", step: .lastUsed),
-            "exclusions are skipped step by step, not the whole ladder")
-        expect(
-            resolve(.init(
-                chosenUID: "usb",
-                excludedUIDs: ["builtin", "usb", "airpods"],
-                connectedUIDs: all)) == MicrophoneResolution(uid: "usb", step: .exclusionOverridden),
-            "excluding every microphone still records instead of failing silently")
-        expect(
-            resolve(.init(chosenUID: "", systemDefaultUID: "", connectedUIDs: ["", "usb"]))
-                == MicrophoneResolution(uid: "usb", step: .firstConnected),
-            "an empty uid is not a device identity and never matches")
-        expect(
-            MicrophoneSelection.resolve(.init(connectedUIDs: [])) == nil,
-            "no connected microphone resolves to nil rather than an empty uid")
-
-        // The last step guesses, so it guesses wired. Every step above it is a
-        // stated preference and ignores the transport.
-        let headsetFirst = ["airpods", "builtin", "usb"]
-        expect(
-            resolve(.init(connectedUIDs: headsetFirst, bluetoothUIDs: ["airpods"]))
-                == MicrophoneResolution(uid: "builtin", step: .firstConnected),
-            "with nothing remembered, a wired microphone is used before a Bluetooth one")
-        expect(
-            resolve(.init(
-                excludedUIDs: ["builtin", "usb"],
-                connectedUIDs: headsetFirst, bluetoothUIDs: ["airpods"]))
-                == MicrophoneResolution(uid: "airpods", step: .firstConnected),
-            "a Bluetooth microphone is still used when it is the only one left")
-        expect(
-            resolve(.init(
-                systemDefaultUID: "airpods",
-                connectedUIDs: headsetFirst, bluetoothUIDs: ["airpods"]))
-                == MicrophoneResolution(uid: "airpods", step: .systemDefault),
-            "a Bluetooth system default is the user's choice and is not second-guessed")
-        expect(
-            resolve(.init(
-                chosenUID: "airpods", systemDefaultUID: "builtin",
-                connectedUIDs: headsetFirst, bluetoothUIDs: ["airpods"]))
-                == MicrophoneResolution(uid: "airpods", step: .chosen),
-            "a chosen Bluetooth microphone still wins")
+        let builtIn = "BuiltInMicrophoneDevice", airPods = "AirPods:input"
+        let all = ["builtin", "usb", "airpods"], headsetFirst = ["airpods", "builtin", "usb"]
+        let rows: [(String, Ladder, MicrophoneResolution?)] = [
+            ("a chosen built-in microphone stays independent from AirPods system output",
+             Ladder(chosenUID: builtIn, systemDefaultUID: airPods, connectedUIDs: [airPods, builtIn]),
+             at(builtIn, .chosen)),
+            ("a disconnected chosen microphone falls back to the current default",
+             Ladder(chosenUID: "DisconnectedUSBMic", systemDefaultUID: airPods, connectedUIDs: [airPods, builtIn]),
+             at(airPods, .systemDefault)),
+            ("no persisted mic follows the system default",
+             Ladder(systemDefaultUID: airPods, connectedUIDs: [builtIn, airPods]), at(airPods, .systemDefault)),
+            ("an empty persisted UID follows the system default, never matches a device",
+             Ladder(chosenUID: "", systemDefaultUID: airPods, connectedUIDs: ["", builtIn, airPods]),
+             at(airPods, .systemDefault)),
+            ("the only available input is used when no default is reported",
+             Ladder(connectedUIDs: [builtIn]), at(builtIn, .firstConnected)),
+            ("a connected chosen microphone wins over the system default",
+             Ladder(chosenUID: "usb", systemDefaultUID: "airpods", connectedUIDs: all), at("usb", .chosen)),
+            ("an unplugged choice falls back to the system default",
+             Ladder(chosenUID: "unplugged", systemDefaultUID: "airpods", connectedUIDs: all),
+             at("airpods", .systemDefault)),
+            ("with no choice and no default, the last microphone that worked is used",
+             Ladder(chosenUID: "unplugged", systemDefaultUID: "gone", lastUsedUID: "usb", connectedUIDs: all),
+             at("usb", .lastUsed)),
+            ("a previous explicit choice is preferred over the first connected device",
+             Ladder(lastUsedUID: "gone", recentUIDs: ["gone", "airpods"], connectedUIDs: all),
+             at("airpods", .recentChoice)),
+            ("with nothing remembered, the first connected microphone is used",
+             Ladder(connectedUIDs: all), at("builtin", .firstConnected)),
+            ("an excluded microphone is never auto-selected",
+             Ladder(excludedUIDs: ["builtin"], connectedUIDs: all), at("usb", .firstConnected)),
+            ("excluding the chosen microphone moves selection off it",
+             Ladder(chosenUID: "builtin", excludedUIDs: ["builtin"], connectedUIDs: all),
+             at("usb", .firstConnected)),
+            ("exclusions are skipped step by step, not the whole ladder",
+             Ladder(chosenUID: "usb", systemDefaultUID: "usb", lastUsedUID: "airpods", excludedUIDs: ["usb"],
+                    connectedUIDs: all),
+             at("airpods", .lastUsed)),
+            ("excluding every microphone still records instead of failing silently",
+             Ladder(chosenUID: "usb", excludedUIDs: all, connectedUIDs: all), at("usb", .exclusionOverridden)),
+            ("an empty uid is not a device identity and never matches",
+             Ladder(chosenUID: "", systemDefaultUID: "", connectedUIDs: ["", "usb"]), at("usb", .firstConnected)),
+            ("no connected microphone resolves to nil rather than an empty uid", Ladder(connectedUIDs: []), nil),
+            ("with nothing remembered, a wired microphone is used before a Bluetooth one",
+             Ladder(connectedUIDs: headsetFirst, bluetoothUIDs: ["airpods"]), at("builtin", .firstConnected)),
+            ("a Bluetooth microphone is still used when it is the only one left",
+             Ladder(excludedUIDs: ["builtin", "usb"], connectedUIDs: headsetFirst, bluetoothUIDs: ["airpods"]),
+             at("airpods", .firstConnected)),
+            ("a Bluetooth system default is the user's choice and is not second-guessed",
+             Ladder(systemDefaultUID: "airpods", connectedUIDs: headsetFirst, bluetoothUIDs: ["airpods"]),
+             at("airpods", .systemDefault)),
+            ("a chosen Bluetooth microphone still wins",
+             Ladder(chosenUID: "airpods", systemDefaultUID: "builtin", connectedUIDs: headsetFirst,
+                    bluetoothUIDs: ["airpods"]),
+             at("airpods", .chosen)),
+        ]
+        for (label, ladder, expected) in rows { expectEqual(MicrophoneSelection.resolve(ladder), expected, label) }
     }
 
-    /// The rescue device and the exclusion list's edges.
+    /// The rescue device for a dead input.
     private static func testMicrophoneAlternateAndExclusions() {
         let devices = [
-            AudioInputDevices.Device(
-                uid: "builtin", name: "MacBook Pro Microphone", id: 1, isBuiltIn: true),
-            AudioInputDevices.Device(
-                uid: "usb", name: "Studio Mic", id: 2, isBuiltIn: false),
-            AudioInputDevices.Device(
-                uid: "airpods", name: "AirPods Pro", id: 3, isBuiltIn: false,
-                isBluetooth: true),
+            AudioInputDevices.Device(uid: "builtin", name: "MacBook Pro Microphone", id: 1, isBuiltIn: true),
+            AudioInputDevices.Device(uid: "usb", name: "Studio Mic", id: 2, isBuiltIn: false),
+            AudioInputDevices.Device(uid: "airpods", name: "AirPods Pro", id: 3, isBuiltIn: false, isBluetooth: true),
         ]
-        expect(
-            MicrophoneSelection.alternate(
-                to: "builtin", devices: devices,
-                systemDefaultUID: "airpods", excludedUIDs: []) == "airpods",
-            "the rescue prefers the system default when it is not the dead device")
-        expect(
-            MicrophoneSelection.alternate(
-                to: "usb", devices: devices,
-                systemDefaultUID: "usb", excludedUIDs: []) == "airpods",
-            "a dead device is never its own replacement, even when it is the default")
-        expect(
-            MicrophoneSelection.alternate(
-                to: "builtin", devices: devices,
-                systemDefaultUID: "gone", excludedUIDs: []) == "usb",
-            "with no usable default, an external microphone beats the built-in array")
-        expect(
-            MicrophoneSelection.alternate(
-                to: "builtin", devices: devices,
-                systemDefaultUID: nil, excludedUIDs: ["usb"]) == "airpods",
-            "an excluded microphone is never the rescue device")
-        expect(
-            MicrophoneSelection.alternate(
-                to: "builtin", devices: [devices[0]],
-                systemDefaultUID: nil, excludedUIDs: []) == nil,
-            "with only the dead built-in microphone connected there is nothing to switch to")
-
-        let defaults = UserDefaults(suiteName: "velora.selftest.mic.exclusions")!
-        defaults.removePersistentDomain(forName: "velora.selftest.mic.exclusions")
-        defaults.set(["", "  ", "usb", "usb"], forKey: "velora.excludedInputDeviceUIDs")
-        defaults.set(["a", "b", "c", "d", "e", "f", "g"], forKey: "velora.inputDeviceRecentUIDs")
-        let migrated = AppConfig.migratedLocalSettings(defaults: defaults)
-        expect(migrated.excludedInputDeviceUids == ["usb"],
-               "blank and duplicate exclusions are dropped when settings load")
-        expect(migrated.inputDeviceRecentUids == ["a", "b", "c", "d", "e"],
-               "the recent-choice list is capped on load")
-        defaults.removePersistentDomain(forName: "velora.selftest.mic.exclusions")
+        let rows: [(String, String, [AudioInputDevices.Device], String?, [String], String?)] = [
+            ("the rescue prefers the system default when it is not the dead device",
+             "builtin", devices, "airpods", [], "airpods"),
+            ("a dead device is never its own replacement, even when it is the default",
+             "usb", devices, "usb", [], "airpods"),
+            ("with no usable default, an external microphone beats the built-in array",
+             "builtin", devices, "gone", [], "usb"),
+            ("an excluded microphone is never the rescue device", "builtin", devices, nil, ["usb"], "airpods"),
+            ("with only the dead built-in microphone connected there is nothing to switch to",
+             "builtin", [devices[0]], nil, [], nil),
+        ]
+        for (label, dead, connected, systemDefault, excluded, expected) in rows {
+            expectEqual(MicrophoneSelection.alternate(
+                to: dead, devices: connected, systemDefaultUID: systemDefault, excludedUIDs: excluded), expected, label)
+        }
     }
 
     /// The settle window: Bluetooth and a just-changed route wait, a stable
     /// wired route binds immediately, and the deadline always terminates.
     private static func testMicrophoneRouteSettle() {
         let now: TimeInterval = 1_000
-        expect(
-            !MicrophoneRouteSettle.plan(
-                isBluetooth: false, deviceListChangedAt: nil, now: now).waits,
-            "a stable wired microphone adds no settle delay at all")
-        expect(
-            !MicrophoneRouteSettle.plan(
-                isBluetooth: false, deviceListChangedAt: now - 30, now: now).waits,
-            "a device-list change half a minute ago is not a route in motion")
-        expect(
-            MicrophoneRouteSettle.plan(
-                isBluetooth: true, deviceListChangedAt: nil, now: now).waits,
-            "a Bluetooth microphone always gets the settle window")
-        expect(
-            MicrophoneRouteSettle.plan(
-                isBluetooth: false, deviceListChangedAt: now - 0.5, now: now).waits,
-            "a route that changed half a second ago is still moving")
-        expect(
-            MicrophoneRouteSettle.plan(
-                isBluetooth: false, deviceListChangedAt: now + 5, now: now).waits == false,
-            "a timestamp from the future cannot hold the start")
-
-        // A plan that does not wait binds on the first observation.
-        var immediate = MicrophoneRouteSettleState(
-            plan: .immediate, firstUID: "usb", at: now)
-        expect(immediate.observe("usb", at: now) == .bind("usb"),
-               "an immediate plan binds without a single poll")
-
-        let plan = MicrophoneRouteSettle.plan(
-            isBluetooth: true, deviceListChangedAt: nil, now: now)
+        let plans: [(String, Bool, TimeInterval?, Bool)] = [
+            ("a stable wired microphone adds no settle delay at all", false, nil, false),
+            ("a device-list change half a minute ago is not a route in motion", false, now - 30, false),
+            ("a Bluetooth microphone always gets the settle window", true, nil, true),
+            ("a route that changed half a second ago is still moving", false, now - 0.5, true),
+            ("a timestamp from the future cannot hold the start", false, now + 5, false),
+        ]
+        for (label, bluetooth, changedAt, waits) in plans {
+            expectEqual(MicrophoneRouteSettle.plan(isBluetooth: bluetooth, deviceListChangedAt: changedAt, now: now)
+                .waits, waits, label)
+        }
+        typealias Step = (uid: String, at: TimeInterval, verdict: MicrophoneRouteSettleState.Verdict, label: String)
+        func observe(_ state: inout MicrophoneRouteSettleState, _ steps: [Step]) {
+            for step in steps { expectEqual(state.observe(step.uid, at: now + step.at), step.verdict, step.label) }
+        }
+        var immediate = MicrophoneRouteSettleState(plan: .immediate, firstUID: "usb", at: now)
+        observe(&immediate, [("usb", 0, .bind("usb"), "an immediate plan binds without a single poll")])
+        let plan = MicrophoneRouteSettle.plan(isBluetooth: true, deviceListChangedAt: nil, now: now)
         var settling = MicrophoneRouteSettleState(plan: plan, firstUID: "builtin", at: now)
-        expect(settling.observe("builtin", at: now) == .keepWaiting,
-               "the first observation of a settling route waits one poll")
-        expect(settling.observe("builtin", at: now + 0.15) == .keepWaiting,
-               "a device that has not been stable long enough keeps waiting")
-        expect(settling.observe("builtin", at: now + 0.35) == .bind("builtin"),
-               "a device stable for the settle window is bound")
-
+        observe(&settling, [
+            ("builtin", 0, .keepWaiting, "the first observation of a settling route waits one poll"),
+            ("builtin", 0.15, .keepWaiting, "a device that has not been stable long enough keeps waiting"),
+            ("builtin", 0.35, .bind("builtin"), "a device stable for the settle window is bound"),
+        ])
         // The route moves: the stability clock restarts, the deadline still ends it.
         var moving = MicrophoneRouteSettleState(plan: plan, firstUID: "builtin", at: now)
         _ = moving.observe("builtin", at: now)
-        expect(moving.observe("airpods", at: now + 0.20) == .keepWaiting,
-               "a route change restarts the stability clock")
-        expect(moving.observe("airpods", at: now + 0.40) == .keepWaiting,
-               "two hundred milliseconds after the change is not yet stable")
-        expect(moving.observe("airpods", at: now + 0.55) == .bind("airpods"),
-               "the settled device is the one that gets bound")
-
+        observe(&moving, [
+            ("airpods", 0.20, .keepWaiting, "a route change restarts the stability clock"),
+            ("airpods", 0.40, .keepWaiting, "two hundred milliseconds after the change is not yet stable"),
+            ("airpods", 0.55, .bind("airpods"), "the settled device is the one that gets bound"),
+        ])
+        // Observations 0.15 s apart alternate a/b, so the first at or past the
+        // 1.2 s deadline is step 8, when "a" is current.
         var thrashing = MicrophoneRouteSettleState(plan: plan, firstUID: "a", at: now)
-        var verdicts: [MicrophoneRouteSettleState.Verdict] = []
-        for step in 0..<12 {
-            let uid = step % 2 == 0 ? "a" : "b"
-            verdicts.append(thrashing.observe(uid, at: now + Double(step) * 0.15))
-        }
-        // 0.15 s apart, so the first observation at or past the 1.2 s deadline
-        // is step 8. A device that never settles must not bind before then.
-        let binds = verdicts.enumerated().filter { _, verdict in
-            if case .bind = verdict { return true } else { return false }
-        }
-        expect(binds.first?.offset == 8,
-               "a route that never settles first binds at the deadline, not before")
-        // Step 8 is even, so the device current when the deadline expires is "a".
-        expect(binds.first.map { $0.element } == .bind("a"),
-               "the deadline binds the device that is current when it expires")
+        let verdicts = (0..<12).map { thrashing.observe($0 % 2 == 0 ? "a" : "b", at: now + Double($0) * 0.15) }
+        let firstBind = verdicts.firstIndex { if case .bind = $0 { return true } else { return false } }
+        expectEqual(firstBind, 8, "a route that never settles first binds at the deadline, not before")
+        expectEqual(firstBind.map { verdicts[$0] }, .bind("a"), "the deadline binds the device current when it expires")
     }
 
     /// A queued input swap belongs to the take that asked for it, and a route
     /// change while idle still counts when the next take starts.
     private static func testMicrophoneSwapAndRouteStamp() {
-        expect(
-            MicrophoneSwapPolicy.maySwap(
-                requestedGeneration: 7, currentGeneration: 7, stopping: false),
-            "a swap whose generation is still current may touch the session")
-        expect(
-            !MicrophoneSwapPolicy.maySwap(
-                requestedGeneration: 7, currentGeneration: 8, stopping: false),
-            "a newer start bumps the generation, so a queued swap must not touch it")
-        expect(
-            !MicrophoneSwapPolicy.maySwap(
-                requestedGeneration: 7, currentGeneration: 7, stopping: true),
-            "a stop in flight also takes the session away from a queued swap")
-
+        let swaps: [(String, UInt64, Bool, Bool)] = [
+            ("a swap whose generation is still current may touch the session", 7, false, true),
+            ("a newer start bumps the generation, so a queued swap must not touch it", 8, false, false),
+            ("a stop in flight also takes the session away from a queued swap", 7, true, false),
+        ]
+        for (label, current, stopping, allowed) in swaps {
+            expectEqual(MicrophoneSwapPolicy.maySwap(requestedGeneration: 7, currentGeneration: current,
+                                                     stopping: stopping), allowed, label)
+        }
         // The stamp lives with the process-wide listener, so a headset that
         // appeared between dictations is still a route in motion. Stamped with
-        // the real clock: this is process state, and the rest of the run should
-        // see a value that is merely "just now", not a fiction.
+        // the real clock: this is process state the rest of the run sees.
         let stamp = ProcessInfo.processInfo.systemUptime
         AudioInputDevices.recordDeviceListChange(at: stamp)
         expect(AudioInputDevices.lastDeviceListChangeUptime == stamp,
                "a device-list change is visible to the next start, not just to a live session")
-        let afterIdleChange = MicrophoneRouteSettle.plan(
-            isBluetooth: false,
-            deviceListChangedAt: AudioInputDevices.lastDeviceListChangeUptime,
-            now: stamp + 0.5)
-        expect(afterIdleChange.waits,
-               "a microphone connected half a second ago settles before binding")
-        let longAfter = MicrophoneRouteSettle.plan(
-            isBluetooth: false,
-            deviceListChangedAt: AudioInputDevices.lastDeviceListChangeUptime,
-            now: stamp + 30)
-        expect(!longAfter.waits,
-               "thirty seconds later, the same microphone binds immediately")
+        func waits(after seconds: TimeInterval) -> Bool {
+            MicrophoneRouteSettle.plan(isBluetooth: false,
+                deviceListChangedAt: AudioInputDevices.lastDeviceListChangeUptime, now: stamp + seconds).waits
+        }
+        expect(waits(after: 0.5), "a microphone connected half a second ago settles before binding")
+        expect(!waits(after: 30), "thirty seconds later, the same microphone binds immediately")
     }
 
     /// V-19: a take that follows the system default follows it when it moves;
     /// a take on an explicitly chosen microphone never does.
     private static func testDefaultInputHotSwap() {
-        typealias Evidence = DefaultInputHotSwap.Evidence
-        let viable = Evidence(
-            followsSystemDefault: true, currentUID: "builtin",
-            newDefaultUID: "airpods", isConnected: true, isExcluded: false,
-            switchInFlight: false)
+        let viable = DefaultInputHotSwap.Evidence(
+            followsSystemDefault: true, currentUID: "builtin", newDefaultUID: "airpods",
+            isConnected: true, isExcluded: false, switchInFlight: false)
         expect(DefaultInputHotSwap.decide(viable) == .switchTo(uid: "airpods"),
                "a System Default take follows the system default to a new device")
-
-        var evidence = viable
-        evidence.followsSystemDefault = false
-        expect(DefaultInputHotSwap.decide(evidence) != .switchTo(uid: "airpods"),
-               "an explicitly chosen microphone is never overridden mid-take")
-
-        evidence = viable
-        evidence.currentUID = "airpods"
-        expect(DefaultInputHotSwap.decide(evidence) != .switchTo(uid: "airpods"),
-               "a default change that does not change the capture device is ignored")
-
-        evidence = viable
-        evidence.newDefaultUID = nil
-        expect(DefaultInputHotSwap.decide(evidence) != .switchTo(uid: "airpods"),
-               "no default input device means nothing to follow")
-
-        evidence = viable
-        evidence.newDefaultUID = ""
-        expect(DefaultInputHotSwap.decide(evidence) != .switchTo(uid: "airpods"),
-               "an empty default uid is not a device")
-
-        evidence = viable
-        evidence.isConnected = false
-        expect(DefaultInputHotSwap.decide(evidence) != .switchTo(uid: "airpods"),
-               "a new default that is not connected is not opened")
-
-        evidence = viable
-        evidence.isExcluded = true
-        expect(DefaultInputHotSwap.decide(evidence) != .switchTo(uid: "airpods"),
-               "an excluded device is never followed, not even as the system default")
-
-        evidence = viable
-        evidence.switchInFlight = true
-        expect(DefaultInputHotSwap.decide(evidence) != .switchTo(uid: "airpods"),
-               "one switch at a time: a second notification waits for the first")
+        let blocked: [(String, (inout DefaultInputHotSwap.Evidence) -> Void)] = [
+            ("an explicitly chosen microphone is never overridden mid-take", { $0.followsSystemDefault = false }),
+            ("a default change that does not change the capture device is ignored", { $0.currentUID = "airpods" }),
+            ("no default input device means nothing to follow", { $0.newDefaultUID = nil }),
+            ("an empty default uid is not a device", { $0.newDefaultUID = "" }),
+            ("a new default that is not connected is not opened", { $0.isConnected = false }),
+            ("an excluded device is never followed, not even as the system default", { $0.isExcluded = true }),
+            ("one switch at a time: a second notification waits for the first", { $0.switchInFlight = true }),
+        ]
+        for (label, change) in blocked {
+            var evidence = viable
+            change(&evidence)
+            expect(DefaultInputHotSwap.decide(evidence) != .switchTo(uid: "airpods"), label)
+        }
     }
 
     /// V-22 + Muffle: every row of the playback table, in the order that matters.
     private static func testPlaybackPolicy() {
         typealias Evidence = PlaybackPolicy.Evidence
-        typealias Override = PlaybackPolicy.Override
-        func decide(_ evidence: Evidence) -> PlaybackDecision {
-            PlaybackPolicy.decide(evidence).decision
-        }
-
-        // 1. Keep Playing (by mode override or user preference) always wins.
-        expect(
-            decide(Evidence(
-                override: .keepPlaying, micIsOutputDevice: true,
-                dedicatedPlayerCount: 1)) == .none,
-            "mode keepPlaying keeps other audio playing, whatever the hardware")
-        expect(
-            decide(Evidence(
-                soundWhileRecording: .keepPlaying, micIsOutputDevice: true,
-                dedicatedPlayerCount: 1)) == .none,
-            "user Keep Playing keeps other audio playing, whatever the hardware")
-
-        // 2. Silent output or no active background audio has nothing to touch.
-        expect(decide(Evidence(outputMuted: true, dedicatedPlayerCount: 1)) == .none,
-               "a muted output is left alone")
-        expect(decide(Evidence(outputVolume: 0, dedicatedPlayerCount: 1)) == .none,
-               "an output at zero volume is left alone")
-        expect(decide(Evidence(soundWhileRecording: .muffle)) == .none,
-               "muffle does nothing when no other process is outputting audio")
-        expect(decide(Evidence(soundWhileRecording: .lower)) == .none,
-               "lower does nothing when no other process is outputting audio")
-
-        // 3. Muffle (the default on macOS 14.2+) works for any app: dedicated
-        //    players, browsers, videos, or multiple sources at once.
-        expect(decide(Evidence(
-                   soundWhileRecording: .muffle, supportsMuffle: true,
-                   dedicatedPlayerCount: 1)) == .muffle,
-               "muffle handles a dedicated player without pausing it")
-        expect(decide(Evidence(
-                   soundWhileRecording: .muffle, supportsMuffle: true,
-                   otherAudioCount: 1, onlyBrowserAudio: true)) == .muffle,
-               "muffle handles YouTube or browser audio without pausing it")
-        expect(decide(Evidence(
-                   soundWhileRecording: .muffle, supportsMuffle: true,
-                   dedicatedPlayerCount: 1, otherAudioCount: 1)) == .muffle,
-               "muffle handles multiple audio sources at once")
-        expect(decide(Evidence(
-                   soundWhileRecording: .muffle, supportsMuffle: false,
-                   otherAudioCount: 1)) == .lower,
-               "muffle falls back to Lower on macOS versions older than 14.2")
-
-        // 4. Shared headset / same mic+output device: never pause or muffle.
         let headset = Evidence(
-            soundWhileRecording: .muffle, supportsMuffle: true,
-            micIsOutputDevice: true, dedicatedPlayerCount: 1)
-        let headsetPlan = PlaybackPolicy.decide(headset)
-        expect(headsetPlan.decision == .lower && headsetPlan.deferUntilCaptureStarts,
-               "a headset that is also the microphone falls back from Muffle to deferred Lower")
-        let twoBTPlan = PlaybackPolicy.decide(Evidence(
-            soundWhileRecording: .muffle, supportsMuffle: true,
-            micAndOutputBothBluetooth: true, dedicatedPlayerCount: 1))
-        expect(twoBTPlan.decision == .lower && twoBTPlan.deferUntilCaptureStarts,
+            soundWhileRecording: .muffle, supportsMuffle: true, micIsOutputDevice: true, dedicatedPlayerCount: 1)
+        let twoBluetooth = Evidence(
+            soundWhileRecording: .muffle, supportsMuffle: true, micAndOutputBothBluetooth: true, dedicatedPlayerCount: 1)
+        let rows: [(String, Evidence, PlaybackDecision)] = [
+            // 1. Keep Playing (by mode override or user preference) always wins.
+            ("mode keepPlaying keeps other audio playing, whatever the hardware",
+             Evidence(override: .keepPlaying, micIsOutputDevice: true, dedicatedPlayerCount: 1), .none),
+            ("user Keep Playing keeps other audio playing, whatever the hardware",
+             Evidence(soundWhileRecording: .keepPlaying, micIsOutputDevice: true, dedicatedPlayerCount: 1), .none),
+            // 2. Silent output or no active background audio has nothing to touch.
+            ("a muted output is left alone", Evidence(outputMuted: true, dedicatedPlayerCount: 1), .none),
+            ("an output at zero volume is left alone", Evidence(outputVolume: 0, dedicatedPlayerCount: 1), .none),
+            ("muffle does nothing when no other process is outputting audio",
+             Evidence(soundWhileRecording: .muffle), .none),
+            ("lower does nothing when no other process is outputting audio",
+             Evidence(soundWhileRecording: .lower), .none),
+            // 3. Muffle (the default on macOS 14.2+) works for any app.
+            ("muffle handles a dedicated player without pausing it",
+             Evidence(soundWhileRecording: .muffle, supportsMuffle: true, dedicatedPlayerCount: 1), .muffle),
+            ("muffle handles YouTube or browser audio without pausing it",
+             Evidence(soundWhileRecording: .muffle, supportsMuffle: true, otherAudioCount: 1, onlyBrowserAudio: true),
+             .muffle),
+            ("muffle handles multiple audio sources at once",
+             Evidence(soundWhileRecording: .muffle, supportsMuffle: true, dedicatedPlayerCount: 1, otherAudioCount: 1),
+             .muffle),
+            ("muffle falls back to Lower on macOS versions older than 14.2",
+             Evidence(soundWhileRecording: .muffle, supportsMuffle: false, otherAudioCount: 1), .lower),
+            // 4. Shared headset / same mic+output device: never pause or muffle.
+            ("a headset that is also the microphone falls back from Muffle to Lower", headset, .lower),
+            ("two Bluetooth device objects for one headset fall back to Lower", twoBluetooth, .lower),
+            ("the headset rule outranks a mode that asks for a pause",
+             Evidence(override: .pause, micIsOutputDevice: true, dedicatedPlayerCount: 1), .lower),
+            ("explicit Mute still mutes a shared headset without changing route",
+             Evidence(soundWhileRecording: .mute, micIsOutputDevice: true, dedicatedPlayerCount: 1), .mute),
+            ("without a settable volume nothing is lowered and nothing is paused",
+             Evidence(outputVolume: nil, micIsOutputDevice: true, dedicatedPlayerCount: 1), .none),
+            // 5. Lower and Mute.
+            ("Lower ducks active background audio", Evidence(soundWhileRecording: .lower, otherAudioCount: 1), .lower),
+            ("Lower skips outputs with no settable volume",
+             Evidence(soundWhileRecording: .lower, outputVolume: nil, otherAudioCount: 1), .none),
+            ("Mute mutes active background audio", Evidence(soundWhileRecording: .mute, otherAudioCount: 1), .mute),
+            // 6. Pause stays conservative: one unambiguous dedicated player only.
+            ("Pause pauses one dedicated player", Evidence(soundWhileRecording: .pause, dedicatedPlayerCount: 1), .pause),
+            ("Pause leaves two players alone: a global media key is ambiguous",
+             Evidence(soundWhileRecording: .pause, dedicatedPlayerCount: 2), .none),
+            ("Pause leaves a player next to other audio alone",
+             Evidence(soundWhileRecording: .pause, dedicatedPlayerCount: 1, otherAudioCount: 1), .none),
+            ("Pause never blind-toggles browser audio",
+             Evidence(soundWhileRecording: .pause, otherAudioCount: 1, onlyBrowserAudio: true), .none),
+            ("Pause never runs on an unreadable audio state",
+             Evidence(soundWhileRecording: .pause, dedicatedPlayerCount: 1, snapshotComplete: false), .none),
+            // 7. Mode overrides take precedence over the user's default choice.
+            ("a mode override to Lower overrides Muffle",
+             Evidence(override: .lower, soundWhileRecording: .muffle, otherAudioCount: 1), .lower),
+            ("a mode override to Pause pauses one dedicated player",
+             Evidence(override: .pause, soundWhileRecording: .muffle, dedicatedPlayerCount: 1), .pause),
+        ]
+        for (label, evidence, decision) in rows { expectEqual(PlaybackPolicy.decide(evidence).decision, decision, label) }
+        expect(PlaybackPolicy.decide(headset).deferUntilCaptureStarts, "a shared headset defers Lower until capture starts")
+        expect(PlaybackPolicy.decide(twoBluetooth).deferUntilCaptureStarts,
                "two Bluetooth device objects for one headset defer Lower until HFP settles")
-        expect(decide(Evidence(
-                   override: .pause, micIsOutputDevice: true,
-                   dedicatedPlayerCount: 1)) == .lower,
-               "the headset rule outranks a mode that asks for a pause")
-        expect(decide(Evidence(
-                   soundWhileRecording: .mute, micIsOutputDevice: true,
-                   dedicatedPlayerCount: 1)) == .mute,
-               "explicit Mute still mutes a shared headset without changing route")
-        expect(decide(Evidence(
-                   outputVolume: nil, micIsOutputDevice: true,
-                   dedicatedPlayerCount: 1)) == .none,
-               "without a settable volume nothing is lowered and nothing is paused")
-
-        // 5. Lower and Mute behaviors.
-        expect(decide(Evidence(soundWhileRecording: .lower, otherAudioCount: 1)) == .lower,
-               "Lower ducks active background audio")
-        expect(decide(Evidence(
-                   soundWhileRecording: .lower, outputVolume: nil,
-                   otherAudioCount: 1)) == .none,
-               "Lower skips outputs with no settable volume")
-        expect(decide(Evidence(soundWhileRecording: .mute, otherAudioCount: 1)) == .mute,
-               "Mute mutes active background audio")
-
-        // 6. Pause stays conservative: one unambiguous dedicated player only.
-        expect(decide(Evidence(
-                   soundWhileRecording: .pause, dedicatedPlayerCount: 1)) == .pause,
-               "Pause pauses one dedicated player")
-        expect(decide(Evidence(
-                   soundWhileRecording: .pause, dedicatedPlayerCount: 2)) == .none,
-               "Pause leaves two players alone: a global media key is ambiguous")
-        expect(decide(Evidence(
-                   soundWhileRecording: .pause, dedicatedPlayerCount: 1,
-                   otherAudioCount: 1)) == .none,
-               "Pause leaves a player next to other audio alone")
-        expect(decide(Evidence(
-                   soundWhileRecording: .pause, otherAudioCount: 1,
-                   onlyBrowserAudio: true)) == .none,
-               "Pause never blind-toggles browser audio")
-        expect(decide(Evidence(
-                   soundWhileRecording: .pause, dedicatedPlayerCount: 1,
-                   snapshotComplete: false)) == .none,
-               "Pause never runs on an unreadable audio state")
-
-        // 7. Mode overrides take precedence over the user's default choice.
-        expect(decide(Evidence(
-                   override: .lower, soundWhileRecording: .muffle,
-                   otherAudioCount: 1)) == .lower,
-               "a mode override to Lower overrides Muffle")
-        expect(decide(Evidence(
-                   override: .pause, soundWhileRecording: .muffle,
-                   dedicatedPlayerCount: 1)) == .pause,
-               "a mode override to Pause pauses one dedicated player")
 
         // The lever rule that keeps all primitives apart.
-        expect(PlaybackLevers.releaseBefore(.pause, active: .muffle) == .muffle,
-               "pausing after a muffle releases the muffle first")
-        expect(PlaybackLevers.releaseBefore(.muffle, active: .lower) == .lower,
-               "muffling after a duck releases the duck first")
-        expect(PlaybackLevers.releaseBefore(.lower, active: .pause) == .pause,
-               "ducking after a pause releases the pause first")
-        expect(PlaybackLevers.releaseBefore(.muffle, active: .muffle) == nil,
-               "the same lever twice releases nothing")
-        expect(PlaybackLevers.releaseBefore(.none, active: .muffle) == nil,
-               "doing nothing releases nothing")
+        let levers: [(String, PlaybackDecision, PlaybackDecision, PlaybackDecision?)] = [
+            ("pausing after a muffle releases the muffle first", .pause, .muffle, .muffle),
+            ("muffling after a duck releases the duck first", .muffle, .lower, .lower),
+            ("ducking after a pause releases the pause first", .lower, .pause, .pause),
+            ("the same lever twice releases nothing", .muffle, .muffle, nil),
+            ("doing nothing releases nothing", PlaybackDecision.none, .muffle, nil),
+        ]
+        for (label, wanted, active, released) in levers {
+            expectEqual(PlaybackLevers.releaseBefore(wanted, active: active), released, label)
+        }
 
-        // Probe mapping checks.
+        // The probe maps Core Audio reads onto the evidence.
         struct FakeVolume: OutputVolumeControlling {
             var device: AudioObjectID?
-            var level: Float?
-            var muted: Bool?
             func defaultDevice() -> AudioObjectID? { device }
-            func readVolume(device: AudioObjectID) -> Float? { level }
+            func readVolume(device: AudioObjectID) -> Float? { 0.6 }
             @discardableResult
             func writeVolume(_ scalar: Float, device: AudioObjectID) -> Bool { false }
-            func isMuted(device: AudioObjectID) -> Bool? { muted }
+            func isMuted(device: AudioObjectID) -> Bool? { false }
         }
-        typealias Snapshot = MediaPlaybackCoordinator.Snapshot
-        func snapshot(
-            players: [AudioObjectID: String], others: [AudioObjectID: String] = [:],
-            complete: Bool = true
-        ) -> Snapshot {
-            var bundles = players
-            others.forEach { bundles[$0.key] = $0.value }
-            let all = Set(players.keys).union(others.keys)
-            return Snapshot(
-                processes: all, playing: Set(players.keys), allPlaying: all,
-                isComplete: complete, bundleIDs: bundles)
-        }
-
         let airpods = AudioInputDevices.Device(
-            uid: "airpods", name: "AirPods Pro", id: 42, isBuiltIn: false,
-            isBluetooth: true)
-        let sameDevice = PlaybackProbe.evidence(
-            micUID: "airpods", soundWhileRecording: .muffle, supportsMuffle: true,
-            volume: FakeVolume(device: 42, level: 0.6, muted: false),
-            snapshot: snapshot(players: [1: "com.apple.Music"]),
-            inputDevices: [airpods],
-            transport: { _ in AudioTransport.builtIn })
-        expect(sameDevice.micIsOutputDevice && decide(sameDevice) == .lower,
-               "shared headset falls back from Muffle to Lower through the probe")
-
-        let twoBluetoothDevices = PlaybackProbe.evidence(
-            micUID: "airpods", soundWhileRecording: .muffle, supportsMuffle: true,
-            volume: FakeVolume(device: 7, level: 0.6, muted: false),
-            snapshot: snapshot(players: [1: "com.apple.Music"]),
-            inputDevices: [airpods],
-            transport: { _ in AudioTransport.bluetooth })
-        expect(twoBluetoothDevices.micAndOutputBothBluetooth
-               && decide(twoBluetoothDevices) == .lower,
-               "two Bluetooth device objects for one headset fall back to Lower")
-
-        let browserWithMuffle = PlaybackProbe.evidence(
-            micUID: "usb", soundWhileRecording: .muffle, supportsMuffle: true,
-            volume: FakeVolume(device: 7, level: 0.6, muted: false),
-            snapshot: snapshot(players: [:], others: [2: "com.google.Chrome"]),
-            inputDevices: [AudioInputDevices.Device(uid: "usb", name: "Studio", id: 9)],
-            transport: { _ in AudioTransport.builtIn })
-        expect(decide(browserWithMuffle) == .muffle,
-               "browser audio with a separate mic muffles cleanly")
-
-        let musicPause = PlaybackProbe.evidence(
-            micUID: "usb", soundWhileRecording: .pause, supportsMuffle: true,
-            volume: FakeVolume(device: 7, level: 0.6, muted: false),
-            snapshot: snapshot(players: [1: "com.apple.Music"]),
-            inputDevices: [AudioInputDevices.Device(uid: "usb", name: "Studio", id: 9)],
-            transport: { _ in AudioTransport.builtIn })
-        expect(decide(musicPause) == .pause,
-               "a lone Music player pauses when Sound while recording is Pause")
+            uid: "airpods", name: "AirPods Pro", id: 42, isBuiltIn: false, isBluetooth: true)
+        let studio = AudioInputDevices.Device(uid: "usb", name: "Studio", id: 9)
+        func probe(
+            _ mic: AudioInputDevices.Device, _ mode: SoundWhileRecording, output: AudioObjectID,
+            players: [AudioObjectID: String], others: [AudioObjectID: String] = [:],
+            transport: UInt32 = AudioTransport.builtIn
+        ) -> Evidence {
+            let all = Set(players.keys).union(others.keys)
+            let snapshot = MediaPlaybackCoordinator.Snapshot(
+                processes: all, playing: Set(players.keys), allPlaying: all,
+                bundleIDs: players.merging(others) { first, _ in first })
+            return PlaybackProbe.evidence(
+                micUID: mic.uid, soundWhileRecording: mode, supportsMuffle: true,
+                volume: FakeVolume(device: output), snapshot: snapshot,
+                inputDevices: [mic], transport: { _ in transport })
+        }
+        let music: [AudioObjectID: String] = [1: "com.apple.Music"]
+        let sameDevice = probe(airpods, .muffle, output: 42, players: music)
+        expect(sameDevice.micIsOutputDevice, "the probe sees a headset that is both microphone and output")
+        expectEqual(PlaybackPolicy.decide(sameDevice).decision, .lower,
+                    "shared headset falls back from Muffle to Lower through the probe")
+        let probedPair = probe(airpods, .muffle, output: 7, players: music, transport: AudioTransport.bluetooth)
+        expect(probedPair.micAndOutputBothBluetooth, "the probe sees a Bluetooth microphone and Bluetooth output")
+        expectEqual(PlaybackPolicy.decide(probedPair).decision, .lower,
+                    "two Bluetooth device objects for one headset fall back to Lower")
+        expectEqual(PlaybackPolicy.decide(probe(studio, .muffle, output: 7, players: [:],
+                                                others: [2: "com.google.Chrome"])).decision,
+                    .muffle, "browser audio with a separate mic muffles cleanly")
+        expectEqual(PlaybackPolicy.decide(probe(studio, .pause, output: 7, players: music)).decision, .pause,
+                    "a lone Music player pauses when Sound while recording is Pause")
     }
 
     private static func testMuffleLowPassFilter() {
@@ -12654,75 +12397,62 @@ enum Selftest {
         var filter = MuffleLowPassFilter(sampleRate: sampleRate)
         filter.reset(mix: 1.0, target: 1.0)
 
-        func measureRMS(frequencyHz: Double) -> Double {
+        // Gain of a fully muffled unity sine after 100 ms of warm-up. Every
+        // output sample is checked; the one check per tone names the first bad one.
+        func gain(_ frequencyHz: Double) -> Double {
             var f = MuffleLowPassFilter(sampleRate: sampleRate)
             f.reset(mix: 1.0, target: 1.0)
-            let warmup = 4_800
-            let measure = 4_800
             var sumSq = 0.0
-            for i in 0..<(warmup + measure) {
+            var firstBad: (index: Int, left: Float, right: Float)?
+            for i in 0..<9_600 {
                 let sample = Float(sin(2.0 * Double.pi * frequencyHz * Double(i) / sampleRate))
                 let (outL, outR) = f.processStereo(left: sample, right: sample)
-                expect(outL.isFinite && outR.isFinite && abs(outL) <= 1.0 && abs(outR) <= 1.0,
-                       "muffle filter output stays finite and clamped")
-                if i >= warmup {
-                    sumSq += Double(outL) * Double(outL)
+                if firstBad == nil, !(outL.isFinite && outR.isFinite && abs(outL) <= 1.0 && abs(outR) <= 1.0) {
+                    firstBad = (i, outL, outR)
                 }
+                if i >= 4_800 { sumSq += Double(outL) * Double(outL) }
             }
-            return sqrt(sumSq / Double(measure))
+            expect(firstBad == nil, "muffle filter output stays finite and clamped at \(frequencyHz) Hz"
+                   + (firstBad.map { " (sample \($0.index): \($0.left), \($0.right))" } ?? ""))
+            return sqrt(sumSq / 4_800) / sqrt(0.5)  // a unity sine's RMS is √½
         }
-
-        // Sine RMS of unity amplitude is ~0.7071.
-        let unityRMS = sqrt(0.5)
-        let bassGain = measureRMS(frequencyHz: 90.0) / unityRMS
-        let speechGain = measureRMS(frequencyHz: 2_500.0) / unityRMS
-        expect(bassGain > 0.42 && bassGain < 0.58,
-               "muffle preserves warm 90 Hz bass near 0.50x gain (got \(bassGain))")
-        expect(speechGain < 0.02,
-               "muffle attenuates 2.5 kHz vocal band by >34 dB (got \(speechGain))")
+        let bassGain = gain(90), speechGain = gain(2_500)
+        expect(bassGain > 0.42 && bassGain < 0.58, "muffle preserves warm 90 Hz bass near 0.50x gain (got \(bassGain))")
+        expect(speechGain < 0.02, "muffle attenuates 2.5 kHz vocal band by >34 dB (got \(speechGain))")
 
         // Attack and release ramps progress smoothly from 0 -> 1 -> 0.
         filter.reset(mix: 0.0, target: 1.0)
-        for _ in 0..<Int(sampleRate * 0.32) {
-            _ = filter.processStereo(left: 0.25, right: -0.25)
-        }
+        for _ in 0..<Int(sampleRate * 0.32) { _ = filter.processStereo(left: 0.25, right: -0.25) }
         expect(filter.mixProgress >= 0.999, "attack sweep reaches full muffle within 320 ms")
         filter.setTargetMix(0.0)
-        for _ in 0..<Int(sampleRate * 0.42) {
-            _ = filter.processStereo(left: 0.25, right: -0.25)
-        }
+        for _ in 0..<Int(sampleRate * 0.42) { _ = filter.processStereo(left: 0.25, right: -0.25) }
         expect(filter.isFullyDry, "release sweep returns cleanly to open within 420 ms")
 
         // The sweep never steps: on a steady 200 Hz tone (inside the pass band
         // the whole way), consecutive samples change by no more than the tone's
         // own slope allows. A crossfade or coefficient jump would spike here.
-        do {
-            var sweep = MuffleLowPassFilter(sampleRate: sampleRate)
-            sweep.reset(mix: 0, target: 0)
-            let tone = { (i: Int) in Float(0.5 * sin(2.0 * Double.pi * 200.0 * Double(i) / sampleRate)) }
-            for i in 0..<4_800 { _ = sweep.processStereo(left: tone(i), right: tone(i)) }
-            sweep.setTargetMix(1.0)
-            var previous = sweep.processStereo(left: tone(4_800), right: tone(4_800)).0
-            var worstStep: Float = 0
-            for i in 4_801..<(4_800 + Int(sampleRate * 0.5)) {
-                let out = sweep.processStereo(left: tone(i), right: tone(i)).0
-                worstStep = max(worstStep, abs(out - previous))
-                previous = out
-            }
-            // 0.5 * 2π * 200 / 48k ≈ 0.0131 per sample for the input itself.
-            expect(worstStep < 0.016,
-                   "the muffle sweep has no clicks on a steady tone (worst step \(worstStep))")
+        var sweep = MuffleLowPassFilter(sampleRate: sampleRate)
+        sweep.reset(mix: 0, target: 0)
+        let tone = { (i: Int) in Float(0.5 * sin(2.0 * Double.pi * 200.0 * Double(i) / sampleRate)) }
+        for i in 0..<4_800 { _ = sweep.processStereo(left: tone(i), right: tone(i)) }
+        sweep.setTargetMix(1.0)
+        var previous = sweep.processStereo(left: tone(4_800), right: tone(4_800)).0
+        var worstStep: Float = 0
+        for i in 4_801..<(4_800 + Int(sampleRate * 0.5)) {
+            let out = sweep.processStereo(left: tone(i), right: tone(i)).0
+            worstStep = max(worstStep, abs(out - previous))
+            previous = out
         }
+        // 0.5 * 2π * 200 / 48k ≈ 0.0131 per sample for the input itself.
+        expect(worstStep < 0.016, "the muffle sweep has no clicks on a steady tone (worst step \(worstStep))")
 
         // The takeover fade-in starts from silence and reaches unity in 40 ms.
-        do {
-            var fade = MuffleLowPassFilter(sampleRate: sampleRate)
-            fade.reset(mix: 0, target: 0, fadeIn: true)
-            let first = fade.processStereo(left: 0.5, right: 0.5).0
-            for _ in 0..<Int(sampleRate * 0.045) { _ = fade.processStereo(left: 0.5, right: 0.5) }
-            expect(abs(first) < 0.001 && abs(fade.outputGain - 1) < 1e-9,
-                   "the takeover fades in from silence to full level within 45 ms")
-        }
+        var fade = MuffleLowPassFilter(sampleRate: sampleRate)
+        fade.reset(mix: 0, target: 0, fadeIn: true)
+        let first = fade.processStereo(left: 0.5, right: 0.5).0
+        for _ in 0..<Int(sampleRate * 0.045) { _ = fade.processStereo(left: 0.5, right: 0.5) }
+        expect(abs(first) < 0.001 && abs(fade.outputGain - 1) < 1e-9,
+               "the takeover fades in from silence to full level within 45 ms")
 
         // Non-finite input samples are sanitized without poisoning filter state.
         let (nanL, nanR) = filter.processStereo(left: .nan, right: .infinity)
@@ -12735,18 +12465,12 @@ enum Selftest {
         var outSamples: [Float] = Array(repeating: 99.0, count: 8)
         let peak: Float = inSamples.withUnsafeMutableBufferPointer { inPtr in
             outSamples.withUnsafeMutableBufferPointer { outPtr in
-                var inList = AudioBufferList(
-                    mNumberBuffers: 1,
-                    mBuffers: AudioBuffer(
-                        mNumberChannels: 2,
-                        mDataByteSize: UInt32(inPtr.count * MemoryLayout<Float>.size),
-                        mData: inPtr.baseAddress))
-                var outList = AudioBufferList(
-                    mNumberBuffers: 1,
-                    mBuffers: AudioBuffer(
-                        mNumberChannels: 2,
-                        mDataByteSize: UInt32(outPtr.count * MemoryLayout<Float>.size),
-                        mData: outPtr.baseAddress))
+                func list(_ samples: UnsafeMutableBufferPointer<Float>) -> AudioBufferList {
+                    AudioBufferList(mNumberBuffers: 1, mBuffers: AudioBuffer(
+                        mNumberChannels: 2, mDataByteSize: UInt32(samples.count * MemoryLayout<Float>.size),
+                        mData: samples.baseAddress))
+                }
+                var inList = list(inPtr), outList = list(outPtr)
                 return filter.processBuffers(
                     inputList: &inList, inputBufferOffset: 0, inputBufferCount: 1,
                     outputList: &outList, writeSilence: true)
@@ -12756,6 +12480,8 @@ enum Selftest {
                "silent probe observes peak audio while zeroing output buffers")
     }
 
+    /// Sample-exact against the frozen 272bcda filter, through attack, release,
+    /// reversal, partial mix, fade-in, reset and a mid-stream rate change.
     private static func testMuffleLevelBitPatterns() {
         for rate in [44_100, 48_000, 96_000] {
             var legacy = LegacyMuffleLowPassFilter(sampleRate: Double(rate))
@@ -12805,10 +12531,10 @@ enum Selftest {
                 let actual = filter.processStereo(left: left, right: right)
                 guard actual.0.bitPattern == expected.0.bitPattern,
                       actual.1.bitPattern == expected.1.bitPattern else {
-                    expect(false, "Muffle mismatch vs frozen 272bcda reference (retire it if the audio changed on purpose) at frame \(frame), starting rate \(rate) Hz: "
-                           + "expected bits (\(expected.0.bitPattern), \(expected.1.bitPattern)), "
-                           + "got (\(actual.0.bitPattern), \(actual.1.bitPattern))")
-                    return
+                    return expect(false, "Muffle mismatch vs frozen 272bcda reference (retire it if the audio "
+                        + "changed on purpose) at frame \(frame), starting rate \(rate) Hz: expected bits "
+                        + "(\(expected.0.bitPattern), \(expected.1.bitPattern)), "
+                        + "got (\(actual.0.bitPattern), \(actual.1.bitPattern))")
                 }
                 heardLeft = heardLeft || actual.0 != 0
                 heardRight = heardRight || actual.1 != 0
@@ -12820,93 +12546,76 @@ enum Selftest {
     private static func testDictationPlaybackFallback() {
         final class FakeMuffle: AudioMuffleControlling {
             var shouldStart = true
-            var startCount = 0
-            var stopCount = 0
-            var immediateStopCount = 0
             var lastFallback: (() -> Void)?
-
             func startMuffling(onFallback: @escaping () -> Void) -> Bool {
-                startCount += 1
                 guard shouldStart else { return false }
                 lastFallback = onFallback
                 return true
             }
-            func stopMuffling() { stopCount += 1 }
-            func stopImmediatelyForTermination() { immediateStopCount += 1 }
+            func stopMuffling() {}
+            func stopImmediatelyForTermination() {}
         }
-
         let media = MediaPlaybackCoordinator(
-            snapshot: { .init(processes: [], playing: []) },
-            postToggle: { false },
-            schedule: { _, _ in })
+            snapshot: { .init(processes: [], playing: []) }, postToggle: { false }, schedule: { _, _ in })
+        func playback(_ volume: RecordingOutputVolume, _ muffle: FakeMuffle = FakeMuffle())
+            -> (DictationPlayback, OutputDuckingController) {
+            let duck = OutputDuckingController(volume: volume)
+            return (DictationPlayback(media: media, ducking: duck, muffle: muffle), duck)
+        }
 
         // 1. Synchronous start failure falls back immediately to Lower.
         let syncVol = RecordingOutputVolume(scalar: 0.9)
-        let syncDuck = OutputDuckingController(volume: syncVol)
         let syncMuffle = FakeMuffle()
         syncMuffle.shouldStart = false
-        let syncPlayback = DictationPlayback(media: media, ducking: syncDuck, muffle: syncMuffle)
-        syncPlayback.apply(PlaybackPlan(decision: .muffle, reason: "test"))
-        expect(syncPlayback.applied == .lower && syncDuck.isDucked,
-               "synchronous muffle failure falls back immediately to Lower")
-        syncPlayback.restore()
+        let (sync, syncDuck) = playback(syncVol, syncMuffle)
+        sync.apply(PlaybackPlan(decision: .muffle, reason: "test"))
+        expect(sync.applied == .lower && syncDuck.isDucked, "synchronous muffle failure falls back immediately to Lower")
+        sync.restore()
         expect(!syncDuck.isDucked && abs((syncVol.scalar ?? 0) - 0.9) < 0.001,
                "restore puts back the fallback duck volume")
 
         // 2. Async permission/runtime fallback switches active take to Lower.
-        let asyncVol = RecordingOutputVolume(scalar: 0.9)
-        let asyncDuck = OutputDuckingController(volume: asyncVol)
         let asyncMuffle = FakeMuffle()
-        let asyncPlayback = DictationPlayback(media: media, ducking: asyncDuck, muffle: asyncMuffle)
-        asyncPlayback.apply(PlaybackPlan(decision: .muffle, reason: "test"))
-        expect(asyncPlayback.applied == .muffle && !asyncDuck.isDucked,
-               "muffle starts without touching master volume")
+        let (async, asyncDuck) = playback(RecordingOutputVolume(scalar: 0.9), asyncMuffle)
+        async.apply(PlaybackPlan(decision: .muffle, reason: "test"))
+        expect(async.applied == .muffle && !asyncDuck.isDucked, "muffle starts without touching master volume")
         asyncMuffle.lastFallback?()
-        expect(asyncPlayback.applied == .lower && asyncDuck.isDucked,
-               "async muffle fallback seamlessly switches to Lower")
-        asyncPlayback.restore()
+        expect(async.applied == .lower && asyncDuck.isDucked, "async muffle fallback seamlessly switches to Lower")
+        async.restore()
         expect(!asyncDuck.isDucked, "restore undoes async fallback duck")
 
         // 3. Stale fallback arriving after restore() is ignored and never ducks.
         let staleVol = RecordingOutputVolume(scalar: 0.9)
-        let staleDuck = OutputDuckingController(volume: staleVol)
         let staleMuffle = FakeMuffle()
-        let stalePlayback = DictationPlayback(media: media, ducking: staleDuck, muffle: staleMuffle)
-        stalePlayback.apply(PlaybackPlan(decision: .muffle, reason: "test"))
+        let (stale, staleDuck) = playback(staleVol, staleMuffle)
+        stale.apply(PlaybackPlan(decision: .muffle, reason: "test"))
         let staleCallback = staleMuffle.lastFallback
-        stalePlayback.restore()
+        stale.restore()
         staleCallback?()
-        expect(!staleDuck.isDucked && staleVol.writes.isEmpty,
-               "stale muffle fallback after restore never ducks volume")
+        expect(!staleDuck.isDucked && staleVol.writes.isEmpty, "stale muffle fallback after restore never ducks volume")
 
         // 4. Mute falls back to Lower when the device has no settable mute control.
-        let noMuteVol = RecordingOutputVolume(scalar: 0.9, muteSettable: false)
-        let noMuteDuck = OutputDuckingController(volume: noMuteVol)
-        let noMutePlayback = DictationPlayback(media: media, ducking: noMuteDuck, muffle: FakeMuffle())
-        noMutePlayback.apply(PlaybackPlan(decision: .mute, reason: "test"))
-        expect(noMutePlayback.applied == .lower && noMuteDuck.isDucked,
+        let (noMute, noMuteDuck) = playback(RecordingOutputVolume(scalar: 0.9, muteSettable: false))
+        noMute.apply(PlaybackPlan(decision: .mute, reason: "test"))
+        expect(noMute.applied == .lower && noMuteDuck.isDucked,
                "mute falls back to Lower when the device has no mute control")
-        // 5. Deferred shared-headset duck waits until capture opens HFP, and
+
+        // 5. A deferred shared-headset duck waits until capture opens HFP, and
         //    cancels cleanly if restore() arrives before capture starts.
         let btVol = RecordingOutputVolume(scalar: 0.5625, stepSize: 1.0 / 16.0)
-        let btDuck = OutputDuckingController(volume: btVol)
-        let btPlayback = DictationPlayback(media: media, ducking: btDuck, muffle: FakeMuffle())
-        btPlayback.apply(PlaybackPlan(
-            decision: .lower, reason: "headset", deferUntilCaptureStarts: true))
+        let (bt, btDuck) = playback(btVol)
+        bt.apply(PlaybackPlan(decision: .lower, reason: "headset", deferUntilCaptureStarts: true))
         expect(!btDuck.isDucked && btVol.writes.isEmpty,
                "deferred headset plan does not duck A2DP before mic capture starts")
-        btPlayback.applyDeferredAfterCaptureStart()
-        expect(btPlayback.applied == .lower && btDuck.isDucked,
-               "deferred headset plan ducks once HFP capture is live")
-        btPlayback.restore()
+        bt.applyDeferredAfterCaptureStart()
+        expect(bt.applied == .lower && btDuck.isDucked, "deferred headset plan ducks once HFP capture is live")
+        bt.restore()
         expect(!btDuck.isDucked && abs((btVol.scalar ?? 0) - 0.5625) < 0.001,
                "deferred headset restore puts back the exact HFP volume")
-
-        btPlayback.apply(PlaybackPlan(
-            decision: .lower, reason: "headset", deferUntilCaptureStarts: true))
+        bt.apply(PlaybackPlan(decision: .lower, reason: "headset", deferUntilCaptureStarts: true))
         let writesBeforeAbort = btVol.writes.count
-        btPlayback.restore()
-        btPlayback.applyDeferredAfterCaptureStart()
+        bt.restore()
+        bt.applyDeferredAfterCaptureStart()
         expect(!btDuck.isDucked && btVol.writes.count == writesBeforeAbort,
                "cancelling before capture starts drops the deferred headset duck")
     }
@@ -12914,110 +12623,72 @@ enum Selftest {
     /// The dead-input rescue only fires on the exact evidence it needs, once.
     private static func testDeadInputRescue() {
         let viable = DeadInputRescue.Evidence(
-            deviceIsBuiltIn: true, lidClosed: true, silentSeconds: 1.2,
-            alternateUID: "usb", alreadyAttempted: false)
+            deviceIsBuiltIn: true, lidClosed: true, silentSeconds: 1.2, alternateUID: "usb", alreadyAttempted: false)
         expect(DeadInputRescue.decide(viable) == .switchTo(uid: "usb"),
                "a lid-closed built-in microphone with a second device switches")
-        var evidence = viable
-        evidence.deviceIsBuiltIn = false
-        expect(DeadInputRescue.decide(evidence) != .switchTo(uid: "usb"),
-               "a USB microphone that is silent is not a lid problem")
-        evidence = viable
-        evidence.lidClosed = false
-        expect(DeadInputRescue.decide(evidence) != .switchTo(uid: "usb"),
-               "an open lid keeps the current microphone")
-        evidence = viable
-        evidence.silentSeconds = 0.6
-        expect(DeadInputRescue.decide(evidence) != .switchTo(uid: "usb"),
-               "a pause shorter than the threshold is not a dead input")
-        evidence = viable
-        evidence.alternateUID = nil
-        expect(DeadInputRescue.decide(evidence) != .switchTo(uid: "usb"),
-               "with nothing else connected the take keeps its microphone")
-        evidence = viable
-        evidence.alternateUID = ""
-        expect(DeadInputRescue.decide(evidence) != .switchTo(uid: "usb"),
-               "an empty alternate uid is not a device")
-        evidence = viable
-        evidence.alreadyAttempted = true
-        expect(DeadInputRescue.decide(evidence) != .switchTo(uid: "usb"),
-               "a take switches at most once")
-        expect(DeadInputRescue.decide(viable, threshold: 2.0) != .switchTo(uid: "usb"),
-               "the threshold is honoured")
+        let blocked: [(String, (inout DeadInputRescue.Evidence) -> Void)] = [
+            ("a USB microphone that is silent is not a lid problem", { $0.deviceIsBuiltIn = false }),
+            ("an open lid keeps the current microphone", { $0.lidClosed = false }),
+            ("a pause shorter than the threshold is not a dead input", { $0.silentSeconds = 0.6 }),
+            ("with nothing else connected the take keeps its microphone", { $0.alternateUID = nil }),
+            ("an empty alternate uid is not a device", { $0.alternateUID = "" }),
+            ("a take switches at most once", { $0.alreadyAttempted = true }),
+        ]
+        for (label, change) in blocked {
+            var evidence = viable
+            change(&evidence)
+            expect(DeadInputRescue.decide(evidence) != .switchTo(uid: "usb"), label)
+        }
+        expect(DeadInputRescue.decide(viable, threshold: 2.0) != .switchTo(uid: "usb"), "the threshold is honoured")
     }
 
     /// V-19: a take whose device disappears moves down the ladder instead of
-    /// ending, and only ends when nothing else can record.
+    /// ending, and only ends when nothing else can record. Recovery is the
+    /// owner's to allow: a meeting writes one file in the first device's
+    /// format, and an instruction with a hole in it must not run, so a take
+    /// that did not opt in ends with a fallback in reach.
     private static func testLostInputRecovery() {
         typealias Ladder = MicrophoneSelection.Ladder
-        func decide(
-            _ lost: String, _ ladder: Ladder, busy: Bool = false, allowed: Bool = true
-        ) -> LostInputRecovery.Decision {
-            LostInputRecovery.decide(
-                lostUID: lost, ladder: ladder,
-                switchInFlight: busy, recoveryAllowed: allowed)
-        }
-
-        expect(
-            decide("airpods", Ladder(
-                systemDefaultUID: "builtin", lastUsedUID: "airpods",
-                connectedUIDs: ["builtin"])) == .switchTo(uid: "builtin"),
-            "a headset that disconnects mid-take hands the take to the new system default")
-        expect(
-            decide("usb", Ladder(
-                chosenUID: "usb", systemDefaultUID: "builtin",
-                connectedUIDs: ["builtin", "airpods"],
-                bluetoothUIDs: ["airpods"])) == .switchTo(uid: "builtin"),
-            "an unplugged chosen microphone falls back mid-take as it would at start")
-        expect(
-            decide("usb", Ladder(
-                chosenUID: "usb", systemDefaultUID: "usb",
-                connectedUIDs: ["usb", "builtin"])) == .switchTo(uid: "builtin"),
-            "a device list that still names the lost microphone never rebinds to it")
-        expect(
-            decide("usb", Ladder(
-                systemDefaultUID: "usb",
-                connectedUIDs: ["airpods", "builtin"],
-                bluetoothUIDs: ["airpods"])) == .switchTo(uid: "builtin"),
-            "with a stale default, the take continues on a wired microphone first")
-        expect(
-            decide("usb", Ladder(chosenUID: "usb", connectedUIDs: [])) == .endTake,
-            "with nothing else connected the take ends and keeps its audio")
-        expect(
-            decide("usb", Ladder(connectedUIDs: ["usb"])) == .endTake,
-            "the lost microphone alone is nothing to continue on")
-        expect(
-            decide("usb", Ladder(
-                excludedUIDs: ["loopback"],
-                connectedUIDs: ["loopback"])) == .endTake,
-            "a take is never moved onto an excluded device")
-        expect(
-            decide("airpods", Ladder(
-                systemDefaultUID: "builtin", connectedUIDs: ["builtin"]),
-                busy: true) == .waitForSwitch,
-            "a running switch is not interrupted by a second one")
-
-        // Recovery is the owner's to allow. A meeting writes one file in the
-        // first device's format, and an instruction with a hole in it must not
-        // run, so a take that did not opt in ends with a fallback in reach.
         let fallbackInReach = Ladder(
-            systemDefaultUID: "builtin", lastUsedUID: "airpods",
-            connectedUIDs: ["builtin", "usb"])
-        expect(
-            decide("airpods", fallbackInReach, allowed: false) == .endTake,
-            "a take that did not opt in is never moved to another microphone")
-        expect(
-            decide("airpods", fallbackInReach, busy: true, allowed: false) == .endTake,
-            "a swap already running does not keep a take alive that may not be moved")
-        expect(
-            decide("airpods", fallbackInReach, allowed: true) == .switchTo(uid: "builtin"),
-            "the same loss continues on the fallback once the owner allows it")
+            systemDefaultUID: "builtin", lastUsedUID: "airpods", connectedUIDs: ["builtin", "usb"])
+        let rows: [(String, String, Ladder, Bool, Bool, LostInputRecovery.Decision)] = [
+            ("a headset that disconnects mid-take hands the take to the new system default", "airpods",
+             Ladder(systemDefaultUID: "builtin", lastUsedUID: "airpods", connectedUIDs: ["builtin"]),
+             false, true, .switchTo(uid: "builtin")),
+            ("an unplugged chosen microphone falls back mid-take as it would at start", "usb",
+             Ladder(chosenUID: "usb", systemDefaultUID: "builtin", connectedUIDs: ["builtin", "airpods"],
+                    bluetoothUIDs: ["airpods"]),
+             false, true, .switchTo(uid: "builtin")),
+            ("a device list that still names the lost microphone never rebinds to it", "usb",
+             Ladder(chosenUID: "usb", systemDefaultUID: "usb", connectedUIDs: ["usb", "builtin"]),
+             false, true, .switchTo(uid: "builtin")),
+            ("with a stale default, the take continues on a wired microphone first", "usb",
+             Ladder(systemDefaultUID: "usb", connectedUIDs: ["airpods", "builtin"], bluetoothUIDs: ["airpods"]),
+             false, true, .switchTo(uid: "builtin")),
+            ("with nothing else connected the take ends and keeps its audio", "usb",
+             Ladder(chosenUID: "usb", connectedUIDs: []), false, true, .endTake),
+            ("the lost microphone alone is nothing to continue on", "usb",
+             Ladder(connectedUIDs: ["usb"]), false, true, .endTake),
+            ("a take is never moved onto an excluded device", "usb",
+             Ladder(excludedUIDs: ["loopback"], connectedUIDs: ["loopback"]), false, true, .endTake),
+            ("a running switch is not interrupted by a second one", "airpods",
+             Ladder(systemDefaultUID: "builtin", connectedUIDs: ["builtin"]), true, true, .waitForSwitch),
+            ("a take that did not opt in is never moved to another microphone", "airpods",
+             fallbackInReach, false, false, .endTake),
+            ("a swap already running does not keep a take alive that may not be moved", "airpods",
+             fallbackInReach, true, false, .endTake),
+            ("the same loss continues on the fallback once the owner allows it", "airpods",
+             fallbackInReach, false, true, .switchTo(uid: "builtin")),
+        ]
+        for (label, lost, ladder, busy, allowed, decision) in rows {
+            expectEqual(LostInputRecovery.decide(
+                lostUID: lost, ladder: ladder, switchInFlight: busy, recoveryAllowed: allowed), decision, label)
+        }
     }
 
     /// The capture's cross-queue state: whether a session exists, the one
     /// swap a take runs at a time, and what a finished swap owes the take.
     private static func testLiveInputState() {
-        typealias Ladder = MicrophoneSelection.Ladder
         var state = LiveInputState()
         expect(!state.isLive(stopping: false), "a capture with no session is not live")
         state.sessionInstalled()
@@ -13030,33 +12701,21 @@ enum Selftest {
         // The replacement leaves while the swap to it is still running, and
         // no notification follows: the swap's end is the only moment left to
         // notice.
+        func afterLosingBuiltIn(_ connected: [String]) -> LostInputRecovery.Decision {
+            LostInputRecovery.decide(
+                lostUID: "builtin", ladder: MicrophoneSelection.Ladder(connectedUIDs: connected),
+                switchInFlight: state.swapInFlight, recoveryAllowed: true)
+        }
         state.sessionInstalled()
         expect(state.beginSwap() && state.swapInFlight, "a take claims its one swap")
         expect(!state.beginSwap(), "a second swap cannot start while the first runs")
-        expect(
-            LostInputRecovery.decide(
-                lostUID: "builtin",
-                ladder: Ladder(connectedUIDs: ["usb"]),
-                switchInFlight: state.swapInFlight,
-                recoveryAllowed: true) == .waitForSwitch,
-            "a disconnect during the swap is answered with wait")
+        expectEqual(afterLosingBuiltIn(["usb"]), .waitForSwitch, "a disconnect during the swap is answered with wait")
         expect(state.endSwap(succeeded: true) == .recheckDevices && !state.swapInFlight,
                "a swap that lands reads the device list again")
-        expect(
-            LostInputRecovery.decide(
-                lostUID: "builtin",
-                ladder: Ladder(connectedUIDs: ["usb"]),
-                switchInFlight: state.swapInFlight,
-                recoveryAllowed: true) == .switchTo(uid: "usb"),
-            "the recheck moves the take off a replacement that already left")
-        expect(
-            LostInputRecovery.decide(
-                lostUID: "builtin",
-                ladder: Ladder(connectedUIDs: []),
-                switchInFlight: state.swapInFlight,
-                recoveryAllowed: true) == .endTake,
-            "with nothing left the recheck ends the take instead of recording silence")
-
+        expectEqual(afterLosingBuiltIn(["usb"]), .switchTo(uid: "usb"),
+                    "the recheck moves the take off a replacement that already left")
+        expectEqual(afterLosingBuiltIn([]), .endTake,
+                    "with nothing left the recheck ends the take instead of recording silence")
         expect(state.beginSwap(), "the next swap can start once the first ended")
         expect(state.endSwap(succeeded: false) == .endTake && !state.swapInFlight,
                "a swap that did not open the new input ends the take")
@@ -13069,10 +12728,8 @@ enum Selftest {
         // refuses a swap before it looks for a device.
         var refusal: Result<MicrophoneDevice, Error>?
         MicrophoneStreamCapture().switchInput(to: "velora.selftest.absent") { refusal = $0 }
-        expect(waitUntil(timeout: 2) { refusal != nil },
-               "a capture with no session answers a swap request")
-        if case .failure(MicrophoneStreamCapture.CaptureError.noDevice)? = refusal {
-        } else {
+        expect(waitUntil { refusal != nil }, "a capture with no session answers a swap request")
+        if case .failure(MicrophoneStreamCapture.CaptureError.noDevice)? = refusal {} else {
             expect(false, "a capture with no session refuses to swap inputs")
         }
     }
@@ -13080,113 +12737,133 @@ enum Selftest {
     /// What a take with no microphone left does, and what the user is told.
     private static func testMicrophoneLossPolicy() {
         typealias Take = MicrophoneLossPolicy.Take
-        expect(MicrophoneLossPolicy.outcome(for: Take()) == .transcribeCaptured,
-               "an ordinary dictation keeps the words spoken before the microphone left")
-        expect(MicrophoneLossPolicy.outcome(for: Take(isVoiceEdit: true)) == .cancel,
-               "half a spoken edit instruction is never applied to the selection")
-        expect(MicrophoneLossPolicy.outcome(for: Take(isAction: true)) == .cancel,
-               "half a spoken command never drives another app")
-        expect(MicrophoneLossPolicy.outcome(for: Take(isAutoSend: true)) == .cancel,
-               "half a message is never sent on its own")
-        expect(MicrophoneLossPolicy.outcome(for: Take(isExternalRequest: true)) == .cancel,
-               "an external request fails instead of returning a truncated transcript")
-
-        expect(TakeEndNotice.microphoneLost(keptWords: true).message
-               == "Microphone disconnected. Kept what you said"
-               && TakeEndNotice.microphoneLost(keptWords: true).symbol == "mic.slash",
-               "a kept take says why it ended")
-        expect(TakeEndNotice.microphoneLost(keptWords: false).message == "Microphone disconnected",
-               "a take with no words does not claim to have kept any")
-        expect(TakeEndNotice.recordingLimit(seconds: 3_600).message
-               == DictationController.recordingLimitMessage(seconds: 3_600),
-               "the recording-limit notice keeps its wording")
-
+        let takes: [(String, Take, MicrophoneLossPolicy.Outcome)] = [
+            ("an ordinary dictation keeps the words spoken before the microphone left", Take(), .transcribeCaptured),
+            ("half a spoken edit instruction is never applied to the selection", Take(isVoiceEdit: true), .cancel),
+            ("half a spoken command never drives another app", Take(isAction: true), .cancel),
+            ("half a message is never sent on its own", Take(isAutoSend: true), .cancel),
+            ("an external request fails instead of returning a truncated transcript",
+             Take(isExternalRequest: true), .cancel),
+        ]
+        for (label, take, outcome) in takes { expectEqual(MicrophoneLossPolicy.outcome(for: take), outcome, label) }
+        let kept = TakeEndNotice.microphoneLost(keptWords: true)
+        expectEqual(kept.message, "Microphone disconnected. Kept what you said", "a kept take says why it ended")
+        expectEqual(kept.symbol, "mic.slash", "a kept take's notice shows a crossed-out microphone")
+        expectEqual(TakeEndNotice.microphoneLost(keptWords: false).message, "Microphone disconnected",
+                    "a take with no words does not claim to have kept any")
+        expectEqual(TakeEndNotice.recordingLimit(seconds: 3_600).message,
+                    DictationController.recordingLimitMessage(seconds: 3_600),
+                    "the recording-limit notice keeps its wording")
         expect(NoticeDismissal.state(takeStillRecording: true) == .listening,
                "a notice shown during a take hands the HUD back to the recorder")
         expect(NoticeDismissal.state(takeStillRecording: false) == .hidden(.success),
                "a notice shown after a take hides as before")
     }
 
+    /// 100 ms of 16 kHz mono PCM at a constant level: enough for a fake
+    /// capture session to count as delivering audio.
+    private static func micPCM(frames: Int = 1_600, value: Float = 0.1) -> AVAudioPCMBuffer {
+        let format = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: 16_000, channels: 1, interleaved: false)!
+        let buffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: AVAudioFrameCount(frames))!
+        buffer.frameLength = AVAudioFrameCount(frames)
+        for index in 0..<frames { buffer.floatChannelData![0][index] = value }
+        return buffer
+    }
+
+    /// A DictationController on fake capture, an engine sink that records
+    /// every command, and a scratch History: the microphone-loss tests' rig.
+    private final class MicLossRig {
+        let source = FakeMicrophoneSource()
+        let hud = HUDPanel(pillEnabled: { false })
+        let history = HistoryStore(url: Selftest.scratchFile("mic-loss", "history.sqlite3"))
+        let fixture = DictionaryRepositoryFixture()
+        var commands: [[String: Any]] = []
+        private(set) lazy var controller = DictationController(
+            supervisor: EngineSupervisor.forSelftest(
+                commandSink: { [weak self] in self?.commands.append($0) },
+                readyOverride: { true }, restartSink: {}),
+            contextTracker: AppContextTracker(), hud: hud, history: history, sounds: SoundPlayer(cues: []),
+            dictionary: Selftest.makeSyncRepository(fixture),
+            pasteboard: NSPasteboard(name: NSPasteboard.Name("com.velora.selftest.micloss.\(UUID().uuidString)")),
+            capture: AudioCapture(source: source, scheduleStartupCheck: { _, _ in }),
+            mediaPlayback: MediaPlaybackCoordinator(
+                snapshot: { .init(processes: [], playing: []) }, postToggle: { false }, schedule: { _, _ in }),
+            audioMuffle: UnavailableAudioMuffleController(),
+            micAuthorized: { true }, secureInputActive: { false }, recordingLimit: { 3_600 })
+
+        deinit { fixture.remove() }
+
+        func names(_ session: String) -> [String] {
+            commands.filter { $0["session"] as? String == session }.compactMap { $0["cmd"] as? String }
+        }
+        var lastStarted: String {
+            commands.last { $0["cmd"] as? String == "start" }?["session"] as? String ?? ""
+        }
+        var isRecording: Bool {
+            if case .recording = controller.phase { return true }
+            return false
+        }
+        var notice: String? {
+            if case .notice(_, let message) = hud.model.state { return message }
+            return nil
+        }
+        /// Starts a take through `begin`, brings it to recording, and returns
+        /// its index in `source.starts`.
+        func record(_ label: String, _ begin: () -> Void) -> Int? {
+            let index = source.starts.count
+            begin()
+            guard source.starts.count == index + 1 else {
+                Selftest.expect(false, "\(label) starts fake capture")
+                return nil
+            }
+            source.starts[index].completion(.success(()))
+            source.starts[index].onBuffer(Selftest.micPCM())
+            guard Selftest.waitUntil(timeout: 2, { self.isRecording }) else {
+                Selftest.expect(false, "\(label) is recording")
+                return nil
+            }
+            return index
+        }
+        func final(_ session: String, _ text: String, raw: String) {
+            controller.handleEngineEvent(.final(
+                session: session, text: text, raw: raw, mode: nil, cleanupMs: nil, cleanupWallMs: nil,
+                cleanupApplied: false, totalMs: nil, audio: nil,
+                autoStopped: false, failedWindowCount: 0, failedWindowS: 0))
+        }
+    }
+
     /// V-19 end to end at the controller: the capture source reports its
     /// microphone gone, and the take is transcribed instead of cancelled.
     private static func testMicrophoneLossKeepsCapturedTake() {
-        let directory = FileManager.default.temporaryDirectory
-            .appendingPathComponent("velora-mic-loss-\(UUID().uuidString)")
-        try! FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
-        defer { try? FileManager.default.removeItem(at: directory) }
-        let fixture = DictionaryRepositoryFixture()
-        defer { fixture.remove() }
-        let source = FakeMicrophoneSource()
-        let capture = AudioCapture(source: source, scheduleStartupCheck: { _, _ in })
-        let playback = MediaPlaybackCoordinator(
-            snapshot: { .init(processes: [], playing: []) },
-            postToggle: { false }, schedule: { _, _ in })
-        var commands: [[String: Any]] = []
-        let supervisor = EngineSupervisor.forSelftest(
-            commandSink: { commands.append($0) },
-            readyOverride: { true }, restartSink: {})
-        let history = HistoryStore(url: directory.appendingPathComponent("history.sqlite3"))
-        let pasteboard = NSPasteboard(name: NSPasteboard.Name(
-            "com.velora.selftest.micloss.\(UUID().uuidString)"))
-        let hud = HUDPanel(pillEnabled: { false })
-        let controller = DictationController(
-            supervisor: supervisor, contextTracker: AppContextTracker(), hud: hud,
-            history: history, sounds: SoundPlayer(cues: []),
-            dictionary: makeSyncRepository(fixture), pasteboard: pasteboard,
-            capture: capture, mediaPlayback: playback,
-            audioMuffle: UnavailableAudioMuffleController(),
-            micAuthorized: { true }, secureInputActive: { false },
-            recordingLimit: { 3_600 })
-        let format = AVAudioFormat(
-            commonFormat: .pcmFormatFloat32, sampleRate: 16_000,
-            channels: 1, interleaved: false)!
-        let buffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: 1600)!
-        buffer.frameLength = 1600
-        for index in 0..<1600 { buffer.floatChannelData![0][index] = 0.1 }
-
-        func commandNames(for session: String) -> [String] {
-            commands.filter { $0["session"] as? String == session }
-                .compactMap { $0["cmd"] as? String }
-        }
-
-        controller.toggleFromHome()
+        let rig = MicLossRig()
+        let source = rig.source
+        rig.controller.toggleFromHome()
         guard source.starts.count == 1 else {
-            expect(false, "a take starts fake capture before its microphone can be lost")
-            return
+            return expect(false, "a take starts fake capture before its microphone can be lost")
         }
         source.starts[0].completion(.success(()))
-        source.starts[0].onBuffer(buffer)
-        expect(waitUntil(timeout: 2) { controller.phase == .recording(locked: true) },
+        source.starts[0].onBuffer(micPCM())
+        expect(waitUntil { rig.controller.phase == .recording(locked: true) },
                "the take is recording before its microphone disappears")
-        let session = commands.last { $0["cmd"] as? String == "start" }?["session"] as? String ?? ""
-
+        let session = rig.lastStarted
         source.starts[0].onFailure("The selected microphone disconnected")
-        expect(controller.phase == .transcribing && source.stops.count == 1,
+        expect(rig.controller.phase == .transcribing && source.stops.count == 1,
                "a lost microphone ends the recording and finalizes the take")
         if source.stops.count == 1 { source.stops[0]() }
-        expect(waitUntil(timeout: 2) { commandNames(for: session).last == "stop" },
+        expect(waitUntil { rig.names(session).last == "stop" },
                "the audio captured before the loss is sent for transcription")
-        expect(!commandNames(for: session).contains("cancel"),
-               "a lost microphone does not cancel an ordinary dictation")
-        controller.handleEngineEvent(.final(
-            session: session, text: "Kept words", raw: "Kept words",
-            mode: nil, cleanupMs: nil, cleanupWallMs: nil,
-            cleanupApplied: false, totalMs: nil, audio: nil,
-            autoStopped: false, failedWindowCount: 0, failedWindowS: 0))
-        expect(waitUntil(timeout: 2) {
-            history.recent(limit: 1).first?.sessionID == session
-        }, "the words spoken before the microphone left reach History")
+        expect(!rig.names(session).contains("cancel"), "a lost microphone does not cancel an ordinary dictation")
+        rig.final(session, "Kept words", raw: "Kept words")
+        expect(waitUntil { rig.history.recent(limit: 1).first?.sessionID == session },
+               "the words spoken before the microphone left reach History")
 
         // A microphone that fails before the take is recording still fails the
         // start: there is nothing captured to keep.
-        controller.toggleFromHome()
-        guard source.starts.count == 2 else {
-            expect(false, "a second take starts fake capture")
-            return
-        }
-        let starting = commands.last { $0["cmd"] as? String == "start" }?["session"] as? String ?? ""
+        rig.controller.toggleFromHome()
+        guard source.starts.count == 2 else { return expect(false, "a second take starts fake capture") }
+        let starting = rig.lastStarted
         source.starts[1].onFailure("Microphone capture was interrupted")
-        expect(controller.phase == .idle && commandNames(for: starting).last == "cancel",
+        expect(rig.controller.phase == .idle && rig.names(starting).last == "cancel",
                "a microphone lost before recording starts still cancels the start")
     }
 
@@ -13197,97 +12874,24 @@ enum Selftest {
                "a take the user stopped may run a spoken command")
         expect(!MicrophoneLossPolicy.commandMayExecute(takeEndedByLoss: true),
                "a take its microphone cut short never runs one")
-
-        let directory = FileManager.default.temporaryDirectory
-            .appendingPathComponent("velora-mic-loss-gates-\(UUID().uuidString)")
-        try! FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
-        defer { try? FileManager.default.removeItem(at: directory) }
-        let fixture = DictionaryRepositoryFixture()
-        defer { fixture.remove() }
-        let source = FakeMicrophoneSource()
-        let capture = AudioCapture(source: source, scheduleStartupCheck: { _, _ in })
-        let playback = MediaPlaybackCoordinator(
-            snapshot: { .init(processes: [], playing: []) },
-            postToggle: { false }, schedule: { _, _ in })
-        var commands: [[String: Any]] = []
-        let supervisor = EngineSupervisor.forSelftest(
-            commandSink: { commands.append($0) },
-            readyOverride: { true }, restartSink: {})
-        let history = HistoryStore(url: directory.appendingPathComponent("history.sqlite3"))
-        let pasteboard = NSPasteboard(name: NSPasteboard.Name(
-            "com.velora.selftest.miclossgates.\(UUID().uuidString)"))
-        let hud = HUDPanel(pillEnabled: { false })
-        let controller = DictationController(
-            supervisor: supervisor, contextTracker: AppContextTracker(), hud: hud,
-            history: history, sounds: SoundPlayer(cues: []),
-            dictionary: makeSyncRepository(fixture), pasteboard: pasteboard,
-            capture: capture, mediaPlayback: playback,
-            audioMuffle: UnavailableAudioMuffleController(),
-            micAuthorized: { true }, secureInputActive: { false },
-            recordingLimit: { 3_600 })
-        let format = AVAudioFormat(
-            commonFormat: .pcmFormatFloat32, sampleRate: 16_000,
-            channels: 1, interleaved: false)!
-        let buffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: 1600)!
-        buffer.frameLength = 1600
-        for index in 0..<1600 { buffer.floatChannelData![0][index] = 0.1 }
-
+        let rig = MicLossRig()
+        let (controller, source) = (rig.controller, rig.source)
         // A spoken command needs a take that may type and the setting on.
         let config = AppConfig.shared
-        let savedCommands = config.voiceCommands
-        let savedDelivery = config.dictationDelivery
+        let (savedCommands, savedDelivery) = (config.voiceCommands, config.dictationDelivery)
         config.voiceCommands = true
         config.dictationDelivery = .pasteAndKeep
         defer {
             config.voiceCommands = savedCommands
             config.dictationDelivery = savedDelivery
         }
-
-        func commandNames(for session: String) -> [String] {
-            commands.filter { $0["session"] as? String == session }
-                .compactMap { $0["cmd"] as? String }
-        }
-        func lastStartedSession() -> String {
-            commands.last { $0["cmd"] as? String == "start" }?["session"] as? String ?? ""
-        }
-        func isRecording() -> Bool {
-            if case .recording = controller.phase { return true }
-            return false
-        }
-        /// Starts a take through `begin` and brings it to recording.
-        func record(_ label: String, _ begin: () -> Void) -> Int? {
-            let index = source.starts.count
-            begin()
-            guard source.starts.count == index + 1 else {
-                expect(false, "\(label) starts fake capture")
-                return nil
-            }
-            source.starts[index].completion(.success(()))
-            source.starts[index].onBuffer(buffer)
-            guard waitUntil(timeout: 2, isRecording) else {
-                expect(false, "\(label) is recording")
-                return nil
-            }
-            return index
-        }
-        func scratchThat(_ session: String) {
-            controller.handleEngineEvent(.final(
-                session: session, text: "Scratch that.", raw: "scratch that",
-                mode: nil, cleanupMs: nil, cleanupWallMs: nil,
-                cleanupApplied: false, totalMs: nil, audio: nil,
-                autoStopped: false, failedWindowCount: 0, failedWindowS: 0))
-        }
-        func notice() -> String? {
-            if case .notice(_, let message) = hud.model.state { return message }
-            return nil
-        }
         let skipped = "Microphone disconnected. Command skipped"
 
         // Ordinary dictation: capture may continue on another microphone, and
         // when it cannot, the kept take's final runs no command. "Scratch
         // that" with nothing inserted presses no key even where it does run.
-        guard let lost = record("an ordinary take", { controller.toggleFromMenu() }) else { return }
-        let lostSession = lastStartedSession()
+        guard let lost = rig.record("an ordinary take", { controller.toggleFromMenu() }) else { return }
+        let lostSession = rig.lastStarted
         expect(source.starts[lost].recoversLostInput(),
                "an ordinary dictation lets capture continue on another microphone")
         let stopsBeforeLoss = source.stops.count
@@ -13295,191 +12899,125 @@ enum Selftest {
         expect(controller.phase == .transcribing && source.stops.count == stopsBeforeLoss + 1,
                "the ordinary take is kept when no microphone can continue it")
         if source.stops.count > stopsBeforeLoss { source.stops[stopsBeforeLoss]() }
-        scratchThat(lostSession)
-        expect(controller.phase == .idle && notice() == skipped,
+        rig.final(lostSession, "Scratch that.", raw: "scratch that")
+        expect(controller.phase == .idle && rig.notice == skipped,
                "a take cut short by its microphone reports a spoken command and does not run it")
-        expect(!history.recent(limit: 10).contains { $0.sessionID == lostSession },
+        expect(!rig.history.recent(limit: 10).contains { $0.sessionID == lostSession },
                "the skipped command's words are not kept as dictation")
-        expect(!waitUntil(timeout: 1.3) { notice().map { $0 != skipped } ?? false },
+        // The take-end notice would show a second after the take ends.
+        expect(!waitUntil(timeout: 1.3) { rig.notice.map { $0 != skipped } ?? false },
                "the skipped command is not followed by a notice that words were kept")
 
         // The same words on a take the user stopped are still a command: the
         // skip belongs to the microphone loss, not to the phrase.
-        guard record("a stopped take", { controller.toggleFromMenu() }) != nil else { return }
-        let stoppedSession = lastStartedSession()
+        guard rig.record("a stopped take", { controller.toggleFromMenu() }) != nil else { return }
+        let stoppedSession = rig.lastStarted
         let stopsBeforeStop = source.stops.count
         controller.toggleFromMenu()
         if source.stops.count > stopsBeforeStop { source.stops[stopsBeforeStop]() }
-        scratchThat(stoppedSession)
-        expect(controller.phase == .idle && notice() != skipped,
+        rig.final(stoppedSession, "Scratch that.", raw: "scratch that")
+        expect(controller.phase == .idle && rig.notice != skipped,
                "a take the user stopped still treats the same words as a command")
 
         // Dictate & Send delivers on its own, so half a message must not be
         // spliced from two microphones: capture is told to report the loss,
         // and the loss cancels the take.
-        guard let sending = record("a Dictate & Send take", {
-            controller.secondaryHotkeyDown(.dictateAndSend)
-        }) else { return }
-        let sendingSession = lastStartedSession()
+        guard let sending = rig.record("a Dictate & Send take", { controller.secondaryHotkeyDown(.dictateAndSend) })
+        else { return }
+        let sendingSession = rig.lastStarted
         expect(!source.starts[sending].recoversLostInput(),
                "an auto-send take is never moved to another microphone mid-message")
         source.starts[sending].onFailure("The selected microphone disconnected")
-        expect(commandNames(for: sendingSession).last == "cancel" && !isRecording(),
+        expect(rig.names(sendingSession).last == "cancel" && !rig.isRecording,
                "an auto-send take whose microphone disappears is cancelled")
     }
 
-    /// The three machine-local microphone preferences survive a reload and drop
+    /// The machine-local microphone preferences survive a reload and drop
     /// junk, while a chosen microphone that is unplugged is not forgotten.
     private static func testMicrophonePreferencePersistence() {
-        let suite = "velora.selftest.mic.preferences"
-        let defaults = UserDefaults(suiteName: suite)!
-        defaults.removePersistentDomain(forName: suite)
+        let defaults = scratchDefaults("mic-preferences")
         defaults.set("usb", forKey: "velora.inputDeviceUID")
         defaults.set("airpods", forKey: "velora.inputDeviceLastUID")
         let loaded = AppConfig.migratedLocalSettings(defaults: defaults)
-        expect(loaded.inputDeviceUid == "usb"
-               && loaded.inputDeviceLastUid == "airpods",
+        expect(loaded.inputDeviceUid == "usb" && loaded.inputDeviceLastUid == "airpods",
                "the chosen and last-used microphones round-trip")
-        expect(loaded.inputDeviceRecentUids.isEmpty
-               && loaded.excludedInputDeviceUids.isEmpty,
+        expect(loaded.inputDeviceRecentUids.isEmpty && loaded.excludedInputDeviceUids.isEmpty,
                "absent microphone lists load as empty rather than nil")
         defaults.set(" \n", forKey: "velora.inputDeviceLastUID")
-        expect(AppConfig.migratedLocalSettings(defaults: defaults).inputDeviceLastUid == nil,
-               "a blank last-used uid is discarded")
-        defaults.removePersistentDomain(forName: suite)
+        defaults.set(["", "  ", "usb", "usb"], forKey: "velora.excludedInputDeviceUIDs")
+        defaults.set(["a", "b", "c", "d", "e", "f", "g"], forKey: "velora.inputDeviceRecentUIDs")
+        let cleaned = AppConfig.migratedLocalSettings(defaults: defaults)
+        expect(cleaned.inputDeviceLastUid == nil, "a blank last-used uid is discarded")
+        expect(cleaned.excludedInputDeviceUids == ["usb"], "blank and duplicate exclusions are dropped when settings load")
+        expect(cleaned.inputDeviceRecentUids == ["a", "b", "c", "d", "e"], "the recent-choice list is capped on load")
     }
 
     private static func testMeetingSystemAudioFrameMath() {
-        expect(
-            SystemAudioFrameMath.frames(byteCount: 4_096, bytesPerFrame: 8) == 512,
-            "system-audio IO derives frames from the tap stream format")
-        expect(
-            SystemAudioFrameMath.frames(byteCount: 4_096, bytesPerFrame: 0) == 0,
-            "system-audio IO rejects an unusable zero-byte frame format")
+        expect(SystemAudioFrameMath.frames(byteCount: 4_096, bytesPerFrame: 8) == 512,
+               "system-audio IO derives frames from the tap stream format")
+        expect(SystemAudioFrameMath.frames(byteCount: 4_096, bytesPerFrame: 0) == 0,
+               "system-audio IO rejects an unusable zero-byte frame format")
     }
 
     private static func testMeetingSystemAudioFileWriter() {
         guard #available(macOS 14.2, *) else { return }
-        let url = FileManager.default.temporaryDirectory
-            .appendingPathComponent("velora-system-writer-\(UUID().uuidString).caf")
-        let rejectedURL = FileManager.default.temporaryDirectory
-            .appendingPathComponent("velora-system-writer-reject-\(UUID().uuidString).caf")
-        let contendedURL = FileManager.default.temporaryDirectory
-            .appendingPathComponent("velora-system-writer-contended-\(UUID().uuidString).caf")
-        let interleavedURL = FileManager.default.temporaryDirectory
-            .appendingPathComponent("velora-system-writer-interleaved-\(UUID().uuidString).caf")
-        defer {
-            try? FileManager.default.removeItem(at: url)
-            try? FileManager.default.removeItem(at: rejectedURL)
-            try? FileManager.default.removeItem(at: contendedURL)
-            try? FileManager.default.removeItem(at: interleavedURL)
-        }
-        guard let format = AVAudioFormat(
-            commonFormat: .pcmFormatFloat32,
-            sampleRate: 48_000,
-            channels: 2,
-            interleaved: false),
-              let buffer = AVAudioPCMBuffer(
-                pcmFormat: format, frameCapacity: 512)
-        else {
-            expect(false, "system-audio writer test creates PCM fixtures")
-            return
-        }
+        let directory = scratchDirectory("system-writer")
+        let format = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: 48_000, channels: 2, interleaved: false)!
+        let buffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: 512)!
         buffer.frameLength = 512
-        for channel in 0..<Int(format.channelCount) {
-            guard let samples = buffer.floatChannelData?[channel] else { continue }
-            for frame in 0..<Int(buffer.frameLength) { samples[frame] = 0.05 }
-        }
+        for channel in 0..<2 { for frame in 0..<512 { buffer.floatChannelData![channel][frame] = 0.05 } }
 
         let lock = NSLock()
         var writtenFrames = 0
         var failure: String?
         do {
+            let url = directory.appendingPathComponent("full.caf")
             let writer = try SystemAudioFileWriter(
                 url: url, format: format,
-                onWritten: { frames in
-                    lock.lock(); writtenFrames += Int(frames); lock.unlock()
-                },
-                onFailure: { message in
-                    lock.lock(); failure = message; lock.unlock()
-                })
-            let accepted = writer.enqueue(
-                buffer.audioBufferList,
-                frames: UInt32(buffer.frameLength))
+                onWritten: { frames in lock.withLock { writtenFrames += Int(frames) } },
+                onFailure: { message in lock.withLock { failure = message } })
+            let accepted = writer.enqueue(buffer.audioBufferList, frames: buffer.frameLength)
             writer.finish()
             let saved = try AVAudioFile(forReading: url)
-            lock.lock()
-            let callbackFrames = writtenFrames
-            let callbackFailure = failure
-            lock.unlock()
-            expect(
-                accepted && callbackFailure == nil
-                    && callbackFrames == 512 && saved.length == 512,
-                "system audio is copied off the realtime callback and fully flushed")
-        } catch {
-            expect(false, "system-audio writer saves a CAF: \(error.localizedDescription)")
-        }
-        if let interleavedFormat = AVAudioFormat(
-            commonFormat: .pcmFormatFloat32,
-            sampleRate: 48_000,
-            channels: 2,
-            interleaved: true),
-           let interleavedBuffer = AVAudioPCMBuffer(
-            pcmFormat: interleavedFormat, frameCapacity: 256) {
-            interleavedBuffer.frameLength = 256
-            do {
-                let writer = try SystemAudioFileWriter(
-                    url: interleavedURL, format: interleavedFormat)
-                let accepted = writer.enqueue(
-                    interleavedBuffer.audioBufferList,
-                    frames: UInt32(interleavedBuffer.frameLength))
-                writer.finish()
-                let saved = try AVAudioFile(forReading: interleavedURL)
-                expect(accepted && saved.length == 256,
-                       "system-audio writer accepts the live tap's interleaved LPCM layout")
-            } catch {
-                expect(false,
-                       "interleaved system-audio writer saves a CAF: \(error.localizedDescription)")
-            }
-        } else {
-            expect(false, "interleaved system-audio writer fixtures initialize")
-        }
+            let (frames, callbackFailure) = lock.withLock { (writtenFrames, failure) }
+            expect(accepted && callbackFailure == nil && frames == 512 && saved.length == 512,
+                   "system audio is copied off the realtime callback and fully flushed")
+        } catch { expect(false, "system-audio writer saves a CAF: \(error.localizedDescription)") }
+        do {
+            let url = directory.appendingPathComponent("interleaved.caf")
+            let interleaved = AVAudioFormat(
+                commonFormat: .pcmFormatFloat32, sampleRate: 48_000, channels: 2, interleaved: true)!
+            let tap = AVAudioPCMBuffer(pcmFormat: interleaved, frameCapacity: 256)!
+            tap.frameLength = 256
+            let writer = try SystemAudioFileWriter(url: url, format: interleaved)
+            let accepted = writer.enqueue(tap.audioBufferList, frames: tap.frameLength)
+            writer.finish()
+            let saved = try AVAudioFile(forReading: url)
+            expect(accepted && saved.length == 256,
+                   "system-audio writer accepts the live tap's interleaved LPCM layout")
+        } catch { expect(false, "interleaved system-audio writer saves a CAF: \(error.localizedDescription)") }
         do {
             var rejection: String?
             let writer = try SystemAudioFileWriter(
-                url: rejectedURL, format: format,
-                maxPendingBuffers: 1, maxPendingBytes: 1_024,
-                bufferFrameCapacity: 128,
+                url: directory.appendingPathComponent("rejected.caf"), format: format,
+                maxPendingBuffers: 1, maxPendingBytes: 1_024, bufferFrameCapacity: 128,
                 onFailure: { rejection = $0 })
-            let accepted = writer.enqueue(
-                buffer.audioBufferList,
-                frames: UInt32(buffer.frameLength))
+            let accepted = writer.enqueue(buffer.audioBufferList, frames: buffer.frameLength)
             writer.finish()
-            expect(!accepted && rejection != nil,
-                   "system-audio writer fails closed at its byte bound")
-        } catch {
-            expect(false, "bounded system-audio writer initializes: \(error.localizedDescription)")
-        }
+            expect(!accepted && rejection != nil, "system-audio writer fails closed at its byte bound")
+        } catch { expect(false, "bounded system-audio writer initializes: \(error.localizedDescription)") }
         do {
             let callbackReturned = DispatchSemaphore(value: 0)
-            let callbackResultLock = NSLock()
+            let resultLock = NSLock()
             var callbackAccepted: Bool?
             var contentionFailure: String?
             let writer = try SystemAudioFileWriter(
-                url: contendedURL, format: format,
-                onFailure: { message in
-                    callbackResultLock.lock()
-                    contentionFailure = message
-                    callbackResultLock.unlock()
-                })
+                url: directory.appendingPathComponent("contended.caf"), format: format,
+                onFailure: { message in resultLock.withLock { contentionFailure = message } })
             writer.withStateLockForSelftest {
                 DispatchQueue.global(qos: .userInitiated).async {
-                    let accepted = writer.enqueue(
-                        buffer.audioBufferList,
-                        frames: UInt32(buffer.frameLength))
-                    callbackResultLock.lock()
-                    callbackAccepted = accepted
-                    callbackResultLock.unlock()
+                    let accepted = writer.enqueue(buffer.audioBufferList, frames: buffer.frameLength)
+                    resultLock.withLock { callbackAccepted = accepted }
                     callbackReturned.signal()
                 }
                 _ = callbackReturned.wait(timeout: .now() + 1)
@@ -13487,22 +13025,20 @@ enum Selftest {
             // Reproduce the teardown race immediately after the realtime
             // callback loses its nonblocking state-lock acquisition.
             writer.finish()
-            callbackResultLock.lock()
-            let accepted = callbackAccepted
-            let reportedFailure = contentionFailure
-            callbackResultLock.unlock()
-            expect(accepted == false
-                   && reportedFailure == "computer-audio disk writer could not keep up",
+            let (accepted, reported) = resultLock.withLock { (callbackAccepted, contentionFailure) }
+            expect(accepted == false && reported == "computer-audio disk writer could not keep up",
                    "lock contention remains a durable failure across immediate finish")
-        } catch {
-            expect(false, "contended system-audio writer initializes: \(error.localizedDescription)")
-        }
+        } catch { expect(false, "contended system-audio writer initializes: \(error.localizedDescription)") }
     }
 
     /// Explicit opt-in integration probe for the signed app. It listens only
     /// long enough to prove buffers arrive, retains no microphone audio, and is
     /// excluded from ordinary/CI selftests because it needs the user's TCC grant.
     private static func testLiveMicrophoneCapture() {
+        func detail(_ result: Result<Void, Error>?) -> String {
+            if case .failure(let error)? = result { return error.localizedDescription }
+            return "timed out"
+        }
         let source = MicrophoneStreamCapture()
         let sourceLock = NSLock()
         var rawFrames = 0
@@ -13510,110 +13046,66 @@ enum Selftest {
         var sourceStart: Result<Void, Error>?
         source.start(
             persistedUID: AppConfig.shared.inputDeviceUID,
-            onBuffer: { buffer in
-                sourceLock.lock(); rawFrames += Int(buffer.frameLength); sourceLock.unlock()
-            },
-            onFailure: { message in
-                sourceLock.lock(); sourceFailure = message; sourceLock.unlock()
-            },
+            onBuffer: { buffer in sourceLock.withLock { rawFrames += Int(buffer.frameLength) } },
+            onFailure: { message in sourceLock.withLock { sourceFailure = message } },
             completion: { sourceStart = $0 })
         _ = waitUntil(timeout: 3) { sourceStart != nil }
         if case .success = sourceStart {
-            _ = waitUntil(timeout: 3) {
-                sourceLock.lock(); defer { sourceLock.unlock() }
-                return rawFrames > 0 || sourceFailure != nil
-            }
+            _ = waitUntil(timeout: 3) { sourceLock.withLock { rawFrames > 0 || sourceFailure != nil } }
             var stopped = false
             source.stop { stopped = true }
             _ = waitUntil(timeout: 3) { stopped }
-            sourceLock.lock()
-            let receivedRaw = rawFrames
-            let rawFailure = sourceFailure
-            sourceLock.unlock()
+            let (receivedRaw, rawFailure) = sourceLock.withLock { (rawFrames, sourceFailure) }
             expect(receivedRaw > 0,
-                   "direct selected-microphone source receives PCM"
-                       + (rawFailure.map { ": \($0)" } ?? ""))
+                   "direct selected-microphone source receives PCM" + (rawFailure.map { ": \($0)" } ?? ""))
         } else {
             source.stop()
-            let detail: String
-            if case .failure(let error) = sourceStart {
-                detail = error.localizedDescription
-            } else {
-                detail = "timed out"
-            }
-            expect(false, "direct selected-microphone source starts: \(detail)")
+            expect(false, "direct selected-microphone source starts: \(detail(sourceStart))")
         }
 
         let capture = AudioCapture()
         let lock = NSLock()
         var byteCount = 0
         var captureFailure: String?
-        capture.onDeviceLost = { message in
-            lock.lock(); captureFailure = message; lock.unlock()
-        }
+        capture.onDeviceLost = { message in lock.withLock { captureFailure = message } }
         var captureStart: Result<Void, Error>?
-        capture.start(onChunk: { data in
-                lock.lock(); byteCount += data.count; lock.unlock()
-            }, onLevel: { _ in }, completion: { captureStart = $0 })
+        capture.start(onChunk: { data in lock.withLock { byteCount += data.count } },
+                      onLevel: { _ in }, completion: { captureStart = $0 })
         _ = waitUntil(timeout: 3) { captureStart != nil }
         if case .success = captureStart {
-            _ = waitUntil(timeout: 3) {
-                lock.lock(); defer { lock.unlock() }
-                return byteCount > 0
-            }
+            _ = waitUntil(timeout: 3) { lock.withLock { byteCount > 0 } }
             var stopped = false
             capture.stop { stopped = true }
             _ = waitUntil(timeout: 3) { stopped }
-            lock.lock()
-            let captured = byteCount
-            let convertedFailure = captureFailure
-            lock.unlock()
-            expect(captured > 0,
-                   "live microphone probe receives 16 kHz PCM from the selected/AirPods route"
-                       + (convertedFailure.map { ": \($0)" } ?? ""))
+            let (captured, convertedFailure) = lock.withLock { (byteCount, captureFailure) }
+            expect(captured > 0, "live microphone probe receives 16 kHz PCM from the selected/AirPods route"
+                   + (convertedFailure.map { ": \($0)" } ?? ""))
         } else {
             capture.stop()
-            let detail: String
-            if case .failure(let error) = captureStart {
-                detail = error.localizedDescription
-            } else {
-                detail = "timed out"
-            }
-            expect(false, "live microphone probe starts: \(detail)")
+            expect(false, "live microphone probe starts: \(detail(captureStart))")
         }
     }
 
     /// Plays one stock macOS sound from a child process and records it through
-    /// the audio-only Core Audio tap. The temporary CAF is deleted immediately.
+    /// the audio-only Core Audio tap into a scratch CAF.
     private static func testLiveSystemAudioCapture() {
         guard #available(macOS 14.2, *) else { return }
-        let directory = FileManager.default.temporaryDirectory
-            .appendingPathComponent("velora-system-audio-probe-\(UUID().uuidString)",
-                                    isDirectory: true)
-        try? FileManager.default.createDirectory(
-            at: directory, withIntermediateDirectories: true)
-        defer { try? FileManager.default.removeItem(at: directory) }
-        let url = directory.appendingPathComponent("probe.caf")
+        let url = scratchFile("system-audio-probe", "probe.caf")
         let capture = CoreAudioSystemAudioCapture()
         let lock = NSLock()
         var frames = 0
-        capture.onFrames = { count in
-            lock.lock(); frames += count; lock.unlock()
-        }
+        capture.onFrames = { count in lock.withLock { frames += count } }
         do {
             try capture.start(to: url)
             let player = Process()
             player.executableURL = URL(fileURLWithPath: "/usr/bin/afplay")
             player.arguments = ["/System/Library/Sounds/Glass.aiff"]
             try player.run()
-            _ = waitUntil(timeout: 4) {
-                lock.lock(); defer { lock.unlock() }
-                return frames > 0
-            }
+            _ = waitUntil(timeout: 4) { lock.withLock { frames > 0 } }
             player.waitUntilExit()
             let hadFrames = capture.stop()
             let audio = try? AVAudioFile(forReading: url)
-            lock.lock(); let callbackFrames = frames; lock.unlock()
+            let callbackFrames = lock.withLock { frames }
             expect(hadFrames && callbackFrames > 0 && (audio?.length ?? 0) > 0,
                    "audio-only Core Audio tap records synthetic computer audio into CAF")
         } catch {
@@ -13627,14 +13119,12 @@ enum Selftest {
     /// deletes its private meeting directory immediately after inspection.
     private static func testLiveMeetingCapture() {
         let meetingID = "selftest-\(UUID().uuidString)"
-        let directory = AppConfig.meetingsDirectory
-            .appendingPathComponent(meetingID, isDirectory: true)
+        let directory = AppConfig.meetingsDirectory.appendingPathComponent(meetingID, isDirectory: true)
         defer { try? FileManager.default.removeItem(at: directory) }
         let capture = MeetingAudioCapture()
         var startResult: Result<MeetingCaptureStart, MeetingCaptureError>?
         capture.start(meetingID: meetingID) { startResult = $0 }
         _ = waitUntil(timeout: 7) { startResult != nil }
-
         guard case .success(let start) = startResult else {
             if case .failure(let error) = startResult {
                 expect(false, "live meeting capture becomes ready: \(error.localizedDescription)")
@@ -13644,7 +13134,6 @@ enum Selftest {
             capture.stop(cancelled: true) { _ in }
             return
         }
-
         var files: MeetingCaptureFiles?
         var stopFinished = false
         capture.stop(cancelled: false) {
@@ -13652,19 +13141,13 @@ enum Selftest {
             stopFinished = true
         }
         _ = waitUntil(timeout: 5) { stopFinished }
-        let micURL = directory.appendingPathComponent("me.caf")
-        let systemURL = directory.appendingPathComponent("them.caf")
-        let micAudio = try? AVAudioFile(forReading: micURL)
-        let systemAudio = try? AVAudioFile(forReading: systemURL)
-        expect(
-            files?.micRelativePath == "\(meetingID)/me.caf"
-                && (micAudio?.length ?? 0) > 0,
-            "live meeting flow writes a readable nonempty selected-microphone track")
+        let micAudio = try? AVAudioFile(forReading: directory.appendingPathComponent("me.caf"))
+        let systemAudio = try? AVAudioFile(forReading: directory.appendingPathComponent("them.caf"))
+        expect(files?.micRelativePath == "\(meetingID)/me.caf" && (micAudio?.length ?? 0) > 0,
+               "live meeting flow writes a readable nonempty selected-microphone track")
         if start.systemAudio {
-            expect(
-                files?.systemRelativePath == "\(meetingID)/them.caf"
-                    && (systemAudio?.length ?? 0) > 0,
-                "live meeting flow writes a readable nonempty computer-audio track")
+            expect(files?.systemRelativePath == "\(meetingID)/them.caf" && (systemAudio?.length ?? 0) > 0,
+                   "live meeting flow writes a readable nonempty computer-audio track")
         }
     }
 
@@ -13698,54 +13181,57 @@ enum Selftest {
         }
     }
 
+    /// Starts `capture` on the next fake session, delivers `buffer` as its
+    /// first PCM, and returns whether the start reported success.
+    @discardableResult
+    private static func micStart(
+        _ capture: AudioCapture, _ source: FakeMicrophoneSource, _ buffer: AVAudioPCMBuffer,
+        onChunk: @escaping (Data) -> Void = { _ in },
+        maxRecordingSeconds: Double? = nil, onLimit: (() -> Void)? = nil
+    ) -> Bool {
+        var started = false
+        let index = source.starts.count
+        capture.start(onChunk: onChunk, onLevel: { _ in }, maxRecordingSeconds: maxRecordingSeconds,
+                      onLimit: onLimit) { if case .success = $0 { started = true } }
+        source.starts[index].completion(.success(()))
+        source.starts[index].onBuffer(buffer)
+        return waitUntil { started }
+    }
+
+    /// Stops `capture`, completes the fake source's teardown, and waits for it.
+    private static func micStop(_ capture: AudioCapture, _ source: FakeMicrophoneSource) {
+        var stopped = false
+        capture.stop { stopped = true }
+        source.stops[source.stops.count - 1]()
+        _ = waitUntil { stopped }
+    }
+
     private static func testAudioCaptureRapidRestart() {
         let source = FakeMicrophoneSource()
         let capture = AudioCapture(source: source)
-        var firstStarted = false
-        var firstStopped = false
-        var secondStarted = false
-        var secondBytes = 0
-        let format = AVAudioFormat(
-            commonFormat: .pcmFormatFloat32, sampleRate: 16_000,
-            channels: 1, interleaved: false)!
-        let buffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: 1600)!
-        buffer.frameLength = 1600
-        for index in 0..<1600 { buffer.floatChannelData![0][index] = 0.1 }
-
-        capture.start(
-            onChunk: { _ in }, onLevel: { _ in },
-            completion: { result in
-                if case .success = result { firstStarted = true }
-            })
+        var (firstStarted, firstStopped, secondStarted, secondBytes) = (false, false, false, 0)
+        capture.start(onChunk: { _ in }, onLevel: { _ in }) { if case .success = $0 { firstStarted = true } }
         source.starts[0].completion(.success(()))
-        expect(!firstStarted && !capture.isRunning,
-               "a session flag alone does not claim microphone readiness")
-        source.starts[0].onBuffer(buffer)
-        _ = waitUntil { firstStarted }
-        expect(firstStarted && capture.isRunning, "first microphone session starts")
+        expect(!firstStarted && !capture.isRunning, "a session flag alone does not claim microphone readiness")
+        source.starts[0].onBuffer(micPCM())
+        expect(waitUntil { firstStarted } && capture.isRunning, "first microphone session starts")
 
         capture.stop { firstStopped = true }
-        capture.start(
-            onChunk: { secondBytes += $0.count }, onLevel: { _ in },
-            completion: { result in
-                if case .success = result { secondStarted = true }
-            })
+        capture.start(onChunk: { secondBytes += $0.count }, onLevel: { _ in }) {
+            if case .success = $0 { secondStarted = true }
+        }
         expect(source.starts.count == 2 && source.stops.count == 1,
                "a new microphone session may begin while old teardown is pending")
-
         // AVCapture stopRunning can take long enough for this completion to
         // arrive after the new start has installed its handlers.
         source.stops[0]()
         source.starts[1].completion(.success(()))
-        source.starts[1].onBuffer(buffer)
+        source.starts[1].onBuffer(micPCM())
         _ = waitUntil { secondStarted }
-        expect(firstStopped && secondStarted && capture.isRunning,
-               "a stale stop completion does not stop the newer session")
-
+        expect(firstStopped && secondStarted && capture.isRunning, "a stale stop completion does not stop the newer session")
         _ = waitUntil { secondBytes > 0 }
-        expect(secondBytes == 1600 * MemoryLayout<Float>.size,
-               "new microphone handlers still receive PCM after stale teardown")
-
+        expectEqual(secondBytes, 1600 * MemoryLayout<Float>.size,
+                    "new microphone handlers still receive PCM after stale teardown")
         capture.stop()
         source.stops[1]()
     }
@@ -13753,16 +13239,11 @@ enum Selftest {
     private static func testAudioCaptureRequiresPCM() {
         let source = FakeMicrophoneSource()
         var scheduled: [DispatchWorkItem] = []
-        let capture = AudioCapture(
-            source: source,
-            scheduleStartupCheck: { _, work in scheduled.append(work) })
+        let capture = AudioCapture(source: source, scheduleStartupCheck: { _, work in scheduled.append(work) })
         var result: Result<Void, Error>?
-
         capture.start(onChunk: { _ in }, onLevel: { _ in }) { result = $0 }
         source.starts[0].completion(.success(()))
-
-        expect(result == nil && !capture.isRunning,
-               "microphone startup waits for observed PCM after the session opens")
+        expect(result == nil && !capture.isRunning, "microphone startup waits for observed PCM after the session opens")
         scheduled[0].perform()
         if case .failure(let error) = result {
             expect(error.localizedDescription.contains("delivered no audio"),
@@ -13770,103 +13251,53 @@ enum Selftest {
         } else {
             expect(false, "missing first PCM must fail startup")
         }
-        expect(!capture.isRunning && source.stops.count == 1,
-               "first-PCM timeout tears down the unusable microphone session")
+        expect(!capture.isRunning && source.stops.count == 1, "first-PCM timeout tears down the unusable microphone session")
         source.stops[0]()
     }
 
     private static func testAudioCaptureQuickReleasePreservesFirstPCM() {
         let source = FakeMicrophoneSource()
         let capture = AudioCapture(source: source)
-        let format = AVAudioFormat(
-            commonFormat: .pcmFormatFloat32, sampleRate: 16_000,
-            channels: 1, interleaved: false)!
-        let buffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: 1600)!
-        buffer.frameLength = 1600
-        for index in 0..<1600 { buffer.floatChannelData![0][index] = 0.1 }
         var bytes = 0
         var stopped = false
-
-        capture.start(
-            onChunk: { bytes += $0.count }, onLevel: { _ in },
-            completion: { result in
-                if case .success = result {
-                    capture.stop { stopped = true }
-                }
-            })
+        capture.start(onChunk: { bytes += $0.count }, onLevel: { _ in }) {
+            if case .success = $0 { capture.stop { stopped = true } }
+        }
         source.starts[0].completion(.success(()))
-        source.starts[0].onBuffer(buffer)
+        source.starts[0].onBuffer(micPCM())
         _ = waitUntil { source.stops.count == 1 }
         source.stops[0]()
         _ = waitUntil { stopped }
-
-        expect(bytes == 1600 * MemoryLayout<Float>.size,
-               "quick hold release preserves the first PCM buffer before stop")
+        expectEqual(bytes, 1600 * MemoryLayout<Float>.size, "quick hold release preserves the first PCM buffer before stop")
     }
 
     private static func testAudioCaptureStopPreservesConvertedTail() {
         let source = FakeMicrophoneSource()
         let capture = AudioCapture(source: source)
-        let format = AVAudioFormat(
-            commonFormat: .pcmFormatFloat32, sampleRate: 16_000,
-            channels: 1, interleaved: false)!
-        let first = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: 1600)!
-        first.frameLength = 1600
-        let tail = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: 800)!
-        tail.frameLength = 800
         var bytes = 0
-        var started = false
-        var stopped = false
-
-        capture.start(
-            onChunk: { bytes += $0.count }, onLevel: { _ in },
-            completion: { result in
-                if case .success = result { started = true }
-            })
-        source.starts[0].completion(.success(()))
-        source.starts[0].onBuffer(first)
-        _ = waitUntil { started }
-
-        source.starts[0].onBuffer(tail)
-        capture.stop { stopped = true }
-        source.stops[0]()
-        _ = waitUntil { stopped }
-
-        expect(bytes == 2400 * MemoryLayout<Float>.size,
-               "ordinary stop flushes converted tail PCM queued before source teardown")
+        micStart(capture, source, micPCM(value: 0), onChunk: { bytes += $0.count })
+        source.starts[0].onBuffer(micPCM(frames: 800, value: 0))
+        micStop(capture, source)
+        expectEqual(bytes, 2400 * MemoryLayout<Float>.size,
+                    "ordinary stop flushes converted tail PCM queued before source teardown")
     }
 
     private static func testAudioCaptureSampleLimit() {
         let source = FakeMicrophoneSource()
         let capture = AudioCapture(source: source)
-        let format = AVAudioFormat(
-            commonFormat: .pcmFormatFloat32, sampleRate: AudioCapture.sampleRate,
-            channels: 1, interleaved: false)!
-        let buffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: 1600)!
-        buffer.frameLength = 1600
+        let buffer = micPCM(value: 0)
         var bytes = 0
         var limits = 0
-        var started = false
-
         // Three source buffers exceed 150 ms; a blocked socket would retain
         // only the first 2400 samples and receive one stop request.
-        capture.start(
-            onChunk: { bytes += $0.count }, onLevel: { _ in },
-            maxRecordingSeconds: 0.15, onLimit: { limits += 1 },
-            completion: { result in
-                if case .success = result { started = true }
-            })
-        source.starts[0].completion(.success(()))
-        source.starts[0].onBuffer(buffer)
-        expect(waitUntil { started }, "the capped microphone becomes ready")
+        expect(micStart(capture, source, buffer, onChunk: { bytes += $0.count },
+                        maxRecordingSeconds: 0.15, onLimit: { limits += 1 }),
+               "the capped microphone becomes ready")
         source.starts[0].onBuffer(buffer)
         source.starts[0].onBuffer(buffer)
         expect(waitUntil { limits == 1 }, "the microphone asks to stop at its sample cap")
-        expect(bytes == 2400 * MemoryLayout<Float>.size,
-               "the socket write queue receives no audio beyond the sample cap")
-
-        capture.stop()
-        source.stops[0]()
+        expectEqual(bytes, 2400 * MemoryLayout<Float>.size, "the socket write queue receives no audio beyond the sample cap")
+        micStop(capture, source)
     }
 
     /// A stereo mic must reach the engine whichever channel carries the voice.
@@ -13878,52 +13309,29 @@ enum Selftest {
     ///     ch 2  ~~~~~~~~~~~~~~~~   voice
     ///     mono  ~~~~~~~~~~~~~~~~   must carry the voice
     private static func testAudioCaptureMixesStereoToMono() {
-        let voiceAmplitude: Float = 0.1
-        let toneHz: Float = 440
-        let deviceRate: Double = 48_000
         let deviceFrames = 4_800  // 100 ms at 48 kHz
-        let format = AVAudioFormat(
-            commonFormat: .pcmFormatFloat32, sampleRate: deviceRate,
-            channels: 2, interleaved: false)!
-
+        let format = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: 48_000, channels: 2, interleaved: false)!
         // Voice on one channel only; `live` is the channel index carrying it.
         for live in 0..<2 {
             let source = FakeMicrophoneSource()
             let capture = AudioCapture(source: source)
-            let buffer = AVAudioPCMBuffer(
-                pcmFormat: format, frameCapacity: AVAudioFrameCount(deviceFrames))!
+            let buffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: AVAudioFrameCount(deviceFrames))!
             buffer.frameLength = AVAudioFrameCount(deviceFrames)
             for index in 0..<deviceFrames {
-                let phase = 2 * Float.pi * toneHz * Float(index) / Float(deviceRate)
-                buffer.floatChannelData![live][index] = voiceAmplitude * sin(phase)
+                buffer.floatChannelData![live][index] = 0.1 * sin(2 * Float.pi * 440 * Float(index) / 48_000)
                 buffer.floatChannelData![1 - live][index] = 0
             }
             var samples: [Float] = []
-            var started = false
-
-            capture.start(
-                onChunk: { data in
-                    data.withUnsafeBytes { samples += $0.bindMemory(to: Float.self) }
-                },
-                onLevel: { _ in },
-                completion: { result in
-                    if case .success = result { started = true }
-                })
-            source.starts[0].completion(.success(()))
-            source.starts[0].onBuffer(buffer)
-            _ = waitUntil { started }
-            var stopped = false
-            capture.stop { stopped = true }
-            source.stops[0]()
-            _ = waitUntil { stopped }
-
+            micStart(capture, source, buffer, onChunk: { data in
+                data.withUnsafeBytes { samples += $0.bindMemory(to: Float.self) }
+            })
+            micStop(capture, source)
             // A 0.1 sine has RMS 0.0707; an even two-channel mix halves it.
             // Anything above the engine's 0.003 speech floor proves the voice
             // survived; silence measures 0.
             let power = samples.reduce(Float(0)) { $0 + $1 * $1 }
             let rms = samples.isEmpty ? 0 : (power / Float(samples.count)).squareRoot()
-            expect(rms > 0.02,
-                   "stereo mic with voice only on channel \(live + 1) reaches the engine (rms \(rms))")
+            expect(rms > 0.02, "stereo mic with voice only on channel \(live + 1) reaches the engine (rms \(rms))")
         }
     }
 
@@ -13963,446 +13371,258 @@ enum Selftest {
         func fireAll() {
             while !scheduled.isEmpty { fireNext() }
         }
-    }
 
-    private static func testMediaPlaybackNoop() {
-        let media = MediaHarness(.init(processes: [], playing: []))
-
-        media.coordinator.pauseForDictation()
-        media.coordinator.restoreAfterDictation()
-
-        expect(media.toggles == 0, "dictation never toggles media that was already paused")
-        expect(media.scheduled.isEmpty, "no-player dictation schedules no media work")
-    }
-
-    private static func testMediaPlaybackUnknownStateFailsClosed() {
-        let player = AudioObjectID(40)
-        let media = MediaHarness(.init(
-            processes: [player], playing: [player], isComplete: false))
-
-        media.coordinator.pauseForDictation()
-
-        expect(media.toggles == 0, "an unreadable Core Audio snapshot never sends a media command")
-        expect(media.scheduled.isEmpty, "unknown media state never creates a resume obligation")
-    }
-
-    private static func testMediaPlaybackPauseResume() {
-        let player = AudioObjectID(41) // browser, Music, Spotify, or another media process
-        let media = MediaHarness(.init(processes: [player], playing: [player]))
-
-        media.coordinator.pauseForDictation()
-        expect(media.toggles == 1, "single-process media gets one pause command at dictation start")
-        expect(media.scheduled.count == 1, "a posted pause is verified before Velora owns resumption")
-
-        media.setPlaying([])
-        media.fireNext()
-        media.coordinator.restoreAfterDictation()
-        expect(media.scheduled.count == 1, "verified media pause schedules a delayed restore")
-
-        media.fireNext()
-        expect(media.toggles == 2, "only a verified Velora pause gets a matching resume command")
-    }
-
-    private static func testMediaPlaybackEarlyStop() {
-        let player = AudioObjectID(42)
-        let media = MediaHarness(.init(processes: [player], playing: [player]))
-
-        media.coordinator.pauseForDictation()
-        media.coordinator.restoreAfterDictation()
-        media.setPlaying([])
-        media.fireNext()
-        expect(media.scheduled.count == 1,
-               "capture ending before pause verification still queues the required restore")
-
-        media.fireNext()
-        expect(media.toggles == 2, "an early stop restores media after verification completes")
-    }
-
-    private static func testMediaPlaybackFailedPause() {
-        let player = AudioObjectID(43)
-        let media = MediaHarness(.init(processes: [player], playing: [player]))
-
-        media.coordinator.pauseForDictation()
-        media.fireAll()
-        media.coordinator.restoreAfterDictation()
-
-        expect(media.toggles == 1, "an unobserved pause is never followed by a destructive toggle")
-        expect(media.scheduled.isEmpty, "failed pause verification leaves no restore pending")
-    }
-
-    private static func testMediaPlaybackUserOverride() {
-        let player = AudioObjectID(44)
-        let media = MediaHarness(.init(processes: [player], playing: [player]))
-
-        media.coordinator.pauseForDictation()
-        media.setPlaying([])
-        media.fireNext()
-        media.coordinator.restoreAfterDictation()
-        media.setPlaying([player])
-        media.fireNext()
-
-        expect(media.toggles == 1, "Velora does not toggle media the user already resumed")
-    }
-
-    private static func testMediaPlaybackAmbiguousPlayers() {
-        let first = AudioObjectID(45)
-        let second = AudioObjectID(46)
-        let media = MediaHarness(.init(
-            processes: [first, second], playing: [first, second]))
-
-        media.coordinator.pauseForDictation()
-
-        expect(media.toggles == 0, "simultaneous output processes make the global media target ambiguous")
-        expect(media.scheduled.isEmpty, "ambiguous media ownership schedules no pause verification")
-    }
-
-    private static func testMediaPlaybackMisdirectedToggleRollsBack() {
-        let intended = AudioObjectID(54)
-        let accidental = AudioObjectID(55)
-        let media = MediaHarness(.init(
-            processes: [intended], playing: [intended],
-            bundleIDs: [intended: "com.spotify.client"]))
-
-        media.coordinator.pauseForDictation()
-        media.snapshot.processes = [intended, accidental]
-        // Production excludes browsers from `playing`; the all-output set is
-        // the only evidence that the global key started paused YouTube.
-        media.snapshot.playing = [intended]
-        media.snapshot.allPlaying = [intended, accidental]
-        media.snapshot.bundleIDs[accidental] = "com.google.Chrome.helper"
-        media.fireNext()
-        media.coordinator.restoreAfterDictation()
-
-        expect(media.toggles == 2, "a media key that starts the wrong player is immediately reversed")
-        expect(media.scheduled.isEmpty, "a misdirected media key never earns a later resume")
-    }
-
-    private static func testMediaPlaybackPausedBrowserBlocksDedicatedPause() {
-        let player = AudioObjectID(66)
-        let browser = AudioObjectID(67)
-        let media = MediaHarness(.init(
-            processes: [player, browser],
-            playing: [player],
-            allPlaying: [player],
-            bundleIDs: [
-                player: "com.spotify.client",
-                browser: "app.zen-browser.zen-media-plugin-helper",
-            ]))
-
-        media.coordinator.pauseForDictation()
-
-        expect(media.toggles == 0,
-               "a paused browser that could own the media key blocks a dedicated-player pause")
-        expect(media.scheduled.isEmpty,
-               "an ambiguous paused media-key target creates no later media work")
-    }
-
-    private static func testMediaPlaybackUnsupportedOutput() {
-        let music = AudioObjectID(47)
-        let call = AudioObjectID(48)
-        let media = MediaHarness(.init(
-            processes: [music], playing: [music],
-            allPlaying: [music, call]))
-
-        media.coordinator.pauseForDictation()
-
-        expect(media.toggles == 0, "simultaneous conference output makes media-key targeting unsafe")
-        expect(media.scheduled.isEmpty, "conference output schedules no media work")
-    }
-
-    private static func testMediaPlaybackActiveInput() {
-        let player = AudioObjectID(60)
-        let media = MediaHarness(.init(
-            processes: [player], playing: [player],
-            inputProcesses: [player],
-            bundleIDs: [player: "com.spotify.client"]))
-
-        media.coordinator.pauseForDictation()
-        expect(media.toggles == 0, "media keys are blocked while the player process captures input")
-        expect(media.scheduled.isEmpty, "active call input creates no media resume obligation")
-    }
-
-    private static func testMediaPlaybackUnrelatedSystemInput() {
-        let player = AudioObjectID(61)
-        let systemSpeech = AudioObjectID(62)
-        let media = MediaHarness(.init(
-            processes: [player, systemSpeech], playing: [player],
-            inputProcesses: [systemSpeech],
-            bundleIDs: [
-                player: "com.apple.Music",
-                systemSpeech: "com.apple.CoreSpeech",
-            ]))
-
-        media.coordinator.pauseForDictation()
-        expect(media.toggles == 1, "unrelated system speech input does not block dedicated media")
-        expect(media.scheduled.count == 1, "an eligible dedicated player still enters verification")
-    }
-
-    private static func testMediaPlaybackUnsupportedOutputOnRestore() {
-        let music = AudioObjectID(50)
-        let call = AudioObjectID(51)
-        let media = MediaHarness(.init(processes: [music], playing: [music]))
-
-        media.coordinator.pauseForDictation()
-        media.setPlaying([])
-        media.fireNext()
-        media.coordinator.restoreAfterDictation()
-        media.snapshot.allPlaying = [call]
-        media.fireNext()
-
-        expect(media.toggles == 1, "new conference audio suppresses the media resume toggle")
-    }
-
-    private static func testMediaPlaybackTerminationRestore() {
-        let player = AudioObjectID(49)
-        let media = MediaHarness(.init(processes: [player], playing: [player]))
-
-        media.coordinator.pauseForDictation()
-        media.setPlaying([])
-        media.fireNext()
-        media.coordinator.restoreAfterDictation()
-        media.coordinator.restoreImmediatelyForTermination()
-
-        expect(media.toggles == 2, "termination restores verified media without waiting on a timer")
-        media.fireNext()
-        expect(media.toggles == 2, "the stale delayed restore is inert after termination restoration")
-    }
-
-    private static func testMediaPlaybackActionRestore() {
-        let player = AudioObjectID(70)
-        let media = MediaHarness(.init(processes: [player], playing: [player]))
-
-        media.coordinator.pauseForDictation()
-        media.setPlaying([])
-        media.fireNext()
-        media.coordinator.restoreAfterDictation()
-        media.coordinator.restoreBeforeAction()
-
-        expect(media.toggles == 2,
-               "Action execution settles dictation's verified media pause first")
-        media.fireNext()
-        expect(media.toggles == 2,
-               "the stale dictation restore cannot reverse a later media action")
-    }
-
-    private static func testMediaPlaybackPendingActionRestore() {
-        let player = AudioObjectID(71)
-        let media = MediaHarness(.init(processes: [player], playing: [player]))
-        var waits = 0
-        media.onToggle = { [unowned media] in
-            if media.toggles == 2 { media.setPlaying([player]) }
+        /// A dictation starts and pauses; the pause lands and is verified.
+        func landedPause() {
+            coordinator.pauseForDictation()
+            setPlaying([])
+            fireNext()
         }
-        media.onSleep = { [unowned media] in
-            waits += 1
+
+        /// One media key posted per check, and the work still pending.
+        func expect(toggles: Int, scheduled pending: Int, _ label: String, line: Int = #line) {
+            Selftest.expectEqual(self.toggles, toggles, "\(label) (media keys)", line: line)
+            Selftest.expectEqual(scheduled.count, pending, "\(label) (pending media work)", line: line)
+        }
+    }
+
+    /// Dictation pauses media only when one dedicated player is unambiguously
+    /// the media key's target, verifies the pause before owning a resume, and
+    /// reverses any key that started the wrong player.
+    private static func testMediaPlayback() {
+        typealias Snapshot = MediaPlaybackCoordinator.Snapshot
+        func playing(_ ids: Set<AudioObjectID>, _ bundles: [AudioObjectID: String] = [:]) -> Snapshot {
+            Snapshot(processes: ids, playing: ids, bundleIDs: bundles)
+        }
+        do {
+            let media = MediaHarness(playing([]))
+            media.coordinator.pauseForDictation()
+            media.coordinator.restoreAfterDictation()
+            media.expect(toggles: 0, scheduled: 0, "dictation never toggles media that was already paused")
+        }
+        let pauseOnly: [(String, Snapshot, Int, Int)] = [
+            ("an unreadable Core Audio snapshot never sends a media command",
+             Snapshot(processes: [40], playing: [40], isComplete: false), 0, 0),
+            ("simultaneous output processes make the global media target ambiguous", playing([45, 46]), 0, 0),
+            ("a paused browser that could own the media key blocks a dedicated-player pause",
+             Snapshot(processes: [66, 67], playing: [66], allPlaying: [66],
+                      bundleIDs: [66: "com.spotify.client", 67: "app.zen-browser.zen-media-plugin-helper"]), 0, 0),
+            ("simultaneous conference output makes media-key targeting unsafe",
+             Snapshot(processes: [47], playing: [47], allPlaying: [47, 48]), 0, 0),
+            ("media keys are blocked while the player process captures input",
+             Snapshot(processes: [60], playing: [60], inputProcesses: [60], bundleIDs: [60: "com.spotify.client"]),
+             0, 0),
+            ("unrelated system speech input does not block dedicated media",
+             Snapshot(processes: [61, 62], playing: [61], inputProcesses: [62],
+                      bundleIDs: [61: "com.apple.Music", 62: "com.apple.CoreSpeech"]), 1, 1),
+            // Chromium keeps IsRunningOutput set after YouTube is paused, so a
+            // browser in this set is no evidence that a global Play/Pause key
+            // will pause anything.
+            ("paused browser playback is never started by dictation",
+             playing([63], [63: "com.google.Chrome.helper"]), 0, 0),
+        ]
+        for (label, snapshot, toggles, scheduled) in pauseOnly {
+            let media = MediaHarness(snapshot)
+            media.coordinator.pauseForDictation()
+            media.expect(toggles: toggles, scheduled: scheduled, label)
+        }
+        do {
+            let media = MediaHarness(playing([41]))
+            media.coordinator.pauseForDictation()
+            media.expect(toggles: 1, scheduled: 1, "one player gets one pause, verified before Velora owns resumption")
             media.setPlaying([])
+            media.fireNext()
+            media.coordinator.restoreAfterDictation()
+            expectEqual(media.scheduled.count, 1, "verified media pause schedules a delayed restore")
+            media.fireNext()
+            expectEqual(media.toggles, 2, "only a verified Velora pause gets a matching resume command")
         }
-
-        media.coordinator.pauseForDictation()
-        media.coordinator.restoreAfterDictation()
-        media.coordinator.restoreBeforeAction()
-
-        expect(waits == 1 && media.toggles == 2,
-               "Action waits for an in-flight dictation pause and restores it")
-        media.fireAll()
-        expect(media.toggles == 2,
-               "stale pause verification cannot change playback after Action starts")
-    }
-
-    private static func testMediaPlaybackPendingActionMisdirection() {
-        let intended = AudioObjectID(72)
-        let accidental = AudioObjectID(73)
-        let media = MediaHarness(.init(
-            processes: [intended], playing: [intended],
-            bundleIDs: [intended: "com.spotify.client"]))
-        var waits = 0
-        media.onSleep = { [unowned media] in
-            waits += 1
-            media.snapshot.processes = [intended, accidental]
-            media.snapshot.allPlaying = [intended, accidental]
+        do {
+            let media = MediaHarness(playing([42]))
+            media.coordinator.pauseForDictation()
+            media.coordinator.restoreAfterDictation()
+            media.setPlaying([])
+            media.fireNext()
+            expectEqual(media.scheduled.count, 1,
+                        "capture ending before pause verification still queues the required restore")
+            media.fireNext()
+            expectEqual(media.toggles, 2, "an early stop restores media after verification completes")
+        }
+        do {
+            let media = MediaHarness(playing([43]))
+            media.coordinator.pauseForDictation()
+            media.fireAll()
+            media.coordinator.restoreAfterDictation()
+            media.expect(toggles: 1, scheduled: 0, "an unobserved pause is never followed by a destructive toggle")
+        }
+        do {
+            let media = MediaHarness(playing([44]))
+            media.landedPause()
+            media.coordinator.restoreAfterDictation()
+            media.setPlaying([44])
+            media.fireNext()
+            expectEqual(media.toggles, 1, "Velora does not toggle media the user already resumed")
+        }
+        do {
+            let media = MediaHarness(playing([54], [54: "com.spotify.client"]))
+            media.coordinator.pauseForDictation()
+            media.snapshot.processes = [54, 55]
+            // Production excludes browsers from `playing`; the all-output set is
+            // the only evidence that the global key started paused YouTube.
+            media.snapshot.playing = [54]
+            media.snapshot.allPlaying = [54, 55]
+            media.snapshot.bundleIDs[55] = "com.google.Chrome.helper"
+            media.fireNext()
+            media.coordinator.restoreAfterDictation()
+            media.expect(toggles: 2, scheduled: 0, "a media key that starts the wrong player is immediately reversed")
+        }
+        do {
+            let media = MediaHarness(playing([50]))
+            media.landedPause()
+            media.coordinator.restoreAfterDictation()
+            media.snapshot.allPlaying = [51]
+            media.fireNext()
+            expectEqual(media.toggles, 1, "new conference audio suppresses the media resume toggle")
+        }
+        do {
+            let media = MediaHarness(playing([49]))
+            media.landedPause()
+            media.coordinator.restoreAfterDictation()
+            media.coordinator.restoreImmediatelyForTermination()
+            expectEqual(media.toggles, 2, "termination restores verified media without waiting on a timer")
+            media.fireNext()
+            expectEqual(media.toggles, 2, "the stale delayed restore is inert after termination restoration")
+        }
+        do {
+            let media = MediaHarness(playing([70]))
+            media.landedPause()
+            media.coordinator.restoreAfterDictation()
+            media.coordinator.restoreBeforeAction()
+            expectEqual(media.toggles, 2, "Action execution settles dictation's verified media pause first")
+            media.fireNext()
+            expectEqual(media.toggles, 2, "the stale dictation restore cannot reverse a later media action")
+        }
+        do {
+            let media = MediaHarness(playing([71]))
+            var waits = 0
+            media.onToggle = { [unowned media] in
+                if media.toggles == 2 { media.setPlaying([71]) }
+            }
+            media.onSleep = { [unowned media] in
+                waits += 1
+                media.setPlaying([])
+            }
+            media.coordinator.pauseForDictation()
+            media.coordinator.restoreAfterDictation()
+            media.coordinator.restoreBeforeAction()
+            expect(waits == 1 && media.toggles == 2, "Action waits for an in-flight dictation pause and restores it")
+            media.fireAll()
+            expectEqual(media.toggles, 2, "stale pause verification cannot change playback after Action starts")
+        }
+        do {
+            let media = MediaHarness(playing([72], [72: "com.spotify.client"]))
+            var waits = 0
+            media.onSleep = { [unowned media] in
+                waits += 1
+                media.snapshot.processes = [72, 73]
+                media.snapshot.allPlaying = [72, 73]
+                media.snapshot.bundleIDs[73] = "com.google.Chrome.helper"
+            }
+            media.coordinator.pauseForDictation()
+            media.coordinator.restoreAfterDictation()
+            media.coordinator.restoreBeforeAction()
+            expect(waits == 1 && media.toggles == 2, "Action reverses an in-flight pause that starts another player")
+            media.fireAll()
+            expectEqual(media.toggles, 2, "stale pause verification cannot repeat misdirection compensation")
+        }
+        do {
+            let media = MediaHarness(playing([52]))
+            media.coordinator.pauseForDictation()
+            media.setPlaying([])
+            media.coordinator.restoreImmediatelyForTermination()
+            media.fireNext()
+            expectEqual(media.toggles, 2, "termination can restore a pause before verification fires")
+        }
+        do {
+            let media = MediaHarness(playing([53]))
+            media.coordinator.pauseForDictation()
+            media.coordinator.restoreAfterDictation()
+            media.landedPause()
+            expect(media.scheduled.isEmpty, "a second dictation inherits a pending pause without an early resume")
+            media.coordinator.restoreAfterDictation()
+            expectEqual(media.scheduled.count, 1, "the inherited pause is restored only after the second dictation")
+            media.fireNext()
+            expectEqual(media.toggles, 2, "rapid dictations produce one pause and one final resume")
+            // A restart after the restore timer was already scheduled.
+            media.setPlaying([53])
+            media.landedPause()
+            media.coordinator.restoreAfterDictation()
+            let staleRestore = media.scheduled.removeFirst()
+            media.coordinator.pauseForDictation()
+            staleRestore()
+            expectEqual(media.toggles, 3, "a restarted dictation cancels the stale resume timer")
+            media.coordinator.restoreAfterDictation()
+            media.fireNext()
+            expectEqual(media.toggles, 4, "the restarted dictation eventually performs one resume")
+        }
+        // A restore key that starts paused browser media instead: reversed,
+        // also when the app terminates before the check.
+        for (intended, bundle, terminates) in [(56, "com.spotify.client", false), (64, "com.apple.Music", true)] {
+            let (player, accidental) = (AudioObjectID(intended), AudioObjectID(intended + 1))
+            let media = MediaHarness(playing([player], [player: bundle]))
+            media.landedPause()
+            media.coordinator.restoreAfterDictation()
+            media.fireNext()
+            media.snapshot.processes = [player, accidental]
+            media.snapshot.playing = []
+            media.snapshot.allPlaying = [accidental]
             media.snapshot.bundleIDs[accidental] = "com.google.Chrome.helper"
+            if terminates {
+                media.coordinator.restoreImmediatelyForTermination()
+                media.fireNext()
+                media.expect(toggles: 3, scheduled: 0,
+                             "termination reverses a restore key that started paused browser media")
+            } else {
+                media.fireNext()
+                expectEqual(media.toggles, 3, "a media restore that starts the wrong player is reversed")
+                media.coordinator.restoreAfterDictation()
+                expect(media.scheduled.isEmpty, "a misdirected restore leaves no outstanding media work")
+            }
         }
-
-        media.coordinator.pauseForDictation()
-        media.coordinator.restoreAfterDictation()
-        media.coordinator.restoreBeforeAction()
-
-        expect(waits == 1 && media.toggles == 2,
-               "Action reverses an in-flight pause that starts another player")
-        media.fireAll()
-        expect(media.toggles == 2,
-               "stale pause verification cannot repeat misdirection compensation")
-    }
-
-    private static func testMediaPlaybackTerminationDuringVerification() {
-        let player = AudioObjectID(52)
-        let media = MediaHarness(.init(processes: [player], playing: [player]))
-
-        media.coordinator.pauseForDictation()
-        media.setPlaying([])
-        media.coordinator.restoreImmediatelyForTermination()
-        media.fireNext()
-
-        expect(media.toggles == 2, "termination can restore a pause before verification fires")
-    }
-
-    private static func testMediaPlaybackRapidRestart() {
-        let player = AudioObjectID(53)
-        let media = MediaHarness(.init(processes: [player], playing: [player]))
-
-        media.coordinator.pauseForDictation()
-        media.coordinator.restoreAfterDictation()
-        media.coordinator.pauseForDictation()
-        media.setPlaying([])
-        media.fireNext()
-        expect(media.scheduled.isEmpty,
-               "a second dictation inherits a pending pause without an early resume")
-        media.coordinator.restoreAfterDictation()
-        expect(media.scheduled.count == 1,
-               "the inherited pause is restored only after the second dictation")
-        media.fireNext()
-        expect(media.toggles == 2, "rapid dictations produce one pause and one final resume")
-
-        // Also cover a restart after the restore timer was already scheduled.
-        media.setPlaying([player])
-        media.coordinator.pauseForDictation()
-        media.setPlaying([])
-        media.fireNext()
-        media.coordinator.restoreAfterDictation()
-        let staleRestore = media.scheduled.removeFirst()
-        media.coordinator.pauseForDictation()
-        staleRestore()
-        expect(media.toggles == 3, "a restarted dictation cancels the stale resume timer")
-        media.coordinator.restoreAfterDictation()
-        media.fireNext()
-        expect(media.toggles == 4, "the restarted dictation eventually performs one resume")
-    }
-
-    private static func testMediaPlaybackMisdirectedRestoreRollsBack() {
-        let intended = AudioObjectID(56)
-        let accidental = AudioObjectID(57)
-        let media = MediaHarness(.init(
-            processes: [intended], playing: [intended],
-            bundleIDs: [intended: "com.spotify.client"]))
-
-        media.coordinator.pauseForDictation()
-        media.setPlaying([])
-        media.fireNext()
-        media.coordinator.restoreAfterDictation()
-        media.fireNext()
-
-        media.snapshot.processes = [intended, accidental]
-        media.snapshot.playing = []
-        media.snapshot.allPlaying = [accidental]
-        media.snapshot.bundleIDs[accidental] = "com.google.Chrome.helper"
-        media.fireNext()
-
-        expect(media.toggles == 3, "a media restore that starts the wrong player is reversed")
-        media.coordinator.restoreAfterDictation()
-        expect(media.scheduled.isEmpty, "a misdirected restore leaves no outstanding media work")
-    }
-
-    private static func testMediaPlaybackPausedBrowserBlocksDedicatedRestore() {
-        let player = AudioObjectID(68)
-        let browser = AudioObjectID(69)
-        let media = MediaHarness(.init(
-            processes: [player], playing: [player],
-            bundleIDs: [player: "com.apple.Music"]))
-
-        media.coordinator.pauseForDictation()
-        media.setPlaying([])
-        media.fireNext()
-        media.coordinator.restoreAfterDictation()
-        media.snapshot.processes = [player, browser]
-        media.snapshot.bundleIDs[browser] = "app.zen-browser.zen"
-        media.fireNext()
-
-        expect(media.toggles == 1,
-               "a paused browser that could own the media key suppresses player restore")
-        expect(media.scheduled.isEmpty,
-               "a suppressed ambiguous restore creates no verification work")
-    }
-
-    private static func testMediaPlaybackMisdirectedRestoreRollsBackOnTermination() {
-        let intended = AudioObjectID(64)
-        let accidental = AudioObjectID(65)
-        let media = MediaHarness(.init(
-            processes: [intended], playing: [intended],
-            bundleIDs: [intended: "com.apple.Music"]))
-
-        media.coordinator.pauseForDictation()
-        media.setPlaying([])
-        media.fireNext()
-        media.coordinator.restoreAfterDictation()
-        media.fireNext()
-
-        media.snapshot.processes = [intended, accidental]
-        media.snapshot.allPlaying = [accidental]
-        media.snapshot.bundleIDs[accidental] = "com.google.Chrome.helper"
-        media.coordinator.restoreImmediatelyForTermination()
-        media.fireNext()
-
-        expect(media.toggles == 3,
-               "termination reverses a restore key that started paused browser media")
-        expect(media.scheduled.isEmpty,
-               "termination invalidates stale misdirected-restore verification")
-    }
-
-    private static func testMediaPlaybackPausedBrowserFailsClosed() {
-        let browser = AudioObjectID(63)
-        // Chromium keeps IsRunningOutput set after YouTube is paused, so a
-        // browser process in this Core Audio set is not evidence that sending
-        // a global Play/Pause key will pause anything.
-        let media = MediaHarness(.init(
-            processes: [browser], playing: [browser],
-            bundleIDs: [browser: "com.google.Chrome.helper"]))
-
-        media.coordinator.pauseForDictation()
-
-        expect(media.toggles == 0, "paused browser playback is never started by dictation")
-        expect(media.scheduled.isEmpty, "paused browser playback creates no restore obligation")
-    }
-
-    private static func testMediaPlaybackSupportedPlayers() {
-        expect(
-            MediaPlaybackSystem.isAutomaticPlaybackCandidate(bundleID: "com.apple.Music")
-                && MediaPlaybackSystem.isAutomaticPlaybackCandidate(bundleID: "com.spotify.client"),
-            "dedicated players with observable playback state are eligible for dictation pause")
-        expect(
-            !MediaPlaybackSystem.isAutomaticPlaybackCandidate(bundleID: "com.google.Chrome")
-                && !MediaPlaybackSystem.isAutomaticPlaybackCandidate(bundleID: "com.google.Chrome.helper")
-                && !MediaPlaybackSystem.isAutomaticPlaybackCandidate(bundleID: "org.mozilla.firefox")
-                && !MediaPlaybackSystem.isAutomaticPlaybackCandidate(bundleID: "app.zen-browser.zen")
-                && !MediaPlaybackSystem.isAutomaticPlaybackCandidate(bundleID: "com.apple.FaceTime")
-                && !MediaPlaybackSystem.isAutomaticPlaybackCandidate(bundleID: "us.zoom.xos")
-                && !MediaPlaybackSystem.isAutomaticPlaybackCandidate(bundleID: "com.microsoft.teams2")
-                && !MediaPlaybackSystem.isAutomaticPlaybackCandidate(bundleID: "com.example.unknown"),
-            "browsers, conference clients, and unknown output never trigger a global media toggle")
-        expect(
-            MediaPlaybackSystem.isMediaKeyPlaybackCandidate("app.zen-browser.zen")
-                && MediaPlaybackSystem.isMediaKeyPlaybackCandidate(
-                    "app.zen-browser.zen-media-plugin-helper"),
-            "Zen browser processes remain visible to media-key ambiguity guards")
+        do {
+            let media = MediaHarness(playing([68], [68: "com.apple.Music"]))
+            media.landedPause()
+            media.coordinator.restoreAfterDictation()
+            media.snapshot.processes = [68, 69]
+            media.snapshot.bundleIDs[69] = "app.zen-browser.zen"
+            media.fireNext()
+            media.expect(toggles: 1, scheduled: 0, "a paused browser that could own the media key suppresses player restore")
+        }
+        expectTable("pauses for dictation", [
+            ("com.apple.Music", true), ("com.spotify.client", true),
+            ("com.google.Chrome", false), ("com.google.Chrome.helper", false), ("org.mozilla.firefox", false),
+            ("app.zen-browser.zen", false), ("com.apple.FaceTime", false), ("us.zoom.xos", false),
+            ("com.microsoft.teams2", false), ("com.example.unknown", false),
+        ]) { MediaPlaybackSystem.isAutomaticPlaybackCandidate(bundleID: $0) }
+        expectTable("visible to media-key ambiguity guards", [
+            ("app.zen-browser.zen", true), ("app.zen-browser.zen-media-plugin-helper", true),
+        ]) { MediaPlaybackSystem.isMediaKeyPlaybackCandidate($0) }
     }
 
     private static func testMediaSnapshotCompleteness() {
         let music = AudioObjectID(80)
         var reads = MediaPlaybackSystem.ProcessReads(
-            bundleID: { _ in "com.apple.Music" },
-            isRunningOutput: { _ in 1 },
-            isRunningInput: { _ in 0 },
+            bundleID: { _ in "com.apple.Music" }, isRunningOutput: { _ in 1 }, isRunningInput: { _ in 0 },
             pid: { _ in nil })
         let withoutPID = MediaPlaybackSystem.snapshot(of: [music], reading: reads)
         expect(withoutPID.isComplete && withoutPID.playing == [music] && withoutPID.pids.isEmpty,
                "a process without a readable PID keeps the media snapshot complete")
-
         reads.pid = { _ in 4_242 }
         expect(MediaPlaybackSystem.snapshot(of: [music], reading: reads).pids == [music: 4_242],
                "a readable PID is recorded for the process")
-
         reads.isRunningOutput = { _ in nil }
         expect(!MediaPlaybackSystem.snapshot(of: [music], reading: reads).isComplete,
                "an unreadable output running flag marks the media snapshot incomplete")
-
         reads.isRunningOutput = { _ in 1 }
         reads.isRunningInput = { _ in nil }
         expect(!MediaPlaybackSystem.snapshot(of: [music], reading: reads).isComplete,
@@ -14412,140 +13632,57 @@ enum Selftest {
     // MARK: - Final-output clipboard staging
 
     private static func testInsertionBoundary() {
-        expect(
-            TextInsertionBoundary.adjusted("Next sentence.", previous: ".", next: nil)
-                == " Next sentence.",
-            "dictation after a completed sentence gets one leading space")
-        expect(
-            TextInsertionBoundary.adjusted("Next sentence.", previous: " ", next: nil)
-                == "Next sentence.",
-            "existing whitespace is never doubled")
-
-        // Beside these characters dictated text is inserted exactly as
+        // Beside /, @, #, -, _, $ and \ dictated text is inserted exactly as
         // spoken: no space opens a path, handle, tag, or identifier.
-        let attached: [(text: String, previous: Character?, next: Character?, rule: String)] = [
-            (", however", "d", nil,
-             "leading punctuation stays attached to prior text"),
-            (".", "d", nil,
-             "a dictated full stop stays attached to prior text"),
-            ("Users", "/", nil,
-             "path components stay attached after a slash"),
-            ("handle", "@", nil,
-             "handles stay attached after an at sign"),
-            ("tag", "#", nil,
-             "tags stay attached after a hash"),
-            ("based", "-", nil,
-             "hyphenated text stays attached"),
-            ("Users", nil, "/",
-             "text inserted before a path separator stays attached"),
-            ("user", nil, "@",
-             "text inserted before an at sign stays attached"),
-            ("bar", "_", nil,
-             "identifier fragments stay attached after underscores"),
-            ("PATH", "$", nil,
-             "environment variables stay attached after dollar signs"),
-            ("Users", "\\", nil,
-             "backslash-delimited paths stay attached"),
+        let byCharacter: [(String, String, Character?, Character?, String)] = [
+            ("dictation after a completed sentence gets one leading space", "Next sentence.", ".", nil, " Next sentence."),
+            ("existing whitespace is never doubled", "Next sentence.", " ", nil, "Next sentence."),
+            ("leading punctuation stays attached to prior text", ", however", "d", nil, ", however"),
+            ("a dictated full stop stays attached to prior text", ".", "d", nil, "."),
+            ("path components stay attached after a slash", "Users", "/", nil, "Users"),
+            ("handles stay attached after an at sign", "handle", "@", nil, "handle"),
+            ("tags stay attached after a hash", "tag", "#", nil, "tag"),
+            ("hyphenated text stays attached", "based", "-", nil, "based"),
+            ("text inserted before a path separator stays attached", "Users", nil, "/", "Users"),
+            ("text inserted before an at sign stays attached", "user", nil, "@", "user"),
+            ("identifier fragments stay attached after underscores", "bar", "_", nil, "bar"),
+            ("environment variables stay attached after dollar signs", "PATH", "$", nil, "PATH"),
+            ("backslash-delimited paths stay attached", "Users", "\\", nil, "Users"),
+            ("text stays tight inside delimiters", "inside", "(", ")", "inside"),
+            ("dictation before existing prose gets one trailing separator", "inserted", " ", "w", "inserted "),
+            ("unknown or empty surroundings do not create dangling spaces", "standalone", nil, nil, "standalone"),
         ]
-        for c in attached {
-            expect(
-                TextInsertionBoundary.adjusted(c.text, previous: c.previous, next: c.next) == c.text,
-                c.rule)
+        for (label, text, previous, next, expected) in byCharacter {
+            expectEqual(TextInsertionBoundary.adjusted(text, previous: previous, next: next), expected, label)
         }
-
-        expect(
-            TextInsertionBoundary.adjusted("inside", previous: "(", next: ")")
-                == "inside",
-            "text stays tight inside delimiters")
-        expect(
-            TextInsertionBoundary.adjusted("inserted", previous: " ", next: "w")
-                == "inserted ",
-            "dictation before existing prose gets one trailing separator")
-        expect(
-            TextInsertionBoundary.adjusted("standalone", previous: nil, next: nil)
-                == "standalone",
-            "unknown or empty surroundings do not create dangling spaces")
-        expect(
-            TextInsertionBoundary.adjusted(
-                "member",
-                boundary: TextSelectionBoundary(before: "object.", after: ""),
-                mode: "Code") == "member",
-            "code member access stays attached after a period")
-        expect(
-            TextInsertionBoundary.adjusted(
-                "Next sentence.",
-                boundary: TextSelectionBoundary(before: "object.", after: ""),
-                mode: "Code") == " Next sentence.",
-            "prose in Code mode still gets sentence spacing")
-        expect(
-            TextInsertionBoundary.adjusted(
-                "Nested",
-                boundary: TextSelectionBoundary(before: "Type.", after: ""),
-                mode: "Code") == "Nested",
-            "uppercase code member access stays attached after a period")
-        expect(
-            TextInsertionBoundary.adjusted(
-                "hello",
-                boundary: TextSelectionBoundary(before: "He said \"", after: "\"."),
-                mode: nil) == "hello",
-            "insertion inside straight quotes does not add inner spaces")
-        expect(
-            TextInsertionBoundary.adjusted(
-                "Next",
-                boundary: TextSelectionBoundary(before: "He said \"hello\"", after: ""),
-                mode: nil) == " Next",
-            "text after a closing straight quote gets a separator")
-        expect(
-            TextInsertionBoundary.adjusted(
-                "requests",
-                boundary: TextSelectionBoundary(before: "Users'", after: ""),
-                mode: nil) == " requests",
-            "text after a possessive apostrophe gets a separator")
-        expect(
-            TextInsertionBoundary.adjusted(
-                "t worry.",
-                boundary: TextSelectionBoundary(before: "don'", after: ""),
-                mode: nil) == "t worry.",
-            "recognized contraction suffix stays attached after an apostrophe")
-        expect(
-            TextInsertionBoundary.adjusted(
-                "世界。",
-                boundary: TextSelectionBoundary(before: "你好", after: ""),
-                mode: nil) == "世界。",
-            "Chinese text is not split by an ASCII space")
-        expect(
-            TextInsertionBoundary.adjusted(
-                "世界",
-                boundary: TextSelectionBoundary(before: "", after: "。次"),
-                mode: nil) == "世界",
-            "full-width punctuation stays attached")
-        expect(
-            TextInsertionBoundary.adjusted(
-                "世界",
-                boundary: TextSelectionBoundary(before: "こんにちは", after: ""),
-                mode: nil) == "世界",
-            "Japanese text is not split by an ASCII space")
-        expect(
-            TextInsertionBoundary.adjusted(
-                "다음 문장입니다.",
-                boundary: TextSelectionBoundary(before: "안녕하세요.", after: ""),
-                mode: nil) == " 다음 문장입니다.",
-            "Korean sentence chunks keep their normal word separator")
-
-        let emojiBoundary = TextSelectionBoundary(
-            text: "A🙂B", utf16Range: NSRange(location: 3, length: 0))
-        expect(
-            emojiBoundary?.previous == "🙂" && emojiBoundary?.next == "B",
-            "AX UTF-16 caret ranges preserve composed characters")
-        expect(
-            TextSelectionBoundary(
-                text: "A🙂B", utf16Range: NSRange(location: 2, length: 0)) == nil,
-            "AX ranges that split a composed character are refused")
-        let replacementBoundary = TextSelectionBoundary(
-            text: "abXcd", utf16Range: NSRange(location: 2, length: 1))
-        expect(
-            replacementBoundary?.previous == "b" && replacementBoundary?.next == "c",
-            "AX replacement ranges inspect text outside the selection")
+        let bySelection: [(String, String, String, String, String?, String)] = [
+            ("code member access stays attached after a period", "member", "object.", "", "Code", "member"),
+            ("prose in Code mode still gets sentence spacing", "Next sentence.", "object.", "", "Code",
+             " Next sentence."),
+            ("uppercase code member access stays attached after a period", "Nested", "Type.", "", "Code", "Nested"),
+            ("insertion inside straight quotes does not add inner spaces", "hello", "He said \"", "\".", nil, "hello"),
+            ("text after a closing straight quote gets a separator", "Next", "He said \"hello\"", "", nil, " Next"),
+            ("text after a possessive apostrophe gets a separator", "requests", "Users'", "", nil, " requests"),
+            ("recognized contraction suffix stays attached after an apostrophe", "t worry.", "don'", "", nil,
+             "t worry."),
+            ("Chinese text is not split by an ASCII space", "世界。", "你好", "", nil, "世界。"),
+            ("full-width punctuation stays attached", "世界", "", "。次", nil, "世界"),
+            ("Japanese text is not split by an ASCII space", "世界", "こんにちは", "", nil, "世界"),
+            ("Korean sentence chunks keep their normal word separator", "다음 문장입니다.", "안녕하세요.", "", nil,
+             " 다음 문장입니다."),
+        ]
+        for (label, text, before, after, mode, expected) in bySelection {
+            expectEqual(TextInsertionBoundary.adjusted(
+                text, boundary: TextSelectionBoundary(before: before, after: after), mode: mode), expected, label)
+        }
+        let emojiBoundary = TextSelectionBoundary(text: "A🙂B", utf16Range: NSRange(location: 3, length: 0))
+        expect(emojiBoundary?.previous == "🙂" && emojiBoundary?.next == "B",
+               "AX UTF-16 caret ranges preserve composed characters")
+        expect(TextSelectionBoundary(text: "A🙂B", utf16Range: NSRange(location: 2, length: 0)) == nil,
+               "AX ranges that split a composed character are refused")
+        let replacementBoundary = TextSelectionBoundary(text: "abXcd", utf16Range: NSRange(location: 2, length: 1))
+        expect(replacementBoundary?.previous == "b" && replacementBoundary?.next == "c",
+               "AX replacement ranges inspect text outside the selection")
     }
 
     /// The delivery-layer fallback for targets with no readable AX caret:
@@ -14555,94 +13692,56 @@ enum Selftest {
     /// never reshaped.
     private static func testInsertionContinuation() {
         let base = Date()
-        let prior = TextInserter.PriorDelivery(
-            bundleID: "com.example.chat", element: nil,
-            tail: "First sentence.", at: base)
-
-        let boundary = TextInserter.continuationBoundary(
-            prior: prior, targetBundleID: "com.example.chat", targetElement: nil,
-            mode: nil, typingFallbackApps: [], now: base.addingTimeInterval(5))
-        expect(
-            boundary == TextSelectionBoundary(before: "First sentence.", after: ""),
-            "a recent same-target delivery yields its tail as the boundary")
-        expect(
-            TextInsertionBoundary.adjusted("Second sentence.", boundary: boundary, mode: nil)
-                == " Second sentence.",
-            "consecutive dictations without an AX caret get one separating space")
-        expect(
-            TextInsertionBoundary.adjusted("!", boundary: boundary, mode: nil) == "!",
-            "a punctuation-only follow-up stays attached to the prior dictation")
-
-        expect(
+        let prior = TextInserter.PriorDelivery(bundleID: "com.example.chat", element: nil, tail: "First sentence.", at: base)
+        func boundary(
+            _ from: TextInserter.PriorDelivery? = nil, bundle: String? = "com.example.chat",
+            element: AXUIElement? = nil, mode: String? = nil, typingFallback: Set<String> = [],
+            after seconds: TimeInterval = 5
+        ) -> TextSelectionBoundary? {
             TextInserter.continuationBoundary(
-                prior: prior, targetBundleID: "com.example.chat", targetElement: nil,
-                mode: nil, typingFallbackApps: [],
-                now: base.addingTimeInterval(TextInserter.continuationWindow + 1)) == nil,
-            "the continuation memory expires after the bounded window")
-        expect(
-            TextInserter.continuationBoundary(
-                prior: prior, targetBundleID: "com.example.editor", targetElement: nil,
-                mode: nil, typingFallbackApps: [], now: base.addingTimeInterval(5)) == nil,
-            "a different app never inherits the prior delivery's boundary")
-        expect(
-            TextInserter.continuationBoundary(
-                prior: prior, targetBundleID: nil, targetElement: nil,
-                mode: nil, typingFallbackApps: [], now: base.addingTimeInterval(5)) == nil,
-            "an unknown target never gets an invented separator")
-
-        expect(
-            TextInserter.continuationBoundary(
-                prior: prior, targetBundleID: "com.example.chat", targetElement: nil,
-                mode: "Code", typingFallbackApps: [], now: base.addingTimeInterval(5)) == nil,
-            "Code mode never gets an invented separator")
-        expect(
-            TextInserter.continuationBoundary(
-                prior: prior, targetBundleID: "com.example.chat", targetElement: nil,
-                mode: "Terminal", typingFallbackApps: [], now: base.addingTimeInterval(5)) == nil,
-            "Terminal mode never gets an invented separator")
-        expect(
-            TextInserter.continuationBoundary(
-                prior: TextInserter.PriorDelivery(
-                    bundleID: "com.apple.Terminal", element: nil,
-                    tail: "ls", at: base),
-                targetBundleID: "com.apple.Terminal", targetElement: nil,
-                mode: nil, typingFallbackApps: ["com.apple.Terminal"],
-                now: base.addingTimeInterval(5)) == nil,
-            "typing-fallback (terminal-like) targets never get an invented separator")
+                prior: from ?? prior, targetBundleID: bundle, targetElement: element, mode: mode,
+                typingFallbackApps: typingFallback, now: base.addingTimeInterval(seconds))
+        }
+        let recent = boundary()
+        expectEqual(recent, TextSelectionBoundary(before: "First sentence.", after: ""),
+                    "a recent same-target delivery yields its tail as the boundary")
+        expectEqual(TextInsertionBoundary.adjusted("Second sentence.", boundary: recent, mode: nil), " Second sentence.",
+                    "consecutive dictations without an AX caret get one separating space")
+        expectEqual(TextInsertionBoundary.adjusted("!", boundary: recent, mode: nil), "!",
+                    "a punctuation-only follow-up stays attached to the prior dictation")
 
         // AXUIElementCreateApplication needs no TCC grant; two pids give
         // distinguishable elements for the moved-fields check.
-        let elementA = AXUIElementCreateApplication(1)
-        let elementB = AXUIElementCreateApplication(2)
+        let elementA = AXUIElementCreateApplication(1), elementB = AXUIElementCreateApplication(2)
         let elementPrior = TextInserter.PriorDelivery(
-            bundleID: "com.example.chat", element: elementA,
-            tail: "First sentence.", at: base)
-        expect(
-            TextInserter.continuationBoundary(
-                prior: elementPrior, targetBundleID: "com.example.chat",
-                targetElement: elementB, mode: nil, typingFallbackApps: [],
-                now: base.addingTimeInterval(5)) == nil,
-            "a different focused element never inherits the prior boundary")
-        expect(
-            TextInserter.continuationBoundary(
-                prior: elementPrior, targetBundleID: "com.example.chat",
-                targetElement: elementA, mode: nil, typingFallbackApps: [],
-                now: base.addingTimeInterval(5)) != nil,
-            "the same focused element keeps the continuation boundary")
+            bundleID: "com.example.chat", element: elementA, tail: "First sentence.", at: base)
+        let terminalPrior = TextInserter.PriorDelivery(bundleID: "com.apple.Terminal", element: nil, tail: "ls", at: base)
+        let none: [(String, TextSelectionBoundary?)] = [
+            ("the continuation memory expires after the bounded window",
+             boundary(after: TextInserter.continuationWindow + 1)),
+            ("a different app never inherits the prior delivery's boundary", boundary(bundle: "com.example.editor")),
+            ("an unknown target never gets an invented separator", boundary(bundle: nil)),
+            ("Code mode never gets an invented separator", boundary(mode: "Code")),
+            ("Terminal mode never gets an invented separator", boundary(mode: "Terminal")),
+            ("typing-fallback (terminal-like) targets never get an invented separator",
+             boundary(terminalPrior, bundle: "com.apple.Terminal", typingFallback: ["com.apple.Terminal"])),
+            ("a different focused element never inherits the prior boundary", boundary(elementPrior, element: elementB)),
+        ]
+        for (label, result) in none { expectEqual(result, nil, label) }
+        expect(boundary(elementPrior, element: elementA) != nil, "the same focused element keeps the continuation boundary")
     }
 
     private static func testEngineRestartDelay() {
         for status: Int32 in [0, 9, 15] {
             expect(EngineSupervisor.restartDelay(status: status, attempt: 4, requested: true) == 0
                        && EngineSupervisor.nextRestartAttempt(status: status, current: 4, requested: true) == 4,
-                   "requested restarts skip crash backoff for clean, killed, and terminated exits")
+                   "requested restarts skip crash backoff for exit status \(status)")
         }
         var item = recoveryItem(state: "ready")
         item["active_model"] = item["model"]
         let snapshot = DownloadSnapshot.parse(recoveryWire([item]))!
         for event in [EngineEvent.downloadStatus(snapshot), .status(["stt_ready": true])] {
-            let supervisor = EngineSupervisor.forSelftest(
-                commandSink: { _ in }, readyOverride: { false }, restartSink: {})
+            let supervisor = EngineSupervisor.forSelftest(commandSink: { _ in }, readyOverride: { false }, restartSink: {})
             supervisor.simulateState(.connecting)
             supervisor.restartAttemptsForSelftest = 3
             supervisor.engineClient(supervisor.client, didReceive: event)
@@ -14650,33 +13749,19 @@ enum Selftest {
                    "every readiness path resets crash backoff on entering ready")
             supervisor.stop()
         }
-        expect(
-            EngineSupervisor.restartDelay(
-                status: EngineSupervisor.cleanupRestartExitStatus, attempt: 1) == 0,
-            "a poisoned cleanup worker requests an immediate sidecar replacement")
-        expect(
-            EngineSupervisor.restartDelay(status: 1, attempt: 1) == 2,
-            "the first unexpected engine crash retains exponential backoff")
-        expect(
-            EngineSupervisor.restartDelay(status: 1, attempt: 10) == 30,
-            "unexpected engine crash backoff remains capped")
-        expect(
-            EngineSupervisor.nextRestartAttempt(
-                status: EngineSupervisor.cleanupRestartExitStatus, current: 4) == 4,
-            "controlled cleanup replacement does not consume the crash budget")
-        expect(
-            EngineSupervisor.nextRestartAttempt(status: 1, current: 4) == 5,
-            "an unexpected engine crash increments the crash budget")
+        let cleanupRestart = EngineSupervisor.cleanupRestartExitStatus
+        expectEqual(EngineSupervisor.restartDelay(status: cleanupRestart, attempt: 1), 0,
+                    "a poisoned cleanup worker requests an immediate sidecar replacement")
+        expectEqual(EngineSupervisor.restartDelay(status: 1, attempt: 1), 2,
+                    "the first unexpected engine crash retains exponential backoff")
+        expectEqual(EngineSupervisor.restartDelay(status: 1, attempt: 10), 30, "unexpected engine crash backoff remains capped")
+        expectEqual(EngineSupervisor.nextRestartAttempt(status: cleanupRestart, current: 4), 4,
+                    "controlled cleanup replacement does not consume the crash budget")
+        expectEqual(EngineSupervisor.nextRestartAttempt(status: 1, current: 4), 5,
+                    "an unexpected engine crash increments the crash budget")
     }
 
     private static func testEmptyFinalFeedback() {
-        expect(
-            DictationOutputFailure.message(for: "  \n") == "Couldn't transcribe. Try again",
-            "an empty final produces actionable feedback")
-        expect(
-            DictationOutputFailure.message(for: "Recognized text.") == nil,
-            "recognized output does not produce an error")
-
         // An empty final names what the mic delivered, so a dead input is
         // not reported as a transcription fault.
         //
@@ -14686,206 +13771,132 @@ enum Selftest {
         let deadChannel = CaptureTakeLevel(peak: 1 / 32_768, loudestChunkRMS: 0.00002)
         let quietRoom = CaptureTakeLevel(peak: 0.01, loudestChunkRMS: 0.002)
         let speech = CaptureTakeLevel(peak: 0.4, loudestChunkRMS: 0.08)
-        expect(
-            DictationOutputFailure.message(for: "", level: deadChannel) == "Mic is silent",
-            "an empty take of digital silence blames the mic")
-        expect(
-            DictationOutputFailure.message(for: "", level: quietRoom) == "Didn't hear any speech",
-            "an empty take that never reached speaking level says no speech was heard")
-        expect(
-            DictationOutputFailure.message(for: "", level: speech)
-                == "Couldn't transcribe. Try again",
-            "an empty take at speaking level keeps the transcription error")
-        expect(
-            DictationOutputFailure.message(for: "Recognized text.", level: deadChannel) == nil,
-            "recognized output never produces an error, whatever the level")
-
+        let rows: [(String, String, CaptureTakeLevel?, String?)] = [
+            ("an empty final produces actionable feedback", "  \n", nil, "Couldn't transcribe. Try again"),
+            ("recognized output does not produce an error", "Recognized text.", nil, nil),
+            ("an empty take of digital silence blames the mic", "", deadChannel, "Mic is silent"),
+            ("an empty take that never reached speaking level says no speech was heard", "", quietRoom,
+             "Didn't hear any speech"),
+            ("an empty take at speaking level keeps the transcription error", "", speech, "Couldn't transcribe. Try again"),
+            ("recognized output never produces an error, whatever the level", "Recognized text.", deadChannel, nil),
+        ]
+        for (label, text, level, message) in rows {
+            let actual = level.map { DictationOutputFailure.message(for: text, level: $0) }
+                ?? DictationOutputFailure.message(for: text)
+            expectEqual(actual, message, label)
+        }
         // "Nothing was heard" is a result, not a fault, so it must not sound
         // like a failure. An unreadable final still does.
-        expect(
-            DictationOutputFailure.cue(for: DictationOutputFailure.silentMic) == .noResult
-                && DictationOutputFailure.cue(for: DictationOutputFailure.noSpeech) == .noResult,
-            "a take with no speech gets the no-result cue, not the error cue")
-        expect(
-            DictationOutputFailure.cue(for: DictationOutputFailure.unreadable) == .error,
-            "an unreadable final keeps the error cue")
+        expect(DictationOutputFailure.cue(for: DictationOutputFailure.silentMic) == .noResult
+                   && DictationOutputFailure.cue(for: DictationOutputFailure.noSpeech) == .noResult,
+               "a take with no speech gets the no-result cue, not the error cue")
+        expect(DictationOutputFailure.cue(for: DictationOutputFailure.unreadable) == .error,
+               "an unreadable final keeps the error cue")
     }
 
     /// The level of a finished take, measured on the mono stream the engine
     /// receives, is what the empty-final copy reads.
     private static func testAudioCaptureTakeLevel() {
-        let toneAmplitude: Float = 0.1
-        let format = AVAudioFormat(
-            commonFormat: .pcmFormatFloat32, sampleRate: AudioCapture.sampleRate,
-            channels: 1, interleaved: false)!
-
         func take(amplitude: Float) -> (running: CaptureTakeLevel?, done: CaptureTakeLevel?) {
             let source = FakeMicrophoneSource()
             let capture = AudioCapture(source: source)
-            let buffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: 3200)!
-            buffer.frameLength = 3200  // two 100 ms engine chunks
-            for index in 0..<3200 {
-                let phase = 2 * Float.pi * 440 * Float(index) / Float(AudioCapture.sampleRate)
-                buffer.floatChannelData![0][index] = amplitude * sin(phase)
+            let buffer = micPCM(frames: 3_200, value: 0)  // two 100 ms engine chunks
+            for index in 0..<3_200 {
+                buffer.floatChannelData![0][index] = amplitude * sin(2 * Float.pi * 440 * Float(index) / 16_000)
             }
-            var started = false
-            capture.start(
-                onChunk: { _ in }, onLevel: { _ in },
-                completion: { result in
-                    if case .success = result { started = true }
-                })
-            source.starts[0].completion(.success(()))
-            source.starts[0].onBuffer(buffer)
-            _ = waitUntil { started }
+            micStart(capture, source, buffer)
             let running = capture.lastTakeLevel
-            var stopped = false
-            capture.stop { stopped = true }
-            source.stops[0]()
-            _ = waitUntil { stopped }
+            micStop(capture, source)
             return (running, capture.lastTakeLevel)
         }
-
-        expect(AudioCapture(source: FakeMicrophoneSource()).lastTakeLevel == nil,
-               "no take, no level")
-
+        expect(AudioCapture(source: FakeMicrophoneSource()).lastTakeLevel == nil, "no take, no level")
         let silent = take(amplitude: 0)
         expect(silent.running == nil, "a running take has no final level yet")
-        expect(silent.done == CaptureTakeLevel(peak: 0, loudestChunkRMS: 0),
-               "a take of zeros measures as silence")
-
+        expectEqual(silent.done, CaptureTakeLevel(peak: 0, loudestChunkRMS: 0), "a take of zeros measures as silence")
         // A 0.1 sine peaks near 0.1 with RMS 0.0707.
-        let tone = take(amplitude: toneAmplitude)
-        expect(abs((tone.done?.peak ?? 0) - toneAmplitude) < 0.005,
-               "take peak is the loudest sample (\(tone.done?.peak ?? -1))")
+        let tone = take(amplitude: 0.1)
+        expect(abs((tone.done?.peak ?? 0) - 0.1) < 0.005, "take peak is the loudest sample (\(tone.done?.peak ?? -1))")
         expect(abs((tone.done?.loudestChunkRMS ?? 0) - 0.0707) < 0.005,
                "take RMS is the loudest 100 ms chunk (\(tone.done?.loudestChunkRMS ?? -1))")
     }
 
     private static func testClipboardSelectionCapture() {
-        let name = NSPasteboard.Name("com.velora.selftest.\(UUID().uuidString)")
-        let pasteboard = NSPasteboard(name: name)
+        let pasteboard = NSPasteboard(name: NSPasteboard.Name("com.velora.selftest.\(UUID().uuidString)"))
         pasteboard.clearContents()
         pasteboard.setString("Original clipboard", forType: .string)
-
-        // The target app services ⌘C by writing its selection.
-        var copied: String?? = nil
-        TextInserter(
-            pasteboard: pasteboard,
-            copyCommandOverride: {
-                pasteboard.clearContents()
-                pasteboard.setString("Teh selected words", forType: .string)
-                return true
-            }
-        ).captureSelectionViaClipboard { copied = .some($0) }
-        expect(
-            waitUntil { copied != nil } && copied == .some("Teh selected words"),
-            "clipboard capture returns what the app copied")
-        expect(
-            pasteboard.string(forType: .string) == "Original clipboard",
-            "clipboard capture puts the user's clipboard back")
+        /// The target app services ⌘C by running `copy`.
+        func inserter(_ copy: @escaping () -> Void = {}) -> TextInserter {
+            TextInserter(pasteboard: pasteboard, copyCommandOverride: { copy(); return true })
+        }
+        func write(_ text: String) {
+            pasteboard.clearContents()
+            pasteboard.setString(text, forType: .string)
+        }
+        func capture(_ inserter: TextInserter) -> String?? {
+            var copied: String?? = nil
+            inserter.captureSelectionViaClipboard { copied = .some($0) }
+            _ = waitUntil { copied != nil }
+            return copied
+        }
+        expectEqual(capture(inserter { write("Teh selected words") }), .some("Teh selected words"),
+                    "clipboard capture returns what the app copied")
+        expectEqual(pasteboard.string(forType: .string), "Original clipboard", "clipboard capture puts the user's clipboard back")
 
         // Nothing selected: the app ignores ⌘C and the pasteboard never moves.
-        copied = nil
         let untouched = pasteboard.changeCount
-        TextInserter(
-            pasteboard: pasteboard,
-            copyCommandOverride: { true }
-        ).captureSelectionViaClipboard { copied = .some($0) }
-        expect(
-            waitUntil { copied != nil } && copied == .some(nil),
-            "clipboard capture reports no selection when the app copies nothing")
-        expect(
-            pasteboard.changeCount == untouched,
-            "a failed clipboard capture never writes the pasteboard")
+        expectEqual(capture(inserter()), .some(nil), "clipboard capture reports no selection when the app copies nothing")
+        expectEqual(pasteboard.changeCount, untouched, "a failed clipboard capture never writes the pasteboard")
 
         // Whitespace is not a selection worth editing.
-        copied = nil
-        TextInserter(
-            pasteboard: pasteboard,
-            copyCommandOverride: {
-                pasteboard.clearContents()
-                pasteboard.setString("  \n", forType: .string)
-                return true
-            }
-        ).captureSelectionViaClipboard { copied = .some($0) }
-        expect(
-            waitUntil { copied != nil } && copied == .some(nil)
-                && pasteboard.string(forType: .string) == "Original clipboard",
-            "a whitespace copy counts as no selection and restores the clipboard")
+        expectEqual(capture(inserter { write("  \n") }), .some(nil), "a whitespace copy counts as no selection")
+        expectEqual(pasteboard.string(forType: .string), "Original clipboard",
+                    "a whitespace copy restores the clipboard")
 
         // An app declares its types before the string lands, so the change
         // count moves while the text is still nil.
-        copied = nil
-        TextInserter(
-            pasteboard: pasteboard,
-            copyCommandOverride: {
-                pasteboard.clearContents()
-                DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) {
-                    pasteboard.setString("Teh selected words", forType: .string)
-                }
-                return true
+        let staggered = inserter {
+            pasteboard.clearContents()
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) {
+                pasteboard.setString("Teh selected words", forType: .string)
             }
-        ).captureSelectionViaClipboard { copied = .some($0) }
-        expect(
-            waitUntil { copied != nil } && copied == .some("Teh selected words"),
-            "clipboard capture waits for the copied text, not just the change count")
-        expect(
-            pasteboard.string(forType: .string) == "Original clipboard",
-            "a staggered copy still puts the user's clipboard back")
+        }
+        expectEqual(capture(staggered), .some("Teh selected words"),
+                    "clipboard capture waits for the copied text, not just the change count")
+        expectEqual(pasteboard.string(forType: .string), "Original clipboard",
+                    "a staggered copy still puts the user's clipboard back")
 
         // A dictation paste is still holding the user's clipboard back for
         // its restore delay when the capture starts. The capture must settle
         // that first, or it snapshots the staged dictation as "the user's
         // clipboard" and the deferred restore can pass for the app's copy.
-        copied = nil
         let overlapped = TextInserter(
-            pasteboard: pasteboard,
-            pasteDeliveryOverride: { _, _ in true },
-            pasteCommandOverride: { true },
-            copyCommandOverride: {
-                pasteboard.clearContents()
-                pasteboard.setString("Teh selected words", forType: .string)
-                return true
-            })
-        expect(
-            overlapped.insertViaPasteboard("Dictated sentence"),
-            "a paste immediately before a capture goes through")
-        overlapped.captureSelectionViaClipboard { copied = .some($0) }
-        expect(
-            waitUntil { copied != nil } && copied == .some("Teh selected words"),
-            "clipboard capture inside a paste's restore window reads the selection")
-        expect(
-            pasteboard.string(forType: .string) == "Original clipboard",
-            "clipboard capture inside a paste's restore window keeps the pre-paste clipboard")
+            pasteboard: pasteboard, pasteDeliveryOverride: { _, _ in true }, pasteCommandOverride: { true },
+            copyCommandOverride: { write("Teh selected words"); return true })
+        expect(overlapped.insertViaPasteboard("Dictated sentence"), "a paste immediately before a capture goes through")
+        expectEqual(capture(overlapped), .some("Teh selected words"),
+                    "clipboard capture inside a paste's restore window reads the selection")
+        expectEqual(pasteboard.string(forType: .string), "Original clipboard",
+                    "clipboard capture inside a paste's restore window keeps the pre-paste clipboard")
 
-        let element = AXUIElementCreateSystemWide()
         let captured = ScreenTextSelection(
-            text: "Teh selected words", element: element,
+            text: "Teh selected words", element: AXUIElementCreateSystemWide(),
             identity: .clipboardCapture(inputGeneration: 7), isEditable: true)
-        expect(
-            !captured.canReplace(with: captured),
-            "a clipboard-captured selection never claims an exact AX range")
+        expect(!captured.canReplace(with: captured), "a clipboard-captured selection never claims an exact AX range")
         pasteboard.clearContents()
     }
 
     private static func testClipboardStaging() {
-        let name = NSPasteboard.Name("com.velora.selftest.\(UUID().uuidString)")
-        let pasteboard = NSPasteboard(name: name)
+        let pasteboard = NSPasteboard(name: NSPasteboard.Name("com.velora.selftest.\(UUID().uuidString)"))
         pasteboard.clearContents()
         let inserter = TextInserter(pasteboard: pasteboard)
         inserter.stageFinalOutput("A final sentence.")
-        expect(
-            pasteboard.string(forType: .string) == "A final sentence.",
-            "final output remains available for manual paste")
+        expectEqual(pasteboard.string(forType: .string), "A final sentence.", "final output remains available for manual paste")
 
         let stagedFinal = TextInserter.snapshotItems(from: pasteboard)
         inserter.stageFinalOutput(" A boundary-adjusted delivery")
-        let deliveryChange = pasteboard.changeCount
-        expect(
-            TextInserter.restore(
-                stagedFinal, to: pasteboard, ifUnchanged: deliveryChange)
-                && pasteboard.string(forType: .string) == "A final sentence.",
-            "paste restoration returns to the persistent final transcript")
+        expect(TextInserter.restore(stagedFinal, to: pasteboard, ifUnchanged: pasteboard.changeCount)
+                   && pasteboard.string(forType: .string) == "A final sentence.",
+               "paste restoration returns to the persistent final transcript")
 
         let customType = NSPasteboard.PasteboardType("com.velora.selftest.custom")
         let original = NSPasteboardItem()
@@ -14895,65 +13906,47 @@ enum Selftest {
         pasteboard.writeObjects([original])
         let saved = TextInserter.snapshotItems(from: pasteboard)
         inserter.stageFinalOutput("Temporary dictation")
-        let dictationChange = pasteboard.changeCount
-        expect(
-            TextInserter.restore(saved, to: pasteboard, ifUnchanged: dictationChange)
-                && pasteboard.string(forType: .string) == "Original clipboard"
-                && pasteboard.data(forType: customType) == Data([0, 1, 2, 255]),
-            "successful paste restoration preserves every clipboard representation")
+        expect(TextInserter.restore(saved, to: pasteboard, ifUnchanged: pasteboard.changeCount)
+                   && pasteboard.string(forType: .string) == "Original clipboard"
+                   && pasteboard.data(forType: customType) == Data([0, 1, 2, 255]),
+               "successful paste restoration preserves every clipboard representation")
 
         let savedAgain = TextInserter.snapshotItems(from: pasteboard)
         inserter.stageFinalOutput("Another temporary dictation")
         let staleChange = pasteboard.changeCount
         pasteboard.clearContents()
         pasteboard.setString("User copied this", forType: .string)
-        expect(
-            !TextInserter.restore(savedAgain, to: pasteboard, ifUnchanged: staleChange)
-                && pasteboard.string(forType: .string) == "User copied this",
-            "clipboard restoration never overwrites a newer user copy")
+        expect(!TextInserter.restore(savedAgain, to: pasteboard, ifUnchanged: staleChange)
+                   && pasteboard.string(forType: .string) == "User copied this",
+               "clipboard restoration never overwrites a newer user copy")
 
         pasteboard.clearContents()
         pasteboard.setString("Clipboard before guarded edit", forType: .string)
         var exactSelectionChecks = 0
         var pasteCommandPosts = 0
         let guardedInserter = TextInserter(
-            pasteboard: pasteboard,
-            pasteDeliveryOverride: { _, _ in true },
-            pasteCommandOverride: {
-                pasteCommandPosts += 1
-                return true
-            })
+            pasteboard: pasteboard, pasteDeliveryOverride: { _, _ in true },
+            pasteCommandOverride: { pasteCommandPosts += 1; return true })
+        // Stable at the first boundary, moved after the pasteboard write but
+        // before the final Command-V boundary.
         let guardedInsert = guardedInserter.insertViaPasteboard(
-            "Edited text",
-            additionalDeliveryCheck: {
-                exactSelectionChecks += 1
-                // Stable at the first boundary, moved after the pasteboard
-                // write but before the final Command-V boundary.
-                return exactSelectionChecks == 1
-            })
-        expect(
-            !guardedInsert && exactSelectionChecks == 2,
-            "guarded paste rechecks the exact edit selection after clipboard write")
-        expect(
-            pasteCommandPosts == 0,
-            "a selection change immediately before paste posts no Command-V")
-        expect(
-            pasteboard.string(forType: .string) == "Clipboard before guarded edit",
-            "a blocked edit paste restores the pre-edit clipboard")
+            "Edited text", additionalDeliveryCheck: { exactSelectionChecks += 1; return exactSelectionChecks == 1 })
+        expect(!guardedInsert && exactSelectionChecks == 2,
+               "guarded paste rechecks the exact edit selection after clipboard write")
+        expectEqual(pasteCommandPosts, 0, "a selection change immediately before paste posts no Command-V")
+        expectEqual(pasteboard.string(forType: .string), "Clipboard before guarded edit",
+                    "a blocked edit paste restores the pre-edit clipboard")
         pasteboard.clearContents()
     }
+
     private static func testDictationDeliveryPreferences() {
         var document = SettingsDocument.defaults
         expect(ModelChoiceOrder.downloadBytes("470 MB") < ModelChoiceOrder.downloadBytes("1.6 GB"),
                "model download sizes sort by units")
-        expect(ModelChoiceOrder.downloadBytes("unknown").isInfinite,
-               "unknown download sizes sort after measured sizes")
+        expect(ModelChoiceOrder.downloadBytes("unknown").isInfinite, "unknown download sizes sort after measured sizes")
         document.settings.shortcuts.secondDictationEnabled = true
         document.settings.shortcuts.secondDictation = document.settings.shortcuts.dictation
-        do {
-            try SettingsDocumentCodec.validate(document)
-            expect(false, "second dictation shortcut rejects a collision")
-        } catch { expect(true, "shortcut collision rejected") }
+        expect((try? SettingsDocumentCodec.validate(document)) == nil, "second dictation shortcut rejects a collision")
         document.settings.shortcuts.secondDictationEnabled = false
         expect(document.settings.dictation.delivery == .pasteAndKeep,
                "existing dictation defaults keep the final transcript on clipboard")
@@ -14962,59 +13955,84 @@ enum Selftest {
         document.settings.dictation.showLiveWords = true
         do {
             let encoded = try JSONEncoder().encode(document)
-            let decoded = try JSONDecoder().decode(SettingsDocument.self, from: encoded)
-            expect(decoded == document, "new dictation choices round-trip in portable settings")
+            expect(try JSONDecoder().decode(SettingsDocument.self, from: encoded) == document,
+                   "new dictation choices round-trip in portable settings")
             var object = try JSONSerialization.jsonObject(with: encoded) as! [String: Any]
             var settings = object["settings"] as! [String: Any]
             var dictation = settings["dictation"] as! [String: Any]
             for key in ["delivery", "removeHesitations", "showLiveWords"] { dictation.removeValue(forKey: key) }
             settings["dictation"] = dictation
             object["settings"] = settings
-            let legacy = try JSONDecoder().decode(SettingsDocument.self,
-                from: JSONSerialization.data(withJSONObject: object))
-            expect(legacy.settings.dictation.delivery == .pasteAndKeep
-                && !legacy.settings.dictation.removeHesitations && !legacy.settings.dictation.showLiveWords,
-                "older settings retain delivery and preview behavior")
+            let legacy = try JSONDecoder().decode(
+                SettingsDocument.self, from: JSONSerialization.data(withJSONObject: object)).settings.dictation
+            expect(legacy.delivery == .pasteAndKeep && !legacy.removeHesitations && !legacy.showLiveWords,
+                   "older settings retain delivery and preview behavior")
         } catch { expect(false, "dictation preferences decode: \(error)") }
 
-        let board = NSPasteboard(name: NSPasteboard.Name("VeloraDeliverySelftest-" + UUID().uuidString))
-        defer { board.releaseGlobally() }
-        board.clearContents()
-        board.setString("original", forType: .string)
-        let inserter = TextInserter(pasteboard: board,
-            pasteDeliveryOverride: { _, _ in true }, pasteCommandOverride: { true })
-        inserter.stageFinalOutput("result", restoringPreviousClipboard: true)
-        expect(inserter.insertViaPasteboard(" result"), "restore delivery posts the guarded paste")
-        expect(waitUntil(timeout: 2) { board.string(forType: .string) == "original" },
+        // Three deliveries on their own pasteboards share one wait for the
+        // paste's 0.8 s clipboard restore.
+        func delivery(_ clipboard: String) -> (NSPasteboard, TextInserter) {
+            let board = NSPasteboard(name: NSPasteboard.Name("VeloraDeliverySelftest-" + UUID().uuidString))
+            board.clearContents()
+            board.setString(clipboard, forType: .string)
+            return (board, TextInserter(
+                pasteboard: board, pasteDeliveryOverride: { _, _ in true }, pasteCommandOverride: { true }))
+        }
+        func userCopies(_ text: String, to board: NSPasteboard) {
+            board.clearContents()
+            board.setString(text, forType: .string)
+        }
+        let (restored, restoring) = delivery("original")
+        let (copiedBefore, pastedAfterCopy) = delivery("original")
+        let (copiedAfter, copiedOver) = delivery("original")
+        defer { [restored, copiedBefore, copiedAfter].forEach { $0.releaseGlobally() } }
+        restoring.stageFinalOutput("result", restoringPreviousClipboard: true)
+        expect(restoring.insertViaPasteboard(" result"), "restore delivery posts the guarded paste")
+        pastedAfterCopy.stageFinalOutput("before copy", restoringPreviousClipboard: true)
+        userCopies("copy before paste", to: copiedBefore)
+        _ = pastedAfterCopy.insertViaPasteboard("before copy")
+        copiedOver.stageFinalOutput("next", restoringPreviousClipboard: true)
+        _ = copiedOver.insertViaPasteboard("next")
+        userCopies("user copy", to: copiedAfter)
+        // Due after every restore above.
+        var restoresDue = false
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.85) { restoresDue = true }
+        expect(waitUntil { restored.string(forType: .string) == "original" },
                "successful paste restores the clipboard from before staging")
-        inserter.stageFinalOutput("before copy", restoringPreviousClipboard: true)
-        board.clearContents()
-        board.setString("copy before paste", forType: .string)
-        _ = inserter.insertViaPasteboard("before copy")
-        expect(waitUntil(timeout: 2) { board.string(forType: .string) == "copy before paste" },
+        expect(waitUntil { copiedBefore.string(forType: .string) == "copy before paste" },
                "a user copy between final staging and paste is preserved")
-        inserter.stageFinalOutput("next", restoringPreviousClipboard: true)
-        _ = inserter.insertViaPasteboard("next")
-        board.clearContents()
-        board.setString("user copy", forType: .string)
-        RunLoop.current.run(until: Date().addingTimeInterval(0.9))
-        expect(board.string(forType: .string) == "user copy", "user clipboard changes always win")
-        let blocked = TextInserter(pasteboard: board,
-            pasteDeliveryOverride: { _, _ in false }, pasteCommandOverride: { false })
+        expect(waitUntil { restoresDue } && copiedAfter.string(forType: .string) == "user copy",
+               "user clipboard changes always win")
+        let blocked = TextInserter(
+            pasteboard: copiedAfter, pasteDeliveryOverride: { _, _ in false }, pasteCommandOverride: { false })
         blocked.stageFinalOutput("recoverable", restoringPreviousClipboard: true)
         expect(!blocked.insertViaPasteboard("recoverable"), "blocked delivery posts nothing")
-        expect(board.string(forType: .string) == "recoverable", "blocked paste retains the recoverable result")
+        expectEqual(copiedAfter.string(forType: .string), "recoverable", "blocked paste retains the recoverable result")
+    }
+
+    /// Checks `document` round-trips through the codec, then decodes it with
+    /// `keys` removed from each settings section, as an older file would be.
+    private static func settingsWithout(
+        _ keys: [String: [String]], _ document: SettingsDocument, _ roundTrip: String
+    ) throws -> SettingsDocument {
+        let encoded = try SettingsDocumentCodec.encode(document)
+        expect(try SettingsDocumentCodec.decode(encoded) == document, roundTrip)
+        var json = try JSONSerialization.jsonObject(with: encoded) as! [String: Any]
+        var settings = json["settings"] as! [String: Any]
+        for (section, names) in keys {
+            var values = settings[section] as! [String: Any]
+            names.forEach { values.removeValue(forKey: $0) }
+            settings[section] = values
+        }
+        json["settings"] = settings
+        return try SettingsDocumentCodec.decode(JSONSerialization.data(withJSONObject: json))
     }
 
     private static func testDictateAndSendAndLiveCard() {
         // 1. Default shortcut validity and HotkeyMonitor dispatch
-        expect(Hotkey.controlShiftReturn.isValidSettingsHotkey,
-               "default Dictate & Send shortcut is valid")
-        expect(Hotkey.controlShiftReturn.displayLabel == "⌃⇧↩",
-               "default Dictate & Send shortcut renders as ⌃⇧↩")
-        expect(SecondaryHotkeyRole.allCases.contains(.dictateAndSend),
-               "SecondaryHotkeyRole exposes dictateAndSend")
-
+        expect(Hotkey.controlShiftReturn.isValidSettingsHotkey, "default Dictate & Send shortcut is valid")
+        expectEqual(Hotkey.controlShiftReturn.displayLabel, "⌃⇧↩", "default Dictate & Send shortcut renders as ⌃⇧↩")
+        expect(SecondaryHotkeyRole.allCases.contains(.dictateAndSend), "SecondaryHotkeyRole exposes dictateAndSend")
         let monitor = HotkeyMonitor()
         let delegate = HotkeySelftestDelegate()
         monitor.delegate = delegate
@@ -15023,164 +14041,84 @@ enum Selftest {
         let ctrlShift = CGEventFlags.maskControl.rawValue | CGEventFlags.maskShift.rawValue
         expect(monitor.handleKeyDown(keyCode: 36, flags: ctrlShift, isRepeat: false),
                "Dictate & Send chord is matched and suppressed by filtering tap")
-        expect(monitor.handleKeyUp(keyCode: 36),
-               "Dictate & Send keyUp is matched cleanly")
-        RunLoop.main.run(until: Date().addingTimeInterval(0.05))
-        expect(delegate.dictateAndSendDownCount == 1 && delegate.dictateAndSendUpCount == 1,
+        expect(monitor.handleKeyUp(keyCode: 36), "Dictate & Send keyUp is matched cleanly")
+        expect(waitUntil { delegate.dictateAndSendUpCount > 0 }
+                   && delegate.dictateAndSendDownCount == 1 && delegate.dictateAndSendUpCount == 1,
                "Dictate & Send dispatches down and up edges to delegate")
 
         // 2. AutoSendPolicy safety gates
-        let blockedApps = AppConfig.defaultAutoSendBlockedApps
-        expect(
+        func autoSend(
+            requested: Bool = true, delivery: DictationDelivery = .pasteAndKeep,
+            bundle: String = "com.apple.MobileSMS", app: String = "Messages", sendKey: AutoSendKey = .returnKey,
+            automatic: Bool = true, command: Bool = false
+        ) -> AutoSendPolicy.Decision {
             AutoSendPolicy.decide(
-                requested: true, deliveryMode: .pasteAndKeep,
-                targetBundleID: "com.apple.MobileSMS", targetAppName: "Messages",
-                blockedApps: blockedApps, sendKey: .returnKey,
-                allowAutomaticInsertion: true, isVoiceCommand: false, textIsEmpty: false
-            ) == .send(.returnKey),
-            "Dictate & Send fires Return in chat apps")
-        expect(
-            AutoSendPolicy.decide(
-                requested: true, deliveryMode: .pasteAndKeep,
-                targetBundleID: "com.apple.MobileSMS", targetAppName: "Messages",
-                blockedApps: blockedApps, sendKey: .commandReturn,
-                allowAutomaticInsertion: true, isVoiceCommand: false, textIsEmpty: false
-            ) == .send(.commandReturn),
-            "Dictate & Send respects Cmd+Return send key preference")
-        expect(
-            AutoSendPolicy.decide(
-                requested: true, deliveryMode: .pasteAndKeep,
-                targetBundleID: "COM.APPLE.MAIL", targetAppName: "Mail",
-                blockedApps: blockedApps, sendKey: .returnKey,
-                allowAutomaticInsertion: true, isVoiceCommand: false, textIsEmpty: false
-            ) == .blockedByApp("Mail"),
-            "Mail is guarded against accidental auto-send regardless of bundle-id case")
-        expect(
-            AutoSendPolicy.decide(
-                requested: true, deliveryMode: .copyOnly,
-                targetBundleID: "com.apple.MobileSMS", targetAppName: "Messages",
-                blockedApps: blockedApps, sendKey: .returnKey,
-                allowAutomaticInsertion: true, isVoiceCommand: false, textIsEmpty: false
-            ) == .skipped,
-            "copy-only delivery never triggers auto-send")
-        expect(
-            AutoSendPolicy.decide(
-                requested: true, deliveryMode: .pasteAndKeep,
-                targetBundleID: "com.apple.MobileSMS", targetAppName: "Messages",
-                blockedApps: blockedApps, sendKey: .returnKey,
-                allowAutomaticInsertion: false, isVoiceCommand: false, textIsEmpty: false
-            ) == .skipped,
-            "late finals never trigger auto-send")
-        expect(
-            AutoSendPolicy.decide(
-                requested: true, deliveryMode: .pasteAndKeep,
-                targetBundleID: "com.apple.MobileSMS", targetAppName: "Messages",
-                blockedApps: blockedApps, sendKey: .returnKey,
-                allowAutomaticInsertion: true, isVoiceCommand: true, textIsEmpty: false
-            ) == .skipped,
-            "voice commands never trigger auto-send")
-        expect(
-            AutoSendPolicy.decide(
-                requested: false, deliveryMode: .pasteAndKeep,
-                targetBundleID: "com.apple.MobileSMS", targetAppName: "Messages",
-                blockedApps: blockedApps, sendKey: .returnKey,
-                allowAutomaticInsertion: true, isVoiceCommand: false, textIsEmpty: false
-            ) == .skipped,
-            "ordinary dictation never triggers auto-send")
-        expect(
-            AutoSendPolicy.settleDelay(
-                targetBundleID: "com.mitchellh.ghostty",
-                typingFallbackApps: AppConfig.defaultTypingFallbackApps
-            ) < AutoSendPolicy.settleDelay(
-                targetBundleID: "com.tinyspeck.slackmacgap",
-                typingFallbackApps: AppConfig.defaultTypingFallbackApps
-            ),
-            "paste targets wait longer than synchronous typing-fallback terminals before Return")
+                requested: requested, deliveryMode: delivery, targetBundleID: bundle, targetAppName: app,
+                blockedApps: AppConfig.defaultAutoSendBlockedApps, sendKey: sendKey,
+                allowAutomaticInsertion: automatic, isVoiceCommand: command, textIsEmpty: false)
+        }
+        let gates: [(String, AutoSendPolicy.Decision, AutoSendPolicy.Decision)] = [
+            ("Dictate & Send fires Return in chat apps", autoSend(), .send(.returnKey)),
+            ("Dictate & Send respects Cmd+Return send key preference", autoSend(sendKey: .commandReturn),
+             .send(.commandReturn)),
+            ("Mail is guarded against accidental auto-send regardless of bundle-id case",
+             autoSend(bundle: "COM.APPLE.MAIL", app: "Mail"), .blockedByApp("Mail")),
+            ("copy-only delivery never triggers auto-send", autoSend(delivery: .copyOnly), .skipped),
+            ("late finals never trigger auto-send", autoSend(automatic: false), .skipped),
+            ("voice commands never trigger auto-send", autoSend(command: true), .skipped),
+            ("ordinary dictation never triggers auto-send", autoSend(requested: false), .skipped),
+        ]
+        for (label, decision, expected) in gates { expectEqual(decision, expected, label) }
+        expect(AutoSendPolicy.settleDelay(
+                   targetBundleID: "com.mitchellh.ghostty", typingFallbackApps: AppConfig.defaultTypingFallbackApps)
+               < AutoSendPolicy.settleDelay(
+                   targetBundleID: "com.tinyspeck.slackmacgap", typingFallbackApps: AppConfig.defaultTypingFallbackApps),
+               "paste targets wait longer than synchronous typing-fallback terminals before Return")
 
         // 3. Live Transcript Card HUD geometry & cache keys
-        let liveContext = HUDSessionContext(
-            appIcon: nil, modeName: "Chat", livePreview: true, autoSend: true)
-        let metrics = HUDView.capsuleMetrics(for: .listening, context: liveContext)
-        expect(
-            metrics.size == CGSize(
-                width: HUDGeometry.maxListeningWidth,
-                height: HUDGeometry.liveCardHeight),
-            "Live Transcript Card uses 420x104 card geometry inside the HUD panel")
-        expect(
-            liveContext != HUDSessionContext(
-                appIcon: nil, modeName: "Chat", livePreview: true, autoSend: false),
-            "autoSend state participates in HUDSessionContext equality")
-        expect(
-            liveContext != HUDSessionContext(
-                appIcon: nil, modeName: "Chat", livePreview: true,
-                autoSend: true, autoSendGuarded: true),
-            "autoSendGuarded state participates in HUDSessionContext equality")
+        let liveContext = HUDSessionContext(appIcon: nil, modeName: "Chat", livePreview: true, autoSend: true)
+        expectEqual(HUDView.capsuleMetrics(for: .listening, context: liveContext).size,
+                    CGSize(width: HUDGeometry.maxListeningWidth, height: HUDGeometry.liveCardHeight),
+                    "Live Transcript Card uses 420x104 card geometry inside the HUD panel")
+        expect(liveContext != HUDSessionContext(appIcon: nil, modeName: "Chat", livePreview: true, autoSend: false),
+               "autoSend state participates in HUDSessionContext equality")
+        expect(liveContext != HUDSessionContext(
+                   appIcon: nil, modeName: "Chat", livePreview: true, autoSend: true, autoSendGuarded: true),
+               "autoSendGuarded state participates in HUDSessionContext equality")
+        expect(HUDSessionContext(appIcon: nil, modeName: "Chat", livePreview: true, autoSend: false, sendShortcutLabel: nil)
+                   != HUDSessionContext(appIcon: nil, modeName: "Chat", livePreview: true, autoSend: false,
+                                        sendShortcutLabel: "Space"),
+               "sendShortcutLabel participates in HUDSessionContext equality")
 
         // 4. SettingsDocument encoding, legacy upgrade decoding, and collision validation
         var document = SettingsDocument.defaults
         document.settings.dictation.autoSendKey = .commandReturn
         document.settings.shortcuts.dictateAndSend = .f19
         do {
-            let encoded = try SettingsDocumentCodec.encode(document)
-            let decoded = try SettingsDocumentCodec.decode(encoded)
-            expect(decoded == document, "Dictate & Send settings round-trip cleanly")
-
-            var json = try JSONSerialization.jsonObject(with: encoded) as! [String: Any]
-            var settings = json["settings"] as! [String: Any]
-            var shortcuts = settings["shortcuts"] as! [String: Any]
-            var dictation = settings["dictation"] as! [String: Any]
-            shortcuts.removeValue(forKey: "dictate_and_send")
-            shortcuts.removeValue(forKey: "dictate_and_send_enabled")
-            dictation.removeValue(forKey: "auto_send_key")
-            dictation.removeValue(forKey: "auto_send_blocked_apps")
-            settings["shortcuts"] = shortcuts
-            settings["dictation"] = dictation
-            json["settings"] = settings
-            let legacy = try SettingsDocumentCodec.decode(
-                JSONSerialization.data(withJSONObject: json))
-            expect(
-                legacy.settings.shortcuts.dictateAndSend == .controlShiftReturn
-                    && legacy.settings.shortcuts.dictateAndSendEnabled
-                    && legacy.settings.dictation.autoSendKey == .returnKey
-                    && legacy.settings.dictation.autoSendBlockedApps == AppConfig.defaultAutoSendBlockedApps,
-                "legacy settings files upgrade cleanly with default Dictate & Send config")
-        } catch {
-            expect(false, "Dictate & Send settings round-trip failed: \(error)")
-        }
-
+            let legacy = try settingsWithout([
+                "shortcuts": ["dictate_and_send", "dictate_and_send_enabled"],
+                "dictation": ["auto_send_key", "auto_send_blocked_apps"],
+            ], document, "Dictate & Send settings round-trip cleanly")
+            expect(legacy.settings.shortcuts.dictateAndSend == .controlShiftReturn
+                       && legacy.settings.shortcuts.dictateAndSendEnabled
+                       && legacy.settings.dictation.autoSendKey == .returnKey
+                       && legacy.settings.dictation.autoSendBlockedApps == AppConfig.defaultAutoSendBlockedApps,
+                   "legacy settings files upgrade cleanly with default Dictate & Send config")
+        } catch { expect(false, "Dictate & Send settings round-trip failed: \(error)") }
         document.settings.shortcuts.dictateAndSend = document.settings.shortcuts.dictation
-        do {
-            try SettingsDocumentCodec.validate(document)
-            expect(false, "Dictate & Send shortcut rejects collision with primary dictation")
-        } catch {
-            expect(true, "Dictate & Send shortcut collision rejected")
-        }
+        expect((try? SettingsDocumentCodec.validate(document)) == nil,
+               "Dictate & Send shortcut rejects collision with primary dictation")
 
         // 5. Send-while-recording shortcut (bare Space while recording, masked Push-to-Talk modifiers)
         expect(Hotkey.space.isValidSettingsHotkey && Hotkey.space.displayLabel == "Space",
                "default Send-while-recording shortcut is valid and renders as Space")
-        if case .record(let capturedReturn) = HotkeyRecorderView.captureOutcome(
-            keyCode: 36, modifiers: 0, allowsBareReturn: true
-        ) {
-            expect(capturedReturn == Hotkey(keyCode: 36, modifiers: 0, isModifierOnly: false),
-                   "in-recording recorder accepts bare Return when allowsBareReturn is enabled")
-        } else {
-            expect(false, "in-recording recorder should accept bare Return")
-        }
-        if case .cancel = HotkeyRecorderView.captureOutcome(
-            keyCode: 36, modifiers: 0, allowsBareReturn: false
-        ) {
-            expect(true, "global shortcut recorder still cancels on bare Return")
-        } else {
-            expect(false, "global shortcut recorder must cancel on bare Return")
-        }
-        if case .cancel = HotkeyRecorderView.captureOutcome(
-            keyCode: 53, modifiers: 0, allowsBareReturn: true
-        ) {
-            expect(true, "Esc always cancels recording even when bare Return is allowed")
-        } else {
-            expect(false, "Esc must always cancel shortcut capture")
-        }
+        expectEqual(HotkeyRecorderView.captureOutcome(keyCode: 36, modifiers: 0, allowsBareReturn: true),
+                    .record(Hotkey(keyCode: 36, modifiers: 0, isModifierOnly: false)),
+                    "in-recording recorder accepts bare Return when allowsBareReturn is enabled")
+        expectEqual(HotkeyRecorderView.captureOutcome(keyCode: 36, modifiers: 0, allowsBareReturn: false), .cancel,
+                    "global shortcut recorder still cancels on bare Return")
+        expectEqual(HotkeyRecorderView.captureOutcome(keyCode: 53, modifiers: 0, allowsBareReturn: true), .cancel,
+                    "Esc always cancels recording even when bare Return is allowed")
 
         let sendMonitor = HotkeyMonitor()
         let sendDelegate = HotkeySelftestDelegate()
@@ -15189,41 +14127,31 @@ enum Selftest {
         sendMonitor.sendWhileRecordingHotkey = .space
         expect(!sendMonitor.handleKeyDown(keyCode: 49, flags: 0, isRepeat: false),
                "Space is ignored and never swallowed when not recording")
-
         // Armed with Push-to-Talk Right Option held: Option+Space matches bare Space,
         // autorepeats and keyUp are swallowed, and Cmd+Space is never hijacked.
-        sendMonitor.setInRecordingSendActive(true, holdModifierMask: CGEventFlags.maskAlternate.rawValue)
         let optionFlag = CGEventFlags.maskAlternate.rawValue
-        let cmdOptionFlags = CGEventFlags.maskCommand.rawValue | optionFlag
-        expect(!sendMonitor.handleKeyDown(keyCode: 49, flags: cmdOptionFlags, isRepeat: false),
+        sendMonitor.setInRecordingSendActive(true, holdModifierMask: optionFlag)
+        expect(!sendMonitor.handleKeyDown(keyCode: 49, flags: CGEventFlags.maskCommand.rawValue | optionFlag, isRepeat: false),
                "Cmd+Space is not hijacked when Send-while-recording is bare Space")
-        expect(!sendMonitor.handleKeyDown(
-            keyCode: 49, flags: optionFlag, isRepeat: false, comboCanBeSuppressed: false),
+        expect(!sendMonitor.handleKeyDown(keyCode: 49, flags: optionFlag, isRepeat: false, comboCanBeSuppressed: false),
                "Send-while-recording fails closed when combo suppression is unavailable")
         expect(sendMonitor.handleKeyDown(keyCode: 49, flags: optionFlag, isRepeat: false),
                "Space matches and is swallowed while holding Push-to-Talk Option")
         expect(sendMonitor.handleKeyDown(keyCode: 49, flags: optionFlag, isRepeat: true),
                "autorepeat of latched Send-while-recording key is swallowed")
         sendMonitor.setInRecordingSendActive(false)
-        expect(sendMonitor.handleKeyUp(keyCode: 49),
-               "keyUp of latched Send-while-recording key stays swallowed after disarming")
-        RunLoop.main.run(until: Date().addingTimeInterval(0.05))
-        expect(sendDelegate.inRecordingSendCount == 1,
+        expect(sendMonitor.handleKeyUp(keyCode: 49), "keyUp of latched Send-while-recording key stays swallowed after disarming")
+        expect(waitUntil { sendDelegate.inRecordingSendCount > 0 } && sendDelegate.inRecordingSendCount == 1,
                "Send-while-recording dispatches once per press")
-
         // Repeated Space taps while staying armed dispatch once per tap.
         sendMonitor.setInRecordingSendActive(true, holdModifierMask: 0)
-        expect(sendMonitor.handleKeyDown(keyCode: 49, flags: 0, isRepeat: false),
-               "second message Space press is swallowed while recording stays open")
-        expect(sendMonitor.handleKeyUp(keyCode: 49),
-               "second message Space keyUp is swallowed")
-        expect(sendMonitor.handleKeyDown(keyCode: 49, flags: 0, isRepeat: false),
-               "third message Space press is swallowed while recording stays open")
-        expect(sendMonitor.handleKeyUp(keyCode: 49),
-               "third message Space keyUp is swallowed")
+        for tap in ["second", "third"] {
+            expect(sendMonitor.handleKeyDown(keyCode: 49, flags: 0, isRepeat: false),
+                   "\(tap) message Space press is swallowed while recording stays open")
+            expect(sendMonitor.handleKeyUp(keyCode: 49), "\(tap) message Space keyUp is swallowed")
+        }
         sendMonitor.setInRecordingSendActive(false)
-        RunLoop.main.run(until: Date().addingTimeInterval(0.05))
-        expect(sendDelegate.inRecordingSendCount == 3,
+        expect(waitUntil { sendDelegate.inRecordingSendCount >= 3 } && sendDelegate.inRecordingSendCount == 3,
                "continuous Space-send dispatches every tap until recording ends")
 
         // HUDModel continuous Space-send state resets cleanly per message and session.
@@ -15233,8 +14161,7 @@ enum Selftest {
         sendHUD.liveConfirmed = "hello"
         sendHUD.inRecordingSendPendingCount = 1
         sendHUD.flashInRecordingSend("Sent", duration: 10)
-        expect(sendHUD.inRecordingSendFlash == "Sent",
-               "HUDModel stores mid-recording send confirmation flash")
+        expectEqual(sendHUD.inRecordingSendFlash, "Sent", "HUDModel stores mid-recording send confirmation flash")
         sendHUD.resetLiveWordsForNextMessage(startedAt: Date())
         expect(sendHUD.liveTranscript.isEmpty && sendHUD.inRecordingSendPendingCount == 1,
                "splitting a message clears live words while preserving pending send count")
@@ -15249,64 +14176,37 @@ enum Selftest {
         expect(UserInputActivity.selectionSnapshot() == selBeforeRelease,
                "releasing a held Push-to-Talk modifier does not abort pending auto-send settle")
 
-        // HUDSessionContext equality includes sendShortcutLabel.
-        let baseCard = HUDSessionContext(
-            appIcon: nil, modeName: "Chat", livePreview: true, autoSend: false, sendShortcutLabel: nil)
-        let hintCard = HUDSessionContext(
-            appIcon: nil, modeName: "Chat", livePreview: true, autoSend: false, sendShortcutLabel: "Space")
-        expect(baseCard != hintCard,
-               "sendShortcutLabel participates in HUDSessionContext equality")
-
         // SettingsDocument round-trip & legacy upgrade for send_while_recording.
         var sendDoc = SettingsDocument.defaults
         sendDoc.settings.shortcuts.sendWhileRecording = Hotkey(keyCode: 36, modifiers: 0, isModifierOnly: false)
         sendDoc.settings.shortcuts.sendWhileRecordingEnabled = false
         do {
-            let encoded = try SettingsDocumentCodec.encode(sendDoc)
-            let decoded = try SettingsDocumentCodec.decode(encoded)
-            expect(decoded == sendDoc, "Send-while-recording settings round-trip cleanly")
-
-            var json = try JSONSerialization.jsonObject(with: encoded) as! [String: Any]
-            var settings = json["settings"] as! [String: Any]
-            var shortcuts = settings["shortcuts"] as! [String: Any]
-            shortcuts.removeValue(forKey: "send_while_recording")
-            shortcuts.removeValue(forKey: "send_while_recording_enabled")
-            settings["shortcuts"] = shortcuts
-            json["settings"] = settings
-            let upgraded = try SettingsDocumentCodec.decode(
-                JSONSerialization.data(withJSONObject: json))
-            expect(
-                upgraded.settings.shortcuts.sendWhileRecording == .space
-                    && upgraded.settings.shortcuts.sendWhileRecordingEnabled,
-                "legacy settings files upgrade cleanly with default Space Send-while-recording")
-        } catch {
-            expect(false, "Send-while-recording settings round-trip failed: \(error)")
-        }
+            let upgraded = try settingsWithout(["shortcuts": ["send_while_recording", "send_while_recording_enabled"]],
+                                               sendDoc, "Send-while-recording settings round-trip cleanly")
+            expect(upgraded.settings.shortcuts.sendWhileRecording == .space
+                       && upgraded.settings.shortcuts.sendWhileRecordingEnabled,
+                   "legacy settings files upgrade cleanly with default Space Send-while-recording")
+        } catch { expect(false, "Send-while-recording settings round-trip failed: \(error)") }
     }
 
-    // Register testModeRecipes() beside the existing Modes suites.
     private static func testModeRecipes() {
         let oversizedPrompt: [String: Any] = ["name": "Too long", "prompt": String(repeating: "a", count: 12_001)]
-        do { _ = try ModeRecipeDocument.decode(JSONSerialization.data(withJSONObject: oversizedPrompt)); expect(false, "mode import matches preview prompt limit") }
-        catch { expect(true, "oversized prompt rejected before saving") }
-        let base = FileManager.default.temporaryDirectory
-            .appendingPathComponent("velora-mode-recipes-\(UUID().uuidString)")
+        expect((try? ModeRecipeDocument.decode(JSONSerialization.data(withJSONObject: oversizedPrompt))) == nil,
+               "mode import rejects an oversized prompt before saving, matching the preview limit")
+        let base = scratchDirectory("mode-recipes")
         let directory = base.appendingPathComponent("modes", isDirectory: true)
         try! FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
-        defer { try? FileManager.default.removeItem(at: base) }
         let mode = Mode(name: "Team update", prompt: "Keep the dictated facts.", formatting: "full",
                         apps: ["com.apple.Notes"], vocabulary: ["Velora"],
                         replacements: [Mode.Replacement(key: "valora", value: "Velora")])
-        let encoded = try! ModeRecipeDocument.encode(mode)
-        let decoded = try! ModeRecipeDocument.decode(encoded)
+        let decoded = try! ModeRecipeDocument.decode(ModeRecipeDocument.encode(mode))
         expect(decoded.name == mode.name && decoded.prompt == mode.prompt
                && decoded.vocabulary == ["Velora"] && decoded.replacements.first?.value == "Velora",
                "recipe sharing round-trips instructions, vocabulary, and explicit replacements")
         expect(decoded.apps.isEmpty, "sharing never imports automatic app assignments")
         let legacy = Data(#"{"name":"Team update","apps":["com.apple.Notes"],"prompt":"Keep facts"}"#.utf8)
-        expect((try! ModeRecipeDocument.decode(legacy)).apps.isEmpty,
-               "existing mode JSON imports into an unassigned draft")
-        let invalidDocuments = [
+        expect((try! ModeRecipeDocument.decode(legacy)).apps.isEmpty, "existing mode JSON imports into an unassigned draft")
+        for document in [
             #"{"name":"Invalid","formatting":"strong"}"#,
             #"{"name":"Invalid","prompt":null}"#,
             #"{"name":"Invalid","replacements":{"":"replacement"}}"#,
@@ -15314,27 +14214,19 @@ enum Selftest {
             #"{"format":"velora-mode","version":true,"mode":{"name":"Invalid"}}"#,
             #"{"format":"velora-mode","version":2,"mode":{"name":"Invalid"}}"#,
             #"{"name":"   "}"#,
-        ]
-        for document in invalidDocuments {
-            do {
-                _ = try ModeRecipeDocument.decode(Data(document.utf8))
-                expect(false, "invalid recipe rejected: \(document)")
-            } catch { expect(true, "invalid recipe rejected: \(document)") }
+        ] {
+            expect((try? ModeRecipeDocument.decode(Data(document.utf8))) == nil, "invalid recipe rejected: \(document)")
         }
-        do {
-            _ = try ModeRecipeDocument.decode(Data(repeating: 32, count: ModeRecipeDocument.maximumBytes + 1))
-            expect(false, "oversized recipe rejected")
-        } catch { expect(true, "oversized recipe rejected") }
+        expect((try? ModeRecipeDocument.decode(Data(repeating: 32, count: ModeRecipeDocument.maximumBytes + 1))) == nil,
+               "oversized recipe rejected")
         let vm = ModesViewModel(supervisor: nil, directory: directory, packagedDirectory: nil)
         vm.importRecipe(data: legacy)
-        expect(vm.draft.name == "Team update" && vm.draft.apps.isEmpty && vm.isDirty,
-               "import opens an unsaved mode for review")
+        expect(vm.draft.name == "Team update" && vm.draft.apps.isEmpty && vm.isDirty, "import opens an unsaved mode for review")
         expect((try! FileManager.default.contentsOfDirectory(atPath: directory.path)).isEmpty,
                "import does not write or overwrite a mode")
         let before = vm.draft
         vm.importRecipe(data: Data(#"{"name":"Invalid","prompt":null}"#.utf8))
-        expect(vm.draft == before && vm.recipeError != nil,
-               "invalid import preserves the working draft and reports why")
+        expect(vm.draft == before && vm.recipeError != nil, "invalid import preserves the working draft and reports why")
         vm.importRecipe(data: Data(#"{"name":"Other","prompt":"Other facts"}"#.utf8))
         expect(vm.draft.name == "Other" && vm.isDirty
                    && Mode.loadAll(from: directory, packaged: nil).contains { $0.name == "Team update" },
@@ -15344,9 +14236,9 @@ enum Selftest {
         expect(vm.draft.name == "Email draft" && vm.draft.apps.isEmpty && vm.draft.sites.isEmpty
                    && vm.previewInput == template.sample,
                "a template opens an unassigned draft with a useful sample")
-        vm.exportRecipe(to: directory.appendingPathComponent("email-draft.json"))
-        expect(vm.recipeError != nil && !FileManager.default.fileExists(
-            atPath: directory.appendingPathComponent("email-draft.json").path),
+        let installed = directory.appendingPathComponent("email-draft.json")
+        vm.exportRecipe(to: installed)
+        expect(vm.recipeError != nil && !FileManager.default.fileExists(atPath: installed.path),
                "sharing cannot replace an installed mode with a recipe wrapper")
         let shared = base.appendingPathComponent("shared.json")
         vm.exportRecipe(to: shared)
@@ -15366,32 +14258,29 @@ enum Selftest {
             MeetingSegment(id: 1, meetingID: id, speaker: .me, chunkIndex: 0,
                 startMs: 0, endMs: 60_000, text: "First passage."),
             MeetingSegment(id: 3, meetingID: id, speaker: .them, chunkIndex: 2,
-                startMs: 120_000, endMs: 120_000, text: "Invalid timing")
+                startMs: 120_000, endMs: 120_000, text: "Invalid timing"),
         ]
         let srt = record.export(format: .srt)
         expect(srt.hasPrefix("1\n00:00:00,000 --> 00:01:00,000\nMe: First passage."),
                "SRT sorts real segment ranges and emits comma milliseconds")
         expect(srt.contains("2\n00:01:00,100 --> 00:02:00,250")
-               && srt.contains("&lt;the plan&gt; &amp; ship. Next.")
-               && !srt.contains("Invalid timing"),
+               && srt.contains("&lt;the plan&gt; &amp; ship. Next.") && !srt.contains("Invalid timing"),
                "timed export escapes cue markup, removes blank lines, rejects zero-length cues")
         expect(record.export(format: .vtt).hasPrefix("WEBVTT\n\n1\n00:00:00.000 --> 00:01:00.000"),
                "VTT emits its header and dot milliseconds")
-        expect(MeetingRecord.cueTime(3_661_007, format: .srt) == "01:01:01,007",
-               "cue clocks retain hours and millisecond precision")
+        expectEqual(MeetingRecord.cueTime(3_661_007, format: .srt), "01:01:01,007",
+                    "cue clocks retain hours and millisecond precision")
         record.notes.completedActionItems = ["Send draft"]
         expect(record.exportText.contains("- [x] Send draft")
                && record.export(format: .plainText).contains("[x] Send draft")
-               && !record.followUpText.contains("Send draft")
-               && record.followUpText.contains("Review it"),
+               && !record.followUpText.contains("Send draft") && record.followUpText.contains("Review it"),
                "exports preserve completion and follow-up includes only remaining actions")
         expect(MeetingAudioPlayback.seekTime(milliseconds: 1_500, duration: 2) == 1.5
                && MeetingAudioPlayback.seekTime(milliseconds: -1, duration: 2) == nil
                && MeetingAudioPlayback.seekTime(milliseconds: 2_000, duration: 2) == nil
                && MeetingAudioPlayback.seekTime(milliseconds: 0, duration: .nan) == nil,
                "playback rejects invalid and out-of-retained-range timestamp seeks")
-        expect(MeetingAudioTrack.microphone.contains(.me)
-               && !MeetingAudioTrack.microphone.contains(.remote(1))
+        expect(MeetingAudioTrack.microphone.contains(.me) && !MeetingAudioTrack.microphone.contains(.remote(1))
                && MeetingAudioTrack.system.contains(.remote(2)),
                "transcript playback maps legacy remote speakers to the system track")
         expect(MeetingNotesTemplate.matching(prompt: "") == .general
@@ -15399,9 +14288,7 @@ enum Selftest {
                && MeetingNotesTemplate.matching(prompt: "Custom guidance") == nil,
                "named notes templates distinguish the built-in default from custom instructions")
 
-        let root = FileManager.default.temporaryDirectory
-            .appendingPathComponent("velora-meeting-actions-\(UUID().uuidString)", isDirectory: true)
-        defer { try? FileManager.default.removeItem(at: root) }
+        let root = scratchDirectory("meeting-actions")
         let store = MeetingStore(url: root.appendingPathComponent("meetings.sqlite3"), filesRoot: root)
         store.insertProcessing(record)
         store.complete(meetingID: id, notes: MeetingNotes(summary: "Notes", actionItems: ["Send draft"]))
@@ -15413,34 +14300,28 @@ enum Selftest {
         var orderedActionWrites: [Bool] = []
         store.setActionCompletedAsync(meetingID: id, action: "Send draft", completed: true) { orderedActionWrites.append($0) }
         store.setActionCompletedAsync(meetingID: id, action: "Send draft", completed: false) { orderedActionWrites.append($0) }
-        expect(waitUntil { orderedActionWrites.count == 2 }
-            && orderedActionWrites == [true, true]
-            && store.record(id: id)?.notes.completedActionItems.isEmpty == true,
-            "rapid check and uncheck persist in submission order")
+        expect(waitUntil { orderedActionWrites.count == 2 } && orderedActionWrites == [true, true]
+               && store.record(id: id)?.notes.completedActionItems.isEmpty == true,
+               "rapid check and uncheck persist in submission order")
         store.complete(meetingID: id, notes: MeetingNotes(summary: "New notes", actionItems: ["Review it"]))
         expect(store.record(id: id)?.notes.completedActionItems.isEmpty == true
                && !store.setActionCompleted(meetingID: id, action: "Send draft", completed: false),
                "regeneration never transfers a checkmark to a different action")
         let playback = MeetingAudioPlayback(store: store)
         playback.configure(record)
-        expect(playback.tracks.isEmpty && !playback.isPlaying,
-               "missing retained files leave playback stopped and unavailable")
+        expect(playback.tracks.isEmpty && !playback.isPlaying, "missing retained files leave playback stopped and unavailable")
         playback.configure(nil)
-        expect(playback.meetingID == nil && playback.position == 0,
-               "leaving a meeting clears its player identity and position")
-        expect(store.delete(meetingID: id)
-               && !store.setActionCompleted(meetingID: id, action: "Review it", completed: true),
+        expect(playback.meetingID == nil && playback.position == 0, "leaving a meeting clears its player identity and position")
+        expect(store.delete(meetingID: id) && !store.setActionCompleted(meetingID: id, action: "Review it", completed: true),
                "deletion invalidates action mutation as well as audio playback")
     }
 
-    // Call testWritingRecovery() from the normal Selftest runner.
     private static func testWritingRecovery() {
         withHistoryStore { store, _ in
-            store.insert(dictation(daysAgo: 0, words: 3, raw: "um call valora",
-                                   final: "Call Valora", session: "writing-recovery"))
+            store.insert(dictation(daysAgo: 0, words: 3, raw: "um call valora", final: "Call Valora",
+                                   session: "writing-recovery"))
             guard let original = store.recent(limit: 1).first else {
-                expect(false, "writing recovery fixture is stored")
-                return
+                return expect(false, "writing recovery fixture is stored")
             }
             expect(store.updateFinal(expected: original, final: "Call Velora."),
                    "a correction saves against the exact original version")
@@ -15448,16 +14329,14 @@ enum Selftest {
             expect(corrected.raw == original.raw && corrected.previousFinal == original.final
                    && corrected.transcriptRevision == original.transcriptRevision + 1,
                    "corrections preserve As Heard and store durable latest undo")
-            expect(!store.updateFinal(expected: original, final: "stale editor"),
-                   "an older editor cannot overwrite a correction")
+            expect(!store.updateFinal(expected: original, final: "stale editor"), "an older editor cannot overwrite a correction")
             expect(!store.updateAfterReprocess(id: original.id, raw: "changed raw", final: "changed final",
                        mode: "Default", sttMs: 10, cleanupMs: 10, cleanupApplied: true,
                        cleanupWallMs: 10, expected: original),
                    "a delayed audio reprocess cannot overwrite a newer correction")
             expect(store.undoFinal(expected: corrected), "the latest correction can be undone")
             guard let restored = store.record(id: original.id) else { return }
-            expect(restored.final == original.final && restored.raw == original.raw
-                   && restored.previousFinal == nil,
+            expect(restored.final == original.final && restored.raw == original.raw && restored.previousFinal == nil,
                    "undo restores final words without rewriting raw or retaining a second undo")
             expect(!store.updateFinal(expected: original, final: "ABA stale editor"),
                    "equal final text after undo does not revive a stale record revision")
@@ -15475,8 +14354,7 @@ enum Selftest {
             }
             let after = store.record(id: original.id)
             expect(after?.raw == kept.raw && after?.final == kept.final && after?.mode == kept.mode
-                   && after?.previousFinal == kept.previousFinal
-                   && after?.transcriptRevision == kept.transcriptRevision,
+                   && after?.previousFinal == kept.previousFinal && after?.transcriptRevision == kept.transcriptRevision,
                    "…and the row keeps its raw words, final words, mode and undo")
             store.insert(dictation(daysAgo: 0, words: 0, raw: "", final: "", session: "interrupted-row"))
             if let blank = store.recent(limit: 5).first(where: { $0.sessionID == "interrupted-row" }) {
@@ -15497,54 +14375,58 @@ enum Selftest {
             expect(!store.updateFinal(expected: restored, final: "deleted record"),
                    "a preview cannot recreate a deleted history record")
         }
-        let formatted = EngineEvent.parse([
-            "event": "text_formatted", "request_id": "preview-1", "raw": "hello",
-            "text": "Hello.", "mode": "Default", "reason": "short_utterance",
-            "cleanup_ms": 0, "cleanup_applied": false,
-        ])
-        if case .textFormatted(let id, let result) = formatted {
+        if case .textFormatted(let id, let result) = EngineEvent.parse([
+            "event": "text_formatted", "request_id": "preview-1", "raw": "hello", "text": "Hello.",
+            "mode": "Default", "reason": "short_utterance", "cleanup_ms": 0, "cleanup_applied": false,
+        ]) {
             expect(id == "preview-1" && result.text == "Hello." && !result.cleanupApplied,
                    "text-only results retain request identity and honest cleanup outcome")
         } else { expect(false, "text-only response decodes") }
-        if case .unknown = EngineEvent.parse(["event": "text_formatted", "text": "orphan"]) {
-            expect(true, "an uncorrelated formatting response cannot settle a request")
-        } else { expect(false, "formatting requires request identity") }
+        let orphan = EngineEvent.parse(["event": "text_formatted", "text": "orphan"])
+        expect({ if case .unknown = orphan { return true }; return false }(),
+               "an uncorrelated formatting response cannot settle a request")
     }
 
     private static func testSnippetsAndActivity() {
-        let root = FileManager.default.temporaryDirectory.appendingPathComponent("velora-snippets-" + UUID().uuidString)
-        defer { try? FileManager.default.removeItem(at: root) }
+        let root = scratchDirectory("snippets")
         let snippetsURL = root.appendingPathComponent("snippets.json")
         let snippets = SnippetStore(url: snippetsURL)
         do {
             try snippets.save(trigger: "Insert my signature", text: "Regards,\nVelora")
-            expect(SnippetStore(url: snippetsURL).snippets == snippets.snippets,
-                   "literal multi-line snippets survive relaunch")
-            do { try snippets.save(trigger: "insert my signature.", text: "Duplicate"); expect(false, "duplicate trigger rejected") }
-            catch { expect(true, "duplicate trigger rejected") }
-            do { try snippets.save(trigger: "scratch that", text: "Unsafe trigger"); expect(false, "voice-command trigger rejected") }
-            catch { expect(true, "voice-command trigger rejected") }
+            expect(SnippetStore(url: snippetsURL).snippets == snippets.snippets, "literal multi-line snippets survive relaunch")
+            expect((try? snippets.save(trigger: "insert my signature.", text: "Duplicate")) == nil,
+                   "duplicate trigger rejected")
+            expect((try? snippets.save(trigger: "scratch that", text: "Unsafe trigger")) == nil,
+                   "voice-command trigger rejected")
             let attrs = try FileManager.default.attributesOfItem(atPath: snippetsURL.path)
             expect((attrs[.posixPermissions] as? NSNumber)?.intValue == 0o600, "snippets are owner-only")
             if let item = snippets.snippets.first { try snippets.delete(item.id) }
             expect(SnippetStore(url: snippetsURL).snippets.isEmpty, "snippet deletion is durable")
             try Data("corrupt".utf8).write(to: snippetsURL)
-            let corrupt = SnippetStore(url: snippetsURL)
-            do { try corrupt.save(trigger: "hello", text: "world"); expect(false, "corrupt snippet file is preserved") }
-            catch { expect((try? String(contentsOf: snippetsURL, encoding: .utf8)) == "corrupt", "corrupt snippet file is preserved") }
+            expect((try? SnippetStore(url: snippetsURL).save(trigger: "hello", text: "world")) == nil
+                       && (try? String(contentsOf: snippetsURL, encoding: .utf8)) == "corrupt",
+                   "corrupt snippet file is preserved")
         } catch { expect(false, "snippet storage: \(error)") }
-        let eventsURL = root.appendingPathComponent("activity.json")
-        let activity = ActivityStore(url: eventsURL)
+        let activity = ActivityStore(url: root.appendingPathComponent("activity.json"))
         activity.record(.deliveryBlocked, date: Date(timeIntervalSince1970: 100))
         activity.record(.deliveryBlocked, date: Date(timeIntervalSince1970: 101))
         expect(activity.items.count == 1, "repeated support events are coalesced")
         for index in 0..<210 { activity.record(.modelFallback, date: Date(timeIntervalSince1970: Double(index * 10 + 200))) }
         expect(activity.items.count == 200, "support events have bounded retention")
-        let exported = (try? activity.exportData()) ?? Data()
-        let exportText = String(data: exported, encoding: .utf8) ?? ""
+        let exportText = String(data: (try? activity.exportData()) ?? Data(), encoding: .utf8) ?? ""
         expect(!exportText.contains("transcript") && !exportText.contains("path"), "support export has only typed event fields")
+        // A support event that cannot be saved must stay on screen. The store
+        // creates the folder, then the write fails on a name over the file
+        // system's 255-byte limit; the folder appearing means it has started.
+        let folder = root.appendingPathComponent("unwritable")
+        let unwritable = ActivityStore(url: folder.appendingPathComponent(String(repeating: "a", count: 300)))
+        unwritable.record(.engineRestart, date: Date(timeIntervalSince1970: 100))
+        expect(waitUntil { FileManager.default.fileExists(atPath: folder.path) }, "the unsavable support event is written")
+        unwritable.record(.modelFallback, date: Date(timeIntervalSince1970: 200))
+        expectEqual(unwritable.items.map(\.kind), [.modelFallback, .engineRestart],
+                    "a store that cannot save keeps its events in memory, newest first")
         if case .sessionRoute(let session, let model, let language, let fallback) = EngineEvent.parse([
-            "event": "session_route", "session": "route-1", "model": "saved", "language": "hi", "fallback": "Using saved model"
+            "event": "session_route", "session": "route-1", "model": "saved", "language": "hi", "fallback": "Using saved model",
         ]) {
             expect(session == "route-1" && model == "saved" && language == "hi" && fallback != nil,
                    "language route results remain bound to their recording")
@@ -15552,18 +14434,12 @@ enum Selftest {
     }
 
     static func testMeetingLibraryImport() {
-        let base = FileManager.default.temporaryDirectory
-            .appendingPathComponent("velora-meeting-import-\(UUID().uuidString)", isDirectory: true)
+        let base = scratchDirectory("meeting-import")
         let root = base.appendingPathComponent("library", isDirectory: true)
-        defer { try? FileManager.default.removeItem(at: base) }
         do {
-            try FileManager.default.createDirectory(at: base, withIntermediateDirectories: true)
             let source = base.appendingPathComponent("Source interview.wav")
-            guard let format = AVAudioFormat(commonFormat: .pcmFormatInt16,
-                sampleRate: 16_000, channels: 1, interleaved: true),
-                let buffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: 16_000) else {
-                expect(false, "import fixture format is available"); return
-            }
+            let format = AVAudioFormat(commonFormat: .pcmFormatInt16, sampleRate: 16_000, channels: 1, interleaved: true)!
+            let buffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: 16_000)!
             buffer.frameLength = 16_000
             buffer.int16ChannelData!.pointee.initialize(repeating: 600, count: 16_000)
             try autoreleasepool {
@@ -15573,16 +14449,14 @@ enum Selftest {
             }
             let sourceBytes = try Data(contentsOf: source)
             let store = MeetingStore(url: root.appendingPathComponent("meetings.sqlite3"), filesRoot: root)
-            let operation = MeetingImportOperation()
-            let imported = try MeetingRecordingImporter.importRecording(source, into: store, operation: operation)
+            let imported = try MeetingRecordingImporter.importRecording(source, into: store, operation: MeetingImportOperation())
             let metadata = store.recordMetadata(id: imported.id)
             expect(metadata?.isImported == true && metadata?.durationMs == 1_000
                    && metadata?.micPath == nil && metadata?.sourceApp == "Imported recording",
                    "recording import persists source identity and measured duration without Me attribution")
-            expect(metadata?.startedAt == metadata?.endedAt,
-                   "import date does not invent a historical meeting start/end time")
+            expect(metadata?.startedAt == metadata?.endedAt, "import date does not invent a historical meeting start/end time")
             guard let audio = store.audioURL(relativePath: metadata?.systemPath) else {
-                expect(false, "import activates a readable owned audio path"); return
+                return expect(false, "import activates a readable owned audio path")
             }
             expect(store.hasUsableAudio(relativePath: metadata?.systemPath),
                    "import normalizes audio to the existing resumable meeting format")
@@ -15596,8 +14470,7 @@ enum Selftest {
             let received = MeetingSegment(meetingID: imported.id, speaker: .them,
                 chunkIndex: 0, startMs: 0, endMs: 1_000, text: "Café launch budget approved")
             let normalized = MeetingProcessor.sourceSegment(received, imported: true)
-            expect(normalized.speaker == .recording
-                   && MeetingProcessor.sourceSegment(received, imported: false) == received,
+            expect(normalized.speaker == .recording && MeetingProcessor.sourceSegment(received, imported: false) == received,
                    "imported wire channels become Recording while captured channel labels are preserved")
             store.appendSegment(normalized)
             expect(store.nextChunk(meetingID: imported.id, speaker: .them) == 1,
@@ -15613,12 +14486,10 @@ enum Selftest {
                    "search navigation does not invent a word match from an unrelated substring")
 
             var messages: [[String: Any]] = []
-            let processor = MeetingProcessor(store: store, engineIsReady: { true },
-                sendToEngine: { messages.append($0) })
+            let processor = MeetingProcessor(store: store, engineIsReady: { true }, sendToEngine: { messages.append($0) })
             processor.enqueue(meetingID: imported.id)
             expect(messages.first?["cmd"] as? String == "meeting_transcribe"
-                   && messages.first?["speaker"] as? String == "them"
-                   && messages.first?["start_chunk"] as? Int == 1,
+                   && messages.first?["speaker"] as? String == "them" && messages.first?["start_chunk"] as? Int == 1,
                    "imported jobs reuse the installed engine wire contract and durable checkpoint")
             if let job = messages.first?["id"] as? String {
                 processor.handle(.meetingSegment(id: job,
@@ -15660,33 +14531,29 @@ enum Selftest {
             expect(false, "meeting import fixture: \(error)")
         }
 
-        let domain = scratchDomain("meeting-policy")
-        let defaults = UserDefaults(suiteName: domain)!
-        defer { removeScratchDomain(domain) }
-        let policy = MeetingPolicy(defaults: defaults)
+        let policy = MeetingPolicy(defaults: scratchDefaults("meeting-policy"))
         expect(policy.calendarLeadMinutes == 5 && policy.endBehavior == .confirmedNative,
                "meeting policy migration retains existing calendar/end behavior")
         policy.calendarLeadMinutes = 100
         expect(policy.calendarLeadMinutes == 30, "calendar lead time is bounded")
         policy.calendarLeadMinutes = -1
         expect(policy.calendarLeadMinutes == 0, "calendar lead time never becomes negative")
-        expect(MeetingPolicy.automaticallyFinishes(behavior: .confirmedNative,
-                   microphoneEvidence: true, scope: .native("Zoom"))
-               && !MeetingPolicy.automaticallyFinishes(behavior: .ask,
-                   microphoneEvidence: true, scope: .native("Zoom"))
-               && !MeetingPolicy.automaticallyFinishes(behavior: .never,
-                   microphoneEvidence: true, scope: .native("Zoom"))
-               && !MeetingPolicy.automaticallyFinishes(behavior: .confirmedNative,
-                   microphoneEvidence: true, scope: .browser("Chrome"))
-               && !MeetingPolicy.automaticallyFinishes(behavior: .confirmedNative,
-                   microphoneEvidence: false, scope: .native("Zoom")),
-               "end preferences can require consent but never strengthen weak recording evidence")
+        // End preferences can require consent but never strengthen weak recording evidence.
+        let endRows: [(String, MeetingPolicy.EndBehavior, Bool, MeetingWatchScope, Bool)] = [
+            ("confirmed native call with microphone evidence finishes", .confirmedNative, true, .native("Zoom"), true),
+            ("an Ask preference never finishes on its own", .ask, true, .native("Zoom"), false),
+            ("a Never preference never finishes", .never, true, .native("Zoom"), false),
+            ("a browser call never finishes on its own", .confirmedNative, true, .browser("Chrome"), false),
+            ("no microphone evidence never finishes", .confirmedNative, false, .native("Zoom"), false),
+        ]
+        for (label, behavior, evidence, scope, finishes) in endRows {
+            expectEqual(MeetingPolicy.automaticallyFinishes(behavior: behavior, microphoneEvidence: evidence, scope: scope),
+                        finishes, label)
+        }
     }
 
     private static func testLocalWorkflowCapabilities() {
-        let domain = scratchDomain("agent-grants")
-        let defaults = UserDefaults(suiteName: domain)!
-        defer { removeScratchDomain(domain) }
+        let defaults = scratchDefaults("agent-grants")
         let center = NotificationCenter()
         let policy = AgentAccessPolicy(defaults: defaults, center: center)
         expect(policy.allows(.history) && policy.allows(.files) && policy.allows(.microphone),
@@ -15696,8 +14563,7 @@ enum Selftest {
                && !policy.allows(.configuration) && !policy.allows(.delivery),
                "new data and mutation grants begin disabled")
         var revocations = 0
-        let observer = center.addObserver(forName: .veloraAgentCapabilitiesChanged,
-                                          object: nil, queue: nil) { note in
+        let observer = center.addObserver(forName: .veloraAgentCapabilitiesChanged, object: nil, queue: nil) { note in
             if note.object as? Bool == false { revocations += 1 }
         }
         defer { center.removeObserver(observer) }
@@ -15783,10 +14649,9 @@ enum Selftest {
                 expect(!dictionary.rows.contains { $0.id == entryID }, "explicit removal updates canonical Dictionary")
             } else { expect(false, "explicit vocabulary addition succeeds") }
             let meetingID = UUID().uuidString
-            let meeting = MeetingRecord(id: meetingID, title: "Local call", startedAt: Date(),
+            meetings.insertProcessing(MeetingRecord(id: meetingID, title: "Local call", startedAt: Date(),
                 endedAt: Date().addingTimeInterval(60), status: .processing,
-                micPath: meetingID + "/me.caf", systemPath: meetingID + "/them.caf")
-            meetings.insertProcessing(meeting)
+                micPath: meetingID + "/me.caf", systemPath: meetingID + "/them.caf"))
             meetings.appendSegment(MeetingSegment(meetingID: meetingID, speaker: .them,
                 chunkIndex: 0, startMs: 0, endMs: 60000, text: "Ship the report Friday."))
             meetings.complete(meetingID: meetingID, notes: MeetingNotes(summary: "Report", actionItems: ["Ship Friday"]))
@@ -15800,8 +14665,8 @@ enum Selftest {
                        "meeting projection omits recording paths and unrelated context")
             } else { expect(false, "stored meeting is readable after its grant") }
             if case .success(let exported)? = call("meetings_export", ["meeting_id": meetingID, "format": "vtt"]) {
-                expect((exported["text"] as? String)?.hasPrefix("WEBVTT") == true
-                       && exported["timing_notice"] != nil, "explicit meeting export retains real coarse timing and its notice")
+                expect((exported["text"] as? String)?.hasPrefix("WEBVTT") == true && exported["timing_notice"] != nil,
+                       "explicit meeting export retains real coarse timing and its notice")
             } else { expect(false, "meeting export returns text") }
             meetings.delete(meetingID: meetingID)
             if case .failure(let deleted)? = call("meetings_show", ["meeting_id": meetingID]) {
@@ -15813,29 +14678,28 @@ enum Selftest {
             } else { expect(false, "disabled formatting never reaches inference") }
         }
 
-        do {
-            expect(try CLIInvocation.parse(["modes", "list", "--limit", "500"]).command
-                   == .workflow(name: "modes_list", arguments: ["limit": "100"]),
-                   "CLI mode listing is bounded before transport")
-            expect(try CLIInvocation.parse(["format", "--file", "note.txt", "--mode", "Email"]).command
-                   == .workflow(name: "format_text", arguments: ["text_file": "note.txt", "mode": "Email"]),
-                   "CLI text-file formatting has an explicit caller-supplied input")
-            expect(try CLIInvocation.parse(["paste-last", "--copy"]).command
-                   == .workflow(name: "paste_last", arguments: ["delivery": "copy"]),
-                   "CLI clipboard delivery is explicit")
-            for arguments in [["paste-last"], ["paste-last", "--paste"],
-                              ["paste-last", "--copy", "--paste"], ["vocabulary", "remove", "id"]] {
-                do { _ = try CLIInvocation.parse(arguments); expect(false, "ambiguous/destructive CLI intent is rejected") }
-                catch { expect(true, "CLI requires explicit delivery, target, and removal confirmation") }
-            }
-        } catch { expect(false, "new CLI workflows parse: \(error)") }
+        let parsed: [(String, [String], String, [String: String])] = [
+            ("CLI mode listing is bounded before transport",
+             ["modes", "list", "--limit", "500"], "modes_list", ["limit": "100"]),
+            ("CLI text-file formatting has an explicit caller-supplied input",
+             ["format", "--file", "note.txt", "--mode", "Email"], "format_text", ["text_file": "note.txt", "mode": "Email"]),
+            ("CLI clipboard delivery is explicit", ["paste-last", "--copy"], "paste_last", ["delivery": "copy"]),
+        ]
+        for (label, arguments, name, workflowArguments) in parsed {
+            expect((try? CLIInvocation.parse(arguments))?.command == .workflow(name: name, arguments: workflowArguments),
+                   label)
+        }
+        for arguments in [["paste-last"], ["paste-last", "--paste"], ["paste-last", "--copy", "--paste"],
+                          ["vocabulary", "remove", "id"]] {
+            expect((try? CLIInvocation.parse(arguments)) == nil,
+                   "CLI requires explicit delivery, target, and removal confirmation: \(arguments)")
+        }
         var mapped = ""
         let response = MCPStdioServer.process([
             "jsonrpc": "2.0", "id": 1, "method": "tools/call",
-            "params": ["name": "list_meetings", "arguments": ["limit": 2]]
+            "params": ["name": "list_meetings", "arguments": ["limit": 2]],
         ]) { command, _ in mapped = command; return .failure(LocalWorkflowService.denied(command)) }
-        expect(mapped == "meetings_list"
-               && (response?["result"] as? [String: Any])?["isError"] as? Bool == true,
+        expect(mapped == "meetings_list" && (response?["result"] as? [String: Any])?["isError"] as? Bool == true,
                "MCP meeting access passes through the same broker grant and error result")
         let toolNames = MCPStdioServer.tools.compactMap { $0["name"] as? String }
         expect(toolNames.count == Set(toolNames).count && toolNames.contains("reformat_text")
@@ -15863,44 +14727,28 @@ enum Selftest {
         document.settings.engine.memoryPolicy = .saveMemory
         document.settings.engine.cleanupIdleMinutes = 2
         do {
-            let data = try SettingsDocumentCodec.encode(document)
-            expect(try SettingsDocumentCodec.decode(data) == document,
-                   "runtime preferences round-trip through portable settings")
-            var root = try JSONSerialization.jsonObject(with: data) as! [String: Any]
-            var settings = root["settings"] as! [String: Any]
-            var models = settings["models"] as! [String: Any]
-            models.removeValue(forKey: "follow_keyboard_language")
-            models.removeValue(forKey: "keyboard_routes")
-            var engine = settings["engine"] as! [String: Any]
-            engine.removeValue(forKey: "memory_policy")
-            engine.removeValue(forKey: "cleanup_idle_minutes")
-            settings["models"] = models
-            settings["engine"] = engine
-            root["settings"] = settings
-            let legacy = try SettingsDocumentCodec.decode(JSONSerialization.data(withJSONObject: root))
+            let legacy = try settingsWithout([
+                "models": ["follow_keyboard_language", "keyboard_routes"], "engine": ["memory_policy", "cleanup_idle_minutes"],
+            ], document, "runtime preferences round-trip through portable settings")
             expect(!legacy.settings.models.followKeyboardLanguage && legacy.settings.models.keyboardRoutes.isEmpty
-                && legacy.settings.engine.memoryPolicy == .automatic,
-                "older portable settings decode with their prior behavior")
-            document.settings.engine.cleanupIdleMinutes = .nan
-            do { try SettingsDocumentCodec.validate(document); expect(false, "invalid idle delays are rejected") }
-            catch { expect(true, "invalid idle delay rejected") }
+                   && legacy.settings.engine.memoryPolicy == .automatic,
+                   "older portable settings decode with their prior behavior")
         } catch { expect(false, "runtime preferences fixture: \(error)") }
+        document.settings.engine.cleanupIdleMinutes = .nan
+        expect((try? SettingsDocumentCodec.validate(document)) == nil, "invalid idle delays are rejected")
         expect(!KeyboardLanguageRouting.valid([source.id: KeyboardSpeechRoute(language: "hi;run", model: rule.model)]),
                "malformed language tokens cannot become routing rules")
     }
 
     static func testAdvancedRecipeRules() {
-        let base = FileManager.default.temporaryDirectory.appendingPathComponent("velora-recipe-rules-\(UUID().uuidString)")
-        let directory = base.appendingPathComponent("modes", isDirectory: true)
+        let directory = scratchDirectory("recipe-rules").appendingPathComponent("modes", isDirectory: true)
         try! FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
-        defer { try? FileManager.default.removeItem(at: base) }
         var mode = Mode(name: "Rules", prompt: "Keep facts", formatting: "full", apps: ["com.apple.Notes"],
                         vocabulary: [String(repeating: "🙂", count: 200)],
                         replacements: [Mode.Replacement(key: "break", value: "new line")],
                         sites: ["gmail"], steps: ["replacements", "spoken_commands"])
         do {
-            let data = try ModeRecipeDocument.encode(mode)
-            let imported = try ModeRecipeDocument.decode(data)
+            let imported = try ModeRecipeDocument.decode(ModeRecipeDocument.encode(mode))
             expect(imported.steps == mode.steps && imported.apps.isEmpty && imported.sites.isEmpty,
                    "shared rules preserve order while removing automatic app and website assignments")
             let payload = TextFormattingClient.modePayload(mode)
@@ -15908,21 +14756,6 @@ enum Selftest {
                    "Try it sends the displayed processing order and site assignments")
             let literal = Data(#"{"name":"Literal prose","steps":[]}"#.utf8)
             expect(try ModeRecipeDocument.decode(literal).steps == [], "empty processing list is explicit literal mode")
-            let invalid = [
-                #"{"name":"Invalid","steps":["fillers","fillers"]}"#,
-                #"{"name":"Invalid","steps":["execute"]}"#,
-                #"{"name":"Invalid","steps":null}"#,
-                #"{"name":"Raw","steps":[]}"#,
-                #"{"name":"Invalid","formatting":"off","steps":[]}"#,
-                #"{"name":"Invalid","sites":["two words"]}"#,
-                #"{"name":"Invalid","sites":["gmail","gmail"]}"#,
-                #"{"name":"Invalid","sites":["claude.ai","https://www.Claude.ai/"]}"#,
-                #"{"name":"Invalid","tone":"angry"}"#,
-                #"{"name":"Invalid","kind":"robot"}"#,
-                #"{"name":"Invalid","options":{"made_up":true}}"#,
-                #"{"name":"Invalid","examples":[{"input":"a"}]}"#,
-                #"{"name":"Invalid","auto_send":"yes"}"#,
-            ]
             let v2 = Data(#"""
                 {"name":"Prompts","kind":"agent","tone":"formal","icon":"sparkles",
                  "options":{"instruction":true},"examples":[{"input":"fix the the bug","output":"Fix the bug."}],
@@ -15942,8 +14775,7 @@ enum Selftest {
                     JSONSerialization.data(withJSONObject: saved), preservingAssignments: true) == studio,
                    "mode v2 fields survive a save")
             let shared = try ModeRecipeDocument.decode(ModeRecipeDocument.encode(studio))
-            expect(shared.shortcut == nil && shared.sites.isEmpty && shared.tone == "formal"
-                   && shared.examples.count == 1,
+            expect(shared.shortcut == nil && shared.sites.isEmpty && shared.tone == "formal" && shared.examples.count == 1,
                    "a shared mode keeps how it writes and drops this Mac's shortcut and sites")
             // Codex review, High: an imported recipe switched on reading the
             // selection and clipboard and pressing Send, and autosaved.
@@ -15965,10 +14797,7 @@ enum Selftest {
                 let unsafe = try ModeRecipeDocument.decode(document)
                 expect(!unsafe.contextSelection && !unsafe.contextClipboard && !unsafe.autoSend,
                        "a recipe someone else wrote cannot switch on selection, clipboard or auto-send")
-                let importDirectory = FileManager.default.temporaryDirectory
-                    .appendingPathComponent("velora-import-safe-\(UUID().uuidString)")
-                try FileManager.default.createDirectory(at: importDirectory, withIntermediateDirectories: true)
-                defer { try? FileManager.default.removeItem(at: importDirectory) }
+                let importDirectory = scratchDirectory("import-safe")
                 let importer = ModesViewModel(supervisor: nil, directory: importDirectory, packagedDirectory: nil)
                 importer.importRecipe(data: document)
                 expect(importer.recipeError == nil && importer.draft.name.hasPrefix("Helpful")
@@ -15976,8 +14805,7 @@ enum Selftest {
                        && !importer.draft.autoSend,
                        "the imported draft opens with all three off")
                 expect(importer.flush(), "the imported mode saves")
-                let onDisk = Mode.loadAll(from: importDirectory, packaged: nil)
-                    .first { $0.name.hasPrefix("Helpful") }
+                let onDisk = Mode.loadAll(from: importDirectory, packaged: nil).first { $0.name.hasPrefix("Helpful") }
                 expect(onDisk != nil && onDisk?.contextSelection == false
                        && onDisk?.contextClipboard == false && onDisk?.autoSend == false,
                        "…and what autosave writes has all three off")
@@ -15997,15 +14825,29 @@ enum Selftest {
             expect(combo.modeShortcutString == "ctrl+key18" && Hotkey(modeShortcut: "ctrl+key18") == combo
                    && Hotkey.rightOption.modeShortcutString == nil && Hotkey(modeShortcut: "ctrl+") == nil,
                    "a mode shortcut round-trips and a bare modifier cannot be one")
-            for document in invalid {
-                do { _ = try ModeRecipeDocument.decode(Data(document.utf8)); expect(false, "malformed advanced rule rejected") }
-                catch { expect(true, "malformed advanced rule rejected") }
+            for document in [
+                #"{"name":"Invalid","steps":["fillers","fillers"]}"#,
+                #"{"name":"Invalid","steps":["execute"]}"#,
+                #"{"name":"Invalid","steps":null}"#,
+                #"{"name":"Raw","steps":[]}"#,
+                #"{"name":"Invalid","formatting":"off","steps":[]}"#,
+                #"{"name":"Invalid","sites":["two words"]}"#,
+                #"{"name":"Invalid","sites":["gmail","gmail"]}"#,
+                #"{"name":"Invalid","sites":["claude.ai","https://www.Claude.ai/"]}"#,
+                #"{"name":"Invalid","tone":"angry"}"#,
+                #"{"name":"Invalid","kind":"robot"}"#,
+                #"{"name":"Invalid","options":{"made_up":true}}"#,
+                #"{"name":"Invalid","examples":[{"input":"a"}]}"#,
+                #"{"name":"Invalid","auto_send":"yes"}"#,
+            ] {
+                expect((try? ModeRecipeDocument.decode(Data(document.utf8))) == nil,
+                       "malformed advanced rule rejected: \(document)")
             }
             mode.name = String(repeating: "🙂", count: 240)
             try ModeRecipeDocument.validate(mode)
             mode.name += "🙂"
-            do { try ModeRecipeDocument.validate(mode); expect(false, "Unicode name limit enforced") }
-            catch { expect(true, "Unicode name uses code points rather than UTF-16 units") }
+            expect((try? ModeRecipeDocument.validate(mode)) == nil,
+                   "the Unicode name limit counts code points rather than UTF-16 units")
         } catch { expect(false, "valid advanced recipe: \(error)") }
 
         let file = directory.appendingPathComponent("rules.json")
@@ -16029,8 +14871,7 @@ enum Selftest {
         example.requestSelect(example.modes.first { $0.name == "Rules" }?.id)
         example.draft.formatting = "off"
         expect(example.draftValidationError != nil, "invalid combination is visible before Save")
-        let second = directory.appendingPathComponent("second.json")
-        try! Data(#"{"name":"Other","sites":["gmail"]}"#.utf8).write(to: second)
+        try! Data(#"{"name":"Other","sites":["gmail"]}"#.utf8).write(to: directory.appendingPathComponent("second.json"))
         let conflict = ModesViewModel(supervisor: nil, directory: directory, packagedDirectory: nil)
         conflict.select(conflict.modes.first { $0.name == "Other" }?.id)
         expect(conflict.draftValidationError?.contains("already belongs to") == true,
@@ -16040,135 +14881,126 @@ enum Selftest {
                "deleted mode is removed instead of being retained as malformed")
     }
 
-
-// Integrate this method inside Selftest and call testMeetingIntelligence().
-static func testMeetingIntelligence() {
-    let root = FileManager.default.temporaryDirectory.appendingPathComponent("velora-meeting-intelligence-\(UUID().uuidString)", isDirectory: true)
-    defer { try? FileManager.default.removeItem(at: root) }
-    let store = MeetingStore(url: root.appendingPathComponent("meetings.sqlite3"), filesRoot: root)
-    let start = Date(timeIntervalSince1970: 1_700_000_000)
-    let id = UUID().uuidString
-    let first = MeetingSegment(meetingID: id, speaker: .me, chunkIndex: 0, startMs: 0, endMs: 60_000,
-                               text: "The launch budget is approved. We will prepare the launch plan.")
-    let second = MeetingSegment(meetingID: id, speaker: .them, chunkIndex: 0, startMs: 60_000, endMs: 120_000,
-                                text: "Simplify the onboarding welcome screen.")
-    store.insertProcessing(MeetingRecord(id: id, title: "Launch", startedAt: start,
-        endedAt: start.addingTimeInterval(120), status: .processing, micPath: id + "/me.caf"))
-    store.appendSegment(first); store.appendSegment(second)
-    let chapter = MeetingChapter(title: "Launch budget and plan", startKey: first.sourceKey, endKey: first.sourceKey,
-                                 startText: first.text, endText: first.text)
-    expect(store.complete(meetingID: id, notes: MeetingNotes(summary: "The launch budget is approved.",
-        actionItems: ["Prepare the launch plan"], chapters: [chapter])), "intelligence notes and semantic chapters persist")
-    guard let record = store.record(id: id), let metadata = store.recordMetadata(id: id) else {
-        expect(false, "intelligence fixture loads"); return
+    static func testMeetingIntelligence() {
+        let root = scratchDirectory("meeting-intelligence")
+        let store = MeetingStore(url: root.appendingPathComponent("meetings.sqlite3"), filesRoot: root)
+        let start = Date(timeIntervalSince1970: 1_700_000_000)
+        let id = UUID().uuidString
+        let first = MeetingSegment(meetingID: id, speaker: .me, chunkIndex: 0, startMs: 0, endMs: 60_000,
+                                   text: "The launch budget is approved. We will prepare the launch plan.")
+        let second = MeetingSegment(meetingID: id, speaker: .them, chunkIndex: 0, startMs: 60_000, endMs: 120_000,
+                                    text: "Simplify the onboarding welcome screen.")
+        store.insertProcessing(MeetingRecord(id: id, title: "Launch", startedAt: start,
+            endedAt: start.addingTimeInterval(120), status: .processing, micPath: id + "/me.caf"))
+        store.appendSegment(first)
+        store.appendSegment(second)
+        let chapter = MeetingChapter(title: "Launch budget and plan", startKey: first.sourceKey, endKey: first.sourceKey,
+                                     startText: first.text, endText: first.text)
+        expect(store.complete(meetingID: id, notes: MeetingNotes(summary: "The launch budget is approved.",
+            actionItems: ["Prepare the launch plan"], chapters: [chapter])), "intelligence notes and semantic chapters persist")
+        guard let record = store.record(id: id), let metadata = store.recordMetadata(id: id) else {
+            return expect(false, "intelligence fixture loads")
+        }
+        let answers = MeetingPassageSearch.matches(question: "What was approved for the launch budget?", record: record)
+        expect(answers.count == 1 && answers[0].text == first.text && answers[0].startMs == 0 && answers[0].endMs == 60_000,
+               "meeting questions return exact supporting blocks with original coarse timings")
+        expect(MeetingPassageSearch.matches(question: "When did Alice approve the migration deadline?", record: record).isEmpty
+               && MeetingPassageSearch.matches(question: "What did we do?", record: record).isEmpty,
+               "unsupported and empty-content questions have explicit no-answer results")
+        expect(MeetingPassageSearch.related(to: "Prepare the launch plan", record: record)?.text == first.text
+               && MeetingPassageSearch.related(to: "Alice owns migration deadlines", record: record) == nil,
+               "notes link only to lexically related real passages")
+        let chapters = MeetingPassageSearch.chapters(in: record)
+        expect(chapters.count == 1 && chapters[0].title == chapter.title && chapters[0].sources.count == 1
+               && chapters[0].endMs == 60_000, "chapter bounds preserve real source blocks")
+        let reference = MeetingSourceReference(segment: first, revision: record.transcriptRevision)
+        expect(store.resolve(reference)?.text == first.text, "fresh source references resolve")
+        store.appendSegment(first)
+        expect(store.recordMetadata(id: id)?.transcriptRevision == metadata.transcriptRevision
+               && store.resolve(reference) != nil && store.recordMetadata(id: id)?.notes.chapters == [chapter],
+               "replayed identical checkpoints neither duplicate chapters nor invalidate references")
+        expect(store.savePersonalNotes(meetingID: id, text: "My private follow-up", expectedRevision: 0)
+               && !store.savePersonalNotes(meetingID: id, text: "Stale edit", expectedRevision: 0),
+               "personal notes persist and reject a stale window's overwrite")
+        expect(store.complete(meetingID: id, notes: MeetingNotes(summary: "Regenerated"))
+               && store.recordMetadata(id: id)?.personalNotes == "My private follow-up"
+               && store.recordMetadata(id: id)?.personalNotesRevision == 1
+               && store.resolve(reference) != nil, "regenerating notes preserves personal edits and current transcript links")
+        expect(store.record(id: id)?.exportText.contains("My private follow-up") == true
+               && store.record(id: id)?.export(format: .plainText).contains("My private follow-up") == true,
+               "personal notes are included in text exports")
+        expect(!store.expireAudio(expected: metadata), "audio expiry rejects a changed preview snapshot")
+        guard let current = store.recordMetadata(id: id) else { return }
+        store.markProcessing(meetingID: id, notesPending: true)
+        expect(!store.expireAudio(expected: current) && store.retentionMetadata(before: Date()).isEmpty,
+               "pending notes protect retained audio and meeting metadata")
+        _ = store.complete(meetingID: id, notes: MeetingNotes(summary: "Ready"))
+        expect(store.beginReprocess(meetingID: id), "intelligence fixture stages recreate")
+        _ = store.markReprocessFailed(meetingID: id, error: "Interrupted")
+        guard let staged = store.recordMetadata(id: id) else { return }
+        expect(!store.expireAudio(expected: staged) && store.retentionMetadata(before: Date()).isEmpty,
+               "ready rows with staged recreate work are excluded from expiry")
+        let replacement = MeetingSegment(meetingID: id, speaker: .me, chunkIndex: 0, startMs: 0, endMs: 60_000,
+                                         text: "A different launch budget discussion.")
+        store.appendReprocessSegment(replacement)
+        expect(store.completeReprocess(meetingID: id, notes: MeetingNotes(summary: "Recreated"), requiredSpeakers: [.me],
+                                       issues: [:])
+               && store.resolve(reference) == nil && store.recordMetadata(id: id)?.personalNotes == "My private follow-up",
+               "recreate atomically invalidates previous sources and keeps personal notes")
+        guard let recreated = store.recordMetadata(id: id) else { return }
+        expect(store.expireAudio(expected: recreated) && store.recordMetadata(id: id)?.micPath == nil
+               && store.recordMetadata(id: id)?.personalNotes == "My private follow-up"
+               && store.record(id: id)?.segments.count == 1, "expiry clears only previewed audio paths, preserving notes and transcript")
+        let currentReference = MeetingSourceReference(segment: replacement, revision: recreated.transcriptRevision)
+        let model = MeetingIntelligenceModel(store: store)
+        model.load(recreated)
+        expect(waitUntil { !model.loading }, "intelligence loads its one-meeting snapshot")
+        model.ask("What launch budget discussion?")
+        expect(waitUntil { !model.searching } && model.answer.first?.text == replacement.text,
+               "async meeting questions return one-meeting exact excerpts")
+        model.ask("launch budget")
+        model.clearQuestion()
+        settle(0.1)
+        expect(!model.asked && model.answer.isEmpty, "clearing a question invalidates an in-flight search")
+        expect(store.delete(meetingID: id) && store.resolve(currentReference) == nil
+               && !store.savePersonalNotes(meetingID: id, text: "Resurrect", expectedRevision: 1),
+               "deletion invalidates source links and personal-note mutations")
+        model.open([currentReference])
+        expect(waitUntil { model.sourceError != nil } && model.selectedSources.isEmpty,
+               "deleted asynchronous source requests fail without opening another passage")
+        model.cancel()
     }
-    let answers = MeetingPassageSearch.matches(question: "What was approved for the launch budget?", record: record)
-    expect(answers.count == 1 && answers[0].text == first.text && answers[0].startMs == 0 && answers[0].endMs == 60_000,
-           "meeting questions return exact supporting blocks with original coarse timings")
-    expect(MeetingPassageSearch.matches(question: "When did Alice approve the migration deadline?", record: record).isEmpty
-        && MeetingPassageSearch.matches(question: "What did we do?", record: record).isEmpty,
-           "unsupported and empty-content questions have explicit no-answer results")
-    expect(MeetingPassageSearch.related(to: "Prepare the launch plan", record: record)?.text == first.text
-        && MeetingPassageSearch.related(to: "Alice owns migration deadlines", record: record) == nil,
-           "notes link only to lexically related real passages")
-    let chapters = MeetingPassageSearch.chapters(in: record)
-    expect(chapters.count == 1 && chapters[0].title == chapter.title && chapters[0].sources.count == 1
-        && chapters[0].endMs == 60_000, "chapter bounds preserve real source blocks")
-    let reference = MeetingSourceReference(segment: first, revision: record.transcriptRevision)
-    expect(store.resolve(reference)?.text == first.text, "fresh source references resolve")
-    store.appendSegment(first)
-    expect(store.recordMetadata(id: id)?.transcriptRevision == metadata.transcriptRevision
-        && store.resolve(reference) != nil && store.recordMetadata(id: id)?.notes.chapters == [chapter],
-           "replayed identical checkpoints neither duplicate chapters nor invalidate references")
-    expect(store.savePersonalNotes(meetingID: id, text: "My private follow-up", expectedRevision: 0)
-        && !store.savePersonalNotes(meetingID: id, text: "Stale edit", expectedRevision: 0),
-           "personal notes persist and reject a stale window's overwrite")
-    expect(store.complete(meetingID: id, notes: MeetingNotes(summary: "Regenerated"))
-        && store.recordMetadata(id: id)?.personalNotes == "My private follow-up"
-        && store.recordMetadata(id: id)?.personalNotesRevision == 1
-        && store.resolve(reference) != nil, "regenerating notes preserves personal edits and current transcript links")
-    expect(store.record(id: id)?.exportText.contains("My private follow-up") == true
-        && store.record(id: id)?.export(format: .plainText).contains("My private follow-up") == true,
-           "personal notes are included in text exports")
-    expect(!store.expireAudio(expected: metadata), "audio expiry rejects a changed preview snapshot")
-    guard let current = store.recordMetadata(id: id) else { return }
-    store.markProcessing(meetingID: id, notesPending: true)
-    expect(!store.expireAudio(expected: current) && store.retentionMetadata(before: Date()).isEmpty,
-           "pending notes protect retained audio and meeting metadata")
-    _ = store.complete(meetingID: id, notes: MeetingNotes(summary: "Ready"))
-    expect(store.beginReprocess(meetingID: id), "intelligence fixture stages recreate")
-    _ = store.markReprocessFailed(meetingID: id, error: "Interrupted")
-    guard let staged = store.recordMetadata(id: id) else { return }
-    expect(!store.expireAudio(expected: staged) && store.retentionMetadata(before: Date()).isEmpty,
-           "ready rows with staged recreate work are excluded from expiry")
-    let replacement = MeetingSegment(meetingID: id, speaker: .me, chunkIndex: 0, startMs: 0, endMs: 60_000,
-                                     text: "A different launch budget discussion.")
-    store.appendReprocessSegment(replacement)
-    expect(store.completeReprocess(meetingID: id, notes: MeetingNotes(summary: "Recreated"), requiredSpeakers: [.me], issues: [:])
-        && store.resolve(reference) == nil && store.recordMetadata(id: id)?.personalNotes == "My private follow-up",
-           "recreate atomically invalidates previous sources and keeps personal notes")
-    guard let recreated = store.recordMetadata(id: id) else { return }
-    expect(store.expireAudio(expected: recreated) && store.recordMetadata(id: id)?.micPath == nil
-        && store.recordMetadata(id: id)?.personalNotes == "My private follow-up"
-        && store.record(id: id)?.segments.count == 1, "expiry clears only previewed audio paths, preserving notes and transcript")
-    let currentReference = MeetingSourceReference(segment: replacement, revision: recreated.transcriptRevision)
-    let model = MeetingIntelligenceModel(store: store)
-    model.load(recreated)
-    expect(waitUntil { !model.loading }, "intelligence loads its one-meeting snapshot")
-    model.ask("What launch budget discussion?")
-    expect(waitUntil { !model.searching } && model.answer.first?.text == replacement.text,
-           "async meeting questions return one-meeting exact excerpts")
-    model.ask("launch budget")
-    model.clearQuestion()
-    _ = waitUntil(timeout: 0.1) { false }
-    expect(!model.asked && model.answer.isEmpty, "clearing a question invalidates an in-flight search")
-    expect(store.delete(meetingID: id) && store.resolve(currentReference) == nil
-        && !store.savePersonalNotes(meetingID: id, text: "Resurrect", expectedRevision: 1),
-           "deletion invalidates source links and personal-note mutations")
-    model.open([currentReference])
-    expect(waitUntil { model.sourceError != nil } && model.selectedSources.isEmpty,
-           "deleted asynchronous source requests fail without opening another passage")
-    model.cancel()
-}
 
-
-    // Call testInterfacePreferences() from Selftest.run(). No real preferences,
-    // microphone, permission probes or sound playback are used here.
+    // No real preferences, microphone, permission probes or sound playback.
     private static func testInterfacePreferences() {
-        expect(InterfaceLanguage.allCases == [.english, .spanish],
-               "interface choices are English and Spanish only")
-        expect(InterfaceLanguage.english.resolvedIdentifier() == "en"
-               && InterfaceLanguage.spanish.resolvedIdentifier() == "es",
+        expect(InterfaceLanguage.allCases == [.english, .spanish], "interface choices are English and Spanish only")
+        expect(InterfaceLanguage.english.resolvedIdentifier() == "en" && InterfaceLanguage.spanish.resolvedIdentifier() == "es",
                "interface choices do not change the Mac system language")
-        expect(L10n.text("Settings", language: .spanish) == "Ajustes",
-               "Spanish catalog loads through actual resource lookup")
+        expectEqual(L10n.text("Settings", language: .spanish), "Ajustes", "Spanish catalog loads through actual resource lookup")
         expect((try? JSONDecoder().decode(InterfaceLanguage.self, from: Data("\"hi\"".utf8))) == .english
-               && (try? JSONDecoder().decode(InterfaceLanguage.self, from: Data("\"system\"".utf8))) == .english,
+                   && (try? JSONDecoder().decode(InterfaceLanguage.self, from: Data("\"system\"".utf8))) == .english,
                "removed interface choices migrate to English without blocking saved settings")
-        expect(L10n.text("Uncatalogued technical detail", language: .spanish) == "Uncatalogued technical detail",
-               "missing translations retain the English source")
-        expect(L10n.formatted("Version %@", arguments: ["100% %@"], language: .spanish) == "Versión 100% %@",
-               "localized interpolation treats argument percent signs as text")
-        expect(L10n.formatted("Version %@", arguments: ["1", "2"], language: .spanish) == "Version %@",
-               "placeholder mismatches safely retain the source format")
-        expect(SoundSet.classic.assetName(for: "start") == "start"
-               && SoundSet.soft.assetName(for: "stop") == "soft-stop"
-               && SoundSet.chime.assetName(for: "error") == "chime-error",
+        expectEqual(L10n.text("Uncatalogued technical detail", language: .spanish), "Uncatalogued technical detail",
+                    "missing translations retain the English source")
+        expectEqual(L10n.formatted("Version %@", arguments: ["100% %@"], language: .spanish), "Versión 100% %@",
+                    "localized interpolation treats argument percent signs as text")
+        expectEqual(L10n.formatted("Version %@", arguments: ["1", "2"], language: .spanish), "Version %@",
+                    "placeholder mismatches safely retain the source format")
+        expect(SoundSet.classic.assetName(for: "start") == "start" && SoundSet.soft.assetName(for: "stop") == "soft-stop"
+                   && SoundSet.chime.assetName(for: "error") == "chime-error",
                "sound sets resolve distinct assets while preserving Classic names")
         // Raw values are asset names, and every set restates every cue. A new
         // cue without its .caf in all three sets fails here, not at runtime as
         // a "missing sound asset" log line during a dictation.
-        expect(SoundPlayer.Cue.allCases.map(\.rawValue)
-               == ["start", "stop", "error", "prestop", "noresult"],
-               "cue raw values are the bundled asset names")
+        expectEqual(SoundPlayer.Cue.allCases.map(\.rawValue), ["start", "stop", "error", "prestop", "noresult"],
+                    "cue raw values are the bundled asset names")
         expect(SoundSet.classic.assetName(for: SoundPlayer.Cue.preStop.rawValue) == "prestop"
-               && SoundSet.soft.assetName(for: SoundPlayer.Cue.noResult.rawValue) == "soft-noresult"
-               && SoundSet.chime.assetName(for: SoundPlayer.Cue.noResult.rawValue) == "chime-noresult",
+                   && SoundSet.soft.assetName(for: SoundPlayer.Cue.noResult.rawValue) == "soft-noresult"
+                   && SoundSet.chime.assetName(for: SoundPlayer.Cue.noResult.rawValue) == "chime-noresult",
                "new cues follow the same per-set asset naming")
         for soundSet in SoundSet.allCases {
             for cue in SoundPlayer.Cue.allCases {
-                expect(ResourceLocator.resource(
-                           named: soundSet.assetName(for: cue.rawValue), extension: "caf") != nil,
+                expect(ResourceLocator.resource(named: soundSet.assetName(for: cue.rawValue), extension: "caf") != nil,
                        "every sound set has each local cue: \(soundSet.rawValue) \(cue.rawValue)")
             }
         }
@@ -16176,13 +15008,13 @@ static func testMeetingIntelligence() {
         // preferences or opening an audio device.
         let silentPlayer = SoundPlayer(cues: [])
         for cue in SoundPlayer.Cue.allCases { silentPlayer.play(cue) }
+        let decoder = JSONDecoder()
+        decoder.keyDecodingStrategy = .convertFromSnakeCase
         do {
-            let decoder = JSONDecoder()
-            decoder.keyDecodingStrategy = .convertFromSnakeCase
             let legacy = Data(#"{"appearance":"dark","sounds_enabled":true,"sound_volume":73}"#.utf8)
             let general = try decoder.decode(SettingsDocument.General.self, from: legacy)
             expect(general.interfaceLanguage == .english && general.soundSet == .classic
-                   && general.appearance == "dark" && general.soundVolume == 73,
+                       && general.appearance == "dark" && general.soundVolume == 73,
                    "older settings preserve their values and gain English interface plus Classic sounds")
             var portable = SettingsDocument.defaults
             portable.settings.general.interfaceLanguage = .spanish
@@ -16192,13 +15024,9 @@ static func testMeetingIntelligence() {
             expect(roundTrip == portable && roundTrip.settings.dictation.language == "hi",
                    "portable settings round-trip interface choices independently of speech language")
         } catch { expect(false, "interface preference decoding: \(error)") }
-        do {
-            let decoder = JSONDecoder()
-            decoder.keyDecodingStrategy = .convertFromSnakeCase
-            let invalid = Data(#"{"appearance":"system","sounds_enabled":true,"sound_volume":40,"sound_set":"missing"}"#.utf8)
-            _ = try decoder.decode(SettingsDocument.General.self, from: invalid)
-            expect(false, "unknown sound-set values are rejected")
-        } catch { expect(true, "unknown sound-set values are rejected") }
+        let unknownSet = Data(#"{"appearance":"system","sounds_enabled":true,"sound_volume":40,"sound_set":"missing"}"#.utf8)
+        expect((try? decoder.decode(SettingsDocument.General.self, from: unknownSet)) == nil,
+               "unknown sound-set values are rejected")
 
         var before = SettingsDocument.Shortcuts.defaults
         before.dictation = .f19
@@ -16206,19 +15034,17 @@ static func testMeetingIntelligence() {
         before.behavior = .toggle
         let restored = before.restoringDictationDefaults()
         expect(restored?.dictation == .rightOption && restored?.secondDictationEnabled == false
-               && restored?.secondDictation == .f19 && restored?.behavior == .hold
-               && restored?.editSelection == before.editSelection,
+                   && restored?.secondDictation == .f19 && restored?.behavior == .hold
+                   && restored?.editSelection == before.editSelection,
                "dictation default reset preserves every other feature's shortcut")
         before.editSelection = .rightOption
         expect(before.restoringDictationDefaults() == nil && before.dictation == .f19
-               && before.secondDictationEnabled && before.behavior == .toggle,
+                   && before.secondDictationEnabled && before.behavior == .toggle,
                "a reserved default rejects the whole reset without partial mutations")
 
-        let directory = FileManager.default.temporaryDirectory
-            .appendingPathComponent("velora-interface-\(UUID().uuidString)")
-        let suite = scratchDomain("interface")
-        let defaults = UserDefaults(suiteName: suite)!
-        defer { removeScratchDomain(suite); try? FileManager.default.removeItem(at: directory) }
+        let base = scratchDirectory("interface")
+        let directory = base.appendingPathComponent("settings", isDirectory: true)
+        let defaults = scratchDefaults("interface")
         do {
             try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
             let settingsURL = directory.appendingPathComponent("settings.json")
@@ -16235,9 +15061,10 @@ static func testMeetingIntelligence() {
             let engineBefore = try Data(contentsOf: engineURL)
             // A speech model the picker dropped resolves to the scope's
             // recommendation, reaches the engine payload, and is stored once.
-            for (scope, expected) in [("english", STTModel.cohereNanoID),
-                                      ("multilingual", STTModel.recommended(
-                                        languageScope: "multilingual", ramGB: STTModel.physicalRAMGB))] {
+            for (scope, expected) in [
+                ("english", STTModel.cohereNanoID),
+                ("multilingual", STTModel.recommended(languageScope: "multilingual", ramGB: STTModel.physicalRAMGB)),
+            ] {
                 let retiredURL = directory.appendingPathComponent("retired-\(scope).json")
                 let retiredEngine = directory.appendingPathComponent("retired-\(scope)-engine.json")
                 var stale = SettingsDocument.defaults
@@ -16250,31 +15077,26 @@ static func testMeetingIntelligence() {
                 let retired = AppConfig(defaults: defaults, settingsFileURL: retiredURL,
                                         engineConfigURL: retiredEngine, registerDefaults: false)
                 _ = retired.writeEngineConfig()
-                let payload = (try? JSONSerialization.jsonObject(
-                    with: Data(contentsOf: retiredEngine))) as? [String: Any]
+                let payload = (try? JSONSerialization.jsonObject(with: Data(contentsOf: retiredEngine))) as? [String: Any]
                 let stored = try SettingsDocumentCodec.decode(Data(contentsOf: retiredURL)).settings.models
                 expect(retired.sttModel == expected && payload?["stt_model"] as? String == expected
-                       && stored.speech == expected
-                       && stored.keyboardRoutes["route.retired"]?.model == expected
-                       && stored.keyboardRoutes["route.kept"]?.model == "mlx-community/whisper-large-v3-turbo",
+                           && stored.speech == expected && stored.keyboardRoutes["route.retired"]?.model == expected
+                           && stored.keyboardRoutes["route.kept"]?.model == "mlx-community/whisper-large-v3-turbo",
                        "a retired speech model reads, persists and reaches the engine as the \(scope) recommendation")
             }
             expect(STTModel.resolved("/Users/me/ggml-large.bin", languageScope: "english", ramGB: 36)
-                   == "/Users/me/ggml-large.bin"
-                   && STTModel.resolved("mlx-community/parakeet-tdt-0.6b-v3", languageScope: "english", ramGB: 36)
-                   == "mlx-community/parakeet-tdt-0.6b-v3",
+                       == "/Users/me/ggml-large.bin"
+                       && STTModel.resolved("mlx-community/parakeet-tdt-0.6b-v3", languageScope: "english", ramGB: 36)
+                       == "mlx-community/parakeet-tdt-0.6b-v3",
                    "custom local files and kept models are never rewritten")
             config.interfaceLanguage = .spanish
             config.soundSet = .soft
-            let engineAfter = try Data(contentsOf: engineURL)
-            expect(engineAfter == engineBefore,
+            expect(try Data(contentsOf: engineURL) == engineBefore,
                    "interface language and sound choices do not change speech configuration")
             _ = try config.restoreDictationShortcutDefaults()
             let saved = try SettingsDocumentCodec.decode(Data(contentsOf: settingsURL))
-            expect(saved.settings.shortcuts.dictation == .rightOption
-                   && !saved.settings.shortcuts.secondDictationEnabled
-                   && saved.settings.shortcuts.behavior == .hold
-                   && saved.settings.general.interfaceLanguage == .spanish,
+            expect(saved.settings.shortcuts.dictation == .rightOption && !saved.settings.shortcuts.secondDictationEnabled
+                       && saved.settings.shortcuts.behavior == .hold && saved.settings.general.interfaceLanguage == .spanish,
                    "dictation defaults are committed as one settings transaction")
             config.hotkey = .f19
             config.editHotkey = .rightOption
@@ -16286,38 +15108,31 @@ static func testMeetingIntelligence() {
                 try config.restoreDictationShortcutDefaults()
                 expect(false, "conflicting reset must throw")
             } catch SettingsDocumentError.shortcutConflict {
-                let conflictAfter = try Data(contentsOf: settingsURL)
-                expect(conflictAfter == conflictBefore
-                       && config.hotkey == .f19 && config.secondDictationEnabled
-                       && config.hotkeyMode == .toggle,
+                expect(try Data(contentsOf: settingsURL) == conflictBefore
+                           && config.hotkey == .f19 && config.secondDictationEnabled && config.hotkeyMode == .toggle,
                        "conflicting reset leaves durable and in-memory preferences unchanged")
             }
             // Move the settings folder aside, then block its old path. This
             // exercises persistence failure without relying on chmod/root.
             config.editHotkey = .optionShiftE
             let fileBefore = try Data(contentsOf: settingsURL)
-            let moved = directory.appendingPathExtension("moved")
-            defer { try? FileManager.default.removeItem(at: moved) }
+            let moved = base.appendingPathComponent("settings.moved", isDirectory: true)
             try FileManager.default.moveItem(at: directory, to: moved)
-            try Data().write(to: directory)
+            try Data().write(to: base.appendingPathComponent("settings"))
             do {
                 try config.restoreDictationShortcutDefaults()
                 expect(false, "unwritable reset must throw")
             } catch {
                 let failedFile = try Data(contentsOf: moved.appendingPathComponent("settings.json"))
-                expect(config.hotkey == .f19 && config.secondDictationEnabled
-                       && config.hotkeyMode == .toggle
-                       && failedFile == fileBefore,
+                expect(config.hotkey == .f19 && config.secondDictationEnabled && config.hotkeyMode == .toggle
+                           && failedFile == fileBefore,
                        "failed persistence leaves all shortcut defaults unchanged")
             }
         } catch { expect(false, "isolated interface settings checks: \(error)") }
     }
 
-
     private static func testStorageRetention() {
-        let directory = FileManager.default.temporaryDirectory.appendingPathComponent("velora-retention-" + UUID().uuidString)
-        try! FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
-        defer { try? FileManager.default.removeItem(at: directory) }
+        let directory = scratchDirectory("retention")
         let database = directory.appendingPathComponent("history.sqlite3")
         var removed: [String] = []
         let history = HistoryStore(url: database, removeArchivedClip: { removed.append($0) })
@@ -16334,7 +15149,8 @@ static func testMeetingIntelligence() {
         let current = history.retentionCandidates(before: cutoff)
         var handle: OpaquePointer?
         expect(sqlite3_open(database.path, &handle) == SQLITE_OK, "retention trigger fixture opens")
-        sqlite3_exec(handle, "CREATE TRIGGER refuse_cleanup BEFORE DELETE ON dictations BEGIN SELECT RAISE(IGNORE); END;", nil, nil, nil)
+        sqlite3_exec(handle, "CREATE TRIGGER refuse_cleanup BEFORE DELETE ON dictations BEGIN SELECT RAISE(IGNORE); END;",
+                     nil, nil, nil)
         expect(history.deleteForRetention(current) == nil && removed.isEmpty && history.record(id: original.id) != nil,
                "a silently refused delete preserves audio and transcript")
         sqlite3_exec(handle, "DROP TRIGGER refuse_cleanup;", nil, nil, nil)
@@ -16342,21 +15158,24 @@ static func testMeetingIntelligence() {
         expect(history.deleteForRetention(current) == 1 && removed == ["retained.wav"],
                "confirmed cleanup removes the row before its audio")
 
-        let domain = "velora-retention-test-" + UUID().uuidString
-        let defaults = UserDefaults(suiteName: domain)!
-        defer { defaults.removePersistentDomain(forName: domain) }
+        let defaults = scratchDefaults("retention")
         expect(TranscriptRetentionPolicy.load(from: defaults) == TranscriptRetentionPolicy(),
                "transcript retention defaults to forever")
         let archive = directory.appendingPathComponent("audio")
         try! FileManager.default.createDirectory(at: archive, withIntermediateDirectories: true)
         let clip = archive.appendingPathComponent("old.wav")
+        func age() {
+            try! FileManager.default.setAttributes([.modificationDate: Date().addingTimeInterval(-90 * 86_400)],
+                                                   ofItemAtPath: clip.path)
+        }
         try! Data([1, 2, 3]).write(to: clip)
-        try! FileManager.default.setAttributes([.modificationDate: Date().addingTimeInterval(-90 * 86_400)], ofItemAtPath: clip.path)
+        age()
         let meetingRoot = directory.appendingPathComponent("meetings")
         let meetings = MeetingStore(url: meetingRoot.appendingPathComponent("meetings.sqlite3"), filesRoot: meetingRoot)
         let service = StorageRetention(defaults: defaults, archive: archive)
         var permitted = true
-        service.configure(history: history, meetings: meetings, canApply: { permitted }, didApplyAudioPolicy: {}, startAutomatic: false)
+        service.configure(history: history, meetings: meetings, canApply: { permitted }, didApplyAudioPolicy: {},
+                          startAutomatic: false)
         var prepared: RetentionPreview?
         func preview() {
             prepared = nil
@@ -16372,7 +15191,7 @@ static func testMeetingIntelligence() {
         if let prepared, case .failure = service.apply(prepared, persist: false) {
             expect(FileManager.default.fileExists(atPath: clip.path), "changed recording survives an old cleanup preview")
         } else { expect(false, "changed audio invalidates cleanup") }
-        try! FileManager.default.setAttributes([.modificationDate: Date().addingTimeInterval(-90 * 86_400)], ofItemAtPath: clip.path)
+        age()
         preview()
         permitted = false
         if let prepared, case .failure = service.apply(prepared, persist: false) {
@@ -16381,7 +15200,7 @@ static func testMeetingIntelligence() {
         permitted = true
         let leaseID = UUID().uuidString
         service.protectClip("old.wav", owner: leaseID)
-        RunLoop.current.run(until: Date().addingTimeInterval(0.03))
+        settle(0.03)
         expect(service.hasProtectedJobs, "UI timeouts do not release an active engine job")
         NotificationCenter.default.post(name: .veloraEngineReprocessActivity,
             object: EngineEvent.reprocessActivity(requestID: leaseID, audio: nil, active: false))
@@ -16396,137 +15215,137 @@ static func testMeetingIntelligence() {
             expect(!FileManager.default.fileExists(atPath: clip.path), "reviewed unchanged recording expires")
         } else { expect(false, "reviewed audio cleanup succeeds") }
     }
-// Integrate inside Selftest and call testMeetingRetentionSnapshotWrites().
-static func testMeetingRetentionSnapshotWrites() {
-    let root = FileManager.default.temporaryDirectory.appendingPathComponent("velora-retention-snapshot-\(UUID().uuidString)", isDirectory: true)
-    defer { try? FileManager.default.removeItem(at: root) }
-    let store = MeetingStore(url: root.appendingPathComponent("meetings.sqlite3"), filesRoot: root)
-    let id = UUID().uuidString, start = Date(timeIntervalSince1970: 1_700_000_000)
-    let directory = root.appendingPathComponent(id, isDirectory: true)
-    MeetingStore.ensurePrivateDirectory(directory)
-    let audio = directory.appendingPathComponent("me.caf")
-    FileManager.default.createFile(atPath: audio.path, contents: Data("retained audio".utf8))
-    store.insertProcessing(MeetingRecord(id: id, title: "Retention", startedAt: start,
-        endedAt: start.addingTimeInterval(60), status: .processing, micPath: id + "/me.caf"))
-    store.appendSegment(MeetingSegment(meetingID: id, speaker: .me, chunkIndex: 0, startMs: 0, endMs: 60_000, text: "Prepare the draft."))
-    _ = store.complete(meetingID: id, notes: MeetingNotes(summary: "Ready", actionItems: ["Prepare draft"]))
-    guard let original = store.recordMetadata(id: id) else { expect(false, "retention snapshot fixture loads"); return }
-    expect(store.savePersonalNotes(meetingID: id, text: "New personal edit", expectedRevision: 0)
-        && !store.deleteForRetention(expected: original)
-        && FileManager.default.fileExists(atPath: audio.path),
-           "a personal edit after preview rejects retention before destructive steps")
-    guard let beforeAction = store.recordMetadata(id: id) else { return }
-    var actionSaved: Bool?
-    store.setActionCompletedAsync(meetingID: id, action: "Prepare draft", completed: true) { actionSaved = $0 }
-    expect(waitUntil { actionSaved != nil } && actionSaved == true
-        && !store.deleteForRetention(expected: beforeAction)
-        && FileManager.default.fileExists(atPath: audio.path),
-           "serialized background action writes invalidate an older retention preview")
-    _ = store.markNotesFailed(meetingID: id, error: "Retry notes")
-    guard let pending = store.recordMetadata(id: id) else { return }
-    expect(!store.deleteForRetention(expected: pending) && !store.expireAudio(expected: pending),
-           "ready notes-pending rows cannot be retained away even with matching metadata")
-    _ = store.complete(meetingID: id, notes: MeetingNotes(summary: "Ready"))
-    _ = store.beginReprocess(meetingID: id)
-    _ = store.markReprocessFailed(meetingID: id, error: "Interrupted")
-    guard let staged = store.recordMetadata(id: id) else { return }
-    expect(!store.deleteForRetention(expected: staged) && !store.expireAudio(expected: staged),
-           "matching ready metadata cannot bypass a staged recreate job")
-    expect(store.completeReprocess(meetingID: id, notes: MeetingNotes(summary: "Recreated"), requiredSpeakers: [], issues: [:]),
-           "retention fixture completes staged work")
-    guard let ready = store.recordMetadata(id: id) else { return }
-    expect(store.deleteForRetention(expected: ready) && store.recordMetadata(id: id) == nil
-        && !FileManager.default.fileExists(atPath: audio.path),
-           "matching eligible retention commits metadata deletion before owned-directory cleanup")
-    expect(!store.deleteForRetention(expected: ready), "a deleted retention snapshot cannot be applied twice")
 
-    let absentID = UUID().uuidString
-    store.insertProcessing(MeetingRecord(id: absentID, title: "Absent audio", startedAt: start,
-        endedAt: start.addingTimeInterval(60), status: .processing, micPath: absentID + "/me.caf"))
-    _ = store.complete(meetingID: absentID, notes: MeetingNotes(summary: "Ready"))
-    guard let absent = store.recordMetadata(id: absentID) else { return }
-    expect(store.expireAudio(expected: absent) && store.recordMetadata(id: absentID)?.micPath == nil,
-           "audio expiry treats an already-absent owned directory as removed")
+    /// A processing meeting whose mic track is `<id>/me.caf`, written only when `audio`.
+    private static func retentionMeeting(_ store: MeetingStore, root: URL, title: String = "Absent audio",
+                                         audio: Bool = false) -> String {
+        let id = UUID().uuidString, start = Date(timeIntervalSince1970: 1_700_000_000)
+        if audio {
+            let directory = root.appendingPathComponent(id, isDirectory: true)
+            MeetingStore.ensurePrivateDirectory(directory)
+            FileManager.default.createFile(atPath: directory.appendingPathComponent("me.caf").path,
+                                           contents: Data("retained audio".utf8))
+        }
+        store.insertProcessing(MeetingRecord(id: id, title: title, startedAt: start,
+            endedAt: start.addingTimeInterval(60), status: .processing, micPath: id + "/me.caf"))
+        return id
+    }
 
-    let blockedID = UUID().uuidString
-    let blockedDirectory = root.appendingPathComponent(blockedID, isDirectory: true)
-    MeetingStore.ensurePrivateDirectory(blockedDirectory.appendingPathComponent("me.caf", isDirectory: true))
-    store.insertProcessing(MeetingRecord(id: blockedID, title: "Unexpected track directory", startedAt: start,
-        endedAt: start.addingTimeInterval(60), status: .processing, micPath: blockedID + "/me.caf"))
-    _ = store.complete(meetingID: blockedID, notes: MeetingNotes(summary: "Ready"))
-    guard let blocked = store.recordMetadata(id: blockedID) else { return }
-    expect(!store.expireAudio(expected: blocked) && store.recordMetadata(id: blockedID)?.micPath != nil
-        && FileManager.default.fileExists(atPath: blockedDirectory.appendingPathComponent("me.caf").path),
-           "audio expiry reports refused unexpected-directory removal and retains its stored path")
-}
+    static func testMeetingRetentionSnapshotWrites() {
+        let root = scratchDirectory("retention-snapshot")
+        let store = MeetingStore(url: root.appendingPathComponent("meetings.sqlite3"), filesRoot: root)
+        let id = retentionMeeting(store, root: root, title: "Retention", audio: true)
+        let audio = root.appendingPathComponent(id).appendingPathComponent("me.caf")
+        store.appendSegment(MeetingSegment(meetingID: id, speaker: .me, chunkIndex: 0, startMs: 0, endMs: 60_000,
+                                           text: "Prepare the draft."))
+        _ = store.complete(meetingID: id, notes: MeetingNotes(summary: "Ready", actionItems: ["Prepare draft"]))
+        guard let original = store.recordMetadata(id: id) else { return expect(false, "retention snapshot fixture loads") }
+        expect(store.savePersonalNotes(meetingID: id, text: "New personal edit", expectedRevision: 0)
+                   && !store.deleteForRetention(expected: original) && FileManager.default.fileExists(atPath: audio.path),
+               "a personal edit after preview rejects retention before destructive steps")
+        guard let beforeAction = store.recordMetadata(id: id) else { return }
+        var actionSaved: Bool?
+        store.setActionCompletedAsync(meetingID: id, action: "Prepare draft", completed: true) { actionSaved = $0 }
+        expect(waitUntil { actionSaved != nil } && actionSaved == true
+                   && !store.deleteForRetention(expected: beforeAction) && FileManager.default.fileExists(atPath: audio.path),
+               "serialized background action writes invalidate an older retention preview")
+        _ = store.markNotesFailed(meetingID: id, error: "Retry notes")
+        guard let pending = store.recordMetadata(id: id) else { return }
+        expect(!store.deleteForRetention(expected: pending) && !store.expireAudio(expected: pending),
+               "ready notes-pending rows cannot be retained away even with matching metadata")
+        _ = store.complete(meetingID: id, notes: MeetingNotes(summary: "Ready"))
+        _ = store.beginReprocess(meetingID: id)
+        _ = store.markReprocessFailed(meetingID: id, error: "Interrupted")
+        guard let staged = store.recordMetadata(id: id) else { return }
+        expect(!store.deleteForRetention(expected: staged) && !store.expireAudio(expected: staged),
+               "matching ready metadata cannot bypass a staged recreate job")
+        expect(store.completeReprocess(meetingID: id, notes: MeetingNotes(summary: "Recreated"), requiredSpeakers: [],
+                                       issues: [:]),
+               "retention fixture completes staged work")
+        guard let ready = store.recordMetadata(id: id) else { return }
+        expect(store.deleteForRetention(expected: ready) && store.recordMetadata(id: id) == nil
+                   && !FileManager.default.fileExists(atPath: audio.path),
+               "matching eligible retention commits metadata deletion before owned-directory cleanup")
+        expect(!store.deleteForRetention(expected: ready), "a deleted retention snapshot cannot be applied twice")
 
+        let absentID = retentionMeeting(store, root: root)
+        _ = store.complete(meetingID: absentID, notes: MeetingNotes(summary: "Ready"))
+        guard let absent = store.recordMetadata(id: absentID) else { return }
+        expect(store.expireAudio(expected: absent) && store.recordMetadata(id: absentID)?.micPath == nil,
+               "audio expiry treats an already-absent owned directory as removed")
 
-// Integrate inside Selftest and call testMeetingRetentionOrphans().
-static func testMeetingRetentionOrphans() {
-    let root = FileManager.default.temporaryDirectory.appendingPathComponent("velora-retention-orphans-\(UUID().uuidString)", isDirectory: true)
-    defer { try? FileManager.default.removeItem(at: root) }
-    let store = MeetingStore(url: root.appendingPathComponent("meetings.sqlite3"), filesRoot: root)
-    let id = UUID().uuidString
-    let directory = root.appendingPathComponent(id, isDirectory: true)
-    MeetingStore.ensurePrivateDirectory(directory)
-    let regular = directory.appendingPathComponent("me.caf")
-    let legacy = directory.appendingPathComponent("them.m4a")
-    FileManager.default.createFile(atPath: regular.path, contents: Data("owned mic".utf8))
-    FileManager.default.createFile(atPath: legacy.path, contents: Data("owned legacy".utf8))
-    let external = root.appendingPathComponent("external.caf")
-    FileManager.default.createFile(atPath: external.path, contents: Data("keep external".utf8))
-    try? FileManager.default.createSymbolicLink(at: directory.appendingPathComponent("them.caf"), withDestinationURL: external)
-    expect(Set(store.retentionOrphanAudioURLs(meetingID: id)?.map(\.lastPathComponent) ?? []) == ["me.caf", "them.m4a"],
-           "orphan previews count only regular owned tracks and never a track link target")
-    store.rowCheckStepOverride = SQLITE_BUSY
-    expect(store.retentionOrphanAudioURLs(meetingID: id) == nil
-        && !store.removeRetentionOrphan(meetingID: id)
-        && FileManager.default.fileExists(atPath: regular.path),
-           "an unknown row check cannot preview or remove an orphan")
-    store.rowCheckStepOverride = nil
-    expect(store.removeRetentionOrphan(meetingID: id)
-        && !FileManager.default.fileExists(atPath: directory.path)
-        && FileManager.default.fileExists(atPath: external.path),
-           "orphan removal deletes the logical owned directory while preserving linked targets")
-    expect(store.retentionOrphanAudioURLs(meetingID: id)?.isEmpty == true && store.removeRetentionOrphan(meetingID: id),
-           "already-missing safe orphan targets are idempotent")
-    expect(store.retentionOrphanAudioURLs(meetingID: "../outside") == nil
-        && !store.removeRetentionOrphan(meetingID: "../outside"),
-           "retention orphan APIs refuse non-UUID traversal targets")
+        let blockedID = UUID().uuidString
+        let blockedTrack = root.appendingPathComponent(blockedID, isDirectory: true).appendingPathComponent("me.caf")
+        MeetingStore.ensurePrivateDirectory(blockedTrack)
+        let start = Date(timeIntervalSince1970: 1_700_000_000)
+        store.insertProcessing(MeetingRecord(id: blockedID, title: "Unexpected track directory", startedAt: start,
+            endedAt: start.addingTimeInterval(60), status: .processing, micPath: blockedID + "/me.caf"))
+        _ = store.complete(meetingID: blockedID, notes: MeetingNotes(summary: "Ready"))
+        guard let blocked = store.recordMetadata(id: blockedID) else { return }
+        expect(!store.expireAudio(expected: blocked) && store.recordMetadata(id: blockedID)?.micPath != nil
+                   && FileManager.default.fileExists(atPath: blockedTrack.path),
+               "audio expiry reports refused unexpected-directory removal and retains its stored path")
+    }
 
-    let linkedID = UUID().uuidString
-    let linkedDirectory = root.appendingPathComponent(linkedID, isDirectory: true)
-    try? FileManager.default.createSymbolicLink(at: linkedDirectory, withDestinationURL: root)
-    expect(store.retentionOrphanAudioURLs(meetingID: linkedID)?.isEmpty == true
-        && store.removeRetentionOrphan(meetingID: linkedID)
-        && (try? FileManager.default.attributesOfItem(atPath: linkedDirectory.path)) == nil
-        && FileManager.default.fileExists(atPath: external.path),
-           "an orphan directory link is excluded from counts and unlinked without target traversal")
+    static func testMeetingRetentionOrphans() {
+        let root = scratchDirectory("retention-orphans")
+        let store = MeetingStore(url: root.appendingPathComponent("meetings.sqlite3"), filesRoot: root)
+        let id = UUID().uuidString
+        let directory = root.appendingPathComponent(id, isDirectory: true)
+        MeetingStore.ensurePrivateDirectory(directory)
+        let regular = directory.appendingPathComponent("me.caf")
+        FileManager.default.createFile(atPath: regular.path, contents: Data("owned mic".utf8))
+        FileManager.default.createFile(atPath: directory.appendingPathComponent("them.m4a").path,
+                                       contents: Data("owned legacy".utf8))
+        let external = root.appendingPathComponent("external.caf")
+        FileManager.default.createFile(atPath: external.path, contents: Data("keep external".utf8))
+        try? FileManager.default.createSymbolicLink(at: directory.appendingPathComponent("them.caf"),
+                                                    withDestinationURL: external)
+        expectEqual(Set(store.retentionOrphanAudioURLs(meetingID: id)?.map(\.lastPathComponent) ?? []),
+                    ["me.caf", "them.m4a"],
+                    "orphan previews count only regular owned tracks and never a track link target")
+        store.rowCheckStepOverride = SQLITE_BUSY
+        expect(store.retentionOrphanAudioURLs(meetingID: id) == nil && !store.removeRetentionOrphan(meetingID: id)
+                   && FileManager.default.fileExists(atPath: regular.path),
+               "an unknown row check cannot preview or remove an orphan")
+        store.rowCheckStepOverride = nil
+        expect(store.removeRetentionOrphan(meetingID: id) && !FileManager.default.fileExists(atPath: directory.path)
+                   && FileManager.default.fileExists(atPath: external.path),
+               "orphan removal deletes the logical owned directory while preserving linked targets")
+        expect(store.retentionOrphanAudioURLs(meetingID: id)?.isEmpty == true && store.removeRetentionOrphan(meetingID: id),
+               "already-missing safe orphan targets are idempotent")
+        expect(store.retentionOrphanAudioURLs(meetingID: "../outside") == nil
+                   && !store.removeRetentionOrphan(meetingID: "../outside"),
+               "retention orphan APIs refuse non-UUID traversal targets")
 
-    let liveID = UUID().uuidString, start = Date(timeIntervalSince1970: 1_700_000_000)
-    let liveDirectory = root.appendingPathComponent(liveID, isDirectory: true)
-    MeetingStore.ensurePrivateDirectory(liveDirectory)
-    let liveAudio = liveDirectory.appendingPathComponent("me.caf")
-    FileManager.default.createFile(atPath: liveAudio.path, contents: Data("live".utf8))
-    expect(store.retentionOrphanAudioURLs(meetingID: liveID)?.count == 1,
-           "an unclaimed safe directory can be previewed before a row takes ownership")
-    store.insertProcessing(MeetingRecord(id: liveID, title: "New owner", startedAt: start,
-        endedAt: start.addingTimeInterval(60), status: .processing, micPath: liveID + "/me.caf"))
-    expect(store.retentionOrphanAudioURLs(meetingID: liveID) == nil
-        && !store.removeRetentionOrphan(meetingID: liveID)
-        && FileManager.default.fileExists(atPath: liveAudio.path),
-           "a row acquired after orphan preview protects its directory at removal time")
-}
+        let linkedID = UUID().uuidString
+        let linkedDirectory = root.appendingPathComponent(linkedID, isDirectory: true)
+        try? FileManager.default.createSymbolicLink(at: linkedDirectory, withDestinationURL: root)
+        expect(store.retentionOrphanAudioURLs(meetingID: linkedID)?.isEmpty == true
+                   && store.removeRetentionOrphan(meetingID: linkedID)
+                   && (try? FileManager.default.attributesOfItem(atPath: linkedDirectory.path)) == nil
+                   && FileManager.default.fileExists(atPath: external.path),
+               "an orphan directory link is excluded from counts and unlinked without target traversal")
 
+        let liveID = UUID().uuidString, start = Date(timeIntervalSince1970: 1_700_000_000)
+        let liveDirectory = root.appendingPathComponent(liveID, isDirectory: true)
+        MeetingStore.ensurePrivateDirectory(liveDirectory)
+        let liveAudio = liveDirectory.appendingPathComponent("me.caf")
+        FileManager.default.createFile(atPath: liveAudio.path, contents: Data("live".utf8))
+        expect(store.retentionOrphanAudioURLs(meetingID: liveID)?.count == 1,
+               "an unclaimed safe directory can be previewed before a row takes ownership")
+        store.insertProcessing(MeetingRecord(id: liveID, title: "New owner", startedAt: start,
+            endedAt: start.addingTimeInterval(60), status: .processing, micPath: liveID + "/me.caf"))
+        expect(store.retentionOrphanAudioURLs(meetingID: liveID) == nil && !store.removeRetentionOrphan(meetingID: liveID)
+                   && FileManager.default.fileExists(atPath: liveAudio.path),
+               "a row acquired after orphan preview protects its directory at removal time")
+    }
 
     private static func testStorageCleanupRetry() {
-        let root = FileManager.default.temporaryDirectory.appendingPathComponent("velora-cleanup-retry-" + UUID().uuidString)
+        let root = scratchDirectory("cleanup-retry")
         let archive = root.appendingPathComponent("audio")
         try! FileManager.default.createDirectory(at: archive, withIntermediateDirectories: true)
-        defer { try? FileManager.default.removeItem(at: root) }
-        let domain = "velora-cleanup-retry-" + UUID().uuidString
-        let defaults = UserDefaults(suiteName: domain)!
-        defer { defaults.removePersistentDomain(forName: domain) }
+        let defaults = scratchDefaults("cleanup-retry")
         let history = HistoryStore(url: root.appendingPathComponent("history.sqlite3"), removeArchivedClip: { _ in })
         let meetingRoot = root.appendingPathComponent("meetings")
         let meetings = MeetingStore(url: meetingRoot.appendingPathComponent("meetings.sqlite3"), filesRoot: meetingRoot)
@@ -16540,7 +15359,8 @@ static func testMeetingRetentionOrphans() {
             if refuseRemoval { throw CocoaError(.fileWriteNoPermission) }
             try FileManager.default.removeItem(at: url)
         })
-        service.configure(history: history, meetings: meetings, canApply: { true }, didApplyAudioPolicy: {}, startAutomatic: false)
+        service.configure(history: history, meetings: meetings, canApply: { true }, didApplyAudioPolicy: {},
+                          startAutomatic: false)
         var result: Result<RetentionPreview, Error>?
         func prepare(_ policy: TranscriptRetentionPolicy) -> RetentionPreview? {
             result = nil
@@ -16575,406 +15395,389 @@ static func testMeetingRetentionOrphans() {
             } else { expect(false, "obsolete automatic policy cannot delete records") }
         }
     }
-}
-extension Selftest {
+
     static func testMeetingFineSubtitles() {
         let meeting = UUID().uuidString, request = UUID().uuidString
         let cue: [String: Any] = ["start_ms": 1_200, "end_ms": 3_500,
             "text": "Review <draft> & send it.\nThe deadline is Friday.", "speaker": "recording"]
         var payload: [String: Any] = ["event": "meeting_subtitles_ready", "id": request,
             "meeting_id": meeting, "revision": Int64(3), "model": "mlx-community/whisper-large-v3-turbo",
-            "cues": [cue], "fingerprints": [["path": "/private/\(meeting)/them.caf", "value": String(repeating: "a", count: 64) + ":1:2:3:4:5"]]]
+            "cues": [cue], "fingerprints": [["path": "/private/\(meeting)/them.caf",
+                                             "value": String(repeating: "a", count: 64) + ":1:2:3:4:5"]]]
         // Use the real JSON shape, not Swift-only dictionary coercions.
         let wire = try! JSONSerialization.jsonObject(with: JSONSerialization.data(withJSONObject: payload)) as! [String: Any]
         guard case .meetingSubtitlesReady(let id, let result) = EngineEvent.parse(wire) else {
-            expect(false, "valid word-aligned subtitle wire result parses"); return
+            return expect(false, "valid word-aligned subtitle wire result parses")
         }
         expect(id == request && result.revision == 3 && result.cues[0].startMs == 1_200,
                "subtitle result keeps job, source revision and observed offsets")
         let srt = result.export(format: .srt)
-        let vtt = result.export(format: .vtt)
-        expect(srt.contains("00:00:01,200 --> 00:00:03,500")
-               && srt.contains("Recording: Review &lt;draft&gt; &amp; send it."),
+        expect(srt.contains("00:00:01,200 --> 00:00:03,500") && srt.contains("Recording: Review &lt;draft&gt; &amp; send it."),
                "fine SRT keeps genuine word offsets and honest imported-recording labels")
-        expect(vtt.hasPrefix("WEBVTT\n\n1\n00:00:01.200 --> 00:00:03.500"),
+        expect(result.export(format: .vtt).hasPrefix("WEBVTT\n\n1\n00:00:01.200 --> 00:00:03.500"),
                "fine WebVTT emits independently parseable header and timing separator")
         // Parse the generated cue structure independently of its formatter.
         let blocks = srt.trimmingCharacters(in: .whitespacesAndNewlines).components(separatedBy: "\n\n")
         expect(blocks.count == 1 && blocks[0].components(separatedBy: "\n").count == 4,
                "SRT blocks have an index, timing line and at most two readable lines")
-        expect(blocks[0].components(separatedBy: "\n").dropFirst(2).allSatisfy { $0.replacingOccurrences(of: "&lt;", with: "<").replacingOccurrences(of: "&gt;", with: ">").replacingOccurrences(of: "&amp;", with: "&").count <= 42 },
+        let unescaped = { (line: String) in
+            line.replacingOccurrences(of: "&lt;", with: "<").replacingOccurrences(of: "&gt;", with: ">")
+                .replacingOccurrences(of: "&amp;", with: "&")
+        }
+        expect(blocks[0].components(separatedBy: "\n").dropFirst(2).allSatisfy { unescaped($0).count <= 42 },
                "speaker labels and escaped markup remain a reasonable subtitle width")
         var invalid = cue; invalid["start_ms"] = 4_000
         payload["cues"] = [invalid]
         if case .meetingSubtitlesFailed(let invalidID, _, _, let code) = EngineEvent.parse(payload) {
             expect(invalidID == request && code == "invalid_result", "invalid alignment settles its own pending preview")
         } else { expect(false, "reversed subtitle timing is rejected") }
-        invalid = cue; invalid["text"] = "one\ntwo\nthree"; payload["cues"] = [invalid]
-        expect(MeetingSubtitleResult.parse(payload) == nil, "three-line cues are rejected")
-        invalid = cue; invalid["end_ms"] = 70_000; payload["cues"] = [invalid]
-        expect(MeetingSubtitleResult.parse(payload) == nil, "unreadable long cues are rejected")
-        invalid = cue; invalid["speaker"] = "identified-person"; payload["cues"] = [invalid]
-        expect(MeetingSubtitleResult.parse(payload) == nil, "subtitle channels cannot invent participant identity")
+        let rejected: [(String, String, Any)] = [
+            ("three-line cues are rejected", "text", "one\ntwo\nthree"),
+            ("unreadable long cues are rejected", "end_ms", 70_000),
+            ("subtitle channels cannot invent participant identity", "speaker", "identified-person"),
+        ]
+        for (label, key, value) in rejected {
+            invalid = cue; invalid[key] = value; payload["cues"] = [invalid]
+            expect(MeetingSubtitleResult.parse(payload) == nil, label)
+        }
         var overlapping = cue; overlapping["start_ms"] = 2_000; overlapping["end_ms"] = 4_000
         payload["cues"] = [cue, overlapping]
         expect(MeetingSubtitleResult.parse(payload) == nil, "same-channel overlapping alignment is rejected")
         overlapping["speaker"] = "me"; payload["cues"] = [cue, overlapping]
         expect(MeetingSubtitleResult.parse(payload) != nil, "real simultaneous microphone and system cues retain their source labels")
     }
-}
 
-extension Selftest {
-private static func testLiveMeetingWindowSealing() {
-    let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString).resolvingSymlinksInPath()
-    defer { try? FileManager.default.removeItem(at: root) }
-    let id = UUID().uuidString
-    let writer = MeetingLiveWindowWriter(directory: root, meetingID: id, speaker: .me,
-        windowSeconds: 0.25, maxPendingWindows: 2)
-    let format = AVAudioFormat(standardFormatWithSampleRate: 16_000, channels: 1)!
-    let pcm = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: 10_000)!
-    pcm.frameLength = 10_000
-    for frame in 0..<10_000 { pcm.floatChannelData![0][frame] = Float(frame % 100) / 100 }
-    writer.append(pcm)
-    writer.finish()
-    let windows = MeetingLiveWindowWriter.pending(in: root)
-    expect(windows.count == 2, "live spool enforces its pending-window cap")
-    expect(windows.map(\.startFrame) == [0, 4_000], "sealed live windows use actual sample cursors")
-    for window in windows {
-        let file = try? AVAudioFile(forReading: window.audioURL(in: root))
-        expect(file?.length == 4_000, "a live window is closed and readable before publication")
+    /// A private meeting files root whose paths match what the store reports.
+    private static func liveMeetingRoot(_ label: String) -> URL {
+        let root = scratchDirectory(label).resolvingSymlinksInPath()
+        MeetingStore.ensurePrivateDirectory(root)
+        return root
     }
-    expect(writer.totalFrames == 10_000 && writer.skippedFrames == 2_000,
-           "spool pressure skips only preview audio while advancing the capture cursor")
-    if let first = windows.first { MeetingLiveWindowWriter.retire(first, in: root) }
-    let resumed = MeetingLiveWindowWriter(directory: root, meetingID: id, speaker: .me,
-        windowSeconds: 0.25, maxPendingWindows: 2)
-    let tail = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: 1_000)!
-    tail.frameLength = 1_000
-    resumed.append(tail); resumed.finish()
-    let replayed = MeetingLiveWindowWriter.pending(in: root)
-    expect(replayed.map(\.startFrame) == [4_000, 10_000], "durable per-track cursor resumes after skipped audio")
-    expect(replayed.last?.frameCount == 1_000, "stop seals the final partial window")
-    expect(!FileManager.default.fileExists(atPath: root.appendingPathComponent("me-10000.open.caf").path),
-           "a finished live window has no open CAF alias")
-}
 
-private static func testLiveMeetingPreviewPipeline() {
-    let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString).resolvingSymlinksInPath()
-    MeetingStore.ensurePrivateDirectory(root)
-    defer { try? FileManager.default.removeItem(at: root) }
-    let store = MeetingStore(url: root.appendingPathComponent("meetings.sqlite3"), filesRoot: root)
-    let id = UUID().uuidString
-    let parent = root.appendingPathComponent(id)
-    MeetingStore.ensurePrivateDirectory(parent)
-    let date = Date()
-    store.insertRecording(MeetingRecord(id: id, title: "Live proof", startedAt: date,
-        endedAt: date, status: .recording, micPath: id + "/me.caf"))
-    let directory = parent.appendingPathComponent(".live-preview")
-    let writer = MeetingLiveWindowWriter(directory: directory, meetingID: id, speaker: .me, windowSeconds: 0.25)
-    let format = AVAudioFormat(standardFormatWithSampleRate: 16_000, channels: 1)!
-    let pcm = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: 8_000)!
-    pcm.frameLength = 8_000
-    writer.append(pcm); writer.finish()
-    var messages: [[String: Any]] = []
-    var clock: TimeInterval = 0
-    var preview: MeetingLivePreview? = MeetingLivePreview(store: store, engineReady: { true },
-        send: { messages.append($0) }, defaults: nil, now: { clock })
-    expect(preview?.enabled == false, "live meeting preview defaults off")
-    preview?.enabled = true; preview?.begin(meetingID: id)
-    guard let first = messages.last, let firstID = first["id"] as? String,
-          let firstWire = first["meeting_id"] as? String else {
-        expect(false, "live preview begins a sealed-window job"); return
+    /// Silent 16 kHz mono PCM, `frames` long.
+    private static func liveMeetingPCM(_ frames: AVAudioFrameCount, sampleRate: Double = 16_000) -> AVAudioPCMBuffer {
+        let pcm = AVAudioPCMBuffer(pcmFormat: AVAudioFormat(standardFormatWithSampleRate: sampleRate, channels: 1)!,
+                                   frameCapacity: frames)!
+        pcm.frameLength = frames
+        return pcm
     }
-    expect(first["path"] as? String == directory.appendingPathComponent("me-0.caf").path,
-           "live inference receives only a sealed CAF, never the growing main track")
-    preview?.handle(.meetingSegment(id: "stale", segment: MeetingSegment(meetingID: firstWire,
-        speaker: .me, chunkIndex: 0, startMs: 0, endMs: 250, text: "stale")))
-    preview?.handle(.meetingTranscribeFailed(id: firstID, meetingID: firstWire, speaker: .me,
-        error: "busy", code: "busy"))
-    let before = messages.count
-    preview?.pump()
-    expect(messages.count == before && preview?.passages.isEmpty == true,
-           "busy preview retries back off without failing or changing the recording")
-    clock = 5; preview?.pump()
-    guard let retry = messages.last, let retryID = retry["id"] as? String,
-          let retryWire = retry["meeting_id"] as? String else { return }
-    expect(retryID != firstID, "live retries use fresh scoped job IDs")
-    preview?.handle(.meetingSegment(id: retryID, segment: MeetingSegment(meetingID: retryWire,
-        speaker: .me, chunkIndex: 0, startMs: 0, endMs: 250, text: "Plan the release")))
-    preview?.handle(.meetingTranscribed(id: retryID, meetingID: retryWire,
-        speaker: .me, durationS: 0.25, chunks: 1))
-    guard let second = messages.last, let secondID = second["id"] as? String,
-          let secondWire = second["meeting_id"] as? String else { return }
-    preview?.handle(.meetingSegment(id: secondID, segment: MeetingSegment(meetingID: secondWire,
-        speaker: .me, chunkIndex: 0, startMs: 0, endMs: 250, text: "Review the release")))
-    preview?.handle(.meetingTranscribed(id: secondID, meetingID: secondWire,
-        speaker: .me, durationS: 0.25, chunks: 1))
-    expect(preview?.passages.map(\.startMs) == [0, 250],
-           "live passage offsets add real sealed-window sample times")
-    expect(preview?.passages.map(\.text) == ["Plan the release", "Review the release"],
-           "stale job events cannot duplicate or inject live passages")
-    guard let notes = messages.last, let notesID = notes["id"] as? String,
-          let notesWire = notes["meeting_id"] as? String,
-          let inputs = notes["passages"] as? [[String: Any]], inputs.count == 2,
-          let startKey = inputs[0]["key"] as? String, let endKey = inputs[1]["key"] as? String else {
-        expect(false, "live semantic topics receive bounded real source passages"); return
+
+    private static func testLiveMeetingWindowSealing() {
+        let root = liveMeetingRoot("live-window")
+        let id = UUID().uuidString
+        let writer = MeetingLiveWindowWriter(directory: root, meetingID: id, speaker: .me,
+            windowSeconds: 0.25, maxPendingWindows: 2)
+        let pcm = liveMeetingPCM(10_000)
+        for frame in 0..<10_000 { pcm.floatChannelData![0][frame] = Float(frame % 100) / 100 }
+        writer.append(pcm)
+        writer.finish()
+        let windows = MeetingLiveWindowWriter.pending(in: root)
+        expect(windows.count == 2, "live spool enforces its pending-window cap")
+        expect(windows.map(\.startFrame) == [0, 4_000], "sealed live windows use actual sample cursors")
+        for window in windows {
+            expect((try? AVAudioFile(forReading: window.audioURL(in: root)))?.length == 4_000,
+                   "a live window is closed and readable before publication")
+        }
+        expect(writer.totalFrames == 10_000 && writer.skippedFrames == 2_000,
+               "spool pressure skips only preview audio while advancing the capture cursor")
+        if let first = windows.first { MeetingLiveWindowWriter.retire(first, in: root) }
+        let resumed = MeetingLiveWindowWriter(directory: root, meetingID: id, speaker: .me,
+            windowSeconds: 0.25, maxPendingWindows: 2)
+        resumed.append(liveMeetingPCM(1_000)); resumed.finish()
+        let replayed = MeetingLiveWindowWriter.pending(in: root)
+        expect(replayed.map(\.startFrame) == [4_000, 10_000], "durable per-track cursor resumes after skipped audio")
+        expect(replayed.last?.frameCount == 1_000, "stop seals the final partial window")
+        expect(!FileManager.default.fileExists(atPath: root.appendingPathComponent("me-10000.open.caf").path),
+               "a finished live window has no open CAF alias")
     }
-    expect(notes["cmd"] as? String == "meeting_notes", "live topics use the semantic notes model")
-    preview?.handle(.meetingNotesReady(id: notesID, meetingID: notesWire, notes: MeetingNotes(chapters: [
-        MeetingChapter(title: "Release plan", startKey: startKey, endKey: endKey,
-            startText: "Plan the release", endText: "Review the release"),
-        MeetingChapter(title: "Invented", startKey: "me:999", endKey: "me:999", startText: "fake", endText: "fake")
-    ])))
-    expect(preview?.chapters.count == 1 && store.record(id: id)?.segments.isEmpty == true
-           && store.recordMetadata(id: id)?.status == .recording,
-           "semantic preview rejects invented boundaries and never commits final source revisions")
-    preview = nil // Simulate a consumer restart, preserving the durable spool/result checkpoint.
-    preview = MeetingLivePreview(store: store, engineReady: { true }, send: { messages.append($0) },
-        defaults: nil, now: { clock })
-    preview?.enabled = true; preview?.begin(meetingID: id)
-    expect(preview?.passages.count == 2 && preview?.chapters.count == 1,
-           "a consumer restart restores provisional results without decoding completed windows again")
-    let tail = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: 4_000)!
-    tail.frameLength = 4_000; writer.append(tail); writer.finish(); preview?.pump()
-    guard let third = messages.last, let thirdID = third["id"] as? String else { return }
-    preview?.handleEngineState(.launching)
-    preview?.handleEngineState(.ready)
-    guard let fence = messages.last, let fenceID = fence["id"] as? String,
-          let fenceWire = fence["meeting_id"] as? String else { return }
-    expect(fenceID != thirdID && FileManager.default.fileExists(atPath: directory.path),
-           "socket reconnect pins windows and uses a fresh mutex-fence job")
-    preview?.handle(.meetingTranscribeFailed(id: fenceID, meetingID: fenceWire, speaker: .me,
-        error: "busy", code: "busy"))
-    clock = 10; preview?.pump()
-    guard let finalFence = messages.last, let finalID = finalFence["id"] as? String,
-          let finalWire = finalFence["meeting_id"] as? String else { return }
-    preview?.handle(.meetingTranscribeAccepted(id: finalID, meetingID: finalWire, speaker: .me))
-    var drained = false
-    preview?.stopAndDrain { drained = true }
-    expect(!drained && !store.delete(meetingID: id)
-           && messages.last?["cmd"] as? String == "meeting_transcribe_cancel",
-           "cancel drains the exact active preview and prevents source deletion while in use")
-    preview?.handle(.meetingTranscribeFailed(id: finalID, meetingID: finalWire, speaker: .me,
-        error: "cancelled", code: "cancelled"))
-    expect(drained && preview?.passages.isEmpty == true
-           && !FileManager.default.fileExists(atPath: directory.path),
-           "terminal cancellation clears provisional passages, chapters, checkpoints, and spool")
-    expect(store.delete(meetingID: id), "drained preview releases the recording for explicit deletion")
-}
 
-/// Stop promotes the rolling transcript when the untranscribed tail is
-/// short in audio, however many windows hold it: a window still decoding
-/// plus each track's sealed tail used to exceed a two-window cap and send a
-/// complete meeting back through full-track transcription.
-private static func testLiveMeetingPreviewPromotion() {
-    let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString).resolvingSymlinksInPath()
-    MeetingStore.ensurePrivateDirectory(root)
-    defer { try? FileManager.default.removeItem(at: root) }
-    let store = MeetingStore(url: root.appendingPathComponent("meetings.sqlite3"), filesRoot: root)
-
-    func meeting(seconds: [MeetingSpeaker: Double], sampleRate: Double, window: Double) -> (String, URL) {
+    private static func testLiveMeetingPreviewPipeline() {
+        let root = liveMeetingRoot("live-preview")
+        let store = MeetingStore(url: root.appendingPathComponent("meetings.sqlite3"), filesRoot: root)
         let id = UUID().uuidString
         let parent = root.appendingPathComponent(id)
         MeetingStore.ensurePrivateDirectory(parent)
         let date = Date()
-        store.insertRecording(MeetingRecord(id: id, title: "Promotion", startedAt: date,
-            endedAt: date, status: .recording, micPath: id + "/me.caf", systemPath: id + "/them.caf"))
+        store.insertRecording(MeetingRecord(id: id, title: "Live proof", startedAt: date,
+            endedAt: date, status: .recording, micPath: id + "/me.caf"))
         let directory = parent.appendingPathComponent(".live-preview")
-        let format = AVAudioFormat(standardFormatWithSampleRate: sampleRate, channels: 1)!
-        for (speaker, duration) in seconds {
-            let writer = MeetingLiveWindowWriter(directory: directory, meetingID: id,
-                speaker: speaker, windowSeconds: window)
-            let frames = AVAudioFrameCount(duration * sampleRate)
-            let pcm = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: frames)!
-            pcm.frameLength = frames
-            writer.append(pcm); writer.finish()
+        let writer = MeetingLiveWindowWriter(directory: directory, meetingID: id, speaker: .me, windowSeconds: 0.25)
+        writer.append(liveMeetingPCM(8_000)); writer.finish()
+        var messages: [[String: Any]] = []
+        var clock: TimeInterval = 0
+        var preview: MeetingLivePreview? = MeetingLivePreview(store: store, engineReady: { true },
+            send: { messages.append($0) }, defaults: nil, now: { clock })
+        expect(preview?.enabled == false, "live meeting preview defaults off")
+        preview?.enabled = true; preview?.begin(meetingID: id)
+        guard let first = messages.last, let firstID = first["id"] as? String,
+              let firstWire = first["meeting_id"] as? String else {
+            return expect(false, "live preview begins a sealed-window job")
         }
-        return (id, directory)
+        expect(first["path"] as? String == directory.appendingPathComponent("me-0.caf").path,
+               "live inference receives only a sealed CAF, never the growing main track")
+        preview?.handle(.meetingSegment(id: "stale", segment: MeetingSegment(meetingID: firstWire,
+            speaker: .me, chunkIndex: 0, startMs: 0, endMs: 250, text: "stale")))
+        preview?.handle(.meetingTranscribeFailed(id: firstID, meetingID: firstWire, speaker: .me,
+            error: "busy", code: "busy"))
+        let before = messages.count
+        preview?.pump()
+        expect(messages.count == before && preview?.passages.isEmpty == true,
+               "busy preview retries back off without failing or changing the recording")
+        clock = 5; preview?.pump()
+        guard let retry = messages.last, let retryID = retry["id"] as? String,
+              let retryWire = retry["meeting_id"] as? String else { return }
+        expect(retryID != firstID, "live retries use fresh scoped job IDs")
+        preview?.handle(.meetingSegment(id: retryID, segment: MeetingSegment(meetingID: retryWire,
+            speaker: .me, chunkIndex: 0, startMs: 0, endMs: 250, text: "Plan the release")))
+        preview?.handle(.meetingTranscribed(id: retryID, meetingID: retryWire, speaker: .me, durationS: 0.25, chunks: 1))
+        guard let second = messages.last, let secondID = second["id"] as? String,
+              let secondWire = second["meeting_id"] as? String else { return }
+        preview?.handle(.meetingSegment(id: secondID, segment: MeetingSegment(meetingID: secondWire,
+            speaker: .me, chunkIndex: 0, startMs: 0, endMs: 250, text: "Review the release")))
+        preview?.handle(.meetingTranscribed(id: secondID, meetingID: secondWire, speaker: .me, durationS: 0.25, chunks: 1))
+        expect(preview?.passages.map(\.startMs) == [0, 250], "live passage offsets add real sealed-window sample times")
+        expect(preview?.passages.map(\.text) == ["Plan the release", "Review the release"],
+               "stale job events cannot duplicate or inject live passages")
+        guard let notes = messages.last, let notesID = notes["id"] as? String,
+              let notesWire = notes["meeting_id"] as? String,
+              let inputs = notes["passages"] as? [[String: Any]], inputs.count == 2,
+              let startKey = inputs[0]["key"] as? String, let endKey = inputs[1]["key"] as? String else {
+            return expect(false, "live semantic topics receive bounded real source passages")
+        }
+        expect(notes["cmd"] as? String == "meeting_notes", "live topics use the semantic notes model")
+        preview?.handle(.meetingNotesReady(id: notesID, meetingID: notesWire, notes: MeetingNotes(chapters: [
+            MeetingChapter(title: "Release plan", startKey: startKey, endKey: endKey,
+                startText: "Plan the release", endText: "Review the release"),
+            MeetingChapter(title: "Invented", startKey: "me:999", endKey: "me:999", startText: "fake", endText: "fake"),
+        ])))
+        expect(preview?.chapters.count == 1 && store.record(id: id)?.segments.isEmpty == true
+                   && store.recordMetadata(id: id)?.status == .recording,
+               "semantic preview rejects invented boundaries and never commits final source revisions")
+        preview = nil // Simulate a consumer restart, preserving the durable spool/result checkpoint.
+        preview = MeetingLivePreview(store: store, engineReady: { true }, send: { messages.append($0) },
+            defaults: nil, now: { clock })
+        preview?.enabled = true; preview?.begin(meetingID: id)
+        expect(preview?.passages.count == 2 && preview?.chapters.count == 1,
+               "a consumer restart restores provisional results without decoding completed windows again")
+        writer.append(liveMeetingPCM(4_000)); writer.finish(); preview?.pump()
+        guard let third = messages.last, let thirdID = third["id"] as? String else { return }
+        preview?.handleEngineState(.launching)
+        preview?.handleEngineState(.ready)
+        guard let fence = messages.last, let fenceID = fence["id"] as? String,
+              let fenceWire = fence["meeting_id"] as? String else { return }
+        expect(fenceID != thirdID && FileManager.default.fileExists(atPath: directory.path),
+               "socket reconnect pins windows and uses a fresh mutex-fence job")
+        preview?.handle(.meetingTranscribeFailed(id: fenceID, meetingID: fenceWire, speaker: .me,
+            error: "busy", code: "busy"))
+        clock = 10; preview?.pump()
+        guard let finalFence = messages.last, let finalID = finalFence["id"] as? String,
+              let finalWire = finalFence["meeting_id"] as? String else { return }
+        preview?.handle(.meetingTranscribeAccepted(id: finalID, meetingID: finalWire, speaker: .me))
+        var drained = false
+        preview?.stopAndDrain { drained = true }
+        expect(!drained && !store.delete(meetingID: id) && messages.last?["cmd"] as? String == "meeting_transcribe_cancel",
+               "cancel drains the exact active preview and prevents source deletion while in use")
+        preview?.handle(.meetingTranscribeFailed(id: finalID, meetingID: finalWire, speaker: .me,
+            error: "cancelled", code: "cancelled"))
+        expect(drained && preview?.passages.isEmpty == true && !FileManager.default.fileExists(atPath: directory.path),
+               "terminal cancellation clears provisional passages, chapters, checkpoints, and spool")
+        expect(store.delete(meetingID: id), "drained preview releases the recording for explicit deletion")
     }
 
-    // Three mic windows and one Mac-audio window: one decoding, three tails.
-    let (id, directory) = meeting(seconds: [.me: 0.75, .them: 0.25], sampleRate: 16_000, window: 0.25)
-    var messages: [[String: Any]] = []
-    let preview = MeetingLivePreview(store: store, engineReady: { true },
-        send: { messages.append($0) }, defaults: nil, now: { 0 })
-    preview.enabled = true; preview.begin(meetingID: id)
-    expect(messages.count == 1 && messages[0]["cmd"] as? String == "meeting_transcribe",
-           "the rolling preview decodes the first sealed window during the meeting")
-    var promoted: [MeetingLivePassage]?? = .none
-    preview.finishAndPromoteIfComplete { promoted = .some($0) }
-    var answered = 0
-    while answered < 8, let last = messages.last, last["cmd"] as? String == "meeting_transcribe",
-          let jobID = last["id"] as? String, let wire = last["meeting_id"] as? String,
-          let path = last["path"] as? String, promoted == nil {
-        let speaker: MeetingSpeaker = last["speaker"] as? String == "them" ? .them : .me
-        let name = URL(fileURLWithPath: path).deletingPathExtension().lastPathComponent
-        preview.handle(.meetingSegment(id: jobID, segment: MeetingSegment(meetingID: wire,
-            speaker: speaker, chunkIndex: 0, startMs: 0, endMs: 250, text: "Window \(name)")))
-        preview.handle(.meetingTranscribed(id: jobID, meetingID: wire,
-            speaker: speaker, durationS: 0.25, chunks: 1))
-        answered += 1
+    /// Stop promotes the rolling transcript when the untranscribed tail is
+    /// short in audio, however many windows hold it: a window still decoding
+    /// plus each track's sealed tail used to exceed a two-window cap and send a
+    /// complete meeting back through full-track transcription.
+    private static func testLiveMeetingPreviewPromotion() {
+        let root = liveMeetingRoot("live-promotion")
+        let store = MeetingStore(url: root.appendingPathComponent("meetings.sqlite3"), filesRoot: root)
+        func meeting(seconds: [MeetingSpeaker: Double], sampleRate: Double, window: Double) -> (String, URL) {
+            let id = UUID().uuidString
+            let parent = root.appendingPathComponent(id)
+            MeetingStore.ensurePrivateDirectory(parent)
+            let date = Date()
+            store.insertRecording(MeetingRecord(id: id, title: "Promotion", startedAt: date,
+                endedAt: date, status: .recording, micPath: id + "/me.caf", systemPath: id + "/them.caf"))
+            let directory = parent.appendingPathComponent(".live-preview")
+            for (speaker, duration) in seconds {
+                let writer = MeetingLiveWindowWriter(directory: directory, meetingID: id,
+                    speaker: speaker, windowSeconds: window)
+                writer.append(liveMeetingPCM(AVAudioFrameCount(duration * sampleRate), sampleRate: sampleRate))
+                writer.finish()
+            }
+            return (id, directory)
+        }
+
+        // Three mic windows and one Mac-audio window: one decoding, three tails.
+        let (id, directory) = meeting(seconds: [.me: 0.75, .them: 0.25], sampleRate: 16_000, window: 0.25)
+        var messages: [[String: Any]] = []
+        let preview = MeetingLivePreview(store: store, engineReady: { true },
+            send: { messages.append($0) }, defaults: nil, now: { 0 })
+        preview.enabled = true; preview.begin(meetingID: id)
+        expect(messages.count == 1 && messages[0]["cmd"] as? String == "meeting_transcribe",
+               "the rolling preview decodes the first sealed window during the meeting")
+        var promoted: [MeetingLivePassage]?? = .none
+        preview.finishAndPromoteIfComplete { promoted = .some($0) }
+        var answered = 0
+        while answered < 8, let last = messages.last, last["cmd"] as? String == "meeting_transcribe",
+              let jobID = last["id"] as? String, let wire = last["meeting_id"] as? String,
+              let path = last["path"] as? String, promoted == nil {
+            let speaker: MeetingSpeaker = last["speaker"] as? String == "them" ? .them : .me
+            let name = URL(fileURLWithPath: path).deletingPathExtension().lastPathComponent
+            preview.handle(.meetingSegment(id: jobID, segment: MeetingSegment(meetingID: wire,
+                speaker: speaker, chunkIndex: 0, startMs: 0, endMs: 250, text: "Window \(name)")))
+            preview.handle(.meetingTranscribed(id: jobID, meetingID: wire, speaker: speaker, durationS: 0.25, chunks: 1))
+            answered += 1
+        }
+        expect(answered == 4, "stop decodes the in-flight window and every sealed tail window")
+        let passages = promoted.flatMap { $0 } ?? []
+        expect(passages.map(\.text).sorted() == ["Window me-0", "Window me-4000", "Window me-8000", "Window them-0"],
+               "a meeting whose rolling transcript kept up is promoted whole at stop")
+        expect(!FileManager.default.fileExists(atPath: directory.path), "promotion drains and removes the live spool")
+
+        // A minute and more of untranscribed audio goes back to the full pipeline.
+        let (slowID, _) = meeting(seconds: [.me: 61], sampleRate: 1_000, window: 30)
+        messages.removeAll()
+        let slow = MeetingLivePreview(store: store, engineReady: { true },
+            send: { messages.append($0) }, defaults: nil, now: { 0 })
+        slow.enabled = true; slow.begin(meetingID: slowID)
+        guard let active = messages.last, let activeID = active["id"] as? String,
+              let activeWire = active["meeting_id"] as? String else {
+            return expect(false, "the slow preview starts decoding")
+        }
+        var fellBack = false
+        slow.finishAndPromoteIfComplete { fellBack = $0 == nil }
+        expect(messages.last?["cmd"] as? String == "meeting_transcribe_cancel" && !fellBack,
+               "a long tail cancels the in-flight window and waits for its terminal reply")
+        slow.handle(.meetingTranscribeFailed(id: activeID, meetingID: activeWire, speaker: .me,
+            error: "cancelled", code: "cancelled"))
+        expect(fellBack, "more than a minute of untranscribed tail falls back to full transcription")
     }
-    expect(answered == 4, "stop decodes the in-flight window and every sealed tail window")
-    let passages = promoted.flatMap { $0 } ?? []
-    expect(passages.map(\.text).sorted() == ["Window me-0", "Window me-4000", "Window me-8000", "Window them-0"],
-           "a meeting whose rolling transcript kept up is promoted whole at stop")
-    expect(!FileManager.default.fileExists(atPath: directory.path),
-           "promotion drains and removes the live spool")
 
-    // A minute and more of untranscribed audio goes back to the full pipeline.
-    let (slowID, _) = meeting(seconds: [.me: 61], sampleRate: 1_000, window: 30)
-    messages.removeAll()
-    let slow = MeetingLivePreview(store: store, engineReady: { true },
-        send: { messages.append($0) }, defaults: nil, now: { 0 })
-    slow.enabled = true; slow.begin(meetingID: slowID)
-    guard let active = messages.last, let activeID = active["id"] as? String,
-          let activeWire = active["meeting_id"] as? String else {
-        expect(false, "the slow preview starts decoding"); return
+    private static func testMeetingTrackGapsAndDeadAir() {
+        // Remote audio that produced no line is named in the notes.
+        let date = Date()
+        var record = MeetingRecord(id: UUID().uuidString, title: "Sync", startedAt: date, endedAt: date,
+            status: .processing, micPath: "m/me.caf", systemPath: "m/them.caf")
+        record.segments = [MeetingSegment(meetingID: record.id, speaker: .me, chunkIndex: 0,
+            startMs: 0, endMs: 9_000, text: "I walked through the roadmap.")]
+        expect(MeetingProcessor.remoteAudioSilent(record),
+               "Mac audio recorded with mic lines and no remote line flags a silent remote track")
+        var answered = record
+        answered.segments.append(MeetingSegment(meetingID: record.id, speaker: .remote(1), chunkIndex: 0,
+            startMs: 9_000, endMs: 12_000, text: "Sounds good."))
+        var micOnly = record
+        micOnly.systemPath = nil
+        var empty = record
+        empty.segments = []
+        expect(!MeetingProcessor.remoteAudioSilent(answered) && !MeetingProcessor.remoteAudioSilent(micOnly)
+                   && !MeetingProcessor.remoteAudioSilent(empty),
+               "a diarized remote line, a mic-only capture, or no speech at all adds no note")
+
+        // Dead air: both tracks quiet, measured on an injected clock.
+        var clock: TimeInterval = 100
+        let watch = MeetingDeadAirWatch(now: { clock })
+        clock = 250
+        watch.observe(peak: 0.005); watch.observe(peak: nil)
+        expect(watch.quietSeconds == 150, "room tone and missing levels never reset the quiet clock")
+        watch.observe(peak: 0.3)
+        clock = 260
+        expect(watch.quietSeconds == 10, "speech on either track restarts the quiet clock")
+        watch.restart()
+        expect(watch.quietSeconds == 0, "Keep Recording asks again only after a new full quiet period")
+
+        // (prompting, endDetected, eligible, quietSeconds) against a 300 s threshold.
+        let asking = "a manual recording asks once both tracks are quiet for the threshold"
+        let neverOver = "a call-bound watch or an open end question is never asked over"
+        let withdraws = "sound, a bound call, or a cleared question withdraws it; silence keeps asking without stopping"
+        let actions: [(String, (Bool, Bool, Bool, TimeInterval), MeetingDeadAirWatch.Action)] = [
+            ("\(asking): quiet", (false, false, true, 300), .ask),
+            ("\(asking): one second short", (false, false, true, 299), .none),
+            ("\(neverOver): call-bound", (false, false, false, 3_600), .none),
+            ("\(neverOver): end question open", (false, true, true, 3_600), .none),
+            ("\(withdraws): sound", (true, true, true, 4), .withdraw),
+            ("\(withdraws): bound call", (true, true, false, 900), .withdraw),
+            ("\(withdraws): question cleared", (true, false, true, 900), .withdraw),
+            ("\(withdraws): still silent", (true, true, true, 900), .none),
+        ]
+        for (label, (prompting, endDetected, eligible, quiet), expected) in actions {
+            expectEqual(MeetingDeadAirWatch.action(prompting: prompting, endDetected: endDetected, eligible: eligible,
+                                                   quietSeconds: quiet, threshold: 300), expected, label)
+        }
+        expect(MeetingDeadAirWatch.defaultSilenceSeconds == 300, "the silence question waits five minutes by default")
+
+        // A retired speech-model choice loads its catalog successor.
+        let successor = STTModel.superseded["mlx-community/Qwen3-ASR-1.7B-8bit"]
+        expect(successor == "mlx-community/Qwen3-ASR-1.7B-5bit" && STTModel.all.contains { $0.id == successor }
+                   && !STTModel.all.contains { $0.id == "mlx-community/Qwen3-ASR-1.7B-8bit" },
+               "the 8-bit Max Accuracy choice reads as the listed 5-bit model")
     }
-    var fellBack = false
-    slow.finishAndPromoteIfComplete { fellBack = $0 == nil }
-    expect(messages.last?["cmd"] as? String == "meeting_transcribe_cancel" && !fellBack,
-           "a long tail cancels the in-flight window and waits for its terminal reply")
-    slow.handle(.meetingTranscribeFailed(id: activeID, meetingID: activeWire, speaker: .me,
-        error: "cancelled", code: "cancelled"))
-    expect(fellBack, "more than a minute of untranscribed tail falls back to full transcription")
-}
 
-private static func testMeetingTrackGapsAndDeadAir() {
-    // Remote audio that produced no line is named in the notes.
-    let date = Date()
-    var record = MeetingRecord(id: UUID().uuidString, title: "Sync", startedAt: date, endedAt: date,
-        status: .processing, micPath: "m/me.caf", systemPath: "m/them.caf")
-    record.segments = [MeetingSegment(meetingID: record.id, speaker: .me, chunkIndex: 0,
-        startMs: 0, endMs: 9_000, text: "I walked through the roadmap.")]
-    expect(MeetingProcessor.remoteAudioSilent(record),
-           "Mac audio recorded with mic lines and no remote line flags a silent remote track")
-    var answered = record
-    answered.segments.append(MeetingSegment(meetingID: record.id, speaker: .remote(1), chunkIndex: 0,
-        startMs: 9_000, endMs: 12_000, text: "Sounds good."))
-    var micOnly = record
-    micOnly.systemPath = nil
-    var empty = record
-    empty.segments = []
-    expect(!MeetingProcessor.remoteAudioSilent(answered) && !MeetingProcessor.remoteAudioSilent(micOnly)
-           && !MeetingProcessor.remoteAudioSilent(empty),
-           "a diarized remote line, a mic-only capture, or no speech at all adds no note")
-
-    // Dead air: both tracks quiet, measured on an injected clock.
-    var clock: TimeInterval = 100
-    let watch = MeetingDeadAirWatch(now: { clock })
-    clock = 250
-    watch.observe(peak: 0.005); watch.observe(peak: nil)
-    expect(watch.quietSeconds == 150, "room tone and missing levels never reset the quiet clock")
-    watch.observe(peak: 0.3)
-    clock = 260
-    expect(watch.quietSeconds == 10, "speech on either track restarts the quiet clock")
-    watch.restart()
-    expect(watch.quietSeconds == 0, "Keep Recording asks again only after a new full quiet period")
-
-    typealias Watch = MeetingDeadAirWatch
-    expect(Watch.action(prompting: false, endDetected: false, eligible: true,
-                        quietSeconds: 300, threshold: 300) == .ask
-           && Watch.action(prompting: false, endDetected: false, eligible: true,
-                           quietSeconds: 299, threshold: 300) == .none,
-           "a manual recording asks once both tracks are quiet for the threshold")
-    expect(Watch.action(prompting: false, endDetected: false, eligible: false,
-                        quietSeconds: 3_600, threshold: 300) == .none
-           && Watch.action(prompting: false, endDetected: true, eligible: true,
-                           quietSeconds: 3_600, threshold: 300) == .none,
-           "a call-bound watch or an open end question is never asked over")
-    expect(Watch.action(prompting: true, endDetected: true, eligible: true,
-                        quietSeconds: 4, threshold: 300) == .withdraw
-           && Watch.action(prompting: true, endDetected: true, eligible: false,
-                           quietSeconds: 900, threshold: 300) == .withdraw
-           && Watch.action(prompting: true, endDetected: false, eligible: true,
-                           quietSeconds: 900, threshold: 300) == .withdraw
-           && Watch.action(prompting: true, endDetected: true, eligible: true,
-                           quietSeconds: 900, threshold: 300) == .none,
-           "sound, a bound call, or a cleared question withdraws it; silence keeps asking without stopping")
-    expect(Watch.defaultSilenceSeconds == 300, "the silence question waits five minutes by default")
-
-    // A retired speech-model choice loads its catalog successor.
-    let successor = STTModel.superseded["mlx-community/Qwen3-ASR-1.7B-8bit"]
-    expect(successor == "mlx-community/Qwen3-ASR-1.7B-5bit"
-           && STTModel.all.contains { $0.id == successor }
-           && !STTModel.all.contains { $0.id == "mlx-community/Qwen3-ASR-1.7B-8bit" },
-           "the 8-bit Max Accuracy choice reads as the listed 5-bit model")
-}
-
-private static func testLiveSystemWriterIsolation() {
-    guard #available(macOS 14.2, *) else { return }
-    let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString).resolvingSymlinksInPath()
-    MeetingStore.ensurePrivateDirectory(root)
-    defer { try? FileManager.default.removeItem(at: root) }
-    let id = UUID().uuidString
-    let format = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: 16_000, channels: 2, interleaved: true)!
-    let pcm = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: 8_000)!
-    pcm.frameLength = 8_000
-    let previewRoot = root.appendingPathComponent("windows")
-    let preview = MeetingLiveWindowWriter(directory: previewRoot, meetingID: id, speaker: .them, windowSeconds: 0.25)
-    do {
-        let url = root.appendingPathComponent("main.caf")
-        let writer = try SystemAudioFileWriter(url: url, format: format, livePreview: preview)
-        let accepted = writer.enqueue(pcm.audioBufferList, frames: pcm.frameLength)
-        writer.finish()
-        let main = try AVAudioFile(forReading: url)
-        let windows = MeetingLiveWindowWriter.pending(in: previewRoot)
-        expect(accepted && main.length == 8_000 && windows.map(\.startFrame) == [0, 4_000],
-               "the real system disk queue writes full capture and exactly-once bounded preview windows")
-        let first = try AVAudioFile(forReading: windows[0].audioURL(in: previewRoot))
-        expect(first.length == 4_000 && first.processingFormat.channelCount == 2,
-               "sealed windows preserve the real tap's interleaved PCM layout")
-        let blocked = root.appendingPathComponent("blocked")
-        try Data("not a directory".utf8).write(to: blocked)
-        let disabledPreview = MeetingLiveWindowWriter(directory: blocked, meetingID: id, speaker: .them)
-        let surviving = root.appendingPathComponent("surviving.caf")
-        let second = try SystemAudioFileWriter(url: surviving, format: format, livePreview: disabledPreview)
-        let stillAccepted = second.enqueue(pcm.audioBufferList, frames: pcm.frameLength)
-        second.finish()
-        let saved = try AVAudioFile(forReading: surviving)
-        expect(stillAccepted && saved.length == 8_000 && disabledPreview.skippedFrames == 8_000,
-               "preview storage failure cannot fail or truncate the full system recording")
-    } catch { expect(false, "live system writer proof: \(error)") }
-}
+    private static func testLiveSystemWriterIsolation() {
+        guard #available(macOS 14.2, *) else { return }
+        let root = liveMeetingRoot("live-system-writer")
+        let id = UUID().uuidString
+        let format = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: 16_000, channels: 2, interleaved: true)!
+        let pcm = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: 8_000)!
+        pcm.frameLength = 8_000
+        let previewRoot = root.appendingPathComponent("windows")
+        let preview = MeetingLiveWindowWriter(directory: previewRoot, meetingID: id, speaker: .them, windowSeconds: 0.25)
+        do {
+            let url = root.appendingPathComponent("main.caf")
+            let writer = try SystemAudioFileWriter(url: url, format: format, livePreview: preview)
+            let accepted = writer.enqueue(pcm.audioBufferList, frames: pcm.frameLength)
+            writer.finish()
+            let main = try AVAudioFile(forReading: url)
+            let windows = MeetingLiveWindowWriter.pending(in: previewRoot)
+            expect(accepted && main.length == 8_000 && windows.map(\.startFrame) == [0, 4_000],
+                   "the real system disk queue writes full capture and exactly-once bounded preview windows")
+            let first = try AVAudioFile(forReading: windows[0].audioURL(in: previewRoot))
+            expect(first.length == 4_000 && first.processingFormat.channelCount == 2,
+                   "sealed windows preserve the real tap's interleaved PCM layout")
+            let blocked = root.appendingPathComponent("blocked")
+            try Data("not a directory".utf8).write(to: blocked)
+            let disabledPreview = MeetingLiveWindowWriter(directory: blocked, meetingID: id, speaker: .them)
+            let surviving = root.appendingPathComponent("surviving.caf")
+            let second = try SystemAudioFileWriter(url: surviving, format: format, livePreview: disabledPreview)
+            let stillAccepted = second.enqueue(pcm.audioBufferList, frames: pcm.frameLength)
+            second.finish()
+            let saved = try AVAudioFile(forReading: surviving)
+            expect(stillAccepted && saved.length == 8_000 && disabledPreview.skippedFrames == 8_000,
+                   "preview storage failure cannot fail or truncate the full system recording")
+        } catch { expect(false, "live system writer proof: \(error)") }
+    }
 
     private static func testAppIdentity() {
-        expect(!AppIdentity.isDevBundle(bundleIdentifier: AppIdentity.releaseBundleID),
-               "release bundle ID is not a dev bundle")
-        expect(!AppIdentity.isDevBundle(bundleIdentifier: nil),
-               "nil bundle ID defaults to release identity")
-        expect(AppIdentity.isDevBundle(bundleIdentifier: AppIdentity.devBundleID),
-               "dev bundle ID identifies Velora Dev")
-        expect(AppIdentity.displayName(bundleIdentifier: AppIdentity.releaseBundleID) == "Velora",
-               "release display name is Velora")
-        expect(AppIdentity.displayName(bundleIdentifier: AppIdentity.devBundleID) == "Velora Dev",
-               "dev display name is Velora Dev")
-        expect(AppIdentity.dataDirectoryName(bundleIdentifier: AppIdentity.releaseBundleID) == ".velora",
-               "release data dir is .velora")
-        expect(AppIdentity.dataDirectoryName(bundleIdentifier: AppIdentity.devBundleID) == ".velora-dev",
-               "dev data dir is .velora-dev")
-        expect(AppIdentity.applicationSupportName(bundleIdentifier: AppIdentity.releaseBundleID) == "Velora",
-               "release Application Support dir is Velora")
-        expect(AppIdentity.applicationSupportName(bundleIdentifier: AppIdentity.devBundleID) == "Velora Dev",
-               "dev Application Support dir is Velora Dev")
-        expect(AppIdentity.updatesDisabledMessage(bundleIdentifier: AppIdentity.devBundleID).contains("Velora Dev"),
+        let release = AppIdentity.releaseBundleID, dev = AppIdentity.devBundleID
+        expectTable("isDevBundle", [(release, false), (nil, false), (dev, true)] as [(String?, Bool)]) {
+            AppIdentity.isDevBundle(bundleIdentifier: $0)
+        }
+        let names: [(String, String, String)] = [
+            ("release display name is Velora", AppIdentity.displayName(bundleIdentifier: release), "Velora"),
+            ("dev display name is Velora Dev", AppIdentity.displayName(bundleIdentifier: dev), "Velora Dev"),
+            ("release data dir is .velora", AppIdentity.dataDirectoryName(bundleIdentifier: release), ".velora"),
+            ("dev data dir is .velora-dev", AppIdentity.dataDirectoryName(bundleIdentifier: dev), ".velora-dev"),
+            ("release Application Support dir is Velora", AppIdentity.applicationSupportName(bundleIdentifier: release),
+             "Velora"),
+            ("dev Application Support dir is Velora Dev", AppIdentity.applicationSupportName(bundleIdentifier: dev),
+             "Velora Dev"),
+            ("bare binary keeps the Open Velora.app update hint", AppIdentity.updatesDisabledMessage(bundleIdentifier: nil),
+             "Open Velora.app to check for and install updates."),
+        ]
+        for (label, actual, expected) in names { expectEqual(actual, expected, label) }
+        expect(AppIdentity.updatesDisabledMessage(bundleIdentifier: dev).contains("Velora Dev"),
                "dev bundle explains why updates are disabled")
-        expect(AppIdentity.updatesDisabledMessage(bundleIdentifier: nil) == "Open Velora.app to check for and install updates.",
-               "bare binary keeps the Open Velora.app update hint")
     }
 
     private static func testWave2AActionBoundaries() {
-        for url in ["javascript:alert(1)", "file:///etc/passwd",
-                    "https://user:secret@example.com",
+        for url in ["javascript:alert(1)", "file:///etc/passwd", "https://user:secret@example.com",
                     "https://example.com/?q=SYNTHETIC_SECRET_7Q9P"] {
             for verb in ["open_url", "browser_control"] {
                 var state = ActionPlan.BatchState()
                 state.urlTokenPool = ActionPlan.urlTokenPool(["search cats"])
                 let step: [String: Any] = verb == "open_url"
-                    ? ["do": verb, "url": url]
-                    : ["do": verb, "action": "new_tab", "target": url]
-                let object: [String: Any] = ["sends": false, "steps": [step]]
-                expect((try? ActionPlan.decode(object, state: &state)) == nil,
+                    ? ["do": verb, "url": url] : ["do": verb, "action": "new_tab", "target": url]
+                expect((try? ActionPlan.decode(["sends": false, "steps": [step]], state: &state)) == nil,
                        "new_tab and open_url reject unsafe URLs: \(url)")
             }
         }
@@ -16985,48 +15788,41 @@ private static func testLiveSystemWriterIsolation() {
         "target":"https://example.com/?q=cats"}]}
         """, state: &urlState) != nil, "new_tab accepts a spoken search URL")
 
-        for (verb, expected) in [("type_text", ActionStep.typeText("hello")),
-                                 ("paste_text", .pasteText("hello")),
+        for (verb, expected) in [("type_text", ActionStep.typeText("hello")), ("paste_text", .pasteText("hello")),
                                  ("search_text", .searchText("hello"))] {
             var state = ActionPlan.BatchState()
             state.requireUITargetVerification = true
             state.structuredUIAvailable = true
             state.structuredUISnapshot = ActionUISnapshot(
-                id: "foreground", source: .native, appName: "TextEdit",
-                bundleID: "com.apple.TextEdit", windowTitle: "Draft", windowID: nil,
-                complete: true, elements: [ActionUIElement(
-                    index: 1, parentIndex: nil, depth: 0, role: "AXTextArea",
-                    label: "Body", frame: nil, actions: [ActionUICapability.axFocus],
-                    focused: true)])
+                id: "foreground", source: .native, appName: "TextEdit", bundleID: "com.apple.TextEdit",
+                windowTitle: "Draft", windowID: nil, complete: true, elements: [ActionUIElement(
+                    index: 1, parentIndex: nil, depth: 0, role: "AXTextArea", label: "Body", frame: nil,
+                    actions: [ActionUICapability.axFocus], focused: true)])
             let plan = decodeBatch("""
             {"sends":false,"steps":[{"do":"wait_frontmost","app":"TextEdit"},
             {"do":"\(verb)","text":"hello"}]}
             """, state: &state)
-            expect(plan?.steps.last == expected,
-                   "foreground native text uses the focus-guarded bare contract")
+            expect(plan?.steps.last == expected, "foreground native text uses the focus-guarded bare contract")
         }
 
         let snapshotHost = FakeActionHost()
         snapshotHost.uiSnapshotValue = ActionUISnapshot(
-            id: "foreground", source: .native, appName: "TextEdit",
-            bundleID: "com.apple.TextEdit", windowTitle: "Snapshot title", windowID: nil,
-            complete: true, elements: [ActionUIElement(
-                index: 1, parentIndex: nil, depth: 0, role: "AXTextArea",
-                label: "Snapshot body", frame: nil, actions: [], focused: true)])
+            id: "foreground", source: .native, appName: "TextEdit", bundleID: "com.apple.TextEdit",
+            windowTitle: "Snapshot title", windowID: nil, complete: true, elements: [ActionUIElement(
+                index: 1, parentIndex: nil, depth: 0, role: "AXTextArea", label: "Snapshot body", frame: nil,
+                actions: [], focused: true)])
         let snapshotPlanner = FakeTurnPlanner(turns: [
             .turn(sends: false, goal: "inspect", steps: [["do": "pause", "ms": 1]], done: false),
             .failure(reason: "test complete", code: "failed"),
         ])
-        _ = ActionLoopRunner(host: snapshotHost, planner: snapshotPlanner,
-                             execute: true, allowSend: false)
+        _ = ActionLoopRunner(host: snapshotHost, planner: snapshotPlanner, execute: true, allowSend: false)
             .run(transcript: "inspect", context: ActionContextSnapshot())
         let observed = snapshotPlanner.observations.first
         expect(observed?["window_title"] as? String == "Snapshot title"
-               && observed?["focused_label"] as? String == "Snapshot body"
-               && observed?["focused_role"] as? String == "AXTextArea",
+                   && observed?["focused_label"] as? String == "Snapshot body"
+                   && observed?["focused_role"] as? String == "AXTextArea",
                "foreground observation derives names and focus from one snapshot")
-        expect(snapshotHost.observationAXReads == 0,
-               "foreground snapshot eliminates five redundant AX walks")
+        expect(snapshotHost.observationAXReads == 0, "foreground snapshot eliminates five redundant AX walks")
 
         // A later turn can reveal a committing shell/agent action even when
         // the initial navigation turn carried sends=false.
@@ -17040,24 +15836,22 @@ private static func testLiveSystemWriterIsolation() {
                 .turn(sends: false, goal: "inspect", steps: [["do": "pause", "ms": 1]], done: false),
                 .turn(sends: true, goal: "commit", steps: laterSteps, done: true),
             ])
-            let result = ActionLoopRunner(host: host, planner: planner,
-                                          execute: true, allowSend: false)
+            let result = ActionLoopRunner(host: host, planner: planner, execute: true, allowSend: false)
                 .run(transcript: "inspect the project", context: ActionContextSnapshot())
             if case .needsSendApproval(let plan) = result {
                 expect(plan.sends, "turn-two escalation carries sends=true")
             } else {
                 expect(false, "turn-two escalation must request send approval")
             }
-            expect(host.shellCommandCalls.isEmpty && planner.ended,
-                   "escalation stops before executing any committing step")
+            expect(host.shellCommandCalls.isEmpty && planner.ended, "escalation stops before executing any committing step")
         }
     }
-
 }
 
 // MARK: - Test-only Muffle reference from 272bcda (before level caching)
 // Frozen reference for the level-cache change. If the filter's audio changes on
 // purpose, delete testMuffleLevelBitPatterns and LegacyMuffleLowPassFilter.
+// Only the per-sample path the bit-pattern test drives is kept.
 
 private struct LegacyMuffleLowPassFilter {
     static let defaultCutoffHz: Double = 350.0
@@ -17081,8 +15875,7 @@ private struct LegacyMuffleLowPassFilter {
         mutating func configureLowPass(cutoffHz: Double, sampleRate: Double) {
             let safeRate = max(8_000.0, sampleRate)
             let clampedCutoff = min(max(40.0, cutoffHz), safeRate * 0.45)
-            // Butterworth Q = 1 / sqrt(2); cascading two gives Linkwitz-Riley 4th-order
-            // (24 dB/oct slope, -6 dB at cutoff, zero resonant peak).
+            // Butterworth Q = 1 / sqrt(2); cascading two gives Linkwitz-Riley 4th-order.
             let q = 0.7071067811865476
             let omega = 2.0 * Double.pi * clampedCutoff / safeRate
             let cosW = cos(omega)
@@ -17113,11 +15906,8 @@ private struct LegacyMuffleLowPassFilter {
     private(set) var sampleRate: Double
     let cutoffHz: Double
     let muffleGain: Double
-
-    /// Linear progress `0...1` along the wet/dry envelope (`0` = dry, `1` = fully muffled).
-    private(set) var mixProgress: Double = 0
-    private(set) var targetMix: Double = 0
-
+    private var mixProgress: Double = 0
+    private var targetMix: Double = 0
     private var leftStage1 = Biquad()
     private var leftStage2 = Biquad()
     private var rightStage1 = Biquad()
@@ -17129,11 +15919,7 @@ private struct LegacyMuffleLowPassFilter {
     private var appliedProgress: Double = -1
     private var samplesUntilUpdate = 0
 
-    init(
-        sampleRate: Double = 48_000,
-        cutoffHz: Double = defaultCutoffHz,
-        muffleGain: Double = defaultMuffleGain
-    ) {
+    init(sampleRate: Double = 48_000, cutoffHz: Double = defaultCutoffHz, muffleGain: Double = defaultMuffleGain) {
         self.sampleRate = max(8_000, sampleRate)
         self.cutoffHz = cutoffHz
         self.muffleGain = muffleGain
@@ -17161,7 +15947,6 @@ private struct LegacyMuffleLowPassFilter {
         applyCoefficients()
     }
 
-    /// Fades the output in from silence, for the moment the tap takes over.
     mutating func startFadeIn() {
         fadeInProgress = 0
     }
@@ -17170,10 +15955,6 @@ private struct LegacyMuffleLowPassFilter {
 
     @inline(__always)
     private static func shaped(_ progress: Double) -> Double {
-        // Quarter-sine ease-out: begins rolling off immediately from sample 0
-        // without a flat full-volume plateau (important on high-latency
-        // Bluetooth outputs like AirPods), eases softly into and out of full
-        // muffle, and is continuous if direction reverses mid-sweep.
         let clamped = max(0, min(1, progress))
         return sin(clamped * Double.pi * 0.5)
     }
@@ -17200,16 +15981,10 @@ private struct LegacyMuffleLowPassFilter {
         targetMix = max(0, min(1, target))
     }
 
-    var isFullyDry: Bool {
-        targetMix <= 0 && mixProgress <= 0
-    }
-
-    /// Processes one stereo frame and returns the clamped output pair.
     @inline(__always)
     mutating func processStereo(left: Float, right: Float) -> (Float, Float) {
         let inL = left.isFinite ? Double(left) : 0
         let inR = right.isFinite ? Double(right) : 0
-
         if mixProgress < targetMix {
             mixProgress = min(targetMix, mixProgress + attackStep)
         } else if mixProgress > targetMix {
@@ -17223,193 +15998,10 @@ private struct LegacyMuffleLowPassFilter {
             samplesUntilUpdate = Self.coefficientInterval
             applyCoefficients()
         }
-
-        // Level follows the same curve as the cutoff, so the music dims as it
-        // darkens, with no step at either end.
         let level = (1.0 - Self.shaped(mixProgress) * (1.0 - muffleGain)) * outputGain
         let outL = leftStage2.process(leftStage1.process(inL)) * level
         let outR = rightStage2.process(rightStage1.process(inR)) * level
         return (Self.clampSample(outL), Self.clampSample(outR))
-    }
-
-    /// Processes one Core Audio callback's tap input buffers into the hardware
-    /// output buffers without allocating on the realtime thread.
-    ///
-    /// Returns the peak absolute input sample observed in this block so the
-    /// controller can distinguish real system audio from TCC-denied digital zero.
-    @discardableResult
-    mutating func processBuffers(
-        inputList: UnsafePointer<AudioBufferList>,
-        inputBufferOffset: Int,
-        inputBufferCount: Int,
-        outputList: UnsafeMutablePointer<AudioBufferList>,
-        writeSilence: Bool
-    ) -> Float {
-        let inBuffers = UnsafeMutableAudioBufferListPointer(
-            UnsafeMutablePointer(mutating: inputList))
-        let outBuffers = UnsafeMutableAudioBufferListPointer(outputList)
-
-        guard inputBufferCount > 0,
-              inputBufferOffset >= 0,
-              inputBufferOffset + inputBufferCount <= inBuffers.count,
-              !outBuffers.isEmpty
-        else {
-            Self.zeroOutput(outBuffers)
-            return 0
-        }
-
-        // Inspect peak input level and decode stereo samples from either
-        // interleaved (1 buffer, 2 ch) or non-interleaved (2 buffers, 1 ch each)
-        // Float32 tap layouts.
-        let inFirst = inBuffers[inputBufferOffset]
-        let inInterleaved = inputBufferCount == 1
-        let inChannels = max(1, Int(inFirst.mNumberChannels))
-        let inFrameCount: Int
-        if inInterleaved {
-            inFrameCount = Int(inFirst.mDataByteSize) / (MemoryLayout<Float>.size * inChannels)
-        } else {
-            inFrameCount = Int(inFirst.mDataByteSize) / MemoryLayout<Float>.size
-        }
-
-        guard inFrameCount > 0, let inPtr0 = inFirst.mData?.assumingMemoryBound(to: Float.self)
-        else {
-            Self.zeroOutput(outBuffers)
-            return 0
-        }
-        let inPtr1: UnsafePointer<Float>? = inputBufferCount > 1
-            ? inBuffers[inputBufferOffset + 1].mData.map {
-                UnsafePointer($0.assumingMemoryBound(to: Float.self))
-            }
-            : nil
-
-        // Determine output frame count and layout.
-        let outFirst = outBuffers[0]
-        let outInterleaved = outBuffers.count == 1
-        let outChannels = max(1, Int(outFirst.mNumberChannels))
-        let outFrameCount: Int
-        if outInterleaved {
-            outFrameCount = Int(outFirst.mDataByteSize) / (MemoryLayout<Float>.size * outChannels)
-        } else {
-            outFrameCount = Int(outFirst.mDataByteSize) / MemoryLayout<Float>.size
-        }
-        let frames = min(inFrameCount, outFrameCount)
-
-        if writeSilence {
-            var peak: Float = 0
-            for frame in 0..<frames {
-                let (l, r) = Self.readStereo(
-                    frame: frame, interleaved: inInterleaved, channels: inChannels,
-                    ptr0: inPtr0, ptr1: inPtr1)
-                let al = l.isFinite ? abs(l) : 0
-                let ar = r.isFinite ? abs(r) : 0
-                if al > peak { peak = al }
-                if ar > peak { peak = ar }
-                // Prime the filter history silently so the transition to mutedWhenTapped
-                // starts without a cold-state thump.
-                _ = leftStage2.process(leftStage1.process(l.isFinite ? Double(l) : 0))
-                _ = rightStage2.process(rightStage1.process(r.isFinite ? Double(r) : 0))
-            }
-            Self.zeroOutput(outBuffers)
-            return peak
-        }
-
-        if outInterleaved {
-            guard let outPtr = outFirst.mData?.assumingMemoryBound(to: Float.self) else {
-                return 0
-            }
-            var peak: Float = 0
-            for frame in 0..<frames {
-                let (l, r) = Self.readStereo(
-                    frame: frame, interleaved: inInterleaved, channels: inChannels,
-                    ptr0: inPtr0, ptr1: inPtr1)
-                let al = l.isFinite ? abs(l) : 0
-                let ar = r.isFinite ? abs(r) : 0
-                if al > peak { peak = al }
-                if ar > peak { peak = ar }
-                let (outL, outR) = processStereo(left: l, right: r)
-                let base = frame * outChannels
-                if outChannels == 1 {
-                    outPtr[base] = (outL + outR) * 0.5
-                } else {
-                    outPtr[base] = outL
-                    outPtr[base + 1] = outR
-                    if outChannels > 2 {
-                        for ch in 2..<outChannels {
-                            outPtr[base + ch] = 0
-                        }
-                    }
-                }
-            }
-            if frames < outFrameCount {
-                let start = frames * outChannels
-                let count = (outFrameCount - frames) * outChannels
-                memset(outPtr.advanced(by: start), 0, count * MemoryLayout<Float>.size)
-            }
-            return peak
-        } else {
-            let outPtr0 = outBuffers[0].mData?.assumingMemoryBound(to: Float.self)
-            let outPtr1 = outBuffers.count > 1
-                ? outBuffers[1].mData?.assumingMemoryBound(to: Float.self)
-                : nil
-            var peak: Float = 0
-            for frame in 0..<frames {
-                let (l, r) = Self.readStereo(
-                    frame: frame, interleaved: inInterleaved, channels: inChannels,
-                    ptr0: inPtr0, ptr1: inPtr1)
-                let al = l.isFinite ? abs(l) : 0
-                let ar = r.isFinite ? abs(r) : 0
-                if al > peak { peak = al }
-                if ar > peak { peak = ar }
-                let (outL, outR) = processStereo(left: l, right: r)
-                if outPtr1 == nil {
-                    outPtr0?[frame] = (outL + outR) * 0.5
-                } else {
-                    outPtr0?[frame] = outL
-                    outPtr1?[frame] = outR
-                }
-            }
-            if frames < outFrameCount {
-                let tailBytes = (outFrameCount - frames) * MemoryLayout<Float>.size
-                if let outPtr0 { memset(outPtr0.advanced(by: frames), 0, tailBytes) }
-                if let outPtr1 { memset(outPtr1.advanced(by: frames), 0, tailBytes) }
-            }
-            if outBuffers.count > 2 {
-                for idx in 2..<outBuffers.count {
-                    if let data = outBuffers[idx].mData {
-                        memset(data, 0, Int(outBuffers[idx].mDataByteSize))
-                    }
-                }
-            }
-            return peak
-        }
-    }
-
-    @inline(__always)
-    private static func readStereo(
-        frame: Int,
-        interleaved: Bool,
-        channels: Int,
-        ptr0: UnsafePointer<Float>,
-        ptr1: UnsafePointer<Float>?
-    ) -> (Float, Float) {
-        if interleaved {
-            let base = frame * channels
-            let l = ptr0[base]
-            let r = channels > 1 ? ptr0[base + 1] : l
-            return (l, r)
-        } else {
-            let l = ptr0[frame]
-            let r = ptr1?[frame] ?? l
-            return (l, r)
-        }
-    }
-
-    private static func zeroOutput(_ outBuffers: UnsafeMutableAudioBufferListPointer) {
-        for idx in outBuffers.indices {
-            if let data = outBuffers[idx].mData {
-                memset(data, 0, Int(outBuffers[idx].mDataByteSize))
-            }
-        }
     }
 
     @inline(__always)
