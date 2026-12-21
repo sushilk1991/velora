@@ -107,24 +107,24 @@ enum Selftest {
 
     private static func testLivePreviewStreaming() {
         expect(AudioCapture.chunkFrames == 800, "capture emits 50 ms chunks at 16 kHz")
-        let legacy = EngineEvent.parse(["event": "partial", "session": "s", "text": "hello world"])
-        if case .partial(let session, let text, let confirmed, let tentative) = legacy {
-            expect(session == "s" && text == "hello world" && confirmed == text && tentative.isEmpty,
-                   "legacy partials treat text as confirmed")
-        } else { expect(false, "legacy partial parses") }
-        let split = EngineEvent.parse([
-            "event": "partial", "session": "s", "text": "hello world",
-            "confirmed": "hello", "tentative": "world"])
-        if case .partial(_, let text, let confirmed, let tentative) = split {
-            expect(text == "hello world" && confirmed == "hello" && tentative == "world",
-                   "partial preserves confirmed and tentative lanes")
-        } else { expect(false, "split partial parses") }
-        let first = EngineEvent.parse([
-            "event": "partial", "text": "hello", "confirmed": "", "tentative": "hello"])
-        if case .partial(_, _, let confirmed, _) = first {
-            expect(confirmed.isEmpty, "explicit empty confirmation survives parsing")
-        } else { expect(false, "first partial parses") }
-
+        // [session, text, confirmed, tentative]
+        let partials: [(String, [String: Any], [String])] = [
+            ("legacy partials treat text as confirmed", ["session": "s", "text": "hello world"],
+             ["s", "hello world", "hello world", ""]),
+            ("partial preserves confirmed and tentative lanes",
+             ["session": "s", "text": "hello world", "confirmed": "hello", "tentative": "world"],
+             ["s", "hello world", "hello", "world"]),
+            ("explicit empty confirmation survives parsing", ["text": "hello", "confirmed": "", "tentative": "hello"],
+             ["", "hello", "", "hello"]),
+        ]
+        for (label, fields, want) in partials {
+            var lanes: [String] = []
+            if case .partial(let session, let text, let confirmed, let tentative) =
+                EngineEvent.parse(fields.merging(["event": "partial"]) { $1 }) {
+                lanes = [session, text, confirmed, tentative]
+            }
+            expectEqual(lanes, want, label)
+        }
         let model = HUDModel()
         model.liveConfirmed = "Hello"
         model.liveTentative = "world"
@@ -132,7 +132,6 @@ enum Selftest {
         model.beginSession(context: nil)
         expect(model.liveConfirmed.isEmpty && model.liveTentative.isEmpty && model.liveTranscript.isEmpty,
                "new session clears both preview lanes")
-
         var pacer = LiveTranscriptPacer()
         pacer.update("hello world", flush: false)
         expect(pacer.visibleCount == 0 && pacer.pendingText == "hello world" && pacer.delay == 0.04,
@@ -146,32 +145,28 @@ enum Selftest {
         expect(pacer.visibleText == "we don't want this" && pacer.pendingText == "today",
                "a contraction keeps revealed suffix words without flushing an append")
         pacer.update("one two three four five six seven eight nine ten", flush: false)
-        expect(pacer.pendingCount > 5 && pacer.delay == 0.02,
-               "a backlog accelerates to 20 ms per word")
+        expect(pacer.pendingCount > 5 && pacer.delay == 0.02, "a backlog accelerates to 20 ms per word")
         pacer.update("one two three", flush: true)
         expect(pacer.visibleText == "one two three" && pacer.pendingCount == 0,
                "stop or reduced motion flushes the stockpile")
         pacer.update("", flush: false)
         expect(pacer.visibleText.isEmpty && pacer.pendingCount == 0, "empty preview clears pacing")
-
-        let element = AXUIElementCreateSystemWide()
-        let target = ScreenStreamTarget(bundleID: "test", element: element, location: 7,
+        let family = "go 👨‍👩‍👧"
+        let target = ScreenStreamTarget(bundleID: "test", element: AXUIElementCreateSystemWide(), location: 7,
                                         originalText: "", boundary: nil)
-        let append = AXStreamRevision(from: "go 👨‍👩‍👧", to: "go 👨‍👩‍👧 now")
-        expect(append.revision.deleteCount == 0 && append.revision.insertion == " now"
-               && append.deleteUTF16Count == 0,
+        let append = AXStreamRevision(from: family, to: "\(family) now")
+        expect(append.revision.deleteCount == 0 && append.revision.insertion == " now" && append.deleteUTF16Count == 0,
                "AX append types only insertion at an empty selection")
-        expect(append.suffixTarget(target, previous: "go 👨‍👩‍👧").location == 7 + "go 👨‍👩‍👧".utf16.count,
+        expect(append.suffixTarget(target, previous: family).location == 7 + family.utf16.count,
                "AX append range is the verified UTF-16 end caret")
-        let revision = AXStreamRevision(from: "go 👨‍👩‍👧", to: "go 🙂")
-        let suffix = revision.suffixTarget(target, previous: "go 👨‍👩‍👧")
+        let revision = AXStreamRevision(from: family, to: "go 🙂")
+        let suffix = revision.suffixTarget(target, previous: family)
         expect(revision.commonUTF16Count == 3 && revision.deleteUTF16Count == "👨‍👩‍👧".utf16.count
-               && suffix.location == 10 && suffix.originalText == "👨‍👩‍👧"
-               && revision.revision.insertion == "🙂",
+               && suffix.location == 10 && suffix.originalText == "👨‍👩‍👧" && revision.revision.insertion == "🙂",
                "AX revision selects only the changed suffix in UTF-16 units")
         let deletion = AXStreamRevision(from: "hello world", to: "hello")
-        expect(deletion.commonUTF16Count == 5 && deletion.deleteUTF16Count == 6
-               && deletion.revision.insertion.isEmpty, "AX trailing deletion has an empty insertion")
+        expect(deletion.commonUTF16Count == 5 && deletion.deleteUTF16Count == 6 && deletion.revision.insertion.isEmpty,
+               "AX trailing deletion has an empty insertion")
     }
 
     /// `VELORA_ONSCREEN_SELFTEST=1` leaves the probe windows over the
@@ -609,51 +604,34 @@ enum Selftest {
         }
     }
 
-    /// An Accessibility write is not always readable back on the next line.
-    /// Chromium and every Electron app apply a selection change in the renderer
-    /// and acknowledge it asynchronously, so reading once made Velora treat its
-    /// own successful write as a lost draft: Stream Typing stopped after the
-    /// first partial in Chrome, Slack, VS Code, Hermes — and left the draft
-    /// selected for the next keystroke to erase. Waiting must not soften what
-    /// counts as ownership; it must only stop counting latency as loss.
+    /// An Accessibility write is not always readable back on the next line. Chromium and every Electron app
+    /// apply a selection change in the renderer and acknowledge it asynchronously, so reading once made
+    /// Velora treat its own successful write as a lost draft: Stream Typing stopped after the first partial
+    /// in Chrome, Slack, VS Code, Hermes — and left the draft selected for the next keystroke to erase.
+    /// Waiting must not soften what counts as ownership; it must only stop counting latency as loss.
     private static func testStreamSettle() {
         var reads = 0
         var immediate: Bool?
         ScreenContext.settle(until: { reads += 1; return true }) { immediate = $0 }
-        expect(immediate == true,
-               "a target that answers immediately settles on the first read")
+        expect(immediate == true, "a target that answers immediately settles on the first read")
         expect(reads == 1, "an immediate answer costs exactly one read")
-
         var remaining = 5
         var delayed: Bool?
-        ScreenContext.settle(until: {
-            remaining -= 1
-            return remaining <= 0
-        }) { delayed = $0 }
-        expect(waitUntil(timeout: 2) { delayed != nil }
-                   && delayed == true,
-               "a state that appears a few polls late still counts")
-
+        ScreenContext.settle(until: { remaining -= 1; return remaining <= 0 }) { delayed = $0 }
+        expect(waitUntil { delayed != nil } && delayed == true, "a state that appears a few polls late still counts")
         var refused: Bool?
         ScreenContext.settle(until: { false }, seconds: 0.05) { refused = $0 }
-        expect(waitUntil(timeout: 2) { refused != nil } && refused == false,
-               "a state that never appears still fails closed")
-
-        // The property the whole rewrite exists for. Velora's hotkey CGEvent
-        // tap is a source on the MAIN run loop and is what increments
-        // UserInputActivity — the guard that notices the user typing mid-draft.
-        // A settle that blocked the main thread would leave that guard reading
-        // "nothing happened" for the length of the wait. So work queued behind
-        // a running settle must still run while it waits.
-        var settled = false
-        var ranDuringSettle = false
+        expect(waitUntil { refused != nil } && refused == false, "a state that never appears still fails closed")
+        // Velora's hotkey CGEvent tap, which feeds UserInputActivity (the guard that notices the user typing
+        // mid-draft), is a MAIN run loop source. A settle that blocked the main thread would blind that
+        // guard, so work queued behind a running settle must still run while it waits.
+        var settled = false, ranDuringSettle = false
         ScreenContext.settle(until: { settled }, seconds: 1) { _ in }
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) {
             ranDuringSettle = true
             settled = true
         }
-        expect(waitUntil(timeout: 2) { ranDuringSettle },
-               "the main queue keeps running while a settle waits")
+        expect(waitUntil { ranDuringSettle }, "the main queue keeps running while a settle waits")
     }
 
     /// Live tests open TextEdit and bring it to the front, taking the
@@ -986,759 +964,428 @@ enum Selftest {
     // MARK: - Finder file transcription
 
     private static func testFinderFileTranscriptionQueue() {
-        expect(
-            FileTranscriptionTypePolicy.supports(contentType: .mp3)
-                && FileTranscriptionTypePolicy.supports(contentType: .wav)
-                && FileTranscriptionTypePolicy.supports(contentType: .quickTimeMovie)
-                && FileTranscriptionTypePolicy.supports(contentType: .mpeg4Movie)
-                && !FileTranscriptionTypePolicy.supports(contentType: .midi)
-                && !FileTranscriptionTypePolicy.supports(contentType: .appleProtectedMPEG4Audio)
-                && !FileTranscriptionTypePolicy.supports(contentType: .appleProtectedMPEG4Video)
-                && !FileTranscriptionTypePolicy.supports(contentType: .movie),
-            "file transcription accepts decodable media without advertising MIDI or DRM media")
-        expect(
-            FileTranscriptionTypePolicy.allowedContentTypes.map(\.identifier)
-                == [
-                    "public.mp3", "com.microsoft.waveform-audio", "public.aiff-audio",
-                    "public.mpeg-4-audio", "com.apple.m4a-audio", "public.aac-audio",
-                    "com.apple.coreaudio-format", "org.xiph.flac", "org.xiph.ogg-audio",
-                    "com.apple.quicktime-movie", "public.mpeg-4",
-                ],
-            "the native picker exposes the exact Finder media type policy")
-
-        let directory = FileManager.default.temporaryDirectory
-            .appendingPathComponent("velora-open-files-\(UUID().uuidString)")
-        try! FileManager.default.createDirectory(
-            at: directory, withIntermediateDirectories: true)
-        defer { try? FileManager.default.removeItem(at: directory) }
+        let types: [(UTType, Bool)] = [
+            (.mp3, true), (.wav, true), (.quickTimeMovie, true), (.mpeg4Movie, true), (.midi, false),
+            (.appleProtectedMPEG4Audio, false), (.appleProtectedMPEG4Video, false), (.movie, false),
+        ]
+        expectTable("file transcription accepts decodable media, never MIDI or DRM", types) {
+            FileTranscriptionTypePolicy.supports(contentType: $0)
+        }
+        expectEqual(FileTranscriptionTypePolicy.allowedContentTypes.map(\.identifier), [
+            "public.mp3", "com.microsoft.waveform-audio", "public.aiff-audio", "public.mpeg-4-audio",
+            "com.apple.m4a-audio", "public.aac-audio", "com.apple.coreaudio-format", "org.xiph.flac",
+            "org.xiph.ogg-audio", "com.apple.quicktime-movie", "public.mpeg-4",
+        ], "the native picker exposes the exact Finder media type policy")
+        let directory = scratchDirectory("open-files")
         let urls = ["first.wav", "ignored.txt", "second.mov", "third.mp4"].map {
             directory.appendingPathComponent($0)
         }
         for url in urls { try! Data().write(to: url) }
-
         var queue = FileTranscriptionQueue()
-        expect(queue.enqueue(urls) == 3,
-               "Finder queue rejects unsupported files before they can run")
+        expect(queue.enqueue(urls) == 3, "Finder queue rejects unsupported files before they can run")
         expect(queue.dequeueIfReady(engineReady: false, transcriberBusy: false) == nil,
                "Finder files wait through cold engine launch")
         expect(queue.dequeueIfReady(engineReady: true, transcriberBusy: true) == nil,
                "Finder files wait behind an existing transcription")
-        let busy = queue.dequeueIfReady(engineReady: true, transcriberBusy: false)!
-        queue.retry(busy)
+        queue.retry(queue.dequeueIfReady(engineReady: true, transcriberBusy: false)!)
         let drained = (0..<3).compactMap { _ in
             queue.dequeueIfReady(engineReady: true, transcriberBusy: false)?.lastPathComponent
         }
-        expect(drained == ["first.wav", "second.mov", "third.mp4"]
-                && queue.pendingURLs.isEmpty,
+        expect(drained == ["first.wav", "second.mov", "third.mp4"] && queue.pendingURLs.isEmpty,
                "Finder files retain their original order across a busy retry")
-        expect(!FileTranscriptionTypePolicy.supports(
-            url: URL(string: "https://example.com/remote.mp4")!),
-            "file transcription never admits a network URL")
+        expect(!FileTranscriptionTypePolicy.supports(url: URL(string: "https://example.com/remote.mp4")!),
+               "file transcription never admits a network URL")
     }
 
     // MARK: - Update checker
 
     private static func testStatusMenuUpdateEntry() {
-        let directory = FileManager.default.temporaryDirectory
-            .appendingPathComponent("velora-status-menu-\(UUID().uuidString)", isDirectory: true)
-        try? FileManager.default.createDirectory(
-            at: directory, withIntermediateDirectories: true)
-        defer { try? FileManager.default.removeItem(at: directory) }
-
-        let history = HistoryStore(url: directory.appendingPathComponent("history.sqlite3"))
-        let controller = StatusItemController(history: history)
+        let controller = StatusItemController(
+            history: HistoryStore(url: scratchFile("status-menu", "history.sqlite3")))
         let menu = NSMenu()
         controller.menuNeedsUpdate(menu)
-
-        expect(
-            menu.items.contains { $0.title == "Check for Updates…" && $0.isEnabled },
-            "the status menu always exposes a manual update check")
-        expect(
-            !menu.items.contains { $0.title == "Check Permissions…" },
-            "the status menu uses cached granted permission state")
-
+        expect(menu.items.contains { $0.title == "Check for Updates…" && $0.isEnabled },
+               "the status menu always exposes a manual update check")
+        expect(!menu.items.contains { $0.title == "Check Permissions…" },
+               "the status menu uses cached granted permission state")
         controller.permissionsMissing = true
         controller.menuNeedsUpdate(menu)
-        expect(
-            menu.items.contains { $0.title == "Check Permissions…" },
-            "the status menu uses cached missing permission state")
-
+        expect(menu.items.contains { $0.title == "Check Permissions…" },
+               "the status menu uses cached missing permission state")
         let hud = HUDPanel()
-        let rootMenu = NSMenu()
-        let submenu = NSMenu()
-        NotificationCenter.default.post(
-            name: NSMenu.didBeginTrackingNotification, object: rootMenu)
-        NotificationCenter.default.post(
-            name: NSMenu.didBeginTrackingNotification, object: submenu)
-        expect(
-            hud.menuTrackingDepth == 2,
-            "HUD mouse tracking stays suspended through nested menu tracking")
-        NotificationCenter.default.post(
-            name: NSMenu.didEndTrackingNotification, object: submenu)
-        expect(
-            hud.menuTrackingDepth == 1,
-            "closing a submenu does not resume HUD mouse tracking early")
-        NotificationCenter.default.post(
-            name: NSMenu.didEndTrackingNotification, object: rootMenu)
-        expect(
-            hud.menuTrackingDepth == 0,
-            "HUD mouse tracking resumes only after the root menu closes")
-
-        // An orphaned begin notification (e.g. submenu torn down during a Space
-        // transition) recovers when idle outside .eventTracking instead of
-        // permanently stranding the pill in click-through mode.
-        NotificationCenter.default.post(
-            name: NSMenu.didBeginTrackingNotification, object: rootMenu)
+        let rootMenu = NSMenu(), submenu = NSMenu()
+        func track(_ name: Notification.Name, _ menu: NSMenu) {
+            NotificationCenter.default.post(name: name, object: menu)
+        }
+        track(NSMenu.didBeginTrackingNotification, rootMenu)
+        track(NSMenu.didBeginTrackingNotification, submenu)
+        expect(hud.menuTrackingDepth == 2, "HUD mouse tracking stays suspended through nested menu tracking")
+        track(NSMenu.didEndTrackingNotification, submenu)
+        expect(hud.menuTrackingDepth == 1, "closing a submenu does not resume HUD mouse tracking early")
+        track(NSMenu.didEndTrackingNotification, rootMenu)
+        expect(hud.menuTrackingDepth == 0, "HUD mouse tracking resumes only after the root menu closes")
+        // An orphaned begin (a submenu torn down during a Space transition)
+        // must not strand the pill in click-through mode.
+        track(NSMenu.didBeginTrackingNotification, rootMenu)
         expect(hud.menuTrackingDepth == 1, "orphaned menu tracking begins normally")
         hud.resetMenuTrackingIfIdle()
         expect(hud.menuTrackingDepth == 0,
                "resetMenuTrackingIfIdle clears orphaned menu tracking outside .eventTracking")
-
-        // Minimized/standby pill claims hits directly on HUDHostingView and
-        // serves its context menu inside the standby hit rect (and nil outside).
-        let standbyHud = HUDPanel(pillEnabled: { false })
-        standbyHud.transition(to: .standby)
-        if let hosting = standbyHud.contentViewForTesting {
-            let hitRect = HUDPanel.hitRect(
-                for: .standby, edge: standbyHud.model.edge, context: nil)
-            let inside = NSPoint(x: hitRect.midX, y: hitRect.midY)
-            let outside = NSPoint(x: 2, y: 2)
-            expect(hosting.hitTest(inside) === hosting,
-                   "standby pill hitTest returns HUDHostingView directly")
-            expect(hosting.hitTest(outside) == nil,
-                   "transparent panel margin outside standby pill stays click-through")
-            if let insideEvent = NSEvent.mouseEvent(
-                with: .rightMouseDown, location: inside, modifierFlags: [],
-                timestamp: 0, windowNumber: 0, context: nil,
-                eventNumber: 1, clickCount: 1, pressure: 1
-            ) {
-                let titles = hosting.menu(for: insideEvent)?.items.map(\.title) ?? []
-                expect(
-                    titles.contains("Start Dictation") && titles.contains("Open Velora")
-                        && titles.contains("Hide Pill"),
-                    "standby pill context menu resolves inside hit rect")
-            }
-            if let outsideEvent = NSEvent.mouseEvent(
-                with: .rightMouseDown, location: outside, modifierFlags: [],
-                timestamp: 0, windowNumber: 0, context: nil,
-                eventNumber: 2, clickCount: 1, pressure: 1
-            ) {
-                expect(hosting.menu(for: outsideEvent) == nil,
-                       "context menu stays nil outside the standby pill hit rect")
-            }
-        } else {
-            expect(false, "HUDPanel exposes hosting content view")
+        // Inactive on a full-screen Space (or with no visible Velora window),
+        // Velora drops to .accessory so its menus render over full-screen apps.
+        typealias ActivationState = (holds: Int, active: Bool, untracked: Bool, visible: Bool, fullScreen: Bool)
+        let policies: [(String, ActivationState, NSApplication.ActivationPolicy)] = [
+            ("no open regular windows", (0, false, false, false, false), .accessory),
+            ("Velora is active", (1, true, false, true, false), .regular),
+            ("Desktop Space with a visible Velora window", (1, false, false, true, false), .regular),
+            ("Velora windows on another Space or minimized", (1, false, false, false, false), .accessory),
+            ("foreign full-screen app frontmost on another display", (1, false, false, true, true), .accessory),
+            ("explicit untracked modal hold", (1, false, true, false, true), .regular),
+        ]
+        for (label, state, want) in policies {
+            expectEqual(AppActivation.desiredPolicy(
+                holds: state.holds, appIsActive: state.active, hasUntrackedHold: state.untracked,
+                hasVisibleRegularWindowOnActiveSpace: state.visible, frontmostAppIsFullScreen: state.fullScreen),
+                want, "AppActivation: \(label)")
         }
-
-        // AppActivation drops back to .accessory when Velora is inactive on a
-        // full-screen Space (or Space without a visible Velora window) so the
-        // menubar dropdown and HUD context menu render over full-screen apps.
-        expect(
-            AppActivation.desiredPolicy(
-                holds: 0, appIsActive: false, hasUntrackedHold: false,
-                hasVisibleRegularWindowOnActiveSpace: false, frontmostAppIsFullScreen: false
-            ) == .accessory,
-            "AppActivation stays .accessory with no open regular windows")
-        expect(
-            AppActivation.desiredPolicy(
-                holds: 1, appIsActive: true, hasUntrackedHold: false,
-                hasVisibleRegularWindowOnActiveSpace: true, frontmostAppIsFullScreen: false
-            ) == .regular,
-            "AppActivation is .regular while Velora is active")
-        expect(
-            AppActivation.desiredPolicy(
-                holds: 1, appIsActive: false, hasUntrackedHold: false,
-                hasVisibleRegularWindowOnActiveSpace: true, frontmostAppIsFullScreen: false
-            ) == .regular,
-            "AppActivation stays .regular on a Desktop Space with a visible Velora window")
-        expect(
-            AppActivation.desiredPolicy(
-                holds: 1, appIsActive: false, hasUntrackedHold: false,
-                hasVisibleRegularWindowOnActiveSpace: false, frontmostAppIsFullScreen: false
-            ) == .accessory,
-            "AppActivation drops to .accessory when Velora windows live on another Space or are minimized")
-        expect(
-            AppActivation.desiredPolicy(
-                holds: 1, appIsActive: false, hasUntrackedHold: false,
-                hasVisibleRegularWindowOnActiveSpace: true, frontmostAppIsFullScreen: true
-            ) == .accessory,
-            "AppActivation drops to .accessory when a foreign full-screen app is frontmost on another display")
-        expect(
-            AppActivation.desiredPolicy(
-                holds: 1, appIsActive: false, hasUntrackedHold: true,
-                hasVisibleRegularWindowOnActiveSpace: false, frontmostAppIsFullScreen: true
-            ) == .regular,
-            "AppActivation keeps .regular during an explicit untracked modal hold")
-        expect(
-            AppActivation.windowCoversFullScreen(
-                windowSize: CGSize(width: 3360, height: 1890),
-                screenSizes: [CGSize(width: 3360, height: 1890)]),
-            "native full-screen window matches full display frame")
-        expect(
-            !AppActivation.windowCoversFullScreen(
-                windowSize: CGSize(width: 3360, height: 1860),
-                screenSizes: [CGSize(width: 3360, height: 1890)]),
-            "desktop window under the menu bar does not count as native full-screen")
-        expect(
-            AppActivation.windowCoversFullScreen(
-                windowSize: CGSize(width: 1440, height: 900),
-                screenSizes: [CGSize(width: 3360, height: 1890), CGSize(width: 1440, height: 900)]),
-            "full-screen window on secondary display is detected")
+        let display = CGSize(width: 3360, height: 1890)
+        let fullScreen: [(String, CGSize, [CGSize], Bool)] = [
+            ("native full-screen window matches full display frame", display, [display], true),
+            ("desktop window under the menu bar is not native full-screen",
+             CGSize(width: 3360, height: 1860), [display], false),
+            ("full-screen window on secondary display is detected",
+             CGSize(width: 1440, height: 900), [display, CGSize(width: 1440, height: 900)], true),
+        ]
+        for (label, window, screens, want) in fullScreen {
+            expectEqual(AppActivation.windowCoversFullScreen(windowSize: window, screenSizes: screens), want, label)
+        }
         let fullScreenBehavior = MainWindowController.shellCollectionBehavior(
-            fromFullScreen: true,
-            existing: [.moveToActiveSpace, .fullScreenAuxiliary, .managed])
-        expect(!fullScreenBehavior.contains(.moveToActiveSpace)
-               && !fullScreenBehavior.contains(.fullScreenAuxiliary)
+            fromFullScreen: true, existing: [.moveToActiveSpace, .fullScreenAuxiliary, .managed])
+        expect(!fullScreenBehavior.contains(.moveToActiveSpace) && !fullScreenBehavior.contains(.fullScreenAuxiliary)
                && !fullScreenBehavior.contains(.canJoinAllSpaces),
                "opening Settings from a full-screen Space strips active-space flags so macOS moves to Desktop")
-        let desktopBehavior = MainWindowController.shellCollectionBehavior(
-            fromFullScreen: false,
-            existing: [.managed])
-        expect(desktopBehavior.contains(.moveToActiveSpace),
+        expect(MainWindowController.shellCollectionBehavior(fromFullScreen: false, existing: [.managed])
+                .contains(.moveToActiveSpace),
                "opening Settings from a Desktop Space keeps moveToActiveSpace")
+        // The minimized pill claims hits on HUDHostingView itself and serves
+        // its context menu inside the standby hit rect only.
+        let standbyHud = HUDPanel(pillEnabled: { false })
+        standbyHud.transition(to: .standby)
+        guard let hosting = standbyHud.contentViewForTesting else {
+            return expect(false, "HUDPanel exposes hosting content view")
+        }
+        let hitRect = HUDPanel.hitRect(for: .standby, edge: standbyHud.model.edge, context: nil)
+        let inside = NSPoint(x: hitRect.midX, y: hitRect.midY), outside = NSPoint(x: 2, y: 2)
+        expect(hosting.hitTest(inside) === hosting, "standby pill hitTest returns HUDHostingView directly")
+        expect(hosting.hitTest(outside) == nil, "transparent panel margin outside standby pill stays click-through")
+        func rightClickMenu(_ point: NSPoint) -> [String]? {
+            NSEvent.mouseEvent(
+                with: .rightMouseDown, location: point, modifierFlags: [], timestamp: 0, windowNumber: 0,
+                context: nil, eventNumber: 1, clickCount: 1, pressure: 1
+            ).flatMap { hosting.menu(for: $0) }?.items.map(\.title)
+        }
+        let titles = rightClickMenu(inside) ?? []
+        expect(["Start Dictation", "Open Velora", "Hide Pill"].allSatisfy { titles.contains($0) },
+               "standby pill context menu resolves inside hit rect")
+        expect(rightClickMenu(outside) == nil, "context menu stays nil outside the standby pill hit rect")
     }
 
     private static func testUpdateChecker() {
         // Embedded CLI metadata must not enable updates for a bare binary:
         // only an app bundle can be replaced by the installer.
         let isPackaged = Bundle.main.bundleURL.pathExtension == "app"
-        expect(
-            (UpdateChecker.currentVersion != nil) == isPackaged,
-            "only a packaged app participates in update checks")
-
-        expect(UpdateChecker.isNewer("0.8.0", than: "0.7.2"), "minor bump is newer")
-        expect(UpdateChecker.isNewer("0.10.0", than: "0.9.9"), "numeric not lexicographic")
-        expect(UpdateChecker.isNewer("1.0.0", than: "0.99.99"), "major bump is newer")
-        expect(!UpdateChecker.isNewer("0.7.2", than: "0.7.2"), "same version is not newer")
-        expect(!UpdateChecker.isNewer("0.7.1", than: "0.7.2"), "older is not newer")
-        expect(UpdateChecker.isNewer("0.7.2.1", than: "0.7.2"), "extra component is newer")
-        expect(!UpdateChecker.isNewer("0.7", than: "0.7.0"), "missing component counts as zero")
-        expect(UpdateChecker.isNewer("0.8.0-beta", than: "0.7.9"),
-               "junk suffix compares by numeric prefix")
-
-        let ok = """
-        {"tag_name": "v9.9.9", "html_url": "https://github.com/sushilk1991/velora/releases/tag/v9.9.9",
-         "body": "## Improvements\\n\\n- One-click updates\\n- Full release notes",
-         "published_at": "2026-07-30T01:02:03Z",
-         "assets": [
-           {"name": "Velora-9.9.9.zip", "size": 5,
-            "browser_download_url": "https://github.com/x/y/releases/download/v9.9.9/Velora-9.9.9.zip"},
-           {"name": "Other.dmg", "size": 7,
-            "browser_download_url": "https://github.com/x/y/releases/download/v9.9.9/Other.dmg"},
-           {"name": "Velora-9.9.9.dmg", "size": 42,
-            "browser_download_url": "https://github.com/x/y/releases/download/v9.9.9/Velora-9.9.9.dmg"}
-         ]}
-        """.data(using: .utf8)
-        let http = HTTPURLResponse(
-            url: URL(string: "https://api.github.com")!, statusCode: 200,
-            httpVersion: nil, headerFields: nil)
-        if case .updateAvailable(let update) = UpdateChecker.parse(
-            current: "0.7.2", data: ok, response: http, error: nil) {
+        expect((UpdateChecker.currentVersion != nil) == isPackaged, "only a packaged app participates in update checks")
+        let versions: [(String, String, Bool, String)] = [
+            ("0.8.0", "0.7.2", true, "minor bump is newer"),
+            ("0.10.0", "0.9.9", true, "numeric not lexicographic"),
+            ("1.0.0", "0.99.99", true, "major bump is newer"),
+            ("0.7.2", "0.7.2", false, "same version is not newer"),
+            ("0.7.1", "0.7.2", false, "older is not newer"),
+            ("0.7.2.1", "0.7.2", true, "extra component is newer"),
+            ("0.7", "0.7.0", false, "missing component counts as zero"),
+            ("0.8.0-beta", "0.7.9", true, "junk suffix compares by numeric prefix"),
+        ]
+        for (newer, older, want, label) in versions {
+            expectEqual(UpdateChecker.isNewer(newer, than: older), want, "isNewer(\(newer), \(older)): \(label)")
+        }
+        let official = "https://github.com/sushilk1991/velora/releases"
+        func asset(_ name: String, _ size: Int, url: String? = nil) -> [String: Any] {
+            ["name": name, "size": size, "browser_download_url": url ?? "https://github.com/x/y/releases/download/v1/\(name)"]
+        }
+        let ok = try! JSONSerialization.data(withJSONObject: [
+            "tag_name": "v9.9.9", "html_url": "\(official)/tag/v9.9.9", "published_at": "2026-07-30T01:02:03Z",
+            "body": "## Improvements\n\n- One-click updates\n- Full release notes",
+            "assets": [asset("Velora-9.9.9.zip", 5), asset("Other.dmg", 7), asset("Velora-9.9.9.dmg", 42)],
+        ])
+        func response(_ status: Int, url: String = "https://api.github.com",
+                      headers: [String: String]? = nil) -> HTTPURLResponse {
+            HTTPURLResponse(url: URL(string: url)!, statusCode: status, httpVersion: nil, headerFields: headers)!
+        }
+        func parse(_ current: String, _ data: Data?, _ http: HTTPURLResponse = response(200)) -> UpdateChecker.Outcome {
+            UpdateChecker.parse(current: current, data: data, response: http, error: nil)
+        }
+        func failure(_ outcome: UpdateChecker.Outcome) -> String? {
+            if case .failed(let reason) = outcome { return reason } else { return nil }
+        }
+        if case .updateAvailable(let update) = parse("0.7.2", ok) {
             expect(update.version == "9.9.9", "parses and strips the v prefix")
             expect(update.page.absoluteString.hasSuffix("v9.9.9"), "uses the release html_url")
-            expect(update.asset?.name == "Velora-9.9.9.dmg",
-                   "prefers the canonical versioned DMG over other assets")
+            expect(update.asset?.name == "Velora-9.9.9.dmg", "prefers the canonical versioned DMG over other assets")
             expect(update.asset?.size == 42, "carries the asset size")
-            expect(update.notes.contains("One-click updates"),
-                   "carries the complete GitHub release body")
+            expect(update.notes.contains("One-click updates"), "carries the complete GitHub release body")
             expect(update.publishedAt != nil, "parses the release publication date")
-        } else {
-            expect(false, "release feed with newer tag parses as updateAvailable")
-        }
-        let noAssets = """
-        {"tag_name": "v9.9.9", "html_url": "https://github.com/x/y/releases/tag/v9.9.9"}
-        """.data(using: .utf8)
-        if case .updateAvailable(let update) = UpdateChecker.parse(
-            current: "0.7.2", data: noAssets, response: http, error: nil) {
-            expect(update.asset == nil, "release without a DMG still surfaces, without an asset")
-            expect(update.notes == "No release notes were provided for this version.",
-                   "missing release notes get an honest fallback")
-        } else {
-            expect(false, "release without assets parses as updateAvailable")
-        }
-        expect(UpdateChecker.pickAsset(version: "1.0.0", assets: [
-            ["name": "Other.dmg", "size": 1,
-             "browser_download_url": "https://github.com/x/y/releases/download/v1/Other.dmg"]
-        ])?.name == "Other.dmg", "falls back to any DMG when the canonical name is absent")
-        expect(UpdateChecker.pickAsset(version: "1.0.0", assets: [
-            ["name": "Velora.zip", "size": 1,
-             "browser_download_url": "https://github.com/x/y/releases/download/v1/Velora.zip"]
-        ]) == nil, "non-DMG assets are never picked")
-        // Downloads are pinned to GitHub over HTTPS (the feed URL override is
-        // absent in selftest runs, so the pin is active).
-        expect(UpdateChecker.pickAsset(version: "1.0.0", assets: [
-            ["name": "Velora-1.0.0.dmg", "size": 1,
-             "browser_download_url": "https://evil.example.com/Velora-1.0.0.dmg"]
-        ]) == nil, "assets hosted off GitHub are rejected")
-        expect(UpdateChecker.pickAsset(version: "1.0.0", assets: [
-            ["name": "Velora-1.0.0.dmg", "size": 1,
-             "browser_download_url": "http://github.com/x/y/Velora-1.0.0.dmg"]
-        ]) == nil, "plain-HTTP assets are rejected")
-        expect(UpdateChecker.assetURLAllowed(
-            URL(string: "https://objects.githubusercontent.com/x")!),
-            "the release-asset CDN host is allowed")
-        let restoredAsset = UpdateChecker.restoredAsset(
-            name: "Velora-1.2.3.dmg",
-            rawURL:
-                "https://github.com/sushilk1991/velora/releases/download/v1.2.3/Velora-1.2.3.dmg",
-            size: 12_345)
-        expect(
-            restoredAsset?.name == "Velora-1.2.3.dmg"
-                && restoredAsset?.size == 12_345,
-            "validated cached DMG metadata restores the one-click update asset")
-        expect(
-            UpdateChecker.restoredAsset(
-                name: "Velora-1.2.3.dmg",
-                rawURL: "https://example.com/Velora-1.2.3.dmg",
-                size: 12_345) == nil,
-            "cached DMG metadata from an untrusted host is rejected")
-        let restoredState = UpdateChecker.restoredState(
-            currentVersion: "1.2.2",
-            version: "1.2.3",
-            rawPage:
-                "https://github.com/sushilk1991/velora/releases/tag/v1.2.3",
-            notes: "## Saved notes",
-            publishedAt: Date(timeIntervalSince1970: 10_000),
-            name: "Velora-1.2.3.dmg",
-            rawURL:
-                "https://github.com/sushilk1991/velora/releases/download/v1.2.3/Velora-1.2.3.dmg",
-            size: 12_345)
-        expect(
-            restoredState?.latest.notes == "## Saved notes"
-                && restoredState?.available?.asset?.size == 12_345,
-            "cache rehydration restores both changelog and actionable update state")
-        let currentCachedState = UpdateChecker.restoredState(
-            currentVersion: "1.2.3",
-            version: "1.2.3",
-            rawPage:
-                "https://github.com/sushilk1991/velora/releases/tag/v1.2.3",
-            notes: "Current notes",
-            publishedAt: nil,
-            name: "Velora-1.2.3.dmg",
-            rawURL:
-                "https://github.com/sushilk1991/velora/releases/download/v1.2.3/Velora-1.2.3.dmg",
-            size: 12_345)
-        expect(
-            currentCachedState?.latest.notes == "Current notes"
-                && currentCachedState?.available == nil,
-            "current-version cache restores changelog without a phantom update")
-        expect(
-            UpdateChecker.restoredState(
-                currentVersion: "1.2.4",
-                version: "1.2.3",
-                rawPage:
-                    "https://github.com/sushilk1991/velora/releases/tag/v1.2.3",
-                notes: "Old notes",
-                publishedAt: nil,
-                name: nil,
-                rawURL: nil,
-                size: 0) == nil,
-            "cache older than the running app is discarded")
-        expect(
-            UpdateChecker.restoredState(
-                currentVersion: "1.2.2",
-                version: "1.2.3",
-                rawPage: "https://example.com/releases/tag/v1.2.3",
-                notes: "Untrusted notes",
-                publishedAt: nil,
-                name: nil,
-                rawURL: nil,
-                size: 0) == nil,
-            "cache with an untrusted release page is discarded")
-        expect(
-            UpdateChecker.allowsPersistentState(feedOverridden: false)
-                && !UpdateChecker.allowsPersistentState(feedOverridden: true),
-            "a local update E2E feed cannot mutate persistent update preferences")
-        if case .upToDate(let release) = UpdateChecker.parse(
-            current: "9.9.9", data: ok, response: http, error: nil) {
-            expect(release.notes.contains("Full release notes"),
-                   "an up-to-date check still returns changelog content")
-            expect(
-                !UpdateChecker.Outcome.upToDate(release).shouldOpenUpdateWindow,
-                "an up-to-date manual check does not open the release-notes window")
-            expect(
-                !UpdateWindowController.shouldPresent(
-                    releaseVersion: release.version, currentVersion: "9.9.9"),
-                "the software-update controller rejects a current release")
-        } else {
-            expect(false, "same-version feed parses as upToDate")
-        }
-        if case .updateAvailable(let update) = UpdateChecker.parse(
-            current: "0.7.2", data: ok, response: http, error: nil) {
-            expect(
-                UpdateChecker.Outcome.updateAvailable(update).shouldOpenUpdateWindow,
-                "a newer release opens the actionable software-update window")
-            expect(
-                UpdateWindowController.shouldPresent(
-                    releaseVersion: update.version, currentVersion: "0.7.2"),
-                "the software-update controller accepts a newer release")
-
-            // Use the real bundle eligibility in the window model so a signed
-            // app offers Install Update without a preview overriding its gate.
+            expect(UpdateChecker.Outcome.updateAvailable(update).shouldOpenUpdateWindow,
+                   "a newer release opens the actionable software-update window")
+            expect(UpdateWindowController.shouldPresent(releaseVersion: update.version, currentVersion: "0.7.2"),
+                   "the software-update controller accepts a newer release")
+            // The real bundle gate: a signed app offers Install Update.
             if isPackaged {
                 let model = UpdateWindowModel()
                 model.present(update)
-                expect(
-                    model.primaryAction == .init(title: UpdateCopy.installTitle, disabled: false),
-                    "a packaged app offers Install Update for a newer release")
+                expect(model.primaryAction == .init(title: UpdateCopy.installTitle, disabled: false),
+                       "a packaged app offers Install Update for a newer release")
             }
-
-            expect(
-                SettingsModel.statusAfterSuccessfulUpdateCheck(
-                    availableUpdate: nil, currentVersion: "0.7.2")
+            expect(SettingsModel.statusAfterSuccessfulUpdateCheck(availableUpdate: nil, currentVersion: "0.7.2")
                     == "This is the latest version."
-                    && SettingsModel.statusAfterSuccessfulUpdateCheck(
-                        availableUpdate: update, currentVersion: "0.7.2")
-                        == "Velora 9.9.9 is available.",
-                "a later automatic discovery replaces a stale up-to-date status")
+                   && SettingsModel.statusAfterSuccessfulUpdateCheck(availableUpdate: update, currentVersion: "0.7.2")
+                    == "Velora 9.9.9 is available.",
+                   "a later automatic discovery replaces a stale up-to-date status")
+        } else { expect(false, "release feed with newer tag parses as updateAvailable") }
+        let noAssets = Data(#"{"tag_name": "v9.9.9", "html_url": "https://github.com/x/y/releases/tag/v9.9.9"}"#.utf8)
+        if case .updateAvailable(let update) = parse("0.7.2", noAssets) {
+            expect(update.asset == nil, "release without a DMG still surfaces, without an asset")
+            expect(update.notes == "No release notes were provided for this version.",
+                   "missing release notes get an honest fallback")
+        } else { expect(false, "release without assets parses as updateAvailable") }
+        // Downloads are pinned to GitHub over HTTPS (no feed override in selftest).
+        let assets: [([String: Any], String?, String)] = [
+            (asset("Other.dmg", 1), "Other.dmg", "falls back to any DMG when the canonical name is absent"),
+            (asset("Velora.zip", 1), nil, "non-DMG assets are never picked"),
+            (asset("Velora-1.0.0.dmg", 1, url: "https://evil.example.com/Velora-1.0.0.dmg"), nil,
+             "assets hosted off GitHub are rejected"),
+            (asset("Velora-1.0.0.dmg", 1, url: "http://github.com/x/y/Velora-1.0.0.dmg"), nil,
+             "plain-HTTP assets are rejected"),
+        ]
+        for (candidate, want, label) in assets {
+            expectEqual(UpdateChecker.pickAsset(version: "1.0.0", assets: [candidate])?.name, want, label)
         }
-        expect(
-            !UpdateChecker.Outcome.failed("offline").shouldOpenUpdateWindow,
-            "a failed update check stays on its initiating surface")
-        let rateLimitBody = """
-        {"message":"API rate limit exceeded"}
-        """.data(using: .utf8)!
-        let rateLimited = HTTPURLResponse(
-            url: URL(string: "https://api.github.com")!, statusCode: 403,
-            httpVersion: nil,
-            headerFields: [
-                "X-RateLimit-Remaining": "0",
-                "X-RateLimit-Reset": "1800000000",
-            ])!
-        expect(
-            UpdateChecker.isRateLimited(
-                response: rateLimited, data: rateLimitBody),
-            "an exhausted GitHub API allowance is recognized as rate limiting")
-        if case .failed(let reason) = UpdateChecker.parse(
-            current: "0.7.2", data: rateLimitBody,
-            response: rateLimited, error: nil) {
-            expect(
-                reason.contains("temporarily limited"),
-                "rate-limit failures explain the temporary condition")
-        } else {
-            expect(false, "a rate-limited feed never parses as an update")
+        expect(UpdateChecker.assetURLAllowed(URL(string: "https://objects.githubusercontent.com/x")!),
+               "the release-asset CDN host is allowed")
+        let dmgURL = "\(official)/download/v1.2.3/Velora-1.2.3.dmg"
+        let restoredAsset = UpdateChecker.restoredAsset(name: "Velora-1.2.3.dmg", rawURL: dmgURL, size: 12_345)
+        expect(restoredAsset?.name == "Velora-1.2.3.dmg" && restoredAsset?.size == 12_345,
+               "validated cached DMG metadata restores the one-click update asset")
+        expect(UpdateChecker.restoredAsset(
+            name: "Velora-1.2.3.dmg", rawURL: "https://example.com/Velora-1.2.3.dmg", size: 12_345) == nil,
+               "cached DMG metadata from an untrusted host is rejected")
+        func restore(_ current: String, page: String = "\(official)/tag/v1.2.3", notes: String = "## Saved notes")
+            -> (latest: UpdateChecker.Release, available: UpdateChecker.Release?)? {
+            UpdateChecker.restoredState(
+                currentVersion: current, version: "1.2.3", rawPage: page, notes: notes,
+                publishedAt: Date(timeIntervalSince1970: 10_000), name: "Velora-1.2.3.dmg", rawURL: dmgURL,
+                size: 12_345)
         }
-        let deterministicRateLimitMessage = UpdateChecker.rateLimitMessage(
-            response: rateLimited,
-            now: Date(timeIntervalSince1970: 1_700_000_000),
-            locale: Locale(identifier: "en_US_POSIX"),
-            timeZone: TimeZone(secondsFromGMT: 0)!)
-        expect(
-            deterministicRateLimitMessage.contains("Try again after"),
-            "a known reset timestamp produces an actionable retry time")
-        let ordinaryForbidden = HTTPURLResponse(
-            url: URL(string: "https://api.github.com")!, statusCode: 403,
-            httpVersion: nil, headerFields: nil)!
-        expect(
-            !UpdateChecker.isRateLimited(
-                response: ordinaryForbidden,
-                data: "{\"message\":\"Forbidden\"}".data(using: .utf8)),
-            "an unrelated GitHub 403 does not trigger the release-page fallback")
-        let tooManyRequests = HTTPURLResponse(
-            url: URL(string: "https://api.github.com")!, statusCode: 429,
-            httpVersion: nil, headerFields: nil)!
-        expect(
-            UpdateChecker.isRateLimited(
-                response: tooManyRequests, data: nil),
-            "HTTP 429 always triggers the public release-page fallback")
-        let unavailable = HTTPURLResponse(
-            url: URL(string: "https://api.github.com")!, statusCode: 503,
-            httpVersion: nil, headerFields: nil)!
-        if case .failed(let reason) = UpdateChecker.parse(
-            current: "0.7.2", data: nil,
-            response: unavailable, error: nil) {
-            expect(
-                reason.contains("HTTP 503"),
-                "non-rate-limit feed failures retain their exact HTTP status")
-        } else {
-            expect(false, "an unavailable feed never parses as an update")
-        }
-        let publicReleasePage = URL(
-            string: "https://github.com/sushilk1991/velora/releases/tag/v9.9.9")!
-        let publicReleaseResponse = HTTPURLResponse(
-            url: publicReleasePage, statusCode: 200,
-            httpVersion: nil, headerFields: nil)!
+        let restored = restore("1.2.2")
+        expect(restored?.latest.notes == "## Saved notes" && restored?.available?.asset?.size == 12_345,
+               "cache rehydration restores both changelog and actionable update state")
+        let restoredCurrent = restore("1.2.3", notes: "Current notes")
+        expect(restoredCurrent?.latest.notes == "Current notes" && restoredCurrent?.available == nil,
+               "current-version cache restores changelog without a phantom update")
+        expect(restore("1.2.4") == nil, "cache older than the running app is discarded")
+        expect(restore("1.2.2", page: "https://example.com/releases/tag/v1.2.3") == nil,
+               "cache with an untrusted release page is discarded")
+        expect(UpdateChecker.allowsPersistentState(feedOverridden: false)
+               && !UpdateChecker.allowsPersistentState(feedOverridden: true),
+               "a local update E2E feed cannot mutate persistent update preferences")
+        if case .upToDate(let release) = parse("9.9.9", ok) {
+            expect(release.notes.contains("Full release notes"), "an up-to-date check still returns changelog content")
+            expect(!UpdateChecker.Outcome.upToDate(release).shouldOpenUpdateWindow,
+                   "an up-to-date manual check does not open the release-notes window")
+            expect(!UpdateWindowController.shouldPresent(releaseVersion: release.version, currentVersion: "9.9.9"),
+                   "the software-update controller rejects a current release")
+        } else { expect(false, "same-version feed parses as upToDate") }
+        expect(!UpdateChecker.Outcome.failed("offline").shouldOpenUpdateWindow,
+               "a failed update check stays on its initiating surface")
+        let rateLimitBody = Data(#"{"message":"API rate limit exceeded"}"#.utf8)
+        let rateLimited = response(403, headers: ["X-RateLimit-Remaining": "0", "X-RateLimit-Reset": "1800000000"])
+        expect(UpdateChecker.isRateLimited(response: rateLimited, data: rateLimitBody),
+               "an exhausted GitHub API allowance is recognized as rate limiting")
+        expect(failure(parse("0.7.2", rateLimitBody, rateLimited))?.contains("temporarily limited") == true,
+               "a rate-limited feed fails and explains the temporary condition")
+        expect(UpdateChecker.rateLimitMessage(
+            response: rateLimited, now: Date(timeIntervalSince1970: 1_700_000_000),
+            locale: Locale(identifier: "en_US_POSIX"), timeZone: TimeZone(secondsFromGMT: 0)!
+        ).contains("Try again after"), "a known reset timestamp produces an actionable retry time")
+        expect(!UpdateChecker.isRateLimited(response: response(403), data: Data(#"{"message":"Forbidden"}"#.utf8)),
+               "an unrelated GitHub 403 does not trigger the release-page fallback")
+        expect(UpdateChecker.isRateLimited(response: response(429), data: nil),
+               "HTTP 429 always triggers the public release-page fallback")
+        expect(failure(parse("0.7.2", nil, response(503)))?.contains("HTTP 503") == true,
+               "an unavailable feed fails with its exact HTTP status")
+        let publicReleasePage = URL(string: "\(official)/tag/v9.9.9")!
+        let publicRelease = response(200, url: publicReleasePage.absoluteString)
         if case .updateAvailable(let fallback) = UpdateChecker.parsePublicReleasePage(
-            current: "0.10.30", response: publicReleaseResponse, error: nil) {
-            expect(
-                fallback.version == "9.9.9"
-                    && fallback.page == publicReleasePage
-                    && fallback.asset?.name == "Velora-9.9.9.dmg"
-                    && fallback.asset?.url.absoluteString
-                        == "https://github.com/sushilk1991/velora/releases/download/v9.9.9/Velora-9.9.9.dmg"
-                    && fallback.asset?.size == 0,
-                "the public redirect constructs the canonical official update asset")
-            expect(
-                fallback.asset.map { UpdateChecker.assetURLAllowed($0.url) } == true,
-                "the fallback asset still passes the installer's GitHub-host gate")
-        } else {
-            expect(false, "a newer public release redirect remains installable")
-        }
+            current: "0.10.30", response: publicRelease, error: nil) {
+            expect(fallback.version == "9.9.9" && fallback.page == publicReleasePage
+                   && fallback.asset?.name == "Velora-9.9.9.dmg"
+                   && fallback.asset?.url.absoluteString == "\(official)/download/v9.9.9/Velora-9.9.9.dmg"
+                   && fallback.asset?.size == 0,
+                   "the public redirect constructs the canonical official update asset")
+            expect(fallback.asset.map { UpdateChecker.assetURLAllowed($0.url) } == true,
+                   "the fallback asset still passes the installer's GitHub-host gate")
+        } else { expect(false, "a newer public release redirect remains installable") }
         if case .upToDate = UpdateChecker.parsePublicReleasePage(
-            current: "9.9.9", response: publicReleaseResponse, error: nil) {} else {
+            current: "9.9.9", response: publicRelease, error: nil) {} else {
             expect(false, "a current public release redirect reports up to date")
         }
-        let offSiteResponse = HTTPURLResponse(
-            url: URL(string: "https://example.com/releases/tag/v99.0.0")!,
-            statusCode: 200, httpVersion: nil, headerFields: nil)!
-        if case .failed = UpdateChecker.parsePublicReleasePage(
-            current: "0.7.2", response: offSiteResponse, error: nil) {} else {
-            expect(false, "an off-site fallback redirect is rejected")
+        let rejectedRedirects = [
+            ("https://example.com/releases/tag/v99.0.0", "an off-site fallback redirect is rejected"),
+            ("\(official)/latest", "the fallback requires an exact official release tag"),
+        ]
+        for (url, label) in rejectedRedirects {
+            expect(failure(UpdateChecker.parsePublicReleasePage(current: "0.7.2", response: response(200, url: url),
+                                                                error: nil)) != nil, label)
         }
-        let unredirectedResponse = HTTPURLResponse(
-            url: URL(string: "https://github.com/sushilk1991/velora/releases/latest")!,
-            statusCode: 200, httpVersion: nil, headerFields: nil)!
-        if case .failed = UpdateChecker.parsePublicReleasePage(
-            current: "0.7.2", response: unredirectedResponse, error: nil) {} else {
-            expect(false, "the fallback requires an exact official release tag")
+        expect(UpdateChecker.releaseTag(from: publicReleasePage) == "v9.9.9"
+               && UpdateChecker.releaseTag(from: URL(string: "\(official)/tag/v9.9.9%2Fevil")!) == nil,
+               "release tags are exact safe path components")
+        expect(failure(parse("0.7.2", Data("not json".utf8))) != nil, "garbage body parses as failed")
+        expect(UpdateChecker.releasePageAllowed(URL(string: "\(official)/tag/v1.2.3")!),
+               "the official Velora release page is allowed")
+        expect(!UpdateChecker.releasePageAllowed(URL(string: "https://example.com/fake-release")!),
+               "an off-site release page is never trusted by the update window")
+        let boundedNotes = UpdateChecker.boundedReleaseNotes(
+            String(repeating: "a", count: UpdateChecker.maximumReleaseNotesBytes + 100))
+        expect(boundedNotes.utf8.count <= UpdateChecker.maximumReleaseNotesBytes
+               && boundedNotes.contains("View the complete notes on GitHub"),
+               "oversized release notes are bounded with an honest GitHub fallback")
+        expect(!ReleaseNotesContentView.inertInlineMarkdown("[Install now](https://example.com/phishing)")
+                .runs.contains(where: { $0.link != nil }),
+               "release-note Markdown links render as inert labels")
+        let now = Date(timeIntervalSince1970: 10_000), soon = now.addingTimeInterval(60)
+        let prompts: [(String, String?, String?, Date, Bool, String)] = [
+            ("1.2.3", "1.2.3", nil, .distantPast, false, "skip silences the daily prompt for that exact version"),
+            ("1.2.4", "1.2.3", nil, .distantPast, true, "a newer release bypasses the previously skipped version"),
+            ("1.2.3", nil, "1.2.3", soon, false, "a version prompted within the last day stays quiet"),
+            ("1.2.4", nil, "1.2.3", soon, true, "a new release prompts regardless of an older version's stamp"),
+            ("1.2.3", nil, "1.2.3", now, true, "the daily prompt returns once its interval has passed"),
+        ]
+        for (version, skipped, prompted, until, want, label) in prompts {
+            expectEqual(UpdatePromptPolicy.shouldPrompt(
+                version: version, skippedVersion: skipped, promptedVersion: prompted,
+                promptedUntil: until, now: now), want, label)
         }
-        expect(
-            UpdateChecker.releaseTag(from: publicReleasePage) == "v9.9.9"
-                && UpdateChecker.releaseTag(from: URL(
-                    string: "https://github.com/sushilk1991/velora/releases/tag/v9.9.9%2Fevil")!) == nil,
-            "release tags are exact safe path components")
-        if case .failed = UpdateChecker.parse(
-            current: "0.7.2", data: "not json".data(using: .utf8),
-            response: http, error: nil) {} else {
-            expect(false, "garbage body parses as failed")
+        expect(!UpdatePromptPolicy.allowsAutomaticInstall(version: "1.2.3", skippedVersion: "1.2.3")
+               && UpdatePromptPolicy.allowsAutomaticInstall(version: "1.2.4", skippedVersion: "1.2.3")
+               && UpdatePromptPolicy.allowsAutomaticInstall(version: "1.2.3", skippedVersion: nil),
+               "only a skipped version is excluded from background staging and quit-time install")
+        func primaryAction(_ release: String, _ state: UpdateInstaller.State, intent: Bool)
+            -> UpdateWindowModel.PrimaryAction {
+            UpdateWindowModel.primaryAction(
+                releaseVersion: release, isUpdateAvailable: true, canInstallInPlace: true,
+                installerState: state, installsWhenReady: intent)
         }
-        expect(UpdateChecker.releasePageAllowed(
-            URL(string: "https://github.com/sushilk1991/velora/releases/tag/v1.2.3")!),
-            "the official Velora release page is allowed")
-        expect(!UpdateChecker.releasePageAllowed(
-            URL(string: "https://example.com/fake-release")!),
-            "an off-site release page is never trusted by the update window")
-        let oversizedNotes = String(
-            repeating: "a", count: UpdateChecker.maximumReleaseNotesBytes + 100)
-        let boundedNotes = UpdateChecker.boundedReleaseNotes(oversizedNotes)
-        expect(
-            boundedNotes.utf8.count <= UpdateChecker.maximumReleaseNotesBytes
-                && boundedNotes.contains("View the complete notes on GitHub"),
-            "oversized release notes are bounded with an honest GitHub fallback")
-        let inertLink = ReleaseNotesContentView.inertInlineMarkdown(
-            "[Install now](https://example.com/phishing)")
-        expect(
-            !inertLink.runs.contains(where: { $0.link != nil }),
-            "release-note Markdown links render as inert labels")
-
-        let now = Date(timeIntervalSince1970: 10_000)
-        expect(!UpdatePromptPolicy.shouldPrompt(
-            version: "1.2.3", skippedVersion: "1.2.3",
-            promptedVersion: nil, promptedUntil: .distantPast, now: now),
-            "skip silences the daily prompt for that exact version")
-        expect(UpdatePromptPolicy.shouldPrompt(
-            version: "1.2.4", skippedVersion: "1.2.3",
-            promptedVersion: nil, promptedUntil: .distantPast, now: now),
-            "a newer release bypasses the previously skipped version")
-        expect(!UpdatePromptPolicy.shouldPrompt(
-            version: "1.2.3", skippedVersion: nil,
-            promptedVersion: "1.2.3",
-            promptedUntil: now.addingTimeInterval(60), now: now),
-            "a version prompted within the last day stays quiet")
-        expect(UpdatePromptPolicy.shouldPrompt(
-            version: "1.2.4", skippedVersion: nil,
-            promptedVersion: "1.2.3",
-            promptedUntil: now.addingTimeInterval(60), now: now),
-            "a new release prompts regardless of an older version's stamp")
-        expect(UpdatePromptPolicy.shouldPrompt(
-            version: "1.2.3", skippedVersion: nil,
-            promptedVersion: "1.2.3", promptedUntil: now, now: now),
-            "the daily prompt returns once its interval has passed")
-        expect(
-            !UpdatePromptPolicy.allowsAutomaticInstall(
-                version: "1.2.3", skippedVersion: "1.2.3")
-                && UpdatePromptPolicy.allowsAutomaticInstall(
-                    version: "1.2.4", skippedVersion: "1.2.3")
-                && UpdatePromptPolicy.allowsAutomaticInstall(
-                    version: "1.2.3", skippedVersion: nil),
-            "only a skipped version is excluded from background staging and quit-time install")
-
-        let backgroundDownloadAction = UpdateWindowModel.primaryAction(
-            releaseVersion: "1.2.3", isUpdateAvailable: true,
-            canInstallInPlace: true,
-            installerState: .downloading(version: "1.2.3", progress: 0.4),
-            installsWhenReady: false)
-        expect(
-            backgroundDownloadAction
-                == .init(title: UpdateCopy.installTitle, disabled: false),
-            "an automatic download still accepts the user's one-click install intent")
-        let committedDownloadAction = UpdateWindowModel.primaryAction(
-            releaseVersion: "1.2.3", isUpdateAvailable: true,
-            canInstallInPlace: true,
-            installerState: .verifying(version: "1.2.3"),
-            installsWhenReady: true)
-        expect(
-            committedDownloadAction
-                == .init(title: UpdateCopy.installingTitle, disabled: true),
-            "an explicit install intent cannot be submitted twice while verification runs")
-        let stagedAction = UpdateWindowModel.primaryAction(
-            releaseVersion: "1.2.3", isUpdateAvailable: true,
-            canInstallInPlace: true,
-            installerState: .ready(version: "1.2.3"),
-            installsWhenReady: false)
-        expect(
-            stagedAction == .init(title: UpdateCopy.restartTitle, disabled: false),
-            "a staged update offers the same Restart to Update as the menubar")
-        let otherStagedAction = UpdateWindowModel.primaryAction(
-            releaseVersion: "1.2.4", isUpdateAvailable: true,
-            canInstallInPlace: true,
-            installerState: .ready(version: "1.2.3"),
-            installsWhenReady: false)
-        expect(
-            otherStagedAction == .init(title: UpdateCopy.installTitle, disabled: false),
-            "a staged older release does not pose as a restart into the newer one")
-        expect(
-            !UpdateWindowModel.installsWhenReady(
-                true, state: .ready(version: "1.2.3"), releaseVersion: "1.2.4")
-                && UpdateWindowModel.installsWhenReady(
-                    true, state: .ready(version: "1.2.3"), releaseVersion: "1.2.3")
-                && UpdateWindowModel.installsWhenReady(
-                    true, state: .installing, releaseVersion: "1.2.4")
-                && !UpdateWindowModel.installsWhenReady(
-                    false, state: .ready(version: "1.2.4"), releaseVersion: "1.2.4"),
-            "install intent is scoped to the release the window shows")
-        let waitingAction = UpdateWindowModel.primaryAction(
-            releaseVersion: "1.2.3", isUpdateAvailable: true,
-            canInstallInPlace: true,
-            installerState: .ready(version: "1.2.3"),
-            installsWhenReady: true)
-        expect(
-            waitingAction == .init(title: UpdateCopy.waitingTitle, disabled: true),
-            "a verified update shows that it is waiting for foreground work")
-        let differentDownloadAction = UpdateWindowModel.primaryAction(
-            releaseVersion: "1.2.4", isUpdateAvailable: true,
-            canInstallInPlace: true,
-            installerState: .downloading(version: "1.2.3", progress: 0.4),
-            installsWhenReady: false)
-        expect(
-            differentDownloadAction.disabled
-                && differentDownloadAction.title.contains("1.2.3"),
-            "a different in-flight release is identified instead of accepting a no-op install")
-        expect(
-            UpdateCopy.caption(
-                for: .ready(version: "1.2.3"), installsWhenReady: true)?
+        let install = UpdateWindowModel.PrimaryAction(title: UpdateCopy.installTitle, disabled: false)
+        let actions: [(String, UpdateInstaller.State, Bool, UpdateWindowModel.PrimaryAction, String)] = [
+            ("1.2.3", .downloading(version: "1.2.3", progress: 0.4), false, install,
+             "an automatic download still accepts the user's one-click install intent"),
+            ("1.2.3", .verifying(version: "1.2.3"), true, .init(title: UpdateCopy.installingTitle, disabled: true),
+             "an explicit install intent cannot be submitted twice while verification runs"),
+            ("1.2.3", .ready(version: "1.2.3"), false, .init(title: UpdateCopy.restartTitle, disabled: false),
+             "a staged update offers the same Restart to Update as the menubar"),
+            ("1.2.4", .ready(version: "1.2.3"), false, install,
+             "a staged older release does not pose as a restart into the newer one"),
+            ("1.2.3", .ready(version: "1.2.3"), true, .init(title: UpdateCopy.waitingTitle, disabled: true),
+             "a verified update shows that it is waiting for foreground work"),
+        ]
+        for (release, state, intent, want, label) in actions {
+            expectEqual(primaryAction(release, state, intent: intent), want, label)
+        }
+        let differentDownload = primaryAction("1.2.4", .downloading(version: "1.2.3", progress: 0.4), intent: false)
+        expect(differentDownload.disabled && differentDownload.title.contains("1.2.3"),
+               "a different in-flight release is identified instead of accepting a no-op install")
+        let intents: [(Bool, UpdateInstaller.State, String, Bool)] = [
+            (true, .ready(version: "1.2.3"), "1.2.4", false), (true, .ready(version: "1.2.3"), "1.2.3", true),
+            (true, .installing, "1.2.4", true), (false, .ready(version: "1.2.4"), "1.2.4", false),
+        ]
+        for (intent, state, release, want) in intents {
+            expectEqual(UpdateWindowModel.installsWhenReady(intent, state: state, releaseVersion: release), want,
+                        "install intent is scoped to the release the window shows: \(intent), \(state), \(release)")
+        }
+        expect(UpdateCopy.caption(for: .ready(version: "1.2.3"), installsWhenReady: true)?
                 .contains("current work") == true
-                && UpdateCopy.caption(for: .idle, installsWhenReady: false) == nil
-                && UpdateCopy.caption(
-                    for: .downloading(version: "1.2.3", progress: 0.42),
-                    installsWhenReady: false) == "Downloading Velora 1.2.3 (42%)",
-            "every surface reads installer state through one caption vocabulary")
-        expect(
-            UpdateWindowView.subtitle(current: "1.2.2", publishedAt: nil) == "You have 1.2.2"
-                && UpdateWindowView.subtitle(
-                    current: "1.2.2", publishedAt: Date(timeIntervalSince1970: 0))
-                    .hasPrefix("You have 1.2.2 · Released "),
-            "the update window subtitle drops the date when the feed carried none")
-        expect(UpdateRelaunchSafety.blockReason(
-            dictationBusy: false,
-            fileTranscriptionBusy: false,
-            meetingCaptureBusy: false) == nil,
-            "a one-click update may relaunch when foreground work is idle")
-        expect(UpdateRelaunchSafety.blockReason(
-            dictationBusy: true,
-            fileTranscriptionBusy: false,
-            meetingCaptureBusy: false)?.contains("dictation") == true,
-            "a one-click update waits for active dictation")
-        expect(UpdateRelaunchSafety.blockReason(
-            dictationBusy: false,
-            fileTranscriptionBusy: true,
-            meetingCaptureBusy: false)?.contains("audio-file") == true,
-            "a one-click update waits for active file transcription")
-        expect(UpdateRelaunchSafety.blockReason(
-            dictationBusy: false,
-            fileTranscriptionBusy: false,
-            meetingCaptureBusy: true)?.contains("meeting") == true,
-            "a one-click update waits for meeting capture or finalization")
-
+               && UpdateCopy.caption(for: .idle, installsWhenReady: false) == nil
+               && UpdateCopy.caption(for: .downloading(version: "1.2.3", progress: 0.42), installsWhenReady: false)
+                == "Downloading Velora 1.2.3 (42%)",
+               "every surface reads installer state through one caption vocabulary")
+        expect(UpdateWindowView.subtitle(current: "1.2.2", publishedAt: nil) == "You have 1.2.2"
+               && UpdateWindowView.subtitle(current: "1.2.2", publishedAt: Date(timeIntervalSince1970: 0))
+                .hasPrefix("You have 1.2.2 · Released "),
+               "the update window subtitle drops the date when the feed carried none")
+        let busyWork: [(Bool, Bool, Bool, String?, String)] = [
+            (false, false, false, nil, "a one-click update may relaunch when foreground work is idle"),
+            (true, false, false, "dictation", "a one-click update waits for active dictation"),
+            (false, true, false, "audio-file", "a one-click update waits for active file transcription"),
+            (false, false, true, "meeting", "a one-click update waits for meeting capture or finalization"),
+        ]
+        for (dictation, file, meeting, reason, label) in busyWork {
+            let blocked = UpdateRelaunchSafety.blockReason(
+                dictationBusy: dictation, fileTranscriptionBusy: file, meetingCaptureBusy: meeting)
+            expect(reason.map { blocked?.contains($0) == true } ?? (blocked == nil), label)
+        }
         testUpdateInstaller()
     }
 
     private static func testUpdateInstaller() {
         // hdiutil `attach -plist` output → first mount point.
-        let hdiutilPlist = """
-        <?xml version="1.0" encoding="UTF-8"?>
-        <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-        <plist version="1.0"><dict>
-          <key>system-entities</key>
-          <array>
-            <dict><key>content-hint</key><string>GUID_partition_scheme</string></dict>
-            <dict>
-              <key>content-hint</key><string>Apple_HFS</string>
-              <key>mount-point</key><string>/Volumes/Velora</string>
-            </dict>
-          </array>
-        </dict></plist>
-        """.data(using: .utf8)!
+        let hdiutilPlist = try! PropertyListSerialization.data(fromPropertyList: ["system-entities": [
+            ["content-hint": "GUID_partition_scheme"], ["content-hint": "Apple_HFS", "mount-point": "/Volumes/Velora"],
+        ]], format: .xml, options: 0)
         expect(UpdateInstaller.mountPoint(fromHdiutilPlist: hdiutilPlist) == "/Volumes/Velora",
                "extracts the mount point from hdiutil plist output")
         expect(UpdateInstaller.mountPoint(fromHdiutilPlist: Data("junk".utf8)) == nil,
                "garbage hdiutil output yields no mount point")
-
-        // The swap helper takes paths as positional arguments (no
-        // interpolation → no quoting bugs) and restores the old bundle when
-        // the swap fails.
+        // The swap helper takes paths as positional arguments (no quoting bugs) and restores the old bundle.
         let script = UpdateInstaller.helperScript
         expect(script.hasPrefix("#!/bin/sh"), "helper script is a shell script")
-        expect(script.contains("PID=\"$1\""), "helper takes the pid as an argument")
-        expect(script.contains("mv \"$OLD\" \"$TARGET\""),
-               "helper restores the previous app when the swap fails")
-        expect(script.contains("/usr/bin/open \"$TARGET\""),
-               "helper can relaunch the swapped-in app")
-        expect(script.contains("codesign --verify --deep --strict"),
-               "helper re-validates the signature of the bytes it installs")
-        expect(script.contains("CFBundleIdentifier"),
-               "helper re-validates the exact bundle identifier")
-        expect(script.contains("CFBundleShortVersionString"),
-               "helper re-validates the exact release version")
-        expect(script.contains("spctl --assess --type execute"),
-               "helper re-runs Gatekeeper on the exact bytes it installs")
-        expect(!script.contains("/Applications"),
-               "helper hard-codes no paths — everything arrives as arguments")
-
+        let helperNeedles = [
+            ("PID=\"$1\"", "helper takes the pid as an argument"),
+            ("mv \"$OLD\" \"$TARGET\"", "helper restores the previous app when the swap fails"),
+            ("/usr/bin/open \"$TARGET\"", "helper can relaunch the swapped-in app"),
+            ("codesign --verify --deep --strict", "helper re-validates the signature of the bytes it installs"),
+            ("CFBundleIdentifier", "helper re-validates the exact bundle identifier"),
+            ("CFBundleShortVersionString", "helper re-validates the exact release version"),
+            ("spctl --assess --type execute", "helper re-runs Gatekeeper on the exact bytes it installs"),
+        ]
+        for (needle, label) in helperNeedles { expect(script.contains(needle), label) }
+        expect(!script.contains("/Applications"), "helper hard-codes no paths — everything arrives as arguments")
         testHelperScriptDryRun(script)
-
-        // Exercise the eligibility branch for the artifact actually running
-        // the selftest: debug binaries cannot swap themselves, while the
-        // packaged app produced by make-app is writable and installable.
+        // Debug binaries cannot swap themselves; the packaged app is installable.
         if Bundle.main.bundleURL.pathExtension == "app" {
-            expect(UpdateInstaller.installBlocker() == nil,
-                   "a writable packaged app can install updates in place")
+            expect(UpdateInstaller.installBlocker() == nil, "a writable packaged app can install updates in place")
         } else {
-            expect(UpdateInstaller.installBlocker() != nil,
-                   "bare binaries are blocked from in-place installs")
+            expect(UpdateInstaller.installBlocker() != nil, "bare binaries are blocked from in-place installs")
         }
-
-        // The verify gate rejects an unsigned bundle outright.
-        let fake = FileManager.default.temporaryDirectory
-            .appendingPathComponent("velora-selftest-\(UUID().uuidString).app")
+        let fake = scratchDirectory("update").appendingPathComponent("Velora.app")
         try? FileManager.default.createDirectory(
             at: fake.appendingPathComponent("Contents"), withIntermediateDirectories: true)
-        defer { try? FileManager.default.removeItem(at: fake) }
         expect(UpdateInstaller.verifyStagedApp(at: fake, expectedVersion: "9.9.9") != nil,
                "an unsigned bundle never passes the verify gate")
     }
 
-    /// Actually executes the swap helper in a temp sandbox (both HIGH-severity
-    /// review findings lived in the helper's failure paths, so string checks
-    /// alone are not enough). The empty team argument skips the codesign
-    /// re-check — these are marker directories, not signed bundles. The dead
-    /// pid makes the wait loop exit immediately.
+    /// Runs the swap helper in a sandbox: its failure paths need execution, not string checks. The empty
+    /// team argument skips codesign (marker directories, not bundles); the dead pid skips the wait loop.
     private static func testHelperScriptDryRun(_ script: String) {
         let fm = FileManager.default
-        let sandbox = fm.temporaryDirectory
-            .appendingPathComponent("velora-helper-test-\(UUID().uuidString)")
-        defer { try? fm.removeItem(at: sandbox) }
+        let sandbox = scratchDirectory("helper")
         let scriptFile = sandbox.appendingPathComponent("install.sh")
         let log = sandbox.appendingPathComponent("log.txt")
         let target = sandbox.appendingPathComponent("target.app")
         let staged = sandbox.appendingPathComponent("staged.app")
-        let deadPID = "999999999"
-
-        func runHelper(stagedPath: String, pathPrefix: String? = nil) -> Int32 {
+        func runHelper(pathPrefix: String? = nil) -> Int32 {
             let proc = Process()
             proc.executableURL = URL(fileURLWithPath: "/bin/sh")
-            proc.arguments = [scriptFile.path, deadPID, stagedPath, target.path,
-                              "0", log.path, "", "", ""]
+            proc.arguments = [scriptFile.path, "999999999", staged.path, target.path, "0", log.path, "", "", ""]
             if let pathPrefix {
                 var environment = ProcessInfo.processInfo.environment
                 environment["PATH"] = pathPrefix + ":" + (environment["PATH"] ?? "/usr/bin:/bin")
@@ -1751,39 +1398,30 @@ enum Selftest {
         func marker(_ dir: URL) -> String? {
             try? String(contentsOf: dir.appendingPathComponent("marker"), encoding: .utf8)
         }
-
-        do {
-            try fm.createDirectory(at: sandbox, withIntermediateDirectories: true)
-            try script.write(to: scriptFile, atomically: true, encoding: .utf8)
+        func prepare(staged stagedMarker: String) throws {
             try fm.createDirectory(at: target, withIntermediateDirectories: true)
             try fm.createDirectory(at: staged, withIntermediateDirectories: true)
-            try "old".write(to: target.appendingPathComponent("marker"),
-                            atomically: true, encoding: .utf8)
-            try "new".write(to: staged.appendingPathComponent("marker"),
-                            atomically: true, encoding: .utf8)
-        } catch {
-            expect(false, "helper dry-run sandbox setup failed: \(error)")
-            return
+            try "old".write(to: target.appendingPathComponent("marker"), atomically: true, encoding: .utf8)
+            try stagedMarker.write(to: staged.appendingPathComponent("marker"), atomically: true, encoding: .utf8)
         }
-
-        expect(runHelper(stagedPath: staged.path) == 0, "helper swap succeeds")
+        do {
+            try script.write(to: scriptFile, atomically: true, encoding: .utf8)
+            try prepare(staged: "new")
+        } catch {
+            return expect(false, "helper dry-run sandbox setup failed: \(error)")
+        }
+        expect(runHelper() == 0, "helper swap succeeds")
         expect(marker(target) == "new", "helper installed the staged app")
         expect(!fm.fileExists(atPath: staged.path), "helper cleans up the staging copy")
-
-        // Real rollback path: first rename succeeds, installing the new app
-        // fails, and the third rename must put the old app back. A PATH-local
-        // mv shim deterministically fails only the second invocation.
+        // Real rollback path: first rename succeeds, installing the new app fails, and the third rename must
+        // put the old app back. A PATH-local mv shim deterministically fails only the second invocation.
         let shimDirectory = sandbox.appendingPathComponent("shim")
         let mvShim = shimDirectory.appendingPathComponent("mv")
         let mvCount = sandbox.appendingPathComponent("mv-count")
         do {
-            try fm.createDirectory(at: staged, withIntermediateDirectories: true)
-            try "newer".write(to: staged.appendingPathComponent("marker"),
-                              atomically: true, encoding: .utf8)
-            try "old".write(to: target.appendingPathComponent("marker"),
-                            atomically: true, encoding: .utf8)
+            try prepare(staged: "newer")
             try fm.createDirectory(at: shimDirectory, withIntermediateDirectories: true)
-            let shim = """
+            try """
             #!/bin/sh
             COUNT=0
             [ ! -f "\(mvCount.path)" ] || COUNT="$(cat "\(mvCount.path)")"
@@ -1791,19 +1429,14 @@ enum Selftest {
             echo "$COUNT" > "\(mvCount.path)"
             [ "$COUNT" -ne 2 ] || exit 1
             exec /bin/mv "$@"
-            """
-            try shim.write(to: mvShim, atomically: true, encoding: .utf8)
+            """.write(to: mvShim, atomically: true, encoding: .utf8)
             try fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: mvShim.path)
         } catch {
-            expect(false, "helper rollback sandbox setup failed: \(error)")
-            return
+            return expect(false, "helper rollback sandbox setup failed: \(error)")
         }
-        expect(runHelper(stagedPath: staged.path, pathPrefix: shimDirectory.path) != 0,
-               "helper reports a failed new-app rename")
-        expect(marker(target) == "old",
-               "helper restores the old app after the swap itself fails")
-        expect(marker(staged) == "newer",
-               "failed swap retains the downloaded update for diagnosis or retry")
+        expect(runHelper(pathPrefix: shimDirectory.path) != 0, "helper reports a failed new-app rename")
+        expect(marker(target) == "old", "helper restores the old app after the swap itself fails")
+        expect(marker(staged) == "newer", "failed swap retains the downloaded update for diagnosis or retry")
     }
 
     // MARK: - Portable settings
@@ -1819,1032 +1452,548 @@ enum Selftest {
         document.settings.engine.maximumRecordingSeconds = 420
         document.settings.engine.audioMaximumMegabytes = 8192
         document.settings.shortcuts.dictation = .fnGlobe
-
-        do {
-            let data = try SettingsDocumentCodec.encode(document)
-            let decoded = try SettingsDocumentCodec.decode(data)
-            expect(decoded == document, "settings document round-trips every typed field")
-
-            let root = try JSONSerialization.jsonObject(with: data) as? [String: Any]
-            let dictation = ((root?["settings"] as? [String: Any])?["dictation"] as? [String: Any])
-            expect(dictation?["typing_words_per_minute"] as? Int == 67,
-                   "settings JSON uses stable human-readable snake_case keys")
-
-            let portableData = try SettingsDocumentCodec.encode(document)
-            let portableRoot = try JSONSerialization.jsonObject(with: portableData) as? [String: Any]
-            let portable = try SettingsDocumentCodec.decode(portableData)
-            expect(portableRoot?["local"] == nil,
-                   "settings document never contains machine or security state")
-            expect(portable.settings == document.settings,
-                   "settings export preserves every portable preference")
-
-            var withHostileLocal = portableRoot ?? [:]
-            withHostileLocal["local"] = [
-                "local_agent_access": true,
-                "onboarding_complete": true,
-                "input_device_uid": "other-machine",
-            ]
-            let hostileData = try JSONSerialization.data(withJSONObject: withHostileLocal)
-            expect(try AppConfig.portableSettings(from: hostileData) == portable.settings,
-                   "settings import ignores injected machine and security state")
-
-            var withUnknownKey = portableRoot ?? [:]
-            withUnknownKey["future_metadata"] = ["safe_to_ignore": true]
-            let unknownData = try JSONSerialization.data(withJSONObject: withUnknownKey)
-            expect(try SettingsDocumentCodec.decode(unknownData).settings == portable.settings,
-                   "same-version settings ignore unknown future fields")
-
-            // Documents written before notes_prompt existed must keep
-            // decoding, and a 0.12.0 document carrying the short-lived
-            // end_action key must import with the key ignored.
-            var legacyMeetingsRoot = portableRoot ?? [:]
-            var legacySettings = legacyMeetingsRoot["settings"] as? [String: Any] ?? [:]
-            var legacyMeetings = legacySettings["meetings"] as? [String: Any] ?? [:]
-            legacyMeetings.removeValue(forKey: "notes_prompt")
-            legacyMeetings["end_action"] = "stop"
-            legacySettings["meetings"] = legacyMeetings
-            legacyMeetingsRoot["settings"] = legacySettings
-            let legacyMeetingsData = try JSONSerialization.data(withJSONObject: legacyMeetingsRoot)
-            let legacyDecoded = try SettingsDocumentCodec.decode(legacyMeetingsData)
-            expect(
-                legacyDecoded.settings.meetings.notesPrompt.isEmpty,
-                "pre-0.12 settings without the prompt key (or with the retired end_action key) decode cleanly")
-            let reEncoded = try SettingsDocumentCodec.encode(legacyDecoded)
-            let reEncodedMeetings = ((try JSONSerialization.jsonObject(with: reEncoded)
-                as? [String: Any])?["settings"] as? [String: Any])?["meetings"] as? [String: Any]
-            expect(reEncodedMeetings?["end_action"] == nil,
-                   "the retired end_action key is never written back out")
-
-            var version1Root = portableRoot ?? [:]
-            version1Root["version"] = 1
-            var version1Settings = version1Root["settings"] as? [String: Any] ?? [:]
-            var version1Engine = version1Settings["engine"] as? [String: Any] ?? [:]
-            version1Engine["maximum_recording_seconds"] =
-                SettingsDocument.Engine.legacyMaximumRecordingSeconds
-            version1Settings["engine"] = version1Engine
-            version1Root["settings"] = version1Settings
-            let version1Data = try JSONSerialization.data(withJSONObject: version1Root)
-            let upgraded = try SettingsDocumentCodec.decode(version1Data)
-            expect(
-                upgraded.version == SettingsDocument.currentVersion
-                    && upgraded.settings.engine.maximumRecordingSeconds
-                        == SettingsDocument.Engine.defaultMaximumRecordingSeconds,
-                "version 1 settings migrate the legacy five-minute cap to one hour")
-
-            version1Engine["maximum_recording_seconds"] = 720
-            version1Settings["engine"] = version1Engine
-            version1Root["settings"] = version1Settings
-            let customVersion1Data = try JSONSerialization.data(withJSONObject: version1Root)
-            expect(
-                try SettingsDocumentCodec.decode(customVersion1Data)
-                    .settings.engine.maximumRecordingSeconds == 720,
-                "version 1 settings migration preserves a custom recording cap")
-        } catch {
-            expect(false, "valid settings document threw: \(error)")
+        func settingsJSON(_ data: Data) throws -> [String: Any] {
+            try JSONSerialization.jsonObject(with: data) as? [String: Any] ?? [:]
         }
-
+        func settingsData(_ root: [String: Any]) throws -> Data { try JSONSerialization.data(withJSONObject: root) }
+        func section(_ root: [String: Any], _ name: String) -> [String: Any]? {
+            (root["settings"] as? [String: Any])?[name] as? [String: Any]
+        }
+        /// `root` with `settings[name]` edited.
+        func editing(_ root: [String: Any], _ name: String, _ edit: (inout [String: Any]) -> Void) -> [String: Any] {
+            var root = root, settings = root["settings"] as? [String: Any] ?? [:]
+            var value = settings[name] as? [String: Any] ?? [:]
+            edit(&value)
+            settings[name] = value
+            root["settings"] = settings
+            return root
+        }
+        func fileExists(_ url: URL) -> Bool { FileManager.default.fileExists(atPath: url.path) }
+        func expectThrows(_ want: SettingsDocumentError, _ label: String, _ body: () throws -> Void) {
+            do { try body(); expect(false, "\(label): nothing thrown") } catch {
+                expectEqual(error as? SettingsDocumentError, want, label)
+            }
+        }
+        let futureVersion = SettingsDocument.currentVersion + 1
         let futureRoot: [String: Any] = [
-            "format": SettingsDocument.formatIdentifier,
-            "version": SettingsDocument.currentVersion + 1,
-            "settings": [:],
+            "format": SettingsDocument.formatIdentifier, "version": futureVersion, "settings": [:],
         ]
-        do {
-            let data = try JSONSerialization.data(withJSONObject: futureRoot)
-            _ = try SettingsDocumentCodec.decode(data)
-            expect(false, "future settings version is rejected")
-        } catch let error as SettingsDocumentError {
-            expect(error == .unsupportedVersion(SettingsDocument.currentVersion + 1),
-                   "future settings version reports an actionable compatibility error")
-        } catch {
-            expect(false, "future settings version returned the wrong error")
-        }
-
-        var invalidVolume = document
-        invalidVolume.settings.general.soundVolume = 101
-        do {
-            _ = try SettingsDocumentCodec.decode(SettingsDocumentCodec.encode(invalidVolume))
-            expect(false, "out-of-range sound volume is rejected")
-        } catch {
-            expect(true, "out-of-range sound volume is rejected")
-        }
-
-        // Every imported numeric limit is bounded; one unbounded value
-        // rejects the whole document.
-        let unboundedLimits: [(String, (inout SettingsDocument) -> Void)] = [
-            ("typing speed", { $0.settings.dictation.typingWordsPerMinute = Int.max }),
-            ("recording duration", {
-                $0.settings.engine.maximumRecordingSeconds = .greatestFiniteMagnitude
-            }),
-            ("audio retention", { $0.settings.engine.audioRetentionDays = .greatestFiniteMagnitude }),
-            ("audio storage", {
-                $0.settings.engine.audioMaximumMegabytes = .greatestFiniteMagnitude
-            }),
-        ]
-        for (label, makeUnbounded) in unboundedLimits {
-            var invalid = document
-            makeUnbounded(&invalid)
-            let decoded = try? SettingsDocumentCodec.decode(SettingsDocumentCodec.encode(invalid))
-            expect(decoded == nil, "unbounded imported \(label) is rejected")
-        }
-
-        var invalidShortcuts = document
-        invalidShortcuts.settings.shortcuts.editSelection =
-            invalidShortcuts.settings.shortcuts.dictation
-        do {
-            _ = try SettingsDocumentCodec.decode(SettingsDocumentCodec.encode(invalidShortcuts))
-            expect(false, "conflicting imported shortcuts are rejected")
-        } catch {
-            expect(true, "conflicting imported shortcuts are rejected")
-        }
-
-        do {
-            _ = try SettingsDocumentCodec.decode(Data("{\"version\":1}".utf8))
-            expect(false, "non-Velora JSON is rejected")
-        } catch {
-            expect(true, "non-Velora JSON is rejected")
-        }
-
         // One-time UserDefaults migration keeps current user choices and adopts
         // the engine-selected cleanup model without touching the real domain.
-        let suite = scratchDomain("settings")
-        let legacy = UserDefaults(suiteName: suite)!
-        let transactionSuite = scratchDomain("settings-transaction")
-        let transactionDefaults = UserDefaults(suiteName: transactionSuite)!
-        let directory = FileManager.default.temporaryDirectory
-            .appendingPathComponent("velora-settings-migration-\(UUID().uuidString)")
-        let engineConfig = directory.appendingPathComponent("config.json")
-        defer {
-            removeScratchDomain(suite)
-            removeScratchDomain(transactionSuite)
-            try? FileManager.default.removeItem(at: directory)
+        let legacy = scratchDefaults("settings")
+        let transactionDefaults = scratchDefaults("settings-transaction")
+        func appConfig(_ settings: URL, _ engine: URL) -> AppConfig {
+            AppConfig(defaults: transactionDefaults, settingsFileURL: settings, engineConfigURL: engine,
+                      registerDefaults: false)
         }
-        legacy.set("dark", forKey: "velora.appearance")
-        legacy.set(Hotkey.f19.defaultsRepresentation, forKey: "velora.hotkey.v2")
-        legacy.set("hi", forKey: "velora.language")
-        legacy.set(true, forKey: "velora.localAgentAccess")
-        legacy.set("1.2.3", forKey: "velora.cachedReleaseVersion")
-        legacy.set(
-            "https://github.com/sushilk1991/velora/releases/tag/v1.2.3",
-            forKey: "velora.cachedReleasePage")
-        legacy.set("## Saved notes", forKey: "velora.cachedReleaseNotes")
-        legacy.set(10_000.0, forKey: "velora.cachedReleasePublishedAt")
-        legacy.set("Velora-1.2.3.dmg", forKey: "velora.cachedReleaseAssetName")
-        legacy.set(
-            "https://github.com/sushilk1991/velora/releases/download/v1.2.3/Velora-1.2.3.dmg",
-            forKey: "velora.cachedReleaseAssetURL")
-        legacy.set(12_345, forKey: "velora.cachedReleaseAssetSize")
+        let directory = scratchDirectory("settings-migration")
+        let engineConfig = directory.appendingPathComponent("config.json")
+        let official = "https://github.com/sushilk1991/velora/releases"
+        let legacyValues: [String: Any] = [
+            "velora.appearance": "dark", "velora.hotkey.v2": Hotkey.f19.defaultsRepresentation,
+            "velora.language": "hi", "velora.localAgentAccess": true,
+            "velora.cachedReleaseVersion": "1.2.3", "velora.cachedReleasePage": "\(official)/tag/v1.2.3",
+            "velora.cachedReleaseNotes": "## Saved notes", "velora.cachedReleasePublishedAt": 10_000.0,
+            "velora.cachedReleaseAssetName": "Velora-1.2.3.dmg",
+            "velora.cachedReleaseAssetURL": "\(official)/download/v1.2.3/Velora-1.2.3.dmg",
+            "velora.cachedReleaseAssetSize": 12_345,
+        ]
+        for (key, value) in legacyValues { legacy.set(value, forKey: key) }
         do {
-            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
-            try Data("{\"cleanup_model\":\"mlx-community/Test-Cleanup\",\"streaming_cleanup\":false,\"audio_max_mb\":2048}".utf8)
+            let encoded = try SettingsDocumentCodec.encode(document)
+            let root = try settingsJSON(encoded)
+            let portable = try SettingsDocumentCodec.decode(encoded)
+            expect(portable == document, "settings document round-trips every typed field")
+            expect(section(root, "dictation")?["typing_words_per_minute"] as? Int == 67,
+                   "settings JSON uses stable human-readable snake_case keys")
+            expect(root["local"] == nil, "settings document never contains machine or security state")
+            expect(portable.settings == document.settings, "settings export preserves every portable preference")
+            var hostile = root
+            hostile["local"] = [
+                "local_agent_access": true, "onboarding_complete": true, "input_device_uid": "other-machine",
+            ]
+            expect(try AppConfig.portableSettings(from: settingsData(hostile)) == portable.settings,
+                   "settings import ignores injected machine and security state")
+            var unknown = root
+            unknown["future_metadata"] = ["safe_to_ignore": true]
+            expect(try SettingsDocumentCodec.decode(settingsData(unknown)).settings == portable.settings,
+                   "same-version settings ignore unknown future fields")
+            // Documents written before notes_prompt existed must keep decoding,
+            // and a 0.12.0 document's short-lived end_action key is ignored.
+            let legacyMeetings = try SettingsDocumentCodec.decode(settingsData(editing(root, "meetings") {
+                $0.removeValue(forKey: "notes_prompt")
+                $0["end_action"] = "stop"
+            }))
+            expect(legacyMeetings.settings.meetings.notesPrompt.isEmpty,
+                   "pre-0.12 settings without the prompt key (or with the retired end_action key) decode cleanly")
+            let reEncoded = try settingsJSON(SettingsDocumentCodec.encode(legacyMeetings))
+            expect(section(reEncoded, "meetings")?["end_action"] == nil,
+                   "the retired end_action key is never written back out")
+            var version1 = editing(root, "engine") {
+                $0["maximum_recording_seconds"] = SettingsDocument.Engine.legacyMaximumRecordingSeconds
+            }
+            version1["version"] = 1
+            let upgraded = try SettingsDocumentCodec.decode(settingsData(version1))
+            expect(upgraded.version == SettingsDocument.currentVersion
+                   && upgraded.settings.engine.maximumRecordingSeconds
+                    == SettingsDocument.Engine.defaultMaximumRecordingSeconds,
+                   "version 1 settings migrate the legacy five-minute cap to one hour")
+            let customVersion1 = editing(version1, "engine") { $0["maximum_recording_seconds"] = 720 }
+            expect(try SettingsDocumentCodec.decode(settingsData(customVersion1))
+                    .settings.engine.maximumRecordingSeconds == 720,
+                   "version 1 settings migration preserves a custom recording cap")
+            expectThrows(.unsupportedVersion(futureVersion), "a future settings version is rejected as incompatible") {
+                _ = try SettingsDocumentCodec.decode(settingsData(futureRoot))
+            }
+            // Every imported limit is bounded; one invalid value rejects the whole document.
+            let invalid: [(String, (inout SettingsDocument) -> Void)] = [
+                ("out-of-range sound volume", { $0.settings.general.soundVolume = 101 }),
+                ("unbounded typing speed", { $0.settings.dictation.typingWordsPerMinute = Int.max }),
+                ("unbounded recording duration", {
+                    $0.settings.engine.maximumRecordingSeconds = .greatestFiniteMagnitude }),
+                ("unbounded audio retention", { $0.settings.engine.audioRetentionDays = .greatestFiniteMagnitude }),
+                ("unbounded audio storage", { $0.settings.engine.audioMaximumMegabytes = .greatestFiniteMagnitude }),
+                ("conflicting shortcuts", { $0.settings.shortcuts.editSelection = $0.settings.shortcuts.dictation }),
+            ]
+            for (label, corrupt) in invalid {
+                var bad = document
+                corrupt(&bad)
+                expect((try? SettingsDocumentCodec.decode(SettingsDocumentCodec.encode(bad))) == nil,
+                       "imported \(label) is rejected")
+            }
+            expect((try? SettingsDocumentCodec.decode(Data("{\"version\":1}".utf8))) == nil,
+                   "non-Velora JSON is rejected")
+            try Data(#"{"cleanup_model":"mlx-community/Test-Cleanup","streaming_cleanup":false,"audio_max_mb":2048}"#.utf8)
                 .write(to: engineConfig)
-            let migrated = AppConfig.migratedSettingsDocument(
-                defaults: legacy, engineConfigURL: engineConfig)
-            expect(migrated.settings.general.appearance == "dark"
-                   && migrated.settings.shortcuts.dictation == .f19
+            let migrated = AppConfig.migratedSettingsDocument(defaults: legacy, engineConfigURL: engineConfig)
+            expect(migrated.settings.general.appearance == "dark" && migrated.settings.shortcuts.dictation == .f19
                    && migrated.settings.dictation.language == "hi",
                    "settings migration preserves existing UserDefaults preferences")
-            expect(!migrated.settings.engine.streamingCleanup
-                   && migrated.settings.engine.audioMaximumMegabytes == 2048,
+            expect(!migrated.settings.engine.streamingCleanup && migrated.settings.engine.audioMaximumMegabytes == 2048,
                    "settings migration preserves advanced engine preferences")
-            expect(AppConfig.migratedLocalSettings(defaults: legacy).localAgentAccess,
-                   "settings migration keeps security gates local")
             let local = AppConfig.migratedLocalSettings(defaults: legacy)
-            expect(local.cachedReleaseVersion == "1.2.3"
-                   && local.cachedReleaseNotes == "## Saved notes"
-                   && local.cachedReleasePublishedAt == 10_000
-                   && local.cachedReleaseAssetName == "Velora-1.2.3.dmg"
+            expect(local.localAgentAccess, "settings migration keeps security gates local")
+            expect(local.cachedReleaseVersion == "1.2.3" && local.cachedReleaseNotes == "## Saved notes"
+                   && local.cachedReleasePublishedAt == 10_000 && local.cachedReleaseAssetName == "Velora-1.2.3.dmg"
                    && local.cachedReleaseAssetSize == 12_345,
                    "the machine-local changelog and DMG metadata survive relaunch")
-
-            let wireDirectory = directory.appendingPathComponent("wire-version-migration")
-            let wireSettings = wireDirectory.appendingPathComponent("settings.json")
-            let wireEngine = wireDirectory.appendingPathComponent("config.json")
-            try FileManager.default.createDirectory(
-                at: wireDirectory, withIntermediateDirectories: true)
-            var wireRoot = try JSONSerialization.jsonObject(
-                with: SettingsDocumentCodec.encode(document)) as? [String: Any] ?? [:]
-            wireRoot["version"] = 1
-            var wireSettingsRoot = wireRoot["settings"] as? [String: Any] ?? [:]
-            var wireEngineRoot = wireSettingsRoot["engine"] as? [String: Any] ?? [:]
-            wireEngineRoot["maximum_recording_seconds"] =
-                SettingsDocument.Engine.legacyMaximumRecordingSeconds
-            wireSettingsRoot["engine"] = wireEngineRoot
-            wireRoot["settings"] = wireSettingsRoot
-            try JSONSerialization.data(withJSONObject: wireRoot).write(to: wireSettings)
-            _ = AppConfig(
-                defaults: transactionDefaults,
-                settingsFileURL: wireSettings,
-                engineConfigURL: wireEngine,
-                registerDefaults: false)
-            let persistedWireData = try Data(contentsOf: wireSettings)
-            let persistedWireRoot = try JSONSerialization.jsonObject(
-                with: persistedWireData) as? [String: Any]
-            let persistedWire = try SettingsDocumentCodec.decode(persistedWireData)
-            expect(
-                persistedWireRoot?["version"] as? Int == SettingsDocument.currentVersion
-                    && persistedWire.settings.engine.maximumRecordingSeconds
-                        == SettingsDocument.Engine.defaultMaximumRecordingSeconds,
-                "AppConfig persists the version 1 recording-cap migration")
-
+            let wireSettings = scratchFile("settings-wire", "settings.json")
+            try settingsData(version1).write(to: wireSettings)
+            _ = appConfig(wireSettings, wireSettings.deletingLastPathComponent().appendingPathComponent("config.json"))
+            let persistedWire = try Data(contentsOf: wireSettings)
+            let persistedVersion = try settingsJSON(persistedWire)["version"] as? Int
+            let persistedCap = try SettingsDocumentCodec.decode(persistedWire).settings.engine.maximumRecordingSeconds
+            expect(persistedVersion == SettingsDocument.currentVersion
+                   && persistedCap == SettingsDocument.Engine.defaultMaximumRecordingSeconds,
+                   "AppConfig persists the version 1 recording-cap migration")
             legacy.set(Hotkey.optionShiftE.defaultsRepresentation, forKey: "velora.hotkey.v2")
             legacy.removeObject(forKey: "velora.editHotkey.v1")
-            let collisionSafe = AppConfig.migratedSettingsDocument(
-                defaults: legacy, engineConfigURL: engineConfig)
-            expect(collisionSafe.settings.shortcuts.dictation == .optionShiftE
-                   && collisionSafe.settings.shortcuts.editSelection == .rightOption,
+            let collisionSafe = AppConfig.migratedSettingsDocument(defaults: legacy, engineConfigURL: engineConfig)
+                .settings.shortcuts
+            expect(collisionSafe.dictation == .optionShiftE && collisionSafe.editSelection == .rightOption,
                    "shortcut migration chooses a distinct fallback when dictation uses the edit default")
-            legacy.set(
-                Hotkey.controlShiftS.defaultsRepresentation,
-                forKey: "velora.hotkey.v2")
-            legacy.set(
-                Hotkey.controlShiftG.defaultsRepresentation,
-                forKey: "velora.editHotkey.v1")
-            let doubleCollisionSafe = AppConfig.migratedSettingsDocument(
-                defaults: legacy, engineConfigURL: engineConfig)
-            let migratedBindings = [
-                doubleCollisionSafe.settings.shortcuts.dictation,
-                doubleCollisionSafe.settings.shortcuts.editSelection,
-                doubleCollisionSafe.settings.shortcuts.streamTyping,
-                doubleCollisionSafe.settings.shortcuts.proofreadSelection,
-                doubleCollisionSafe.settings.shortcuts.action,
+            legacy.set(Hotkey.controlShiftS.defaultsRepresentation, forKey: "velora.hotkey.v2")
+            legacy.set(Hotkey.controlShiftG.defaultsRepresentation, forKey: "velora.editHotkey.v1")
+            let doubled = AppConfig.migratedSettingsDocument(defaults: legacy, engineConfigURL: engineConfig)
+                .settings.shortcuts
+            let bindings = [
+                doubled.dictation, doubled.editSelection, doubled.streamTyping, doubled.proofreadSelection, doubled.action,
             ]
-            let bindingsAreDistinct = migratedBindings.enumerated().allSatisfy {
-                index, binding in
-                !migratedBindings[(index + 1)...].contains(binding)
-            }
-            expect(bindingsAreDistinct,
+            expect(bindings.indices.allSatisfy { !bindings[($0 + 1)...].contains(bindings[$0]) },
                    "legacy migration keeps Stream and Proofread defaults distinct")
-            legacy.set(Hotkey.f19.defaultsRepresentation, forKey: "velora.hotkey.v2")
-
-            // Drive the real import transaction against isolated files. A
-            // directory at the engine config path forces projection failure;
-            // the typed settings file must return to its exact prior value.
-            let rollbackDirectory = directory.appendingPathComponent("rollback")
-            let rollbackSettings = rollbackDirectory.appendingPathComponent("settings.json")
-            let blockedEngineConfig = rollbackDirectory.appendingPathComponent("blocked-config")
-            let rollbackConfig = AppConfig(
-                defaults: transactionDefaults,
-                settingsFileURL: rollbackSettings,
-                engineConfigURL: blockedEngineConfig,
-                registerDefaults: false)
+            // Drive the real import transaction against isolated files. A directory at the engine config path
+            // forces projection failure; the typed settings file must return to its exact prior value.
+            let rollbackSettings = directory.appendingPathComponent("rollback/settings.json")
+            let blockedEngine = directory.appendingPathComponent("rollback/blocked-config")
+            let rollbackConfig = appConfig(rollbackSettings, blockedEngine)
             let previous = try SettingsDocumentCodec.decode(Data(contentsOf: rollbackSettings))
-            var previousRoot = try JSONSerialization.jsonObject(
-                with: Data(contentsOf: rollbackSettings)) as? [String: Any] ?? [:]
+            var previousRoot = try settingsJSON(Data(contentsOf: rollbackSettings))
             previousRoot["future_metadata"] = ["keep": true]
-            let previousRawData = try JSONSerialization.data(withJSONObject: previousRoot)
-            try previousRawData.write(to: rollbackSettings)
+            let previousRaw = try settingsData(previousRoot)
+            try previousRaw.write(to: rollbackSettings)
             var imported = previous.settings
             imported.general.appearance = "dark"
-            try FileManager.default.createDirectory(
-                at: blockedEngineConfig, withIntermediateDirectories: true)
-            do {
+            try FileManager.default.createDirectory(at: blockedEngine, withIntermediateDirectories: true)
+            expectThrows(.engineProjectionFailed, "settings import reports engine projection failure") {
                 try rollbackConfig.applyPortableSettings(imported)
-                expect(false, "settings import reports engine projection failure")
-            } catch let error as SettingsDocumentError {
-                expect(error == .engineProjectionFailed,
-                       "settings import reports engine projection failure")
-            } catch {
-                expect(false, "settings import returned the wrong projection error")
             }
-            let restored = try SettingsDocumentCodec.decode(Data(contentsOf: rollbackSettings))
-            expect(restored == previous,
+            expect(try SettingsDocumentCodec.decode(Data(contentsOf: rollbackSettings)) == previous,
                    "settings import restores the full previous document when engine projection fails")
-            expect(try Data(contentsOf: rollbackSettings) == previousRawData,
+            expect(try Data(contentsOf: rollbackSettings) == previousRaw,
                    "settings rollback preserves unknown fields byte-for-byte")
-            let rollbackRecovery = rollbackSettings.deletingPathExtension()
-                .appendingPathExtension("import-backup.json")
-            expect(!FileManager.default.fileExists(atPath: rollbackRecovery.path),
+            expect(!fileExists(rollbackSettings.deletingPathExtension().appendingPathExtension("import-backup.json")),
                    "successful rollback removes its temporary recovery copy")
-
             let malformedEngine = directory.appendingPathComponent("malformed-config.json")
-            let malformedData = Data("not-json".utf8)
-            try malformedData.write(to: malformedEngine)
+            try Data("not-json".utf8).write(to: malformedEngine)
             expect(!AppConfig.applyManualDictionary(
                 .init(vocabulary: ["Velora"], replacements: [:]), at: malformedEngine),
                 "engine projection fails closed on malformed config")
-            expect(try Data(contentsOf: malformedEngine) == malformedData,
+            expect(try Data(contentsOf: malformedEngine) == Data("not-json".utf8),
                    "engine projection preserves malformed config for recovery")
-
             transactionDefaults.set(true, forKey: "velora.localAgentAccess")
-            let successDirectory = directory.appendingPathComponent("successful-import")
+            let successDirectory = scratchDirectory("settings-import")
             let successSettings = successDirectory.appendingPathComponent("settings.json")
             let successEngine = successDirectory.appendingPathComponent("config.json")
-            try FileManager.default.createDirectory(
-                at: successDirectory, withIntermediateDirectories: true)
-            try Data("{\"cleanup_model\":\"ram/model\",\"future_key\":true}".utf8)
-                .write(to: successEngine)
-            let successConfig = AppConfig(
-                defaults: transactionDefaults,
-                settingsFileURL: successSettings,
-                engineConfigURL: successEngine,
-                registerDefaults: false)
-            var successfulImport = try AppConfig.portableSettings(
-                from: successConfig.exportSettingsData())
+            try Data(#"{"cleanup_model":"ram/model","future_key":true}"#.utf8).write(to: successEngine)
+            let successConfig = appConfig(successSettings, successEngine)
+            var successfulImport = try AppConfig.portableSettings(from: successConfig.exportSettingsData())
             successfulImport.general.appearance = "dark"
             successfulImport.dictation.language = "hi"
             successfulImport.engine.maximumRecordingSeconds = 720
             try successConfig.applyPortableSettings(successfulImport)
-            let committed = try SettingsDocumentCodec.decode(Data(contentsOf: successSettings))
-            let projected = try JSONSerialization.jsonObject(
-                with: Data(contentsOf: successEngine)) as? [String: Any]
-            expect(committed.settings == successfulImport,
+            let projected = try settingsJSON(Data(contentsOf: successEngine))
+            expect(try SettingsDocumentCodec.decode(Data(contentsOf: successSettings)).settings == successfulImport,
                    "settings import commits the complete validated document")
             let settingsMode = (try FileManager.default.attributesOfItem(
                 atPath: successSettings.path)[.posixPermissions] as? NSNumber)?.intValue
-            expect(settingsMode == 0o600,
-                   "settings import keeps the canonical file owner-only")
-            expect(successConfig.localAgentAccess,
-                   "successful settings import preserves machine-local security state")
-            expect(projected?["language"] as? String == "hi"
-                   && (projected?["max_recording_s"] as? NSNumber)?.doubleValue == 720,
+            expect(settingsMode == 0o600, "settings import keeps the canonical file owner-only")
+            expect(successConfig.localAgentAccess, "successful settings import preserves machine-local security state")
+            expect(projected["language"] as? String == "hi"
+                   && (projected["max_recording_s"] as? NSNumber)?.doubleValue == 720,
                    "settings import projects engine-facing preferences")
-            expect(projected?["cleanup_model"] as? String == "ram/model"
-                   && projected?["future_key"] as? Bool == true,
+            expect(projected["cleanup_model"] as? String == "ram/model" && projected["future_key"] as? Bool == true,
                    "settings import preserves cleanup selection and unknown engine keys")
-            let durableBackup = successSettings.deletingPathExtension()
-                .appendingPathExtension("backup.json")
-            expect(FileManager.default.fileExists(atPath: durableBackup.path),
+            expect(fileExists(successSettings.deletingPathExtension().appendingPathExtension("backup.json")),
                    "portable settings keep a last-known-good recovery copy")
             try FileManager.default.removeItem(at: successSettings)
-            let missingRecovery = AppConfig(
-                defaults: transactionDefaults,
-                settingsFileURL: successSettings,
-                engineConfigURL: successEngine,
-                registerDefaults: false)
             expect(try AppConfig.portableSettings(
-                from: missingRecovery.exportSettingsData()) == successfulImport,
+                from: appConfig(successSettings, successEngine).exportSettingsData()) == successfulImport,
                 "a missing settings.json recovers without remigrating stale UserDefaults")
             try Data("not-json".utf8).write(to: successSettings)
-            let corruptRecovery = AppConfig(
-                defaults: transactionDefaults,
-                settingsFileURL: successSettings,
-                engineConfigURL: successEngine,
-                registerDefaults: false)
             expect(try AppConfig.portableSettings(
-                from: corruptRecovery.exportSettingsData()) == successfulImport,
+                from: appConfig(successSettings, successEngine).exportSettingsData()) == successfulImport,
                 "a corrupt settings.json recovers from the last-known-good copy")
-            let successRecovery = successSettings.deletingPathExtension()
-                .appendingPathExtension("import-backup.json")
-            expect(!FileManager.default.fileExists(atPath: successRecovery.path),
+            expect(!fileExists(successSettings.deletingPathExtension().appendingPathExtension("import-backup.json")),
                    "successful settings import removes its temporary recovery copy")
-
-            let newerDirectory = directory.appendingPathComponent("newer-version")
-            let newerSettings = newerDirectory.appendingPathComponent("settings.json")
-            try FileManager.default.createDirectory(
-                at: newerDirectory, withIntermediateDirectories: true)
-            let newerData = try JSONSerialization.data(withJSONObject: futureRoot)
+            let newerSettings = scratchFile("settings-newer", "settings.json")
+            let newerData = try settingsData(futureRoot)
             try newerData.write(to: newerSettings)
-            let newerConfig = AppConfig(
-                defaults: transactionDefaults,
-                settingsFileURL: newerSettings,
-                engineConfigURL: newerDirectory.appendingPathComponent("config.json"),
-                registerDefaults: false)
+            let newerConfig = appConfig(
+                newerSettings, newerSettings.deletingLastPathComponent().appendingPathComponent("config.json"))
             newerConfig.appearance = "dark"
             expect(try Data(contentsOf: newerSettings) == newerData,
                    "a downgraded app never overwrites a newer settings document")
-            do {
+            expectThrows(.unsupportedVersion(futureVersion), "a downgraded app refuses to import over newer settings") {
                 try newerConfig.applyPortableSettings(.defaults)
-                expect(false, "a downgraded app refuses to import over newer settings")
-            } catch let error as SettingsDocumentError {
-                expect(error == .unsupportedVersion(SettingsDocument.currentVersion + 1),
-                       "a downgraded app refuses to import over newer settings")
-            } catch {
-                expect(false, "newer settings import refusal returned the wrong error")
             }
             expect(try Data(contentsOf: newerSettings) == newerData,
                    "refused import leaves the newer settings document byte-for-byte intact")
-
         } catch {
-            expect(false, "settings migration fixture failed: \(error)")
+            expect(false, "settings document fixture threw: \(error)")
         }
     }
 
     // MARK: - Bundle identifier migration
 
     private static func testPreferencesDomainMigration() {
-        let sourceDomain = scratchDomain("legacy")
-        let destinationDomain = scratchDomain("current")
-        let coordinatorDomain = scratchDomain("coordinator")
+        let sourceDomain = scratchDomain("legacy"), destinationDomain = scratchDomain("current")
         let source = UserDefaults(suiteName: sourceDomain)!
         let destination = UserDefaults(suiteName: destinationDomain)!
-        let coordinator = UserDefaults(suiteName: coordinatorDomain)!
-        defer {
-            removeScratchDomain(sourceDomain)
-            removeScratchDomain(destinationDomain)
-            removeScratchDomain(coordinatorDomain)
+        let coordinator = scratchDefaults("coordinator")
+        func migrate() -> Int {
+            PreferencesDomainMigration.run(
+                sourceDomain: sourceDomain, destinationDomain: destinationDomain, destination: coordinator)
         }
-
         source.set(true, forKey: "velora.onboardingComplete")
         source.set("legacy-device", forKey: "velora.dictionary.deviceID")
         source.set("must-not-migrate", forKey: "unrelated.setting")
         destination.set("current-device", forKey: "velora.dictionary.deviceID")
-
-        let copied = PreferencesDomainMigration.run(
-            sourceDomain: sourceDomain,
-            destinationDomain: destinationDomain,
-            destination: coordinator)
-        expect(copied == 1, "bundle migration copies only missing Velora preferences")
-        expect(destination.bool(forKey: "velora.onboardingComplete"),
-               "bundle migration preserves onboarding completion")
+        expect(migrate() == 1, "bundle migration copies only missing Velora preferences")
+        expect(destination.bool(forKey: "velora.onboardingComplete"), "bundle migration preserves onboarding completion")
         expect(destination.string(forKey: "velora.dictionary.deviceID") == "current-device",
                "bundle migration never overwrites current-domain preferences")
         expect(destination.object(forKey: "unrelated.setting") == nil,
                "bundle migration ignores keys outside the Velora namespace")
-
         source.set("late-change", forKey: "velora.hotkeyMode")
-        expect(PreferencesDomainMigration.run(
-            sourceDomain: sourceDomain,
-            destinationDomain: destinationDomain,
-            destination: coordinator) == 0,
-               "bundle migration runs only once")
+        expect(migrate() == 0, "bundle migration runs only once")
         expect(destination.string(forKey: "velora.hotkeyMode") == nil,
                "a completed migration does not replay stale legacy settings")
     }
 
     private static func testKeyboardShortcutMapping() {
-        let vKey = Hotkey.keyCode(for: "v")
-        expect(vKey != nil, "active keyboard layout resolves the Paste shortcut")
-        if let vKey {
-            expect(
-                Hotkey.keyName(for: Int64(vKey)) == "V",
-                "Paste uses the semantic V key in the active keyboard layout")
-        }
-
-        let zKey = Hotkey.keyCode(for: "z")
-        expect(zKey != nil, "active keyboard layout resolves the Undo shortcut")
-        if let zKey {
-            expect(
-                Hotkey.keyName(for: Int64(zKey)) == "Z",
-                "Undo uses the semantic Z key in the active keyboard layout")
+        let shortcuts: [(Character, String, String)] = [("v", "V", "Paste"), ("z", "Z", "Undo")]
+        for (character, key, action) in shortcuts {
+            let code = Hotkey.keyCode(for: character)
+            expect(code != nil, "active keyboard layout resolves the \(action) shortcut")
+            expect(code.map { Hotkey.keyName(for: Int64($0)) } == key,
+                   "\(action) uses the semantic \(key) key in the active keyboard layout")
         }
     }
 
     private static func testSafeVoiceEditSelection() {
-        expect(
-            LateFinalPolicy.errorCancelsSession(
-                "edit-session",
-                editInstructionSession: "edit-session",
-                externalRequestSession: nil,
-                actionInstructionSession: nil),
-            "an errored edit session rejects its late instruction final")
-        expect(
-            LateFinalPolicy.errorCancelsSession(
-                "external-session",
-                editInstructionSession: nil,
-                externalRequestSession: "external-session",
-                actionInstructionSession: nil),
-            "an errored external session rejects its late API final")
-        expect(
-            LateFinalPolicy.errorCancelsSession(
-                "action-session",
-                editInstructionSession: nil,
-                externalRequestSession: nil,
-                actionInstructionSession: "action-session"),
-            "an errored Action capture rejects a late command final")
-        expect(
-            !LateFinalPolicy.errorCancelsSession(
-                "normal-session",
-                editInstructionSession: nil,
-                externalRequestSession: nil,
-                actionInstructionSession: nil),
-            "normal dictation retains its bounded late-final recovery")
-        expect(
-            VoiceCommand.parse(text: "", raw: "scratch that") == .undoLastInsertion
-                && !LateFinalPolicy.commandMayExecute(
-                    allowAutomaticInsertion: false),
-            "a cleanup-empty late voice command is recognized but never executed")
-        expect(
-            LateFinalPolicy.preserveDuringEdit(
-                finalSession: "late-session",
-                hasPendingEdit: true,
-                protectedSession: nil),
-            "a late dictation final is history-only while a selection edit owns the target")
-        expect(
-            LateFinalPolicy.preserveDuringEdit(
-                finalSession: "late-session",
-                hasPendingEdit: false,
-                protectedSession: "late-session"),
-            "a direct edit keeps its late-final fence after the model reply")
-        expect(
-            !LateFinalPolicy.preserveDuringEdit(
-                finalSession: "ordinary-session",
-                hasPendingEdit: false,
-                protectedSession: "different-session"),
-            "ordinary late-final delivery remains unchanged outside a selection edit")
-        expect(
-            ErrorRetryIntent.resolve(
-                explicit: nil,
-                failedSession: "edit-session",
-                editInstructionSession: "edit-session") == .voiceEdit,
-            "an edit capture error keeps Retry routed through Voice Edit")
-        expect(
-            ErrorRetryIntent.resolve(
-                explicit: .voiceEdit,
-                failedSession: "already-consumed-session",
-                editInstructionSession: nil) == .voiceEdit,
-            "an empty instruction or edit-engine failure keeps explicit edit intent")
-        expect(
-            ErrorRetryIntent.resolve(
-                explicit: nil,
-                failedSession: "normal-session",
-                editInstructionSession: nil) == .dictation,
-            "a normal dictation error retains normal Retry behavior")
-        var retryRoute = ""
-        ErrorRetryIntent.voiceEdit.perform(
-            dictation: { retryRoute = "dictation" },
-            voiceEdit: { retryRoute = "edit" },
-            proofread: { retryRoute = "proofread" })
-        expect(
-            retryRoute == "edit",
-            "Voice Edit Retry executes the edit route, never ordinary dictation")
-        ErrorRetryIntent.dictation.perform(
-            dictation: { retryRoute = "dictation" },
-            voiceEdit: { retryRoute = "edit" },
-            proofread: { retryRoute = "proofread" })
-        expect(
-            retryRoute == "dictation",
-            "normal Retry still executes the ordinary dictation route")
-        ErrorRetryIntent.proofread.perform(
-            dictation: { retryRoute = "dictation" },
-            voiceEdit: { retryRoute = "edit" },
-            proofread: { retryRoute = "proofread" })
-        expect(
-            retryRoute == "proofread",
-            "Proofread Retry never starts the microphone")
-
+        let lateErrors: [(String?, String?, String?, Bool, String)] = [
+            ("s", nil, nil, true, "an errored edit session rejects its late instruction final"),
+            (nil, "s", nil, true, "an errored external session rejects its late API final"),
+            (nil, nil, "s", true, "an errored Action capture rejects a late command final"),
+            (nil, nil, nil, false, "normal dictation retains its bounded late-final recovery"),
+        ]
+        for (edit, external, action, want, label) in lateErrors {
+            expectEqual(LateFinalPolicy.errorCancelsSession(
+                "s", editInstructionSession: edit, externalRequestSession: external,
+                actionInstructionSession: action), want, label)
+        }
+        expect(VoiceCommand.parse(text: "", raw: "scratch that") == .undoLastInsertion
+               && !LateFinalPolicy.commandMayExecute(allowAutomaticInsertion: false),
+               "a cleanup-empty late voice command is recognized but never executed")
+        let lateFinals: [(Bool, String?, Bool, String)] = [
+            (true, nil, true, "a late dictation final is history-only while a selection edit owns the target"),
+            (false, "late", true, "a direct edit keeps its late-final fence after the model reply"),
+            (false, "other", false, "ordinary late-final delivery remains unchanged outside a selection edit"),
+        ]
+        for (pendingEdit, protected, want, label) in lateFinals {
+            expectEqual(LateFinalPolicy.preserveDuringEdit(
+                finalSession: "late", hasPendingEdit: pendingEdit, protectedSession: protected), want, label)
+        }
+        let retries: [(ErrorRetryIntent?, String?, ErrorRetryIntent, String)] = [
+            (nil, "failed", .voiceEdit, "an edit capture error keeps Retry routed through Voice Edit"),
+            (.voiceEdit, nil, .voiceEdit, "an empty instruction or edit-engine failure keeps explicit edit intent"),
+            (nil, nil, .dictation, "a normal dictation error retains normal Retry behavior"),
+        ]
+        for (explicit, editSession, want, label) in retries {
+            expectEqual(ErrorRetryIntent.resolve(
+                explicit: explicit, failedSession: "failed", editInstructionSession: editSession), want, label)
+        }
+        let routes: [(ErrorRetryIntent, String, String)] = [
+            (.voiceEdit, "edit", "Voice Edit Retry executes the edit route, never ordinary dictation"),
+            (.dictation, "dictation", "normal Retry still executes the ordinary dictation route"),
+            (.proofread, "proofread", "Proofread Retry never starts the microphone"),
+        ]
+        for (intent, want, label) in routes {
+            var route = ""
+            intent.perform(
+                dictation: { route = "dictation" }, voiceEdit: { route = "edit" }, proofread: { route = "proofread" })
+            expectEqual(route, want, label)
+        }
         let selectionGeneration = UserInputActivity.selectionSnapshot()
         UserInputActivity.keyPressed(46)
         let generationAfterPress = UserInputActivity.selectionSnapshot()
         UserInputActivity.keyReleased(46)
-        expect(
-            generationAfterPress == selectionGeneration &+ 1
-                && UserInputActivity.selectionSnapshot() == generationAfterPress,
-            "selection capture ignores shortcut release but rejects new input")
-
+        expect(generationAfterPress == selectionGeneration &+ 1
+               && UserInputActivity.selectionSnapshot() == generationAfterPress,
+               "selection capture ignores shortcut release but rejects new input")
         var markerReads = 0
         let native = ScreenContext.resolvedSelectionText(
-            direct: { "  Native selection  " },
-            textMarker: {
-                markerReads += 1
-                return "Web selection"
-            })
+            direct: { "  Native selection  " }, textMarker: { markerReads += 1; return "Web selection" })
         expect(native == "  Native selection  " && markerReads == 0,
                "native AX selection stays byte-exact without a web-marker IPC")
-
         let web = ScreenContext.resolvedSelectionText(
-            direct: { nil },
-            textMarker: {
-                markerReads += 1
-                return "  Web selection  "
-            })
-        expect(web == "  Web selection  " && markerReads == 1,
-               "web text-marker fallback preserves boundary whitespace")
-
-        let whitespaceFallback = ScreenContext.resolvedSelectionText(
-            direct: { " \n " },
-            textMarker: { "Marker selection" })
-        expect(whitespaceFallback == "Marker selection",
-               "empty native selection does not hide a web selection")
-        expect(ScreenContext.resolvedSelectionText(
-            direct: { "\t" }, textMarker: { "\n" }) == nil,
-               "whitespace-only selections stay invalid")
+            direct: { nil }, textMarker: { markerReads += 1; return "  Web selection  " })
+        expect(web == "  Web selection  " && markerReads == 1, "web text-marker fallback preserves boundary whitespace")
         let multiline = "  Hello 👨‍👩‍👧\nsecond line\n"
-        expect(ScreenContext.resolvedSelectionText(
-            direct: { multiline }, textMarker: { nil }) == multiline,
-               "multiline emoji selections stay exact")
-
+        let selections: [(String?, String?, String?, String)] = [
+            (" \n ", "Marker selection", "Marker selection", "empty native selection does not hide a web selection"),
+            ("\t", "\n", nil, "whitespace-only selections stay invalid"),
+            (multiline, nil, multiline, "multiline emoji selections stay exact"),
+        ]
+        for (direct, marker, want, label) in selections {
+            expectEqual(ScreenContext.resolvedSelectionText(direct: { direct }, textMarker: { marker }), want, label)
+        }
         let elementA = AXUIElementCreateApplication(1)
-        let elementB = AXUIElementCreateApplication(2)
-        let captured = ScreenTextSelection(
-            text: "Approved", element: elementA,
-            identity: .characterRange(location: 10, length: 8),
-            isEditable: true)
-        let unchanged = ScreenTextSelection(
-            text: "Approved", element: elementA,
-            identity: .characterRange(location: 10, length: 8),
-            isEditable: true)
-        expect(captured.canReplace(with: unchanged),
-               "the exact native selection remains replaceable")
-        let moved = ScreenTextSelection(
-            text: "Approved", element: elementA,
-            identity: .characterRange(location: 40, length: 8),
-            isEditable: true)
-        expect(!captured.canReplace(with: moved),
-               "identical text at another range cannot be replaced")
-        let otherField = ScreenTextSelection(
-            text: "Approved", element: elementB,
-            identity: .characterRange(location: 10, length: 8),
-            isEditable: true)
-        expect(!captured.canReplace(with: otherField),
-               "the same range in another field cannot be replaced")
-        let changedWhitespace = ScreenTextSelection(
-            text: "Approved ", element: elementA,
-            identity: .characterRange(location: 10, length: 9),
-            isEditable: true)
-        expect(!captured.canReplace(with: changedWhitespace),
-               "boundary-whitespace changes invalidate replacement")
-
+        func selection(_ identity: ScreenTextSelectionIdentity, text: String = "Approved",
+                       element: AXUIElement? = nil, editable: Bool = true) -> ScreenTextSelection {
+            ScreenTextSelection(text: text, element: element ?? elementA, identity: identity, isEditable: editable)
+        }
+        let captured = selection(.characterRange(location: 10, length: 8))
+        let unchanged = selection(.characterRange(location: 10, length: 8))
         let markerA = "web-marker-a" as CFString
-        let sameMarkerA = "web-marker-a" as CFString
-        let markerB = "web-marker-b" as CFString
-        let webCaptured = ScreenTextSelection(
-            text: "Approved", element: elementA,
-            identity: .textMarkerRange(markerA), isEditable: true)
-        let webUnchanged = ScreenTextSelection(
-            text: "Approved", element: elementA,
-            identity: .textMarkerRange(sameMarkerA), isEditable: true)
-        let webMoved = ScreenTextSelection(
-            text: "Approved", element: elementA,
-            identity: .textMarkerRange(markerB), isEditable: true)
-        expect(webCaptured.canReplace(with: webUnchanged),
-               "an unchanged web marker remains replaceable")
-        expect(!webCaptured.canReplace(with: webMoved),
-               "identical web text at another marker cannot be replaced")
-        let staticWebSelection = ScreenTextSelection(
-            text: "Approved", element: elementA,
-            identity: .textMarkerRange(markerA), isEditable: false)
-        expect(!staticWebSelection.canReplace(with: webUnchanged),
-               "read-only webpage selections remain clipboard-only")
-        let unknownIdentity = ScreenTextSelection(
-            text: "Approved", element: elementA,
-            identity: .unavailable, isEditable: true)
-        expect(!unknownIdentity.canReplace(with: unchanged),
-               "a selection without a range identity cannot be replaced")
-
-        let sublimeToken = SublimeTextSelectionToken(
-            value: UUID().uuidString.lowercased(),
-            generation: UUID().uuidString.lowercased(),
-            client: SublimeCommandClient(
-                targetPID: -1))
-        let sublimeSelection = ScreenTextSelection(
-            text: "Approved",
-            element: elementA,
-            identity: .sublimeToken(sublimeToken),
-            isEditable: true)
-        expect(
-            !sublimeSelection.canReplace(with: unchanged),
-            "Sublime plugin tokens never fall through to the AX paste rail")
+        let webUnchanged = selection(.textMarkerRange("web-marker-a" as CFString))
+        let replacements: [(ScreenTextSelection, ScreenTextSelection, Bool, String)] = [
+            (captured, unchanged, true, "the exact native selection remains replaceable"),
+            (captured, selection(.characterRange(location: 40, length: 8)), false,
+             "identical text at another range cannot be replaced"),
+            (captured, selection(.characterRange(location: 10, length: 8), element: AXUIElementCreateApplication(2)),
+             false, "the same range in another field cannot be replaced"),
+            (captured, selection(.characterRange(location: 10, length: 9), text: "Approved "), false,
+             "boundary-whitespace changes invalidate replacement"),
+            (selection(.textMarkerRange(markerA)), webUnchanged, true, "an unchanged web marker remains replaceable"),
+            (selection(.textMarkerRange(markerA)), selection(.textMarkerRange("web-marker-b" as CFString)), false,
+             "identical web text at another marker cannot be replaced"),
+            (selection(.textMarkerRange(markerA), editable: false), webUnchanged, false,
+             "read-only webpage selections remain clipboard-only"),
+            (selection(.unavailable), unchanged, false, "a selection without a range identity cannot be replaced"),
+        ]
+        for (old, new, want, label) in replacements { expectEqual(old.canReplace(with: new), want, label) }
+        func sublimeToken() -> SublimeTextSelectionToken {
+            SublimeTextSelectionToken(value: UUID().uuidString.lowercased(), generation: UUID().uuidString.lowercased(),
+                                      client: SublimeCommandClient(targetPID: -1))
+        }
+        let sublime = sublimeToken()
+        let sublimeSelection = selection(.sublimeToken(sublime))
+        expect(!sublimeSelection.canReplace(with: unchanged), "Sublime plugin tokens never fall through to the AX paste rail")
         sublimeSelection.discardMutableIdentity()
-        expect(
-            sublimeToken.replace(with: "No") == .rejected,
-            "a discarded Sublime token can never replace text")
-
-        let oneShotSublimeToken = SublimeTextSelectionToken(
-            value: UUID().uuidString.lowercased(),
-            generation: UUID().uuidString.lowercased(),
-            client: SublimeCommandClient(
-                targetPID: -1))
-        expect(
-            oneShotSublimeToken.replace(with: "No") == .rejected,
-            "an unavailable Sublime client fails closed")
-        expect(
-            oneShotSublimeToken.replace(with: "Still no") == .rejected,
-            "a Sublime replacement token is one-shot even after transport failure")
-
+        expect(sublime.replace(with: "No") == .rejected, "a discarded Sublime token can never replace text")
+        let oneShot = sublimeToken()
+        expect(oneShot.replace(with: "No") == .rejected, "an unavailable Sublime client fails closed")
+        expect(oneShot.replace(with: "Still no") == .rejected,
+               "a Sublime replacement token is one-shot even after transport failure")
         let monitor = HotkeyMonitor()
         monitor.hotkey = .rightOption
         let commandShiftE = Hotkey(
-            keyCode: 14,
-            modifiers: CGEventFlags.maskCommand.rawValue
-                | CGEventFlags.maskShift.rawValue,
+            keyCode: 14, modifiers: CGEventFlags.maskCommand.rawValue | CGEventFlags.maskShift.rawValue,
             isModifierOnly: false)
         monitor.editHotkey = commandShiftE
-        expect(monitor.handleKeyDown(
-            keyCode: 14, flags: commandShiftE.modifiers,
-            isRepeat: false, invalidateContinuation: false),
-               "edit combo key-down is marked for suppression")
-        expect(monitor.handleKeyDown(
-            keyCode: 14, flags: commandShiftE.modifiers,
-            isRepeat: true, invalidateContinuation: false),
+        func keyDown(_ keyCode: Int64, _ flags: UInt64, repeating: Bool = false, invalidate: Bool = false) -> Bool {
+            monitor.handleKeyDown(keyCode: keyCode, flags: flags, isRepeat: repeating, invalidateContinuation: invalidate)
+        }
+        expect(keyDown(14, commandShiftE.modifiers), "edit combo key-down is marked for suppression")
+        expect(keyDown(14, commandShiftE.modifiers, repeating: true),
                "latched edit combo autorepeat is marked for suppression")
-        expect(monitor.handleKeyDown(
-            keyCode: 14, flags: 0,
-            isRepeat: true, invalidateContinuation: false),
-               "latched autorepeat stays suppressed after modifier release")
-        expect(monitor.handleKeyUp(keyCode: 14),
-               "edit combo key-up is marked for suppression")
-        expect(!monitor.handleKeyUp(keyCode: 14),
-               "an unrelated edit key-up is not suppressed")
-        expect(!monitor.handleKeyDown(
-            keyCode: 14, flags: CGEventFlags.maskShift.rawValue,
-            isRepeat: false, invalidateContinuation: false),
-               "a partial modifier match remains target-app input")
-
+        expect(keyDown(14, 0, repeating: true), "latched autorepeat stays suppressed after modifier release")
+        expect(monitor.handleKeyUp(keyCode: 14), "edit combo key-up is marked for suppression")
+        expect(!monitor.handleKeyUp(keyCode: 14), "an unrelated edit key-up is not suppressed")
+        expect(!keyDown(14, CGEventFlags.maskShift.rawValue), "a partial modifier match remains target-app input")
         let inputGeneration = UserInputActivity.snapshot()
-        expect(!monitor.handleKeyDown(
-            keyCode: 0, flags: 0,
-            isRepeat: false, invalidateContinuation: true),
-               "an ordinary user key remains target-app input")
-        expect(
-            UserInputActivity.snapshot() == inputGeneration &+ 1,
-            "real user input synchronously invalidates in-flight selection capture")
-        expect(!UserInputActivity.isQuiet(for: 60),
-               "recent physical input blocks an immediate foreground handoff")
+        expect(!keyDown(0, 0, invalidate: true), "an ordinary user key remains target-app input")
+        expect(UserInputActivity.snapshot() == inputGeneration &+ 1,
+               "real user input synchronously invalidates in-flight selection capture")
+        expect(!UserInputActivity.isQuiet(for: 60), "recent physical input blocks an immediate foreground handoff")
         let generationAfterUserKey = UserInputActivity.snapshot()
-        _ = monitor.handleKeyDown(
-            keyCode: 0, flags: 0,
-            isRepeat: true, invalidateContinuation: true)
-        expect(
-            UserInputActivity.snapshot() == generationAfterUserKey &+ 1,
-            "key autorepeat keeps a foreground handoff deferred")
+        _ = keyDown(0, 0, repeating: true, invalidate: true)
+        expect(UserInputActivity.snapshot() == generationAfterUserKey &+ 1,
+               "key autorepeat keeps a foreground handoff deferred")
         let proofreadCombo = Hotkey(
-            keyCode: 5,
-            modifiers: CGEventFlags.maskControl.rawValue
-                | CGEventFlags.maskShift.rawValue,
+            keyCode: 5, modifiers: CGEventFlags.maskControl.rawValue | CGEventFlags.maskShift.rawValue,
             isModifierOnly: false)
         monitor.secondaryHotkeys[.proofread] = proofreadCombo
-        expect(
-            !monitor.isLatchedComboRepeat(keyCode: 5, isRepeat: false),
-            "the first press of a combo key is physical input")
-        _ = monitor.handleKeyDown(
-            keyCode: 5, flags: proofreadCombo.modifiers,
-            isRepeat: false, invalidateContinuation: false)
-        expect(
-            monitor.isLatchedComboRepeat(keyCode: 5, isRepeat: true),
-            "a held proofread chord's autorepeat never reaches the app, so it is not input")
-        expect(
-            !monitor.isLatchedComboRepeat(keyCode: 0, isRepeat: true),
-            "autorepeat of an unrelated key stays physical input")
+        expect(!monitor.isLatchedComboRepeat(keyCode: 5, isRepeat: false), "the first press of a combo key is physical input")
+        _ = keyDown(5, proofreadCombo.modifiers)
+        expect(monitor.isLatchedComboRepeat(keyCode: 5, isRepeat: true),
+               "a held proofread chord's autorepeat never reaches the app, so it is not input")
+        expect(!monitor.isLatchedComboRepeat(keyCode: 0, isRepeat: true), "autorepeat of an unrelated key stays physical input")
         _ = monitor.handleKeyUp(keyCode: 5)
-        expect(
-            !monitor.isLatchedComboRepeat(keyCode: 5, isRepeat: true),
-            "a released chord no longer claims its key's repeats")
+        expect(!monitor.isLatchedComboRepeat(keyCode: 5, isRepeat: true), "a released chord no longer claims its key's repeats")
         UserInputActivity.keyPressed(0)
-        expect(!UserInputActivity.isQuiet(for: 0),
-               "a held user key is never classified as quiet")
+        expect(!UserInputActivity.isQuiet(for: 0), "a held user key is never classified as quiet")
         UserInputActivity.keyReleased(0)
         let clickGeneration = UserInputActivity.snapshot()
         UserInputActivity.pointerPressed(button: 0, windowID: 80)
-        expect(!UserInputActivity.isQuiet(for: 0)
-               && UserInputActivity.selectedWindow(after: clickGeneration) == 80,
+        expect(!UserInputActivity.isQuiet(for: 0) && UserInputActivity.selectedWindow(after: clickGeneration) == 80,
                "a held pointer records the window the user selected")
         UserInputActivity.pointerReleased(0)
-        let targetWindowID = 700
-        let telegramWindowID = 701
+        let target = 700, telegram = 701
+        func activity(after generation: UInt64) -> UserInputWindowActivity {
+            UserInputActivity.activity(after: generation, targetPID: 7000, targetWindowID: target)
+        }
         let disabledGeneration = UserInputActivity.snapshot()
         UserInputActivity.setReliable(false)
-        expect(
-            UserInputActivity.activity(
-                after: disabledGeneration, targetPID: 7000,
-                targetWindowID: targetWindowID) == .unknown,
-            "an unavailable event monitor makes attribution unknown")
+        expect(activity(after: disabledGeneration) == .unknown, "an unavailable event monitor makes attribution unknown")
         let disabledLease = UserInputActivity.snapshot()
         UserInputActivity.invalidate()
         UserInputActivity.setReliable(true)
-        expect(
-            UserInputActivity.activity(
-                after: disabledLease, targetPID: 7000,
-                targetWindowID: targetWindowID) == .unknown,
-            "tap disable poisons every active target lease")
-        let unchangedGeneration = UserInputActivity.snapshot()
-        expect(
-            UserInputActivity.activity(
-                after: unchangedGeneration, targetPID: 7000,
-                targetWindowID: targetWindowID)
-                == .unchanged,
-            "no physical input leaves a target lease unchanged")
-
+        expect(activity(after: disabledLease) == .unknown, "tap disable poisons every active target lease")
+        expect(activity(after: UserInputActivity.snapshot()) == .unchanged,
+               "no physical input leaves a target lease unchanged")
         let telegramGeneration = UserInputActivity.snapshot()
-        let telegramKeyDown = UserInputActivity.keyPressed(1)
-        UserInputActivity.noteWindow(
-            telegramWindowID, at: telegramKeyDown)
-        let telegramKeyUp = UserInputActivity.keyReleased(1)
-        UserInputActivity.noteWindow(
-            telegramWindowID, at: telegramKeyUp)
-        expect(
-            UserInputActivity.activity(
-                after: telegramGeneration, targetPID: 7000,
-                targetWindowID: targetWindowID)
-                == .unrelated,
-            "a Telegram key sequence is unrelated to the exact target window")
-
+        UserInputActivity.noteWindow(telegram, at: UserInputActivity.keyPressed(1))
+        UserInputActivity.noteWindow(telegram, at: UserInputActivity.keyReleased(1))
+        expect(activity(after: telegramGeneration) == .unrelated,
+               "a Telegram key sequence is unrelated to the exact target window")
         let telegramProcessGeneration = UserInputActivity.snapshot()
-        let telegramProcessInput = UserInputActivity.mark()
-        UserInputActivity.noteProcess(7001, at: telegramProcessInput)
-        expect(
-            UserInputActivity.activity(
-                after: telegramProcessGeneration, targetPID: 7000,
-                targetWindowID: targetWindowID)
-                == .unrelated,
-            "a synchronously captured Telegram target process stays unrelated")
-
+        UserInputActivity.noteProcess(7001, at: UserInputActivity.mark())
+        expect(activity(after: telegramProcessGeneration) == .unrelated,
+               "a synchronously captured Telegram target process stays unrelated")
         let targetProcessGeneration = UserInputActivity.snapshot()
-        let targetProcessInput = UserInputActivity.mark()
-        UserInputActivity.noteProcess(7000, at: targetProcessInput)
-        expect(
-            UserInputActivity.activity(
-                after: targetProcessGeneration, targetPID: 7000,
-                targetWindowID: targetWindowID)
-                == .target,
-            "same-process keyboard input conservatively cancels the target")
-
+        UserInputActivity.noteProcess(7000, at: UserInputActivity.mark())
+        expect(activity(after: targetProcessGeneration) == .target,
+               "same-process keyboard input conservatively cancels the target")
         let targetThenTelegram = UserInputActivity.snapshot()
-        let targetInput = UserInputActivity.mark()
-        UserInputActivity.noteWindow(
-            targetWindowID, at: targetInput)
-        let laterTelegramInput = UserInputActivity.mark()
-        UserInputActivity.noteWindow(
-            telegramWindowID, at: laterTelegramInput)
-        expect(
-            UserInputActivity.activity(
-                after: targetThenTelegram, targetPID: 7000,
-                targetWindowID: targetWindowID)
-                == .target,
-            "later Telegram input never erases earlier target input")
-
+        UserInputActivity.noteWindow(target, at: UserInputActivity.mark())
+        UserInputActivity.noteWindow(telegram, at: UserInputActivity.mark())
+        expect(activity(after: targetThenTelegram) == .target, "later Telegram input never erases earlier target input")
         let missingAttribution = UserInputActivity.snapshot()
         let missingGeneration = UserInputActivity.mark()
-        expect(
-            UserInputActivity.activity(
-                after: missingAttribution, targetPID: 7000,
-                targetWindowID: targetWindowID)
-                == .unknown,
-            "an unattributed physical-input generation fails closed")
-        UserInputActivity.noteWindow(telegramWindowID, at: missingGeneration)
-
+        expect(activity(after: missingAttribution) == .unknown, "an unattributed physical-input generation fails closed")
+        UserInputActivity.noteWindow(telegram, at: missingGeneration)
         let exactGeneration = UserInputActivity.snapshot()
         let earlierTargetGeneration = UserInputActivity.mark()
-        let laterTelegramGeneration = UserInputActivity.mark()
-        UserInputActivity.noteWindow(
-            telegramWindowID, at: laterTelegramGeneration)
-        UserInputActivity.noteWindow(
-            targetWindowID, at: earlierTargetGeneration)
-        expect(
-            UserInputActivity.activity(
-                after: exactGeneration, targetPID: 7000,
-                targetWindowID: targetWindowID)
-                == .target,
-            "window attribution updates its exact generation even when delayed")
-
+        UserInputActivity.noteWindow(telegram, at: UserInputActivity.mark())
+        UserInputActivity.noteWindow(target, at: earlierTargetGeneration)
+        expect(activity(after: exactGeneration) == .target,
+               "window attribution updates its exact generation even when delayed")
         let overflowGeneration = UserInputActivity.snapshot()
-        let ledgerOverflowCount = 128
-        for _ in 0..<ledgerOverflowCount {
-            let generation = UserInputActivity.mark()
-            UserInputActivity.noteWindow(
-                telegramWindowID, at: generation)
-        }
-        expect(
-            UserInputActivity.activity(
-                after: overflowGeneration, targetPID: 7000,
-                targetWindowID: targetWindowID)
-                == .unknown,
-            "input history overflow fails closed")
+        for _ in 0..<128 { UserInputActivity.noteWindow(telegram, at: UserInputActivity.mark()) }
+        expect(activity(after: overflowGeneration) == .unknown, "input history overflow fails closed")
         expect(!HotkeyMonitor.modifierKeyIsDown(56, keyState: { $0 == 60 }),
                "one held Shift does not keep its released sibling active")
-        expect(
-            DictationController.delayedEditCaptureRelease(heldFor: 0.1)
-                == .lockRecording,
-            "a quick edit-hotkey tap locks recording after async selection capture")
-        expect(
-            DictationController.delayedEditCaptureRelease(heldFor: 0.5)
-                == .cancel,
-            "a released hold never starts an unlocked recording after capture")
-
-        expect(
-            HotkeyMonitor.resyncedComboLatch(
-                wasLatched: true, keyCurrentlyDown: true),
-            "tap re-enable preserves a latched combo while its key is held")
-        expect(
-            !HotkeyMonitor.resyncedComboLatch(
-                wasLatched: true, keyCurrentlyDown: false),
-            "tap re-enable clears a latch after the key was released")
-        expect(
-            !HotkeyMonitor.resyncedComboLatch(
-                wasLatched: false, keyCurrentlyDown: true),
-            "tap re-enable never invents a combo from key state alone")
-
+        expect(DictationController.delayedEditCaptureRelease(heldFor: 0.1) == .lockRecording,
+               "a quick edit-hotkey tap locks recording after async selection capture")
+        expect(DictationController.delayedEditCaptureRelease(heldFor: 0.5) == .cancel,
+               "a released hold never starts an unlocked recording after capture")
+        let latches: [(Bool, Bool, Bool, String)] = [
+            (true, true, true, "tap re-enable preserves a latched combo while its key is held"),
+            (true, false, false, "tap re-enable clears a latch after the key was released"),
+            (false, true, false, "tap re-enable never invents a combo from key state alone"),
+        ]
+        for (latched, down, want, label) in latches {
+            expectEqual(HotkeyMonitor.resyncedComboLatch(wasLatched: latched, keyCurrentlyDown: down), want, label)
+        }
         let probe = HotkeySelftestDelegate()
         monitor.delegate = probe
-        expect(monitor.handleKeyDown(
-            keyCode: 14, flags: commandShiftE.modifiers,
-            isRepeat: false, invalidateContinuation: false),
-               "a filtering tap suppresses the edit combo")
-        expect(
-            probe.editHotkeyDownCount == 0,
-            "event-tap interpretation never runs controller work synchronously")
-        expect(
-            waitUntil { probe.editHotkeyDownCount == 1 },
-            "the edit hotkey callback is delivered asynchronously on the main queue")
-        expect(monitor.handleKeyUp(keyCode: 14),
-               "the asynchronously delivered edit combo still suppresses key-up")
-        expect(
-            waitUntil { probe.editHotkeyUpCount == 1 },
-            "the edit key-up callback is delivered in order")
-
+        expect(keyDown(14, commandShiftE.modifiers), "a filtering tap suppresses the edit combo")
+        expect(probe.editHotkeyDownCount == 0, "event-tap interpretation never runs controller work synchronously")
+        expect(waitUntil { probe.editHotkeyDownCount == 1 },
+               "the edit hotkey callback is delivered asynchronously on the main queue")
+        expect(monitor.handleKeyUp(keyCode: 14), "the asynchronously delivered edit combo still suppresses key-up")
+        expect(waitUntil { probe.editHotkeyUpCount == 1 }, "the edit key-up callback is delivered in order")
         expect(!monitor.handleKeyDown(
-            keyCode: 14, flags: commandShiftE.modifiers,
-            isRepeat: false, invalidateContinuation: false,
-            comboCanBeSuppressed: false),
-               "a listen-only tap refuses to activate an unsuppressible combo")
+            keyCode: 14, flags: commandShiftE.modifiers, isRepeat: false, invalidateContinuation: false,
+            comboCanBeSuppressed: false), "a listen-only tap refuses to activate an unsuppressible combo")
         RunLoop.current.run(until: Date().addingTimeInterval(0.01))
-        expect(
-            probe.editHotkeyDownCount == 1 && !monitor.handleKeyUp(keyCode: 14),
-            "a refused listen-only combo emits nothing and creates no latch")
+        expect(probe.editHotkeyDownCount == 1 && !monitor.handleKeyUp(keyCode: 14),
+               "a refused listen-only combo emits nothing and creates no latch")
     }
 
-    /// Proofread replaces the selection wherever the field takes a paste,
-    /// as Raycast's ⌘C/⌘V does, but never in another app or another field.
-    /// Accessibility proof of the exact range wins; without it, the captured
-    /// field must still hold focus and no key press or click may have
-    /// happened since capture.
+    /// Proofread replaces the selection wherever the field takes a paste, as Raycast's ⌘C/⌘V does, but never
+    /// in another app or another field. Accessibility proof of the exact range wins; without it, the captured
+    /// field must still hold focus and no key press or click may have happened since capture.
     private static func testProofreadReplaceVerdict() {
         let field = AXUIElementCreateApplication(1)
-        let otherField = AXUIElementCreateApplication(2)
-        let captured = ScreenTextSelection(
-            text: "Their going", element: field,
-            identity: .characterRange(location: 0, length: 11),
-            isEditable: true)
-
-        expect(
-            captured.replaceVerdict(
-                current: captured, focusedElement: field, inputUnchanged: false)
-                == .exactRange,
-            "an exact AX range replaces even after unrelated input")
-        expect(
-            captured.replaceVerdict(
-                current: nil, focusedElement: field, inputUnchanged: true)
-                == .untouchedSinceCapture,
-            "Chromium/Electron: a lost AX selection read replaces when nothing was touched")
-        let rangeLost = ScreenTextSelection(
-            text: "Their going", element: field,
-            identity: .unavailable, isEditable: true)
-        expect(
-            captured.replaceVerdict(
-                current: rangeLost, focusedElement: field, inputUnchanged: true)
-                == .untouchedSinceCapture,
-            "the same text without a range identity replaces when nothing was touched")
-        expect(
-            rangeLost.replaceVerdict(
-                current: rangeLost, focusedElement: field, inputUnchanged: true)
-                == .untouchedSinceCapture,
-            "a field that never exposed a range replaces when nothing was touched")
-        let markerNow = ScreenTextSelection(
-            text: "Their going", element: field,
-            identity: .textMarkerRange("marker" as CFString), isEditable: true)
-        expect(
-            captured.replaceVerdict(
-                current: markerNow, focusedElement: field, inputUnchanged: true)
-                == .untouchedSinceCapture,
-            "a range read back in another representation is not proof of a move")
-
-        expect(
-            captured.replaceVerdict(
-                current: nil, focusedElement: field, inputUnchanged: false)
-                == .selectionMoved,
-            "without AX proof, a key press or click since capture refuses the paste")
-        expect(
-            captured.replaceVerdict(
-                current: nil, focusedElement: otherField, inputUnchanged: true)
-                == .focusMoved,
-            "another focused field refuses the paste even with no input")
-        expect(
-            captured.replaceVerdict(
-                current: nil, focusedElement: nil, inputUnchanged: true)
-                == .focusMoved,
-            "a field AX cannot name now refuses the paste")
-        let otherText = ScreenTextSelection(
-            text: "going", element: field,
-            identity: .unavailable, isEditable: true)
-        expect(
-            captured.replaceVerdict(
-                current: otherText, focusedElement: field, inputUnchanged: true)
-                == .selectionMoved,
-            "AX showing different selected text refuses the paste")
-        let sameTextElsewhere = ScreenTextSelection(
-            text: "Their going", element: field,
-            identity: .characterRange(location: 40, length: 11),
-            isEditable: true)
-        expect(
-            captured.replaceVerdict(
-                current: sameTextElsewhere, focusedElement: field, inputUnchanged: true)
-                == .selectionMoved,
-            "identical text at another AX range refuses the paste")
-        let readOnly = ScreenTextSelection(
-            text: "Their going", element: field,
-            identity: .characterRange(location: 0, length: 11),
-            isEditable: false)
-        expect(
-            readOnly.replaceVerdict(
-                current: readOnly, focusedElement: field, inputUnchanged: true)
-                == .readOnly,
-            "Terminal and static webpages never get a paste")
-        expect(
-            SelectionReplaceVerdict.exactRange.allowsPaste
-                && SelectionReplaceVerdict.untouchedSinceCapture.allowsPaste
-                && !SelectionReplaceVerdict.readOnly.allowsPaste
-                && !SelectionReplaceVerdict.focusMoved.allowsPaste
-                && !SelectionReplaceVerdict.selectionMoved.allowsPaste,
-            "only the two proven verdicts paste")
-
-        expect(
-            ScreenContext.selectionIsEditable(valueSettable: true, hasEditableRoot: false),
-            "a native field with a settable value takes a paste")
-        expect(
-            ScreenContext.selectionIsEditable(valueSettable: false, hasEditableRoot: true),
-            "Gmail and Slack contenteditable take a paste via their editable root")
-        expect(
-            !ScreenContext.selectionIsEditable(valueSettable: false, hasEditableRoot: false),
-            "Terminal and static webpage text stay clipboard-only")
+        func selection(_ identity: ScreenTextSelectionIdentity, text: String = "Their going",
+                       editable: Bool = true) -> ScreenTextSelection {
+            ScreenTextSelection(text: text, element: field, identity: identity, isEditable: editable)
+        }
+        let captured = selection(.characterRange(location: 0, length: 11))
+        let rangeLost = selection(.unavailable)
+        let readOnly = selection(.characterRange(location: 0, length: 11), editable: false)
+        let verdicts: [(ScreenTextSelection, ScreenTextSelection?, AXUIElement?, Bool, SelectionReplaceVerdict, String)] = [
+            (captured, captured, field, false, .exactRange, "an exact AX range replaces even after unrelated input"),
+            (captured, nil, field, true, .untouchedSinceCapture,
+             "Chromium/Electron: a lost AX selection read replaces when nothing was touched"),
+            (captured, rangeLost, field, true, .untouchedSinceCapture,
+             "the same text without a range identity replaces when nothing was touched"),
+            (rangeLost, rangeLost, field, true, .untouchedSinceCapture,
+             "a field that never exposed a range replaces when nothing was touched"),
+            (captured, selection(.textMarkerRange("marker" as CFString)), field, true, .untouchedSinceCapture,
+             "a range read back in another representation is not proof of a move"),
+            (captured, nil, field, false, .selectionMoved,
+             "without AX proof, a key press or click since capture refuses the paste"),
+            (captured, nil, AXUIElementCreateApplication(2), true, .focusMoved,
+             "another focused field refuses the paste even with no input"),
+            (captured, nil, nil, true, .focusMoved, "a field AX cannot name now refuses the paste"),
+            (captured, selection(.unavailable, text: "going"), field, true, .selectionMoved,
+             "AX showing different selected text refuses the paste"),
+            (captured, selection(.characterRange(location: 40, length: 11)), field, true, .selectionMoved,
+             "identical text at another AX range refuses the paste"),
+            (readOnly, readOnly, field, true, .readOnly, "Terminal and static webpages never get a paste"),
+        ]
+        for (old, current, focused, inputUnchanged, want, label) in verdicts {
+            expectEqual(old.replaceVerdict(current: current, focusedElement: focused, inputUnchanged: inputUnchanged),
+                        want, label)
+        }
+        let pastes: [(SelectionReplaceVerdict, Bool)] = [
+            (.exactRange, true), (.untouchedSinceCapture, true), (.readOnly, false), (.focusMoved, false),
+            (.selectionMoved, false),
+        ]
+        expectTable("only the two proven verdicts paste", pastes) { $0.allowsPaste }
+        let editable: [((valueSettable: Bool, editableRoot: Bool), Bool, String)] = [
+            ((true, false), true, "a native field with a settable value takes a paste"),
+            ((false, true), true, "Gmail and Slack contenteditable take a paste via their editable root"),
+            ((false, false), false, "Terminal and static webpage text stay clipboard-only"),
+        ]
+        for (input, want, label) in editable {
+            expectEqual(ScreenContext.selectionIsEditable(
+                valueSettable: input.valueSettable, hasEditableRoot: input.editableRoot), want, label)
+        }
     }
 
     // Exact schema fixtures include every nullable field and a structured terminal failure.
@@ -2867,6 +2016,37 @@ enum Selftest {
          "sequence": sequence, "snapshot": true, "downloads": items]
     }
 
+    /// The engine commands a `recoverySupervisor` sent.
+    private final class RecoveryCommands { var sent: [[String: Any]] = [] }
+
+    /// A connecting selftest supervisor that records every engine command.
+    private static func recoverySupervisor() -> (EngineSupervisor, RecoveryCommands) {
+        let commands = RecoveryCommands()
+        let supervisor = EngineSupervisor.forSelftest(
+            commandSink: { commands.sent.append($0) }, readyOverride: { false }, restartSink: {})
+        supervisor.simulateState(.connecting)
+        return (supervisor, commands)
+    }
+
+    /// Settings over `supervisor`, with a scratch dictionary and sync.
+    private static func recoverySettings(_ supervisor: EngineSupervisor) -> SettingsModel {
+        let fixture = DictionaryRepositoryFixture()
+        let repository = makeSyncRepository(fixture)
+        let sync = ICloudDictionarySync(repository: repository, transport: FakeDictionarySyncTransport(),
+                                        identityURL: fixture.directory.appendingPathComponent("identity"))
+        return SettingsModel(supervisor: supervisor, dictionary: repository, dictionarySync: sync)
+    }
+
+    /// Runs the main queue until every block queued so far, and those they queue in turn (engine delivery,
+    /// then SettingsModel reconciliation), has run: the end of the work a negative check waits out.
+    private static func recoveryDrainMain() {
+        for _ in 0..<3 {
+            var ran = false
+            DispatchQueue.main.async { ran = true }
+            waitUntil { ran }
+        }
+    }
+
     private static func testDownloadRecovery() {
         let initialChecks = checks
         let initialFailures = failures
@@ -2874,20 +2054,15 @@ enum Selftest {
         testCachedSelection()
         testImportAdmission()
         testRecoveryReapFence()
-        var commands: [[String: Any]] = []
-        let supervisor = EngineSupervisor.forSelftest(
-            commandSink: { commands.append($0) }, readyOverride: { false }, restartSink: {})
-        supervisor.simulateState(.connecting)
-        expect(commands.contains { $0["cmd"] as? String == "download_status" },
-               "connection requests snapshots before delayed ready")
+        let (supervisor, log) = recoverySupervisor()
+        func sent(_ command: String) -> [String: Any]? { log.sent.first { $0["cmd"] as? String == command } }
+        expect(sent("download_status") != nil, "connection requests snapshots before delayed ready")
         supervisor.engineClient(supervisor.client, didReceive: .pong)
         expect(supervisor.state == .connecting && !supervisor.downloads.speechReady,
                "pong proves liveness, not loaded speech")
         if case .warmed(let started, let reason) = EngineEvent.parse(["event": "warmed", "started": true, "reason": "ok"]) {
             expect(started && reason == "ok", "warmed event parses cleanly")
-        } else {
-            expect(false, "warmed event parses cleanly")
-        }
+        } else { expect(false, "warmed event parses cleanly") }
         supervisor.engineClient(supervisor.client, didReceive: .warmed(started: true, reason: "ok"))
         expect(supervisor.state == .connecting, "warmed event does not alter supervisor state")
         var prewarm = PrewarmThrottle()
@@ -2899,47 +2074,40 @@ enum Selftest {
         let item = recoveryItem()
         let wire = recoveryWire([item])
         guard let snapshot = DownloadSnapshot.parse(wire) else {
-            expect(false, "exact nullable schema 1 parses"); return
+            return expect(false, "exact nullable schema 1 parses")
         }
-        expect(snapshot.engineID == "boot" && snapshot.sequence == 6,
-               "schema keeps engine identity and sequence")
+        expect(snapshot.engineID == "boot" && snapshot.sequence == 6, "schema keeps engine identity and sequence")
         expect(snapshot.downloads[0].error?.category == "network"
                && snapshot.downloads[0].revision == nil && snapshot.downloads[0].retryAt == nil,
                "nullable fields and errors are typed")
+        func parses(_ key: String, _ value: Any) -> Bool {
+            var edited = item
+            edited[key] = value
+            return DownloadSnapshot.parse(recoveryWire([edited])) != nil
+        }
         for key in ["kind", "state", "resume"] {
-            var malformed = item
-            malformed[key] = "future_value"
-            expect(DownloadSnapshot.parse(recoveryWire([malformed])) == nil,
-                   "unknown \(key) cannot authorize recovery")
+            expect(!parses(key, "future_value"), "unknown \(key) cannot authorize recovery")
         }
         for (key, value) in [("schema", 2 as Any), ("snapshot", false), ("sequence", -1)] {
             var malformed = wire
             malformed[key] = value
             expect(DownloadSnapshot.parse(malformed) == nil, "invalid \(key) fails closed")
         }
-        var malformed = item
-        malformed["retry_allowed"] = "yes"
-        expect(DownloadSnapshot.parse(recoveryWire([malformed])) == nil, "malformed bool fails closed")
-        malformed = item
-        malformed["bytes_total"] = 1
-        expect(DownloadSnapshot.parse(recoveryWire([malformed])) == nil, "invalid byte bounds fail closed")
+        expect(!parses("retry_allowed", "yes"), "malformed bool fails closed")
+        expect(!parses("bytes_total", 1), "invalid byte bounds fail closed")
         expect(DownloadSnapshot.parse(recoveryWire([item, item])) == nil, "duplicate identities fail closed")
         for phase in ["queued", "downloading", "verifying", "loading", "retry_wait", "ready", "failed"] {
-            expect(DownloadSnapshot.parse(recoveryWire([recoveryItem(state: phase)])) != nil,
-                   "known phase \(phase) parses")
+            expect(DownloadSnapshot.parse(recoveryWire([recoveryItem(state: phase)])) != nil, "known phase \(phase) parses")
         }
         for resume in ["none", "partial", "completed_files", "file_restarted"] {
-            var resumed = item
-            resumed["resume"] = resume
-            expect(DownloadSnapshot.parse(recoveryWire([resumed])) != nil,
-                   "supported resume state \(resume) parses")
+            expect(parses("resume", resume), "supported resume state \(resume) parses")
         }
         var unknownTotal = recoveryItem(state: "downloading")
         unknownTotal["bytes_total"] = NSNull()
-        let unknown = DownloadSnapshot.parse(recoveryWire([unknownTotal]))!
-        expect(unknown.downloads[0].fraction == nil, "unknown totals stay indeterminate")
-        let measured = DownloadSnapshot.parse(recoveryWire([recoveryItem(state: "downloading")]))!
-        expect(measured.downloads[0].fraction == 0.42, "progress uses actual received bytes")
+        expect(DownloadSnapshot.parse(recoveryWire([unknownTotal]))!.downloads[0].fraction == nil,
+               "unknown totals stay indeterminate")
+        expect(DownloadSnapshot.parse(recoveryWire([recoveryItem(state: "downloading")]))!.downloads[0].fraction == 0.42,
+               "progress uses actual received bytes")
         expect(snapshot.downloads[0].fraction == nil, "failure is not a live download percentage")
         let rejection = EngineEvent.parse([
             "event": "error", "command": "set_model", "model": "example/candidate",
@@ -2953,9 +2121,9 @@ enum Selftest {
         supervisor.engineClient(supervisor.client, didReceive: .downloadStatus(snapshot))
         expect(state.canAct(snapshot.downloads[0], .retry), "current exact attempt allows retry")
         state.select(model: "example/candidate", kind: .stt)
-        let firstRequest = commands.last?["request_id"] as? String
+        let firstRequest = log.sent.last?["request_id"] as? String
         state.select(model: "example/candidate", kind: .stt)
-        let latestRequest = commands.last?["request_id"] as? String
+        let latestRequest = log.sent.last?["request_id"] as? String
         expect(firstRequest != nil && latestRequest != nil && firstRequest != latestRequest,
                "each selection sends a fresh request_id")
         func rejectSelection(_ requestID: Any) {
@@ -2983,7 +2151,7 @@ enum Selftest {
                && state.protectedModels.contains("example/speech"), "pending and transfer caches are protected")
         expect(ModelStorage.removalAvailable, "cache removal is delegated to the engine coordinator")
         state.request(snapshot.downloads[0], .retry)
-        let retry = commands.first { $0["cmd"] as? String == "retry_download" }
+        let retry = sent("retry_download")
         expect(retry?["model"] as? String == "example/speech"
                && retry?["kind"] as? String == "stt" && retry?["attempt"] as? String == "attempt-1"
                && retry?.count == 4, "retry sends exact wire key only")
@@ -2992,13 +2160,13 @@ enum Selftest {
         expect(state.apply(snapshot), "equal authoritative snapshot accepted")
         expect(state.downloads.count == 1 && state.isCurrent, "equal snapshot restores authoritative actions")
         state.request(snapshot.downloads[0], .restart)
-        expect(commands.contains { $0["cmd"] as? String == "restart_download"
-            && $0["attempt"] as? String == "attempt-1" }, "Restart is an engine command, not cache deletion")
+        expect(sent("restart_download")?["attempt"] as? String == "attempt-1",
+               "Restart is an engine command, not cache deletion")
         state.disconnect()
-        let before = commands.count
+        let before = log.sent.count
         state.request(snapshot.downloads[0], .retry)
         state.select(model: "example/offline", kind: .cleanup)
-        expect(commands.count == before && !state.canAct(snapshot.downloads[0], .retry),
+        expect(log.sent.count == before && !state.canAct(snapshot.downloads[0], .retry),
                "disconnected snapshots cannot send actions or selections")
         state.connect()
         expect(!state.isCurrent, "connection invalidates previously cached actions")
@@ -3042,26 +2210,25 @@ enum Selftest {
         expect(CleanupModel.recommendedFastID == "velora/lfm3-q4_k_m"
                && CleanupModel.catalog(CleanupModel.recommendedFastID)?.size == "1.1 GB",
                "LFM3 Fast is the 1.1 GB velora/lfm3-q4_k_m model")
-        expect(CleanupModel.recommendedMaxAccuracyID(ramGB: 8) == "mlx-community/Qwen3.5-4B-MLX-4bit"
-               && CleanupModel.recommendedMaxAccuracyID(ramGB: 23.9) == "mlx-community/Qwen3.5-4B-MLX-4bit"
-               && CleanupModel.recommendedMaxAccuracyID(ramGB: 24) == "mlx-community/Qwen3.5-4B-MLX-8bit"
-               && CleanupModel.recommendedMaxAccuracyID(ramGB: 128) == "mlx-community/Qwen3.5-4B-MLX-8bit",
-               "Max Accuracy runs the 8-bit 4B from 24 GB and the 4-bit below")
+        expectTable("Max Accuracy runs the 8-bit 4B from 24 GB and the 4-bit below", [
+            (8.0, "mlx-community/Qwen3.5-4B-MLX-4bit"), (23.9, "mlx-community/Qwen3.5-4B-MLX-4bit"),
+            (24, "mlx-community/Qwen3.5-4B-MLX-8bit"), (128, "mlx-community/Qwen3.5-4B-MLX-8bit"),
+        ]) { CleanupModel.recommendedMaxAccuracyID(ramGB: $0) }
         expect([8.0, 16, 24, 128].allSatisfy {
                    SmartWritingChoice.fast.cleanupModelID(ramGB: $0) == CleanupModel.recommendedFastID
                } && SmartWritingChoice.off.cleanupModelID(ramGB: 36) == nil,
                "Fast selects LFM3 at every RAM size; Off selects no model")
-        expect(SmartWritingChoice.allCases == [.fast, .maxAccuracy, .off],
-               "Smart Writing offers Fast, Max Accuracy, then Off")
-        expect(SmartWritingChoice(cleanupEnabled: false, cleanupModel: CleanupModel.recommendedFastID) == .off,
-               "disabled writing reads as Off whatever model is saved")
-        expect(SmartWritingChoice(cleanupEnabled: true, cleanupModel: nil) == .fast
-               && SmartWritingChoice(cleanupEnabled: true, cleanupModel: "") == .fast,
-               "no saved writing model reads as the LFM3 default")
-        expect(SmartWritingChoice(cleanupEnabled: true, cleanupModel: CleanupModel.recommendedFastID) == .fast,
-               "the LFM3 model reads as Fast")
-        expect(SmartWritingChoice(cleanupEnabled: true, cleanupModel: CleanupModel.maxAccuracy8BitID) == .maxAccuracy,
-               "a standard Qwen writing model reads as Max Accuracy")
+        expect(SmartWritingChoice.allCases == [.fast, .maxAccuracy, .off], "Smart Writing offers Fast, Max Accuracy, then Off")
+        let saved: [(Bool, String?, SmartWritingChoice, String)] = [
+            (false, CleanupModel.recommendedFastID, .off, "disabled writing reads as Off whatever model is saved"),
+            (true, nil, .fast, "no saved writing model reads as the LFM3 default"),
+            (true, "", .fast, "an empty saved writing model reads as the LFM3 default"),
+            (true, CleanupModel.recommendedFastID, .fast, "the LFM3 model reads as Fast"),
+            (true, CleanupModel.maxAccuracy8BitID, .maxAccuracy, "a standard Qwen writing model reads as Max Accuracy"),
+        ]
+        for (enabled, model, want, label) in saved {
+            expectEqual(SmartWritingChoice(cleanupEnabled: enabled, cleanupModel: model), want, label)
+        }
         let ramGB = Double(ProcessInfo.processInfo.physicalMemory) / 1_073_741_824
         expect(OnboardingView.smartWritingMeta(.fast) == "1.1 GB · ~60 ms"
                && OnboardingView.smartWritingMeta(.maxAccuracy, ramGB: 32) == "5.2 GB · ~3× slower"
@@ -3070,10 +2237,9 @@ enum Selftest {
                "setup cards state this Mac's download size and speed")
     }
 
-    /// Settings › Models: each answer reaches the engine the same way as a
-    /// model pick — Off through `cleanup_enabled` and `reload_config`, the
-    /// models through `set_model` kind cleanup. The trial switch counts as
-    /// LFM3 Fast, so picking Fast there sends nothing.
+    /// Settings › Models: each answer reaches the engine the same way as a model pick — Off through
+    /// `cleanup_enabled` and `reload_config`, the models through `set_model` kind cleanup. The trial switch
+    /// counts as LFM3 Fast, so picking Fast there sends nothing.
     private static func testSmartWritingSelection() {
         let config = AppConfig.shared
         let oldEnabled = config.cleanupEnabled
@@ -3081,48 +2247,33 @@ enum Selftest {
         defer { config.cleanupEnabled = oldEnabled; config.cleanupModel = oldModel }
         config.cleanupEnabled = true
         config.cleanupModel = CleanupModel.maxAccuracy8BitID
-        var commands: [[String: Any]] = []
-        let supervisor = EngineSupervisor.forSelftest(
-            commandSink: { commands.append($0) }, readyOverride: { false }, restartSink: {})
-        supervisor.simulateState(.connecting)
+        let (supervisor, log) = recoverySupervisor()
         var serving = recoveryItem(kind: "cleanup", state: "ready", model: CleanupModel.maxAccuracy8BitID)
         serving["active_model"] = CleanupModel.maxAccuracy8BitID
         supervisor.engineClient(supervisor.client, didReceive: .downloadStatus(
             DownloadSnapshot.parse(recoveryWire([serving], boot: "smart-writing"))!))
-        let fixture = DictionaryRepositoryFixture()
-        defer { fixture.remove(); supervisor.downloads.disconnect() }
-        let repository = makeSyncRepository(fixture)
-        let sync = ICloudDictionarySync(repository: repository, transport: FakeDictionarySyncTransport(),
-                                        identityURL: fixture.directory.appendingPathComponent("identity"))
-        let settings = SettingsModel(supervisor: supervisor, dictionary: repository, dictionarySync: sync)
+        defer { supervisor.downloads.disconnect() }
+        let settings = recoverySettings(supervisor)
         func selections() -> [String] {
-            commands.filter { $0["cmd"] as? String == "set_model" && $0["kind"] as? String == "cleanup" }
+            log.sent.filter { $0["cmd"] as? String == "set_model" && $0["kind"] as? String == "cleanup" }
                 .compactMap { $0["model"] as? String }
         }
-        expect(settings.smartWritingChoice == .maxAccuracy
-               && settings.isActiveWritingModel(CleanupModel.maxAccuracy8BitID),
+        expect(settings.smartWritingChoice == .maxAccuracy && settings.isActiveWritingModel(CleanupModel.maxAccuracy8BitID),
                "a saved 4B model shows as Max Accuracy")
-
         settings.selectSmartWriting(.fast)
-        expect(selections() == [CleanupModel.recommendedFastID],
-               "choosing Fast selects LFM3 with set_model kind cleanup")
+        expect(selections() == [CleanupModel.recommendedFastID], "choosing Fast selects LFM3 with set_model kind cleanup")
         expect(config.cleanupModel == CleanupModel.maxAccuracy8BitID,
                "the request does not persist before the engine adopts it")
-
-        commands.removeAll()
+        log.sent.removeAll()
         settings.selectSmartWriting(.off)
         expect(!settings.cleanupEnabled && !config.cleanupEnabled
-               && commands.contains { $0["cmd"] as? String == "reload_config" }
-               && selections().isEmpty,
+               && log.sent.contains { $0["cmd"] as? String == "reload_config" } && selections().isEmpty,
                "Off turns writing off and reloads the engine without a model switch")
-        expect(settings.smartWritingChoice == .off
-               && !settings.isActiveWritingModel(CleanupModel.maxAccuracy8BitID),
+        expect(settings.smartWritingChoice == .off && !settings.isActiveWritingModel(CleanupModel.maxAccuracy8BitID),
                "Off shows no active writing model")
-
-        commands.removeAll()
+        log.sent.removeAll()
         settings.selectSmartWriting(.maxAccuracy, ramGB: 16)
-        expect(settings.cleanupEnabled && config.cleanupEnabled
-               && selections() == [CleanupModel.maxAccuracy4BitID],
+        expect(settings.cleanupEnabled && config.cleanupEnabled && selections() == [CleanupModel.maxAccuracy4BitID],
                "Max Accuracy from Off turns writing on and selects the 4B that fits this Mac")
     }
 
@@ -3130,47 +2281,35 @@ enum Selftest {
         let config = AppConfig.shared
         let original = config.sttModel
         defer { config.sttModel = original }
-        var commands: [[String: Any]] = []
-        let supervisor = EngineSupervisor.forSelftest(
-            commandSink: { commands.append($0) }, readyOverride: { false }, restartSink: {})
-        supervisor.simulateState(.connecting)
+        let (supervisor, log) = recoverySupervisor()
         var ready = recoveryItem(state: "ready", model: original)
         ready["active_model"] = original
         let serving = DownloadSnapshot.parse(recoveryWire([ready], boot: "cached-serving"))!
         supervisor.engineClient(supervisor.client, didReceive: .downloadStatus(serving))
-        let fixture = DictionaryRepositoryFixture()
-        defer { fixture.remove(); supervisor.downloads.disconnect() }
-        let repository = makeSyncRepository(fixture)
-        let sync = ICloudDictionarySync(repository: repository, transport: FakeDictionarySyncTransport(),
-                                        identityURL: fixture.directory.appendingPathComponent("identity"))
-        let settings = SettingsModel(supervisor: supervisor, dictionary: repository, dictionarySync: sync)
+        defer { supervisor.downloads.disconnect() }
+        let settings = recoverySettings(supervisor)
         settings.setSpeechModel("example/candidate-B")
         settings.setSpeechModel(original)
-        let requestID = commands.last?["request_id"] as? String
-        _ = waitUntil(timeout: 0.1) { false }
+        let requestID = log.sent.last?["request_id"] as? String
+        recoveryDrainMain()
         expect(settings.downloads.pending[.stt] == original,
                "cached ready A cannot settle A to B to A after local queue reconciliation")
         supervisor.engineClient(supervisor.client, didReceive: .downloadStatus(serving))
-        supervisor.engineClient(supervisor.client, didReceive: .status([
-            "stt_model": original, "stt_ready": true,
-        ]))
-        _ = waitUntil(timeout: 0.1) { false }
+        supervisor.engineClient(supervisor.client, didReceive: .status(["stt_model": original, "stt_ready": true]))
+        recoveryDrainMain()
         expect(settings.downloads.pending[.stt] == original,
                "unchanged serving snapshot/status cannot acknowledge newer A request")
         supervisor.engineClient(supervisor.client, didReceive: .selectionRejected(
             model: original, kind: .stt, requestID: requestID!, message: "set_model: busy"))
-        expect(settings.downloads.pending[.stt] == nil
-               && settings.downloads.selectionErrors[.stt] == "set_model: busy",
+        expect(settings.downloads.pending[.stt] == nil && settings.downloads.selectionErrors[.stt] == "set_model: busy",
                "matching rejection remains visible after cached A reconciliation")
         settings.setSpeechModel("example/candidate-B")
         settings.setSpeechModel(original)
-        let latestID = commands.last?["request_id"] as? String
+        let latestID = log.sent.last?["request_id"] as? String
         supervisor.engineClient(supervisor.client, didReceive: .selectionRejected(
             model: original, kind: .stt, requestID: requestID!, message: "old rejection"))
-        expect(settings.downloads.pending[.stt] == original,
-               "stale A rejection cannot clear the new A request")
-        supervisor.engineClient(supervisor.client, didReceive: .modelSet(
-            model: original, kind: .stt, requestID: latestID))
+        expect(settings.downloads.pending[.stt] == original, "stale A rejection cannot clear the new A request")
+        supervisor.engineClient(supervisor.client, didReceive: .modelSet(model: original, kind: .stt, requestID: latestID))
         expect(settings.downloads.pending[.stt] == nil && config.sttModel == original,
                "matching engine model_set settles already-serving A")
         settings.setSpeechModel("example/candidate-B")
@@ -3178,8 +2317,7 @@ enum Selftest {
         adopted["active_model"] = "example/candidate-B"
         supervisor.engineClient(supervisor.client, didReceive: EngineEvent.parse(recoveryWire(
             [adopted], boot: "cached-serving", sequence: 7)))
-        expect(waitUntil { settings.sttModel == "example/candidate-B" }
-               && settings.downloads.pending[.stt] == nil,
+        expect(waitUntil { settings.sttModel == "example/candidate-B" } && settings.downloads.pending[.stt] == nil,
                "new live adoption snapshot still settles and persists B")
     }
 
@@ -3190,29 +2328,18 @@ enum Selftest {
         let config = AppConfig.shared
         let original = try! AppConfig.portableSettings(from: config.exportSettingsData())
         defer { try! config.applyPortableSettings(original); app.appearance = appearance }
+        var imported = original
+        imported.models.speech = "example/import-speech"
+        imported.general.soundsEnabled = !original.general.soundsEnabled
         for invalidated in [false, true] {
             try! config.applyPortableSettings(original)
-            var commands: [[String: Any]] = []
-            let supervisor = EngineSupervisor.forSelftest(
-                commandSink: { commands.append($0) }, readyOverride: { false }, restartSink: {})
-            supervisor.simulateState(.connecting)
+            let (supervisor, log) = recoverySupervisor()
             _ = supervisor.downloads.apply(DownloadSnapshot.parse(recoveryWire([]))!)
-            if invalidated {
-                supervisor.downloads.invalidate()
-            } else {
-                supervisor.downloads.disconnect()
-            }
-            let fixture = DictionaryRepositoryFixture()
-            let repository = makeSyncRepository(fixture)
-            let sync = ICloudDictionarySync(repository: repository, transport: FakeDictionarySyncTransport(),
-                                            identityURL: fixture.directory.appendingPathComponent("identity"))
-            let settings = SettingsModel(supervisor: supervisor, dictionary: repository, dictionarySync: sync)
+            if invalidated { supervisor.downloads.invalidate() } else { supervisor.downloads.disconnect() }
+            let settings = recoverySettings(supervisor)
             let settingsBefore = try! Data(contentsOf: AppConfig.settingsFileURL)
             let engineBefore = try? Data(contentsOf: AppConfig.configFileURL)
-            let sendsBefore = commands.count
-            var imported = original
-            imported.models.speech = "example/import-speech"
-            imported.general.soundsEnabled = !original.general.soundsEnabled
+            let sendsBefore = log.sent.count
             var rejected = false
             do {
                 try settings.importSettings(imported)
@@ -3228,44 +2355,30 @@ enum Selftest {
                    && settings.soundsEnabled == original.general.soundsEnabled
                    && settings.sttModel == original.models.speech,
                    "rejected import preserves non-model and model preferences")
-            expect(commands.count == sendsBefore && settings.downloads.pending.isEmpty
+            expect(log.sent.count == sendsBefore && settings.downloads.pending.isEmpty
                    && settings.settingsTransferResult != "Settings imported",
                    "rejected import has no request side effects or false success")
-
             // An unchanged speech choice needs no admission and remains safe to import offline.
             var preferencesOnly = original
             preferencesOnly.general.soundsEnabled = !original.general.soundsEnabled
             try! settings.importSettings(preferencesOnly)
             expect(config.soundsEnabled == preferencesOnly.general.soundsEnabled
-                   && config.sttModel == original.models.speech
-                   && settings.downloads.pending.isEmpty
-                   && !commands.contains { $0["cmd"] as? String == "set_model" },
+                   && config.sttModel == original.models.speech && settings.downloads.pending.isEmpty
+                   && !log.sent.contains { $0["cmd"] as? String == "set_model" },
                    "offline unchanged-model import commits preferences without losing model intent")
-            fixture.remove()
         }
-        var commands: [[String: Any]] = []
-        let supervisor = EngineSupervisor.forSelftest(
-            commandSink: { commands.append($0) }, readyOverride: { false }, restartSink: {})
-        supervisor.simulateState(.connecting)
+        let (supervisor, log) = recoverySupervisor()
         _ = supervisor.downloads.apply(DownloadSnapshot.parse(recoveryWire([]))!)
-        let fixture = DictionaryRepositoryFixture()
-        defer { fixture.remove(); supervisor.downloads.disconnect() }
-        let repository = makeSyncRepository(fixture)
-        let sync = ICloudDictionarySync(repository: repository, transport: FakeDictionarySyncTransport(),
-                                        identityURL: fixture.directory.appendingPathComponent("identity"))
-        let settings = SettingsModel(supervisor: supervisor, dictionary: repository, dictionarySync: sync)
-        var imported = original
-        imported.models.speech = "example/import-speech"
-        imported.general.soundsEnabled = !original.general.soundsEnabled
+        defer { supervisor.downloads.disconnect() }
+        let settings = recoverySettings(supervisor)
         try! settings.importSettings(imported)
-        _ = waitUntil(timeout: 0.1) { false }
-        expect(settings.downloads.pending[.stt] == imported.models.speech
-               && config.sttModel == original.models.speech
+        recoveryDrainMain()
+        expect(settings.downloads.pending[.stt] == imported.models.speech && config.sttModel == original.models.speech
                && config.soundsEnabled == imported.general.soundsEnabled,
                "admitted import retains model intent without prematurely persisting it")
         supervisor.engineClient(supervisor.client, didReceive: .modelSet(
             model: imported.models.speech, kind: .stt,
-            requestID: commands.last { $0["cmd"] as? String == "set_model" }?["request_id"] as? String))
+            requestID: log.sent.last { $0["cmd"] as? String == "set_model" }?["request_id"] as? String))
         expect(config.sttModel == imported.models.speech && settings.downloads.pending[.stt] == nil,
                "imported speech commits only on actual acceptance")
     }
@@ -3281,9 +2394,7 @@ enum Selftest {
             state.bind { command in
                 commands.append(command)
                 if command["cmd"] as? String == action.rawValue { reaping = true }
-                if command["cmd"] as? String == "download_status", reaping {
-                    automaticRead = failed
-                }
+                if command["cmd"] as? String == "download_status", reaping { automaticRead = failed }
             }
             state.connect()
             _ = state.apply(failed)
@@ -3292,8 +2403,7 @@ enum Selftest {
             if let automaticRead { _ = state.apply(automaticRead) }
             expect(automaticRead == nil && commands.count == 1,
                    "recovery does not poll unchanged status during gated worker reap")
-            expect(!state.canAct(failed.downloads[0], .retry)
-                   && !state.canAct(failed.downloads[0], .restart),
+            expect(!state.canAct(failed.downloads[0], .retry) && !state.canAct(failed.downloads[0], .restart),
                    "gated reap keeps both recovery actions disabled without generated early snapshot")
             let sent = commands.count
             state.request(failed.downloads[0], action)
@@ -3311,8 +2421,7 @@ enum Selftest {
             state.request(rejected.downloads[0], action)
             // An unchanged forced snapshot is also the server's legitimate rejected-decision reply.
             _ = state.apply(rejected)
-            expect(state.canAct(rejected.downloads[0], action),
-                   "unchanged authoritative rejection can release the fence")
+            expect(state.canAct(rejected.downloads[0], action), "unchanged authoritative rejection can release the fence")
         }
     }
 
@@ -3323,19 +2432,14 @@ enum Selftest {
         let servingWriting = oldWriting ?? "example/old-writing"
         config.cleanupModel = servingWriting
         defer { config.sttModel = oldSpeech; config.cleanupModel = oldWriting }
-        let fixture = DictionaryRepositoryFixture()
-        defer { fixture.remove() }
-        let repository = makeSyncRepository(fixture)
-        let sync = ICloudDictionarySync(repository: repository, transport: FakeDictionarySyncTransport(),
-                                        identityURL: fixture.directory.appendingPathComponent("identity"))
-        let settings = SettingsModel(supervisor: supervisor, dictionary: repository, dictionarySync: sync)
+        let settings = recoverySettings(supervisor)
+        func receive(_ event: EngineEvent) { supervisor.engineClient(supervisor.client, didReceive: event) }
         settings.setSpeechModel("example/new-speech")
         settings.selectWritingModel("example/new-writing")
         expect(settings.sttModel == oldSpeech && config.sttModel == oldSpeech,
                "speech request does not persist or claim active selection")
         settings.setSpeechModel(oldSpeech)
-        expect(settings.downloads.pending[.stt] == oldSpeech,
-               "A to B to A requests latest A even while A still serves")
+        expect(settings.downloads.pending[.stt] == oldSpeech, "A to B to A requests latest A even while A still serves")
         settings.setSpeechModel("example/new-speech")
         settings.selectWritingModel(servingWriting)
         expect(settings.downloads.pending[.cleanup] == servingWriting,
@@ -3343,43 +2447,41 @@ enum Selftest {
         settings.selectWritingModel("example/new-writing")
         expect(config.cleanupModel == servingWriting && settings.cleanupModel != "example/new-writing",
                "writing request preserves durable old model")
-        supervisor.engineClient(supervisor.client, didReceive: EngineEvent.parse(recoveryWire([
-            recoveryItem(model: "example/new-speech"),
-            recoveryItem(kind: "cleanup", model: "example/new-writing"),
+        receive(EngineEvent.parse(recoveryWire([
+            recoveryItem(model: "example/new-speech"), recoveryItem(kind: "cleanup", model: "example/new-writing"),
         ], boot: "new-boot", sequence: 3)))
-        _ = waitUntil(timeout: 0.1) { false }
+        recoveryDrainMain()
         expect(config.sttModel == oldSpeech && config.cleanupModel == servingWriting,
                "failed acquisition retains both durable choices")
-        supervisor.engineClient(supervisor.client, didReceive: .status([
+        receive(.status([
             "stt_model": "example/new-speech", "stt_ready": false,
             "cleanup_model": "example/new-writing", "cleanup_loaded": false,
         ]))
         expect(config.sttModel == oldSpeech && config.cleanupModel == servingWriting && !settings.cleanupLoaded,
                "chosen model names without loaded readiness cannot commit")
-        supervisor.engineClient(supervisor.client, didReceive: .modelSet(model: "example/new-speech", kind: .stt, requestID: nil))
+        receive(.modelSet(model: "example/new-speech", kind: .stt, requestID: nil))
         expect(settings.sttModel == "example/new-speech" && config.sttModel == "example/new-speech",
                "model_set commits speech acceptance")
-        supervisor.engineClient(supervisor.client, didReceive: .status([
-            "cleanup_model": "example/new-writing", "cleanup_loaded": true,
-        ]))
+        receive(.status(["cleanup_model": "example/new-writing", "cleanup_loaded": true]))
         expect(settings.cleanupModel == "example/new-writing" && config.cleanupModel == "example/new-writing"
                && settings.cleanupLoaded, "loaded status commits writing acceptance")
         var adoptedWriting = recoveryItem(kind: "cleanup", state: "ready", model: "example/new-writing")
         adoptedWriting["active_model"] = "example/new-writing"
         let adopted = DownloadSnapshot.parse(recoveryWire([adoptedWriting], boot: "new-boot", sequence: 4))!
-        supervisor.engineClient(supervisor.client, didReceive: .downloadStatus(adopted))
+        receive(.downloadStatus(adopted))
         expect(waitUntil { settings.cleanupLoaded }, "ready adoption initially confirms loaded writing")
-        supervisor.engineClient(supervisor.client, didReceive: .status(["cleanup_loaded": false]))
+        receive(.status(["cleanup_loaded": false]))
         expect(!settings.cleanupLoaded, "unloaded writing is not inferred from chosen model")
-        supervisor.engineClient(supervisor.client, didReceive: .downloadStatus(adopted))
-        _ = waitUntil(timeout: 0.1) { false }
+        receive(.downloadStatus(adopted))
+        recoveryDrainMain()
         expect(!settings.cleanupLoaded && !settings.downloads.writingReady,
                "equal adoption snapshot cannot override current cleanup_loaded false")
-        supervisor.engineClient(supervisor.client, didReceive: EngineEvent.parse(recoveryWire([
+        receive(EngineEvent.parse(recoveryWire([
             adoptedWriting, recoveryItem(model: "example/other-transfer"),
         ], boot: "new-boot", sequence: 5)))
-        _ = waitUntil(timeout: 0.1) { false }
+        recoveryDrainMain()
         expect(!settings.cleanupLoaded, "unrelated transfer does not claim idle-unloaded writing is loaded")
+        // Repeated: queued delivery races the reconnect.
         for _ in 0..<5 {
             testQueuedEngineFrames(supervisor, settings: settings)
         }
@@ -3390,9 +2492,7 @@ enum Selftest {
     }
 
     // Park complete framed events on main, then reconnect before allowing delegate delivery.
-    private static func testQueuedEngineFrames(
-        _ supervisor: EngineSupervisor, settings: SettingsModel
-    ) {
+    private static func testQueuedEngineFrames(_ supervisor: EngineSupervisor, settings: SettingsModel) {
         final class Probe: EngineClientDelegate {
             let supervisor: EngineSupervisor
             var events = 0
@@ -3409,19 +2509,21 @@ enum Selftest {
         }
         let path = "/tmp/velora-delivery-\(UUID().uuidString.prefix(8)).sock"
         let listener = socket(AF_UNIX, SOCK_STREAM, 0)
-        guard listener >= 0 else { expect(false, "delivery fixture listener opens"); return }
+        guard listener >= 0 else { return expect(false, "delivery fixture listener opens") }
         defer { close(listener); try? FileManager.default.removeItem(atPath: path) }
         let bound = UnixSocket.withAddress(path: path) { address, length in
             Darwin.bind(listener, address, length) == 0
         } == true
-        guard bound, listen(listener, 2) == 0 else { expect(false, "delivery fixture binds"); return }
+        guard bound, listen(listener, 2) == 0 else { return expect(false, "delivery fixture binds") }
         let client = supervisor.client
         let probe = Probe(supervisor)
         client.delegate = probe
         defer { client.disconnect(notify: false); client.delegate = nil }
-        func openPeer() -> Int32 {
-            guard client.connect(path: path) else { return -1 }
-            return accept(listener, nil, nil)
+        func openPeer(_ label: String) -> Int32? {
+            let peer = client.connect(path: path) ? accept(listener, nil, nil) : -1
+            guard peer >= 0 else { expect(false, "\(label) delivery peer accepted"); return nil }
+            UnixSocket.disableSigpipe(peer)
+            return peer
         }
         func writeFrame(_ wire: [String: Any], to peer: Int32) {
             let payload = try! JSONSerialization.data(withJSONObject: wire)
@@ -3431,6 +2533,11 @@ enum Selftest {
             frame.append(payload)
             UnixSocket.writeAll(frame, to: peer)
         }
+        func modelSet(_ model: String) -> [String: Any] { ["event": "model_set", "model": model, "kind": "stt"] }
+        func hangUp(_ peer: Int32) {
+            shutdown(peer, SHUT_RDWR)
+            close(peer)
+        }
         func waitForEOF() -> Bool {
             let deadline = Date().addingTimeInterval(2)
             // No run-loop pump: main must retain the queued delegate callbacks until reconnect.
@@ -3438,19 +2545,14 @@ enum Selftest {
             return !client.isConnected
         }
         let oldChoice = settings.sttModel
-        let first = openPeer()
-        guard first >= 0 else { expect(false, "first delivery peer accepted"); return }
-        UnixSocket.disableSigpipe(first)
+        guard let first = openPeer("first") else { return }
         writeFrame(recoveryWire([recoveryItem()], boot: "stale-boot"), to: first)
-        writeFrame(["event": "model_set", "model": "example/stale", "kind": "stt"], to: first)
-        shutdown(first, SHUT_RDWR)
-        close(first)
+        writeFrame(modelSet("example/stale"), to: first)
+        hangUp(first)
         expect(waitForEOF(), "old frame batch reached EOF before main delivery")
-        let current = openPeer()
-        guard current >= 0 else { expect(false, "current delivery peer accepted"); return }
-        UnixSocket.disableSigpipe(current)
+        guard let current = openPeer("current") else { return }
         supervisor.simulateState(.connecting)
-        _ = waitUntil(timeout: 0.1) { false }
+        recoveryDrainMain()
         expect(probe.events == 0 && probe.disconnections == 0,
                "queued old events and old disconnect are discarded after reconnect")
         expect(!supervisor.downloads.isCurrent && settings.sttModel == oldChoice,
@@ -3460,101 +2562,88 @@ enum Selftest {
         writeFrame(recoveryWire([recoveryItem()], boot: "delivery-boot", sequence: 1), to: current)
         expect(waitUntil { probe.events == 1 && supervisor.downloads.isCurrent },
                "legitimate current snapshot still delivers")
-        writeFrame(["event": "model_set", "model": "example/live", "kind": "stt"], to: current)
-        shutdown(current, SHUT_RDWR)
-        close(current)
+        writeFrame(modelSet("example/live"), to: current)
+        hangUp(current)
         expect(waitForEOF(), "current terminal frame reaches EOF")
         expect(waitUntil { probe.events == 2 && probe.disconnections == 1 },
                "natural EOF preserves terminal frames and delivers disconnect once")
         expect(settings.sttModel == "example/live" && AppConfig.shared.sttModel == "example/live",
                "genuine terminal acceptance commits before current disconnect")
-        let failedPeer = openPeer()
-        guard failedPeer >= 0 else { expect(false, "failed reconnect fixture peer accepted"); return }
+        guard let failedPeer = openPeer("failed reconnect fixture") else { return }
         supervisor.simulateState(.connecting)
-        UnixSocket.disableSigpipe(failedPeer)
-        writeFrame(["event": "model_set", "model": "example/failed-reconnect", "kind": "stt"], to: failedPeer)
-        shutdown(failedPeer, SHUT_RDWR)
-        close(failedPeer)
+        writeFrame(modelSet("example/failed-reconnect"), to: failedPeer)
+        hangUp(failedPeer)
         expect(waitForEOF(), "failed reconnect fixture reaches terminal EOF")
         expect(!client.connect(path: path + ".missing"), "replacement connection fails without a socket")
         expect(waitUntil { probe.events == 3 && probe.disconnections == 2 },
                "failed reconnect preserves queued terminal event and disconnect exactly once")
-        expect(settings.sttModel == "example/failed-reconnect",
-               "terminal model acceptance survives a failed reconnect")
-        let invalidatedPeer = openPeer()
-        guard invalidatedPeer >= 0 else { expect(false, "invalidation fixture peer accepted"); return }
-        UnixSocket.disableSigpipe(invalidatedPeer)
-        writeFrame(["event": "model_set", "model": "example/invalidated", "kind": "stt"], to: invalidatedPeer)
-        shutdown(invalidatedPeer, SHUT_RDWR)
-        close(invalidatedPeer)
+        expect(settings.sttModel == "example/failed-reconnect", "terminal model acceptance survives a failed reconnect")
+        guard let invalidatedPeer = openPeer("invalidation fixture") else { return }
+        writeFrame(modelSet("example/invalidated"), to: invalidatedPeer)
+        hangUp(invalidatedPeer)
         expect(waitForEOF(), "explicit invalidation fixture reaches EOF")
         client.disconnect(notify: false)
-        _ = waitUntil(timeout: 0.1) { false }
-        expect(probe.events == 3 && probe.disconnections == 2
-               && settings.sttModel == "example/failed-reconnect",
+        recoveryDrainMain()
+        expect(probe.events == 3 && probe.disconnections == 2 && settings.sttModel == "example/failed-reconnect",
                "explicit invalidation discards queued terminal delivery")
     }
 
     private static func testEditPhaseTimeline() {
         let start = Date(timeIntervalSince1970: 1_000)
+        func at(_ seconds: TimeInterval) -> Date { start.addingTimeInterval(seconds) }
         var deadline = EditDeadline()
         deadline.start(id: "active", now: start, budget: 45)
-        let phase = EngineEvent.parse(["event": "edit_phase", "id": "active",
-                                       "phase": "loading", "stall_after_s": 205.25])
+        let phase = EngineEvent.parse(["event": "edit_phase", "id": "active", "phase": "loading", "stall_after_s": 205.25])
         if case .editPhase(let id, let phase, let budget) = phase {
             expect(deadline.receive(id: id, phase: phase, budget: budget, now: start),
                    "typed loading phase rearms active edit")
         } else { expect(false, "edit_phase exact schema is typed") }
         let loadingDeadline = deadline.deadline
-        expect(!deadline.receive(id: "stale", phase: .inference, budget: 25,
-                                 now: start.addingTimeInterval(40)) && deadline.deadline == loadingDeadline,
-               "stale edit id cannot replace loading deadline")
-        expect(deadline.receive(id: "active", phase: .inference, budget: 25,
-                                now: start.addingTimeInterval(44.9)), "cold-load inference starts its own budget")
-        expect(deadline.deadline == start.addingTimeInterval(69.9),
-               "44.9-second cold load plus 16-second edit outlives old 45-second watchdog")
-        expect(deadline.deadline! > start.addingTimeInterval(60.9), "valid slow edit is not cancelled at whole deadline")
-        expect(deadline.receive(id: "active", phase: .inference, budget: 25,
-                                now: start.addingTimeInterval(200)), "ordinary inference rearmed from receipt")
-        expect(deadline.deadline == start.addingTimeInterval(225), "loading budget is not carried into inference")
+        expect(!deadline.receive(id: "stale", phase: .inference, budget: 25, now: at(40))
+               && deadline.deadline == loadingDeadline, "stale edit id cannot replace loading deadline")
+        expect(deadline.receive(id: "active", phase: .inference, budget: 25, now: at(44.9)),
+               "cold-load inference starts its own budget")
+        expect(deadline.deadline == at(69.9), "44.9-second cold load plus 16-second edit outlives old 45-second watchdog")
+        expect(deadline.deadline! > at(60.9), "valid slow edit is not cancelled at whole deadline")
+        expect(deadline.receive(id: "active", phase: .inference, budget: 25, now: at(200)),
+               "ordinary inference rearmed from receipt")
+        expect(deadline.deadline == at(225), "loading budget is not carried into inference")
         for terminal in ["result", "failure", "cancel", "disconnect"] {
             deadline.clear()
-            expect(deadline.id == nil && deadline.phase == nil && deadline.deadline == nil,
-                   "\(terminal) clears phase state")
+            expect(deadline.id == nil && deadline.phase == nil && deadline.deadline == nil, "\(terminal) clears phase state")
             expect(!deadline.receive(id: "active", phase: .loading, budget: 205.25, now: start),
                    "late phase after \(terminal) is ignored")
             deadline.start(id: "active", now: start, budget: 45)
         }
-        for badPhase in ["future", "", "Loading"] {
-            if case .unknown = EngineEvent.parse(["event": "edit_phase", "id": "active",
-                                                 "phase": badPhase, "stall_after_s": 25]) {} else {
-                expect(false, "unknown edit phase cannot rearm watchdog")
+        let rejected: [(String, Double, String)] = [
+            ("future", 25, "unknown edit phase cannot rearm watchdog"), ("", 25, "empty edit phase cannot rearm watchdog"),
+            ("Loading", 25, "miscased edit phase cannot rearm watchdog"), ("loading", -1, "negative edit bound rejected"),
+        ]
+        for (badPhase, bound, label) in rejected {
+            if case .unknown = EngineEvent.parse(
+                ["event": "edit_phase", "id": "active", "phase": badPhase, "stall_after_s": bound]) {} else {
+                expect(false, label)
             }
-        }
-        if case .unknown = EngineEvent.parse(["event": "edit_phase", "id": "active",
-                                             "phase": "loading", "stall_after_s": -1]) {} else {
-            expect(false, "negative edit bound rejected")
         }
     }
 
     private static func testRecoveryStorage() {
+        let fm = FileManager.default
         let hub = ModelStorage.hubURL
-        try! FileManager.default.createDirectory(at: hub, withIntermediateDirectories: true)
         let legacy = hub.appendingPathComponent("models--example--dedup")
         let owned = hub.appendingPathComponent(".velora-downloads/\(ModelStorage.ownedKey("example/dedup"))")
-        for path in [legacy.appendingPathComponent("blobs"), legacy.appendingPathComponent("snapshots/rev"),
-                     owned.appendingPathComponent("manifests"), owned.appendingPathComponent("snapshots/rev")] {
-            try! FileManager.default.createDirectory(at: path, withIntermediateDirectories: true)
+        for path in ["blobs", "snapshots/rev"].map(legacy.appendingPathComponent)
+            + ["manifests", "snapshots/rev"].map(owned.appendingPathComponent) {
+            try! fm.createDirectory(at: path, withIntermediateDirectories: true)
         }
         defer {
-            try? FileManager.default.removeItem(at: legacy)
-            try? FileManager.default.removeItem(at: owned)
+            try? fm.removeItem(at: legacy)
+            try? fm.removeItem(at: owned)
         }
         let blob = legacy.appendingPathComponent("blobs/file")
         try! Data(repeating: 7, count: 100).write(to: blob)
-        try! FileManager.default.createSymbolicLink(at: legacy.appendingPathComponent("snapshots/rev/file"),
-                                                    withDestinationURL: blob)
-        try! FileManager.default.linkItem(at: blob, to: owned.appendingPathComponent("snapshots/rev/file"))
+        try! fm.createSymbolicLink(at: legacy.appendingPathComponent("snapshots/rev/file"), withDestinationURL: blob)
+        try! fm.linkItem(at: blob, to: owned.appendingPathComponent("snapshots/rev/file"))
         let manifest = try! JSONSerialization.data(withJSONObject: ["model": "example/dedup"])
         try! manifest.write(to: owned.appendingPathComponent("manifests/rev.json"))
         let lock = owned.appendingPathComponent("owner.lock")
@@ -3568,15 +2657,12 @@ enum Selftest {
         expect(!ModelStorage.canRemove(managed, protected: [managed.id]), "active/pending model copies stay protected")
         let shared = ModelStorage.CachedModel(id: "shared/model", directory: legacy, bytes: 100)
         expect(!ModelStorage.canRemove(shared, protected: []), "shared legacy caches are never offered for deletion")
-        expect(FileManager.default.fileExists(atPath: lock.path)
-               && (try? Data(contentsOf: blob))?.count == 100,
+        expect(fm.fileExists(atPath: lock.path) && (try? Data(contentsOf: blob))?.count == 100,
                "owned owner.lock and completed bytes remain untouched")
     }
 
     // Scratch-home-only bitmap captures exercise production views in both themes without introducing motion.
-    private static func renderRecoveryShots(
-        settings: SettingsModel, supervisor: EngineSupervisor, into path: String
-    ) {
+    private static func renderRecoveryShots(settings: SettingsModel, supervisor: EngineSupervisor, into path: String) {
         let dir = URL(fileURLWithPath: path)
         try! FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         let app = NSApplication.shared
@@ -3605,25 +2691,9 @@ enum Selftest {
                     ("models", AnyView(ModelSettingsView(model: settings)), NSSize(width: 780, height: 940)),
                 ]
                 for (name, view, size) in surfaces {
-                    let hosting = NSHostingView(rootView: view
-                        .background(VeloraPanel.canvas)
-                        .environment(\.colorScheme, theme == "light" ? .light : .dark))
-                    let window = NSWindow(contentRect: NSRect(origin: .zero, size: size),
-                                          styleMask: [.borderless], backing: .buffered, defer: false)
-                    window.appearance = app.appearance
-                    window.isOpaque = false
-                    window.backgroundColor = .windowBackgroundColor
-                    window.contentView = hosting
-                    hosting.frame = NSRect(origin: .zero, size: size)
-                    _ = waitUntil(timeout: 0.2) { false }
-                    hosting.layoutSubtreeIfNeeded()
-                    guard let bitmap = hosting.bitmapImageRepForCachingDisplay(in: hosting.bounds) else {
-                        expect(false, "recovery screenshot bitmap unavailable"); continue
-                    }
-                    hosting.cacheDisplay(in: hosting.bounds, to: bitmap)
-                    let image = bitmap.representation(using: .png, properties: [:])
-                    try! image?.write(to: dir.appendingPathComponent("\(theme)-\(scenario)-\(name).png"))
-                    window.orderOut(nil)
+                    recoveryShot(AnyView(view.background(VeloraPanel.canvas)), theme: theme, size: size,
+                                 background: .windowBackgroundColor, settle: 0.2,
+                                 to: dir.appendingPathComponent("\(theme)-\(scenario)-\(name).png"))
                 }
             }
         }
@@ -3637,55 +2707,52 @@ enum Selftest {
         defer { app.appearance = appearance }
         for theme in ["light", "dark"] {
             app.appearance = NSAppearance(named: theme == "light" ? .aqua : .darkAqua)
-            let size = HUDPanel.panelSize
-            let hosting = NSHostingView(rootView: ZStack {
-                theme == "light" ? Color(red: 0.95, green: 0.94, blue: 0.91)
-                    : Color(red: 0.10, green: 0.11, blue: 0.13)
-                HUDView(model: model)
-            }.environment(\.colorScheme, theme == "light" ? .light : .dark))
-            let window = NSWindow(contentRect: NSRect(origin: .zero, size: size),
-                                  styleMask: [.borderless], backing: .buffered, defer: false)
-            window.appearance = app.appearance
-            window.isOpaque = false
-            window.backgroundColor = .clear
-            window.contentView = hosting
-            hosting.frame = NSRect(origin: .zero, size: size)
-            _ = waitUntil(timeout: 0.1) { false }
-            hosting.layoutSubtreeIfNeeded()
-            guard let bitmap = hosting.bitmapImageRepForCachingDisplay(in: hosting.bounds) else {
-                expect(false, "writing HUD bitmap unavailable"); continue
-            }
-            hosting.cacheDisplay(in: hosting.bounds, to: bitmap)
-            let png = bitmap.representation(using: .png, properties: [:])
-            try! png?.write(to: URL(fileURLWithPath: path).appendingPathComponent("\(theme)-hud-\(stage).png"))
-            window.orderOut(nil)
+            let backdrop = theme == "light" ? Color(red: 0.95, green: 0.94, blue: 0.91)
+                : Color(red: 0.10, green: 0.11, blue: 0.13)
+            recoveryShot(AnyView(ZStack { backdrop; HUDView(model: model) }), theme: theme, size: HUDPanel.panelSize,
+                         background: .clear, settle: 0.1,
+                         to: URL(fileURLWithPath: path).appendingPathComponent("\(theme)-hud-\(stage).png"))
         }
+    }
+
+    /// Renders `view` in an unordered borderless window and writes it as a PNG.
+    private static func recoveryShot(
+        _ view: AnyView, theme: String, size: NSSize, background: NSColor, settle seconds: TimeInterval, to url: URL
+    ) {
+        let hosting = NSHostingView(rootView: view.environment(\.colorScheme, theme == "light" ? .light : .dark))
+        let window = NSWindow(contentRect: NSRect(origin: .zero, size: size), styleMask: [.borderless],
+                              backing: .buffered, defer: false)
+        window.appearance = NSApplication.shared.appearance
+        window.isOpaque = false
+        window.backgroundColor = background
+        window.contentView = hosting
+        hosting.frame = NSRect(origin: .zero, size: size)
+        settle(seconds)
+        hosting.layoutSubtreeIfNeeded()
+        guard let bitmap = hosting.bitmapImageRepForCachingDisplay(in: hosting.bounds) else {
+            return expect(false, "recovery screenshot bitmap unavailable: \(url.lastPathComponent)")
+        }
+        hosting.cacheDisplay(in: hosting.bounds, to: bitmap)
+        try! bitmap.representation(using: .png, properties: [:])?.write(to: url)
+        window.orderOut(nil)
     }
 
     // MARK: - Onboarding setup gate
 
     private static func testOnboardingSetup() {
-        let downloading = OnboardingSetupState(
-            isComplete: false,
-            status: "Downloading the speech model (1.6 GB): 42%",
-            fraction: 0.42)
-        expect(!downloading.canTryIt, "model download keeps onboarding try-it locked")
-        expect(downloading.primaryActionTitle == "Continue in the Background",
-               "model download keeps a visible primary exit without unlocking try-it")
-
-        let staleDownload = OnboardingSetupState(
-            isComplete: true,
-            status: "Preparing the writing model…",
-            fraction: nil)
-        expect(staleDownload.canTryIt, "loaded speech permits dictation during writing work")
-        expect(staleDownload.primaryActionTitle == "Finish",
-               "writing work does not block the Finish action")
-
-        let ready = OnboardingSetupState(isComplete: true, status: nil, fraction: nil)
-        expect(ready.canTryIt, "adopted speech unlocks onboarding try-it")
-        expect(ready.primaryActionTitle == "Finish",
-               "ready onboarding retains the successful-dictation finish action")
-
+        let states: [(String, OnboardingSetupState, Bool, String)] = [
+            ("model download keeps try-it locked behind a visible primary exit",
+             OnboardingSetupState(isComplete: false, status: "Downloading the speech model (1.6 GB): 42%", fraction: 0.42),
+             false, "Continue in the Background"),
+            ("loaded speech permits dictation and Finish during writing work",
+             OnboardingSetupState(isComplete: true, status: "Preparing the writing model…", fraction: nil), true, "Finish"),
+            ("adopted speech unlocks try-it and the successful-dictation Finish",
+             OnboardingSetupState(isComplete: true, status: nil, fraction: nil), true, "Finish"),
+        ]
+        for (label, state, canTryIt, title) in states {
+            expectEqual(state.canTryIt, canTryIt, "\(label): canTryIt")
+            expectEqual(state.primaryActionTitle, title, "\(label): primary action")
+        }
         let oversized = OnboardingSetupState(isComplete: false, status: "Downloading", fraction: 1.7)
         expect(oversized.progressFraction == 0.99, "onboarding progress reserves 100% for completion")
     }
@@ -3693,47 +2760,52 @@ enum Selftest {
     // MARK: - LearningStore: distance + mishearing shape
 
     private static func testEditDistance() {
-        expect(LearningStore.editDistance("", "abc") == 3, "distance to empty")
-        expect(LearningStore.editDistance("kitten", "sitting") == 3, "kitten→sitting is 3")
-        expect(LearningStore.editDistance("same", "same") == 0, "identity is 0")
+        expectTable("edit distance", [(("", "abc"), 3), (("kitten", "sitting"), 3), (("same", "same"), 0)]) {
+            LearningStore.editDistance($0.0, $0.1)
+        }
     }
 
     private static func testMishearingShapes() {
-        expect(LearningStore.likelyMishearing("shubhi", "Shivangi"), "misheard name shape accepted")
-        expect(LearningStore.likelyMishearing("velor", "Velora"), "near-miss accepted")
-        expect(LearningStore.likelyMishearing("aircirclearn", "Airlearn"), "stutter blend accepted")
-        expect(!LearningStore.likelyMishearing("vercel", "Netlify"), "brand swap rejected")
-        // Tiny words: a 1-char diff is half the word — content, not mishearing.
-        expect(!LearningStore.likelyMishearing("js", "TS"), "short-word swap rejected")
-        expect(LearningStore.likelyMishearing("ts", "TS"), "case-only fix accepted")
+        let shapes: [(String, String, Bool, String)] = [
+            ("shubhi", "Shivangi", true, "misheard name shape accepted"),
+            ("velor", "Velora", true, "near-miss accepted"),
+            ("aircirclearn", "Airlearn", true, "stutter blend accepted"),
+            ("vercel", "Netlify", false, "brand swap rejected"),
+            // Tiny words: a 1-char diff is half the word — content, not mishearing.
+            ("js", "TS", false, "short-word swap rejected"),
+            ("ts", "TS", true, "case-only fix accepted"),
+        ]
+        for (heard, meant, want, label) in shapes {
+            expectEqual(LearningStore.likelyMishearing(heard, meant), want, label)
+        }
     }
 
     // MARK: - LearningStore: commit thresholds + tiers
 
+    /// A store on a learned.json whose directory does not exist yet.
     private static func withStore(_ body: (LearningStore, URL) -> Void) {
-        let dir = FileManager.default.temporaryDirectory
-            .appendingPathComponent("velora-selftest-\(UUID().uuidString)")
-        let url = dir.appendingPathComponent("learned.json")
+        let url = scratchRoot.appendingPathComponent("learning-\(UUID().uuidString)/learned.json")
         body(LearningStore(url: url), url)
-        try? FileManager.default.removeItem(at: dir)
     }
 
-    /// True when neither in-memory tier holds a correction. Reads `learned`
-    /// directly: `portableSnapshot()` reloads from disk and drops stopwords,
-    /// so it would hide the state these checks are about.
+    /// True when neither in-memory tier holds a correction. Reads `learned` directly: `portableSnapshot()`
+    /// reloads from disk and drops stopwords, so it would hide the state these checks are about.
     private static func holdsNoCorrections(_ store: LearningStore) -> Bool {
         store.learned.replacements.isEmpty && store.learned.softReplacements.isEmpty
     }
 
     private static func tiers(_ url: URL) -> (hard: [String: String], soft: [String: String]) {
-        struct Learned: Decodable {
-            var replacements: [String: String]?
-            var soft_replacements: [String: String]?
-        }
-        guard let data = try? Data(contentsOf: url),
-              let decoded = try? JSONDecoder().decode(Learned.self, from: data)
-        else { return ([:], [:]) }
-        return (decoded.replacements ?? [:], decoded.soft_replacements ?? [:])
+        let root = dictionaryJSON(url)
+        return (root["replacements"] as? [String: String] ?? [:], root["soft_replacements"] as? [String: String] ?? [:])
+    }
+
+    /// The JSON object stored at `url`, or empty.
+    private static func dictionaryJSON(_ url: URL) -> [String: Any] {
+        (try? JSONSerialization.jsonObject(with: Data(contentsOf: url))) as? [String: Any] ?? [:]
+    }
+
+    private static func dictionaryWriteJSON(_ object: Any, to url: URL) {
+        try! JSONSerialization.data(withJSONObject: object).write(to: url)
     }
 
     private static func testLearningThresholds() {
@@ -3751,9 +2823,8 @@ enum Selftest {
         withStore { store, url in
             // Real-word wrong: instant, but context-gated soft tier only.
             expect(store.observe([("lung", "Airlearn")]).count == 1, "real-word wrong commits instantly")
-            let t = tiers(url)
-            expect(t.hard["lung"] == nil, "real word never a hard rewrite")
-            expect(t.soft["lung"] == "Airlearn", "real word lands in soft tier")
+            expect(tiers(url).hard["lung"] == nil, "real word never a hard rewrite")
+            expect(tiers(url).soft["lung"] == "Airlearn", "real word lands in soft tier")
         }
         withStore { store, _ in
             expect(store.observe([("hello", "Howdy")]).isEmpty, "stopword refused (1st)")
@@ -3765,24 +2836,19 @@ enum Selftest {
             expect(store.observe([("cat", "car")]).count == 1, "ordinary word commits on 2nd")
         }
         withStore { store, url in
-            try! FileManager.default.createDirectory(
-                at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try! FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
             let letters = Array("abcdefghijklmnopqrstuvwxyz")
             let replacements = Dictionary(uniqueKeysWithValues: (0..<250).map { index in
-                ("qzx\(letters[index / 26])\(letters[index % 26])",
-                 String(format: "Term%03d", index))
+                ("qzx\(letters[index / 26])\(letters[index % 26])", String(format: "Term%03d", index))
             })
-            try! JSONSerialization.data(withJSONObject: [
-                "replacements": replacements,
-                "soft_replacements": [:],
-                "vocabulary": Array(replacements.values),
-                "counts": [:],
-            ]).write(to: url)
+            dictionaryWriteJSON([
+                "replacements": replacements, "soft_replacements": [:],
+                "vocabulary": Array(replacements.values), "counts": [:],
+            ], to: url)
             _ = store.observe([("zzzwrong", "zzzright")])
             expect(store.observe([("zzzwrong", "zzzright")]).isEmpty,
                    "a correction evicted by the bounded store is not reported learned")
-            expect(tiers(url).hard["zzzwrong"] == nil,
-                   "the rejected correction is absent from the durable projection")
+            expect(tiers(url).hard["zzzwrong"] == nil, "the rejected correction is absent from the durable projection")
         }
         withStore { store, url in
             // One entry per tier: "lung" is soft (a real word), "velor" hard.
@@ -3793,19 +2859,12 @@ enum Selftest {
             expect(tiers(url).soft["lung"] == nil, "remove clears soft tier on disk")
             expect(tiers(url).hard["velor"] == nil, "remove clears hard tier on disk")
         }
-        let blockedDirectory = FileManager.default.temporaryDirectory
-            .appendingPathComponent("velora-learning-save-\(UUID().uuidString)")
-        try! FileManager.default.createDirectory(
-            at: blockedDirectory, withIntermediateDirectories: true)
-        let blockedParent = blockedDirectory.appendingPathComponent("not-a-directory")
+        let blockedParent = scratchFile("learning-save", "not-a-directory")
         try! Data("blocked".utf8).write(to: blockedParent)
-        let blockedStore = LearningStore(
-            url: blockedParent.appendingPathComponent("learned.json"))
+        let blockedStore = LearningStore(url: blockedParent.appendingPathComponent("learned.json"))
         expect(blockedStore.observe([("velor", "Velora")]).isEmpty,
                "a correction is not reported committed when atomic save fails")
-        expect(holdsNoCorrections(blockedStore),
-               "a failed atomic save restores the prior in-memory learning state")
-        try? FileManager.default.removeItem(at: blockedDirectory)
+        expect(holdsNoCorrections(blockedStore), "a failed atomic save restores the prior in-memory learning state")
     }
 
     // MARK: - Portable personal dictionary
@@ -3814,103 +2873,63 @@ enum Selftest {
         let spaced = try? DictionaryValue("  Sushil   Kumar  ")
         expect(spaced?.text == "Sushil Kumar", "dictionary collapses surrounding whitespace")
         expect(spaced?.normalized == "sushil kumar", "dictionary keys are case-insensitive")
-
         for technical in ["C++", "node.js", "auth_check", "Mary-Jane", "O'Connor"] {
-            expect((try? DictionaryValue(technical))?.text == technical,
-                   "dictionary preserves technical spelling: \(technical)")
+            expect((try? DictionaryValue(technical))?.text == technical, "dictionary preserves technical spelling: \(technical)")
         }
-
         for invalid in ["", "   ", "two\nlines", "bad\u{0007}value", String(repeating: "x", count: 61)] {
-            do {
-                _ = try DictionaryValue(invalid)
-                expect(false, "dictionary rejects invalid value: \(invalid.debugDescription)")
-            } catch {
-                expect(true, "dictionary rejects invalid value: \(invalid.debugDescription)")
-            }
+            expect((try? DictionaryValue(invalid)) == nil, "dictionary rejects invalid value: \(invalid.debugDescription)")
         }
-
-        let term = try? DictionaryEntry.manual(
-            writeAs: "Airlearn", deviceID: "mac-a", at: Date(timeIntervalSince1970: 10))
-        let replacement = try? DictionaryEntry.manual(
-            writeAs: "Airlearn", heardAs: "air learn", deviceID: "mac-a",
-            at: Date(timeIntervalSince1970: 10))
-        expect(term?.kind == .manualTerm && term?.heardAs == nil,
-               "write-as alone creates a vocabulary term")
+        let at10 = Date(timeIntervalSince1970: 10)
+        let term = try? DictionaryEntry.manual(writeAs: "Airlearn", deviceID: "mac-a", at: at10)
+        let replacement = try? DictionaryEntry.manual(writeAs: "Airlearn", heardAs: "air learn", deviceID: "mac-a", at: at10)
+        expect(term?.kind == .manualTerm && term?.heardAs == nil, "write-as alone creates a vocabulary term")
         expect(replacement?.kind == .manualReplacement && replacement?.heardAs == "air learn",
                "optional heard-as creates an explicit replacement")
-        expect(
-            term?.logicalKey == (try? DictionaryEntry.manual(
-                writeAs: "  airLEARN  ", deviceID: "mac-b",
-                at: Date(timeIntervalSince1970: 20)))?.logicalKey,
-            "manual term logical keys ignore case and repeated whitespace")
+        let respaced = try? DictionaryEntry.manual(writeAs: "  airLEARN  ", deviceID: "mac-b", at: Date(timeIntervalSince1970: 20))
+        expect(term?.logicalKey == respaced?.logicalKey, "manual term logical keys ignore case and repeated whitespace")
     }
 
     private static func testDictionaryMerge() {
-        let t0 = Date(timeIntervalSince1970: 100)
-        let t1 = Date(timeIntervalSince1970: 200)
+        let t0 = Date(timeIntervalSince1970: 100), t1 = Date(timeIntervalSince1970: 200)
+        func merge(_ local: [DictionaryEntry], _ remote: [DictionaryEntry]) -> [DictionaryEntry] {
+            DictionaryDocument(entries: local).merged(with: DictionaryDocument(entries: remote)).activeEntries
+        }
         let alpha = try! DictionaryEntry.manual(writeAs: "Alpha", deviceID: "mac-a", at: t0)
         let beta = try! DictionaryEntry.manual(writeAs: "Beta", deviceID: "mac-b", at: t0)
-        let addAdd = DictionaryDocument(entries: [alpha]).merged(
-            with: DictionaryDocument(entries: [beta]))
-        expect(addAdd.activeEntries.count == 2, "independent additions merge as a union")
-
-        let old = try! DictionaryEntry.manual(
-            writeAs: "Velora", heardAs: "valora", deviceID: "mac-a", at: t0,
-            revision: 1)
+        expect(merge([alpha], [beta]).count == 2, "independent additions merge as a union")
+        let old = try! DictionaryEntry.manual(writeAs: "Velora", heardAs: "valora", deviceID: "mac-a", at: t0, revision: 1)
         let revised = try! DictionaryEntry.manual(
-            writeAs: "Velora AI", heardAs: "valora", deviceID: "mac-b", at: t1,
-            revision: 2)
-        let updateWinner = DictionaryDocument(entries: [old]).merged(
-            with: DictionaryDocument(entries: [revised]))
-        expect(updateWinner.activeEntries.first?.writeAs == "Velora AI",
+            writeAs: "Velora AI", heardAs: "valora", deviceID: "mac-b", at: t1, revision: 2)
+        expect(merge([old], [revised]).first?.writeAs == "Velora AI",
                "higher revision deterministically wins an update conflict")
-
         let deleted = old.deleting(deviceID: "mac-b", at: t1)
-        let deleteWinner = DictionaryDocument(entries: [revised]).merged(
-            with: DictionaryDocument(entries: [deleted]))
-        expect(deleteWinner.activeEntries.isEmpty,
-               "deletion wins over a concurrent same-epoch update")
-
+        expect(merge([revised], [deleted]).isEmpty, "deletion wins over a concurrent same-epoch update")
         let readded = try! deleted.readding(writeAs: "Velora", deviceID: "mac-a", at: t1)
-        let readdWinner = DictionaryDocument(entries: [deleted]).merged(
-            with: DictionaryDocument(entries: [readded]))
-        expect(readdWinner.activeEntries.count == 1 && readdWinner.activeEntries[0].writeAs == "Velora",
+        let readdWinner = merge([deleted], [readded])
+        expect(readdWinner.count == 1 && readdWinner[0].writeAs == "Velora",
                "explicit re-add advances the epoch and survives an older tombstone")
-
-        let learned = try! DictionaryEntry.learned(
-            wrong: "valora", right: "Velora", soft: false,
-            deviceID: "mac-a", at: t0)
-        let cleared = DictionaryDocument(entries: [learned]).clearing(
-            .learned, deviceID: "mac-b", at: t1)
-        let longOfflineMerge = cleared.merged(with: DictionaryDocument(entries: [learned]))
-        expect(longOfflineMerge.activeEntries.allSatisfy { $0.namespace != .learned },
+        let learned = try! DictionaryEntry.learned(wrong: "valora", right: "Velora", soft: false, deviceID: "mac-a", at: t0)
+        let cleared = DictionaryDocument(entries: [learned]).clearing(.learned, deviceID: "mac-b", at: t1)
+        expect(cleared.merged(with: DictionaryDocument(entries: [learned])).activeEntries
+                .allSatisfy { $0.namespace != .learned },
                "clear generation blocks a long-offline learned entry from returning")
-
-        let clearedAt = Date(timeIntervalSince1970: 300)
-        let manualBeforeClear = try! DictionaryEntry.manual(
-            writeAs: "BeforeClear", deviceID: "mac-a",
-            at: Date(timeIntervalSince1970: 250))
-        let manualAfterClear = try! DictionaryEntry.manual(
-            writeAs: "OfflineAfterClear", deviceID: "mac-b",
-            at: Date(timeIntervalSince1970: 350))
-        let manualClear = DictionaryDocument(entries: [manualBeforeClear]).clearing(
-            .manual, deviceID: "mac-a", at: clearedAt)
-        let offlineIntentMerge = manualClear.merged(
-            with: DictionaryDocument(entries: [manualBeforeClear, manualAfterClear]))
-        expect(!offlineIntentMerge.activeEntries.contains(where: {
-            $0.writeAs == "BeforeClear"
-        }), "clear timestamp keeps the pre-clear offline snapshot deleted")
-        expect(offlineIntentMerge.activeEntries.contains(where: {
-            $0.writeAs == "OfflineAfterClear"
-        }), "an explicit offline add made after clear survives reconciliation")
+        let beforeClear = try! DictionaryEntry.manual(
+            writeAs: "BeforeClear", deviceID: "mac-a", at: Date(timeIntervalSince1970: 250))
+        let afterClear = try! DictionaryEntry.manual(
+            writeAs: "OfflineAfterClear", deviceID: "mac-b", at: Date(timeIntervalSince1970: 350))
+        let offlineIntent = DictionaryDocument(entries: [beforeClear])
+            .clearing(.manual, deviceID: "mac-a", at: Date(timeIntervalSince1970: 300))
+            .merged(with: DictionaryDocument(entries: [beforeClear, afterClear])).activeEntries
+        expect(!offlineIntent.contains { $0.writeAs == "BeforeClear" },
+               "clear timestamp keeps the pre-clear offline snapshot deleted")
+        expect(offlineIntent.contains { $0.writeAs == "OfflineAfterClear" },
+               "an explicit offline add made after clear survives reconciliation")
     }
 
     private static func testDictionarySerializationBoundary() {
         let entry = try! DictionaryEntry.manual(
-            writeAs: "node.js", heardAs: "node js", deviceID: "mac-a",
-            at: Date(timeIntervalSince1970: 100))
-        let document = DictionaryDocument(entries: [entry])
-        let data = try! document.encoded()
+            writeAs: "node.js", heardAs: "node js", deviceID: "mac-a", at: Date(timeIntervalSince1970: 100))
+        let data = try! DictionaryDocument(entries: [entry]).encoded()
         let json = String(decoding: data, as: UTF8.self)
         for forbidden in [
             "transcript", "audio_path", "history", "counts", "candidates",
@@ -3918,22 +2937,10 @@ enum Selftest {
         ] {
             expect(!json.contains(forbidden), "cloud dictionary excludes \(forbidden)")
         }
-        expect((try? DictionaryDocument.decode(data))?.activeEntries.count == 1,
-               "valid portable dictionary round-trips")
-
+        expect((try? DictionaryDocument.decode(data))?.activeEntries.count == 1, "valid portable dictionary round-trips")
         let newer = json.replacingOccurrences(of: "\"schema_version\":1", with: "\"schema_version\":999")
-        do {
-            _ = try DictionaryDocument.decode(Data(newer.utf8))
-            expect(false, "newer dictionary schema is rejected")
-        } catch {
-            expect(true, "newer dictionary schema is rejected")
-        }
-        do {
-            _ = try DictionaryDocument.decode(Data("not json".utf8))
-            expect(false, "corrupt dictionary payload is rejected")
-        } catch {
-            expect(true, "corrupt dictionary payload is rejected")
-        }
+        expect((try? DictionaryDocument.decode(Data(newer.utf8))) == nil, "newer dictionary schema is rejected")
+        expect((try? DictionaryDocument.decode(Data("not json".utf8))) == nil, "corrupt dictionary payload is rejected")
     }
 
     private static func testDictionaryPrivacyAndPerformanceBoundary() {
@@ -3941,67 +2948,46 @@ enum Selftest {
         let sentinels = [
             "SECRET_TRANSCRIPT_SENTINEL", "SECRET_AUDIO_PATH_SENTINEL",
             "SECRET_SCREEN_CONTEXT_SENTINEL", "SECRET_PENDING_COUNT_SENTINEL",
-            "SECRET_CANDIDATE_SENTINEL", "SECRET_CHECKPOINT_SENTINEL",
-            "SECRET_MODEL_SENTINEL",
+            "SECRET_CANDIDATE_SENTINEL", "SECRET_CHECKPOINT_SENTINEL", "SECRET_MODEL_SENTINEL",
         ]
-        try! JSONSerialization.data(withJSONObject: [
-            "stt_model": sentinels[6],
-            "transcript": sentinels[0],
-            "audio_path": sentinels[1],
-            "screen_context": sentinels[2],
-            "vocabulary": ["PrivateBoundaryTerm"],
+        dictionaryWriteJSON([
+            "stt_model": sentinels[6], "transcript": sentinels[0], "audio_path": sentinels[1],
+            "screen_context": sentinels[2], "vocabulary": ["PrivateBoundaryTerm"],
             "replacements": ["private boundary": "PrivateBoundaryTerm"],
-        ]).write(to: fixture.config)
-        try! JSONSerialization.data(withJSONObject: [
-            "replacements": ["velor": "Velora"],
-            "vocabulary": ["Velora"],
-            "counts": [sentinels[3]: 1],
-        ]).write(to: fixture.learned)
-        try! JSONSerialization.data(withJSONObject: [
-            "version": 1,
-            "checkpoint_id": sentinels[5],
-            "terms": ["ConfirmedAutoTerm"],
+        ], to: fixture.config)
+        dictionaryWriteJSON(
+            ["replacements": ["velor": "Velora"], "vocabulary": ["Velora"], "counts": [sentinels[3]: 1]],
+            to: fixture.learned)
+        dictionaryWriteJSON([
+            "version": 1, "checkpoint_id": sentinels[5], "terms": ["ConfirmedAutoTerm"],
             "candidates": [sentinels[4]: ["count": 1]],
-        ]).write(to: fixture.auto)
-
-        let repository = makeSyncRepository(fixture, deviceID: "privacy-mac")
-        let exported = try! repository.exportData()
+        ], to: fixture.auto)
+        let exported = try! makeSyncRepository(fixture, deviceID: "privacy-mac").exportData()
         let json = String(decoding: exported, as: UTF8.self)
         for sentinel in sentinels {
             expect(!json.contains(sentinel), "cloud payload excludes local sentinel \(sentinel)")
         }
         let root = try! JSONSerialization.jsonObject(with: exported) as! [String: Any]
-        expect(Set(root.keys) == [
-            "schema_version", "entries", "clear_generations", "clear_modified_at",
-        ],
+        expect(Set(root.keys) == ["schema_version", "entries", "clear_generations", "clear_modified_at"],
                "cloud payload root is an explicit allow-list")
         let allowedEntryKeys: Set<String> = [
             "logical_key", "kind", "write_as", "heard_as", "epoch", "revision",
             "generation", "modified_at", "device_id", "deleted",
         ]
-        let entryKeys = (root["entries"] as? [[String: Any]] ?? [])
-            .reduce(into: Set<String>()) { $0.formUnion($1.keys) }
-        expect(entryKeys.isSubset(of: allowedEntryKeys),
-               "cloud dictionary entries contain only portable merge fields")
-
+        let entryKeys = (root["entries"] as? [[String: Any]] ?? []).reduce(into: Set<String>()) { $0.formUnion($1.keys) }
+        expect(entryKeys.isSubset(of: allowedEntryKeys), "cloud dictionary entries contain only portable merge fields")
         for url in [fixture.state, fixture.config, fixture.learned, fixture.auto] {
-            let attributes = try! FileManager.default.attributesOfItem(atPath: url.path)
-            let permissions = (attributes[.posixPermissions] as? NSNumber)?.intValue
-            expect(permissions == 0o600, "local dictionary file is owner-readable only: \(url.lastPathComponent)")
+            let permissions = (try? FileManager.default.attributesOfItem(atPath: url.path))?[.posixPermissions] as? NSNumber
+            expect(permissions?.intValue == 0o600, "local dictionary file is owner-readable only: \(url.lastPathComponent)")
         }
-        fixture.remove()
-
         let maximumFixture = DictionaryRepositoryFixture()
         let entries = (0..<DictionaryDocument.maximumEntries).map { index in
-            try! DictionaryEntry.manual(
-                writeAs: String(format: "Term%04d", index),
-                deviceID: "benchmark-mac",
-                at: Date(timeIntervalSince1970: Double(index)))
+            try! DictionaryEntry.manual(writeAs: String(format: "Term%04d", index), deviceID: "benchmark-mac",
+                                        at: Date(timeIntervalSince1970: Double(index)))
         }
         try! DictionaryDocument(entries: entries).encoded().write(to: maximumFixture.state)
         let launchStart = ProcessInfo.processInfo.systemUptime
-        let maximumRepository = makeSyncRepository(
-            maximumFixture, deviceID: "benchmark-mac", now: Date.init)
+        let maximumRepository = makeSyncRepository(maximumFixture, deviceID: "benchmark-mac", now: Date.init)
         let launchDuration = ProcessInfo.processInfo.systemUptime - launchStart
         let mutationStart = ProcessInfo.processInfo.systemUptime
         try! maximumRepository.update(id: entries[0].logicalKey, writeAs: "TERM0000")
@@ -4010,26 +2996,16 @@ enum Selftest {
                      launchDuration, mutationDuration, DictionaryDocument.maximumEntries))
         expect(maximumRepository.rows.count == DictionaryDocument.maximumEntries,
                "maximum-size dictionary projects every active entry")
-        expect(launchDuration < 5 && mutationDuration < 5,
-               "maximum-size migration and mutation remain bounded")
-        do {
-            _ = try maximumRepository.add(writeAs: "OverflowTerm")
-            expect(false, "repository refuses to persist a dictionary it cannot reload")
-        } catch {
-            expect(true, "repository refuses to persist a dictionary it cannot reload")
-        }
+        expect(launchDuration < 5 && mutationDuration < 5, "maximum-size migration and mutation remain bounded")
+        expect((try? maximumRepository.add(writeAs: "OverflowTerm")) == nil,
+               "repository refuses to persist a dictionary it cannot reload")
         expect(maximumRepository.rows.count == DictionaryDocument.maximumEntries,
                "oversized mutation leaves the last valid dictionary active")
-        maximumFixture.remove()
     }
 
     private static func testDictionaryTransportIsolation() {
-        let directory = FileManager.default.temporaryDirectory
-            .appendingPathComponent("velora-transport-\(UUID().uuidString)")
-        try! FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
-        var providerRanOnMain = true
-        var callbackRanOnMain = false
-        var completed = false
+        let directory = scratchDirectory("transport")
+        var providerRanOnMain = true, callbackRanOnMain = false, completed = false
         let transport = ICloudDocumentsDictionaryTransport(
             containerURLProvider: {
                 providerRanOnMain = Thread.isMainThread
@@ -4037,153 +3013,100 @@ enum Selftest {
             },
             identityTokenProvider: { "test-account" })
         transport.write(Data("portable".utf8), resolvingConflicts: false) { result in
-            if case .failure = result {
-                expect(false, "fixture iCloud transport write succeeds")
-            }
+            if case .failure = result { expect(false, "fixture iCloud transport write succeeds") }
             callbackRanOnMain = Thread.isMainThread
             completed = true
         }
-        let deadline = Date().addingTimeInterval(2)
-        while !completed && Date() < deadline {
-            RunLoop.current.run(until: Date().addingTimeInterval(0.01))
-        }
-        expect(completed, "iCloud transport completes without blocking the caller")
+        expect(waitUntil { completed }, "iCloud transport completes without blocking the caller")
         expect(!providerRanOnMain, "iCloud container lookup and file coordination run off-main")
         expect(callbackRanOnMain, "iCloud transport returns observable state to the main queue")
-        let document = directory
-            .appendingPathComponent("Documents/Personal Dictionary")
+        let document = directory.appendingPathComponent("Documents/Personal Dictionary")
             .appendingPathComponent(ICloudDocumentsDictionaryTransport.fileName)
-        let attributes = try! FileManager.default.attributesOfItem(atPath: document.path)
-        let permissions = (attributes[.posixPermissions] as? NSNumber)?.intValue
-        expect(permissions == 0o600, "local iCloud document copy is owner-readable only")
-        try? FileManager.default.removeItem(at: directory)
+        let permissions = (try? FileManager.default.attributesOfItem(atPath: document.path))?[.posixPermissions] as? NSNumber
+        expect(permissions?.intValue == 0o600, "local iCloud document copy is owner-readable only")
     }
 
     private static func testLearningStoreProjection() {
-        let dir = FileManager.default.temporaryDirectory
-            .appendingPathComponent("velora-learned-projection-\(UUID().uuidString)")
+        let dir = scratchDirectory("learned-projection")
         let url = dir.appendingPathComponent("learned.json")
-        try! FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-        let seed: [String: Any] = [
-            "replacements": ["valoraa": "Velora"],
-            "soft_replacements": ["lung": "Airlearn"],
-            "vocabulary": ["Velora", "Airlearn", "Standalone++"],
-            "counts": ["pending→Pending": 1],
-        ]
-        try! JSONSerialization.data(withJSONObject: seed).write(to: url)
+        dictionaryWriteJSON([
+            "replacements": ["valoraa": "Velora"], "soft_replacements": ["lung": "Airlearn"],
+            "vocabulary": ["Velora", "Airlearn", "Standalone++"], "counts": ["pending→Pending": 1],
+        ], to: url)
         let store = LearningStore(url: url)
         let portable = store.portableSnapshot()
         expect(portable.replacements["valoraa"] == "Velora", "learned snapshot keeps hard corrections")
         expect(portable.softReplacements["lung"] == "Airlearn", "learned snapshot keeps soft corrections")
-        expect(portable.standaloneVocabulary == ["Standalone++"],
-               "learned snapshot separates standalone vocabulary")
+        expect(portable.standaloneVocabulary == ["Standalone++"], "learned snapshot separates standalone vocabulary")
         let portableJSON = String(decoding: try! JSONEncoder().encode(portable), as: UTF8.self)
         expect(!portableJSON.contains("counts") && !portableJSON.contains("pending"),
                "portable learned snapshot excludes pending confirmation counts")
-
-        let incoming = LearningStore.PortableSnapshot(
-            replacements: ["velorra": "Velora AI"],
-            softReplacements: ["cloud": "iCloud++"],
-            standaloneVocabulary: ["node.js"])
-        store.applyPortableSnapshot(incoming)
-        let afterApply = try! JSONSerialization.jsonObject(with: Data(contentsOf: url)) as! [String: Any]
+        store.applyPortableSnapshot(.init(
+            replacements: ["velorra": "Velora AI"], softReplacements: ["cloud": "iCloud++"],
+            standaloneVocabulary: ["node.js"]))
+        let afterApply = dictionaryJSON(url)
         expect((afterApply["counts"] as? [String: Int])?["pending→Pending"] == 1,
                "applying portable learning preserves local pending counts")
         expect(Set(afterApply["vocabulary"] as? [String] ?? []).isSuperset(of: ["Velora AI", "iCloud++", "node.js"]),
                "applying portable learning rebuilds correction and standalone vocabulary")
-
         let blockedParent = dir.appendingPathComponent("blocked-learned")
         try! Data("not a directory".utf8).write(to: blockedParent)
-        let blockedStore = LearningStore(url: blockedParent.appendingPathComponent("learned.json"))
-        expect(!blockedStore.applyPortableSnapshot(.init(
-            replacements: ["veloraa": "Velora"],
-            softReplacements: [:],
-            standaloneVocabulary: [])),
+        expect(!LearningStore(url: blockedParent.appendingPathComponent("learned.json")).applyPortableSnapshot(
+            .init(replacements: ["veloraa": "Velora"], softReplacements: [:], standaloneVocabulary: [])),
             "learning projection reports a persistence failure")
-        try? FileManager.default.removeItem(at: dir)
     }
 
     private static func testAutoVocabProjection() {
-        let dir = FileManager.default.temporaryDirectory
-            .appendingPathComponent("velora-auto-projection-\(UUID().uuidString)")
+        let dir = scratchDirectory("auto-projection")
         let url = dir.appendingPathComponent("auto_learned.json")
-        try! FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-        let seed: [String: Any] = [
-            "version": 1,
-            "checkpoint_id": 42,
-            "terms": ["Velora"],
-            "banned": ["OldTerm"],
-            "candidates": ["Candidate": ["count": 1]],
-            "future_engine_key": "preserve-me",
-        ]
-        try! JSONSerialization.data(withJSONObject: seed).write(to: url)
+        dictionaryWriteJSON([
+            "version": 1, "checkpoint_id": 42, "terms": ["Velora"], "banned": ["OldTerm"],
+            "candidates": ["Candidate": ["count": 1]], "future_engine_key": "preserve-me",
+        ], to: url)
         let store = AutoVocabStore(url: url)
-        expect(store.portableSnapshot() == AutoVocabStore.PortableSnapshot(
-            terms: ["Velora"], banned: ["OldTerm"]),
-            "auto snapshot contains only promoted terms and bans")
+        expect(store.portableSnapshot() == AutoVocabStore.PortableSnapshot(terms: ["Velora"], banned: ["OldTerm"]),
+               "auto snapshot contains only promoted terms and bans")
         store.applyPortableSnapshot(.init(terms: ["RemoteTerm"], banned: ["OldTerm"]))
-        let root = try! JSONSerialization.jsonObject(with: Data(contentsOf: url)) as! [String: Any]
+        let root = dictionaryJSON(url)
         expect((root["checkpoint_id"] as? Int) == 42, "auto apply preserves miner checkpoint")
-        expect((root["candidates"] as? [String: Any])?["Candidate"] != nil,
-               "auto apply preserves miner candidates")
-        expect((root["future_engine_key"] as? String) == "preserve-me",
-               "auto apply preserves unknown engine keys")
+        expect((root["candidates"] as? [String: Any])?["Candidate"] != nil, "auto apply preserves miner candidates")
+        expect((root["future_engine_key"] as? String) == "preserve-me", "auto apply preserves unknown engine keys")
         expect(Set(root["terms"] as? [String] ?? []) == ["Velora", "RemoteTerm"],
                "auto apply unions promoted terms without dropping a concurrent miner term")
         expect((root["terms"] as? [String]) == ["RemoteTerm", "Velora"],
                "foreign terms join at the head so the miner ages them out first")
-
-        // The miner keeps terms[-MAX_TERMS:], evicting from the head — the
-        // list's order is its age order. A synced snapshot must not resurrect
-        // an evicted term at the TAIL, where the next truncation would keep
-        // it and evict the genuinely newest term instead (audit finding).
+        // The miner keeps terms[-MAX_TERMS:], evicting from the head — the list's order is its age order. A
+        // synced snapshot must not resurrect an evicted term at the TAIL, where the next truncation would
+        // keep it and evict the genuinely newest term instead (audit finding).
         let device = (1...100).map { "Term\($0)" }
-        try! JSONSerialization.data(withJSONObject: ["version": 1, "terms": device])
-            .write(to: url)
+        dictionaryWriteJSON(["version": 1, "terms": device], to: url)
         store.applyPortableSnapshot(.init(terms: ["Term0"], banned: []))
-        let capped = (try! JSONSerialization.jsonObject(
-            with: Data(contentsOf: url)) as! [String: Any])["terms"] as? [String]
-        expect(capped == device,
+        expect(dictionaryJSON(url)["terms"] as? [String] == device,
                "auto apply never exceeds the miner cap or displaces newer terms")
-
         let blockedParent = dir.appendingPathComponent("blocked-auto")
         try! Data("not a directory".utf8).write(to: blockedParent)
-        let blockedStore = AutoVocabStore(
-            url: blockedParent.appendingPathComponent("auto_learned.json"))
-        expect(!blockedStore.applyPortableSnapshot(.init(
-            terms: ["ShouldNotPersist"], banned: [])),
-            "auto-vocabulary projection reports a lock or persistence failure")
-        try? FileManager.default.removeItem(at: dir)
+        expect(!AutoVocabStore(url: blockedParent.appendingPathComponent("auto_learned.json"))
+                .applyPortableSnapshot(.init(terms: ["ShouldNotPersist"], banned: [])),
+               "auto-vocabulary projection reports a lock or persistence failure")
     }
 
     private static func testManualConfigProjection() {
-        let dir = FileManager.default.temporaryDirectory
-            .appendingPathComponent("velora-config-projection-\(UUID().uuidString)")
-        let url = dir.appendingPathComponent("config.json")
-        try! FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-        let seed: [String: Any] = [
-            "stt_model": "keep-model",
-            "cleanup": false,
-            "vocabulary": ["Old"],
-            "replacements": ["old": "Old"],
+        let url = scratchFile("config-projection", "config.json")
+        dictionaryWriteJSON([
+            "stt_model": "keep-model", "cleanup": false, "vocabulary": ["Old"], "replacements": ["old": "Old"],
             "future_engine_key": ["nested": true],
-        ]
-        try! JSONSerialization.data(withJSONObject: seed).write(to: url)
+        ], to: url)
         let initial = AppConfig.manualDictionarySnapshot(at: url)
         expect(initial.vocabulary == ["Old"] && initial.replacements["old"] == "Old",
                "manual config snapshot reads only vocabulary and replacements")
-        let applied = AppConfig.applyManualDictionary(
-            .init(vocabulary: ["node.js"], replacements: ["node js": "node.js"]),
-            at: url)
-        expect(applied, "manual config projection writes atomically")
-        let root = try! JSONSerialization.jsonObject(with: Data(contentsOf: url)) as! [String: Any]
+        expect(AppConfig.applyManualDictionary(.init(vocabulary: ["node.js"], replacements: ["node js": "node.js"]), at: url),
+               "manual config projection writes atomically")
+        let root = dictionaryJSON(url)
         expect((root["stt_model"] as? String) == "keep-model" && (root["cleanup"] as? Bool) == false,
                "manual config projection preserves current engine settings")
         expect((root["future_engine_key"] as? [String: Bool])?["nested"] == true,
                "manual config projection preserves unknown nested keys")
-        expect((root["vocabulary"] as? [String]) == ["node.js"],
-               "manual config projection replaces only manual vocabulary")
-        try? FileManager.default.removeItem(at: dir)
+        expect((root["vocabulary"] as? [String]) == ["node.js"], "manual config projection replaces only manual vocabulary")
     }
 
     struct DictionaryRepositoryFixture {
@@ -4192,67 +3115,84 @@ enum Selftest {
         let config: URL
         let learned: URL
         let auto: URL
-
         init() {
-            directory = FileManager.default.temporaryDirectory
-                .appendingPathComponent("velora-repository-\(UUID().uuidString)")
+            directory = Selftest.scratchDirectory("repository")
             state = directory.appendingPathComponent("dictionary_sync.json")
             config = directory.appendingPathComponent("config.json")
             learned = directory.appendingPathComponent("learned.json")
             auto = directory.appendingPathComponent("auto_learned.json")
-            try! FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         }
-
         func remove() { try? FileManager.default.removeItem(at: directory) }
+    }
+
+    /// A repository with its own state, config or learned path; the default clock.
+    private static func dictionaryRepository(
+        _ fixture: DictionaryRepositoryFixture, state: URL? = nil, config: URL? = nil, learned: URL? = nil,
+        deviceID: String
+    ) -> DictionaryRepository {
+        DictionaryRepository(stateURL: state ?? fixture.state, configURL: config ?? fixture.config,
+                             learnedURL: learned ?? fixture.learned, autoURL: fixture.auto, deviceID: deviceID)
+    }
+
+    private static func dictionaryManual(_ writeAs: String, device: String, at seconds: TimeInterval) -> DictionaryEntry {
+        try! DictionaryEntry.manual(writeAs: writeAs, deviceID: device, at: Date(timeIntervalSince1970: seconds))
+    }
+
+    /// The encoded one-entry document a remote Mac would publish.
+    private static func dictionaryPayload(_ writeAs: String, device: String, at seconds: TimeInterval) -> Data {
+        try! DictionaryDocument(entries: [dictionaryManual(writeAs, device: device, at: seconds)]).encoded()
+    }
+
+    /// The active entries saved at `url`.
+    private static func dictionaryOnDisk(_ url: URL) -> [DictionaryEntry] {
+        (try? DictionaryDocument.decode(Data(contentsOf: url)))?.activeEntries ?? []
+    }
+
+    private static func dictionaryHasRow(
+        _ repository: DictionaryRepository, _ writeAs: String, _ source: DictionarySource? = nil
+    ) -> Bool {
+        repository.rows.contains { $0.writeAs == writeAs && (source == nil || $0.source == source) }
+    }
+
+    private static func dictionarySyncFailed(_ sync: ICloudDictionarySync) -> Bool {
+        if case .error = sync.status { return true }
+        return false
     }
 
     private static func testDictionaryRepositoryMigration() {
         let fixture = DictionaryRepositoryFixture()
-        try! JSONSerialization.data(withJSONObject: [
-            "stt_model": "keep-me",
-            "vocabulary": ["ManualLegacy"],
-            "replacements": ["legacy heard": "LegacyName"],
-        ]).write(to: fixture.config)
-        try! JSONSerialization.data(withJSONObject: [
-            "replacements": ["valoraa": "Velora"],
-            "soft_replacements": ["lung": "Airlearn"],
-            "vocabulary": ["Velora", "Airlearn", "ImportedName"],
-            "counts": ["pending→Pending": 1],
-        ]).write(to: fixture.learned)
-        try! JSONSerialization.data(withJSONObject: [
-            "version": 1,
-            "checkpoint_id": 9,
-            "terms": ["AutoName"],
-            "banned": ["OldAutoName"],
+        dictionaryWriteJSON(
+            ["stt_model": "keep-me", "vocabulary": ["ManualLegacy"], "replacements": ["legacy heard": "LegacyName"]],
+            to: fixture.config)
+        dictionaryWriteJSON([
+            "replacements": ["valoraa": "Velora"], "soft_replacements": ["lung": "Airlearn"],
+            "vocabulary": ["Velora", "Airlearn", "ImportedName"], "counts": ["pending→Pending": 1],
+        ], to: fixture.learned)
+        dictionaryWriteJSON([
+            "version": 1, "checkpoint_id": 9, "terms": ["AutoName"], "banned": ["OldAutoName"],
             "candidates": ["Candidate": ["count": 1]],
-        ]).write(to: fixture.auto)
-
+        ], to: fixture.auto)
         let repository = makeSyncRepository(fixture)
         expect(FileManager.default.fileExists(atPath: fixture.state.path),
                "first launch persists a canonical dictionary document")
         expect(Set(repository.rows.map(\.writeAs)).isSuperset(of: [
             "ManualLegacy", "LegacyName", "Velora", "Airlearn", "ImportedName", "AutoName",
         ]), "migration preserves manual, learned, imported, and promoted vocabulary")
-        expect(repository.rows.first(where: { $0.writeAs == "ImportedName" })?.source == .added,
-               "standalone imported vocabulary migrates as an explicit added term")
-        expect(repository.rows.first(where: { $0.writeAs == "Velora" })?.source == .learned,
-               "edit-learned correction keeps its learned source")
-        expect(repository.rows.first(where: { $0.writeAs == "AutoName" })?.source == .automatic,
-               "promoted miner vocabulary keeps its automatic source")
-
-        let second = makeSyncRepository(fixture, now: { Date(timeIntervalSince1970: 200) })
-        expect(second.rows.count == repository.rows.count,
+        let sources: [(String, DictionarySource, String)] = [
+            ("ImportedName", .added, "standalone imported vocabulary migrates as an explicit added term"),
+            ("Velora", .learned, "edit-learned correction keeps its learned source"),
+            ("AutoName", .automatic, "promoted miner vocabulary keeps its automatic source"),
+        ]
+        for (writeAs, source, label) in sources {
+            expectEqual(repository.rows.first { $0.writeAs == writeAs }?.source, source, label)
+        }
+        expect(makeSyncRepository(fixture, now: { Date(timeIntervalSince1970: 200) }).rows.count == repository.rows.count,
                "migration is idempotent after canonical state exists")
-        let learnedRoot = try! JSONSerialization.jsonObject(
-            with: Data(contentsOf: fixture.learned)) as! [String: Any]
-        expect((learnedRoot["counts"] as? [String: Int])?["pending→Pending"] == 1,
+        expect((dictionaryJSON(fixture.learned)["counts"] as? [String: Int])?["pending→Pending"] == 1,
                "migration projection preserves local pending correction counts")
-        let autoRoot = try! JSONSerialization.jsonObject(
-            with: Data(contentsOf: fixture.auto)) as! [String: Any]
-        expect((autoRoot["checkpoint_id"] as? Int) == 9
-               && (autoRoot["candidates"] as? [String: Any])?["Candidate"] != nil,
+        let autoRoot = dictionaryJSON(fixture.auto)
+        expect((autoRoot["checkpoint_id"] as? Int) == 9 && (autoRoot["candidates"] as? [String: Any])?["Candidate"] != nil,
                "migration projection preserves device-local miner state")
-        fixture.remove()
     }
 
     private static func testDictionaryRepositoryCRUD() {
@@ -4260,226 +3200,141 @@ enum Selftest {
         var reloads = 0
         var stateExistedAtReload = false
         let repository = makeSyncRepository(
-            fixture,
-            now: { Date(timeIntervalSince1970: Double(100 + reloads)) },
+            fixture, now: { Date(timeIntervalSince1970: Double(100 + reloads)) },
             reload: {
                 reloads += 1
                 stateExistedAtReload = FileManager.default.fileExists(atPath: fixture.state.path)
             })
         reloads = 0
         stateExistedAtReload = false
-
+        func receipt(_ row: DictionaryRow) -> DictionaryEntry { repository.document.entry(id: row.id)! }
+        func failure(_ body: () throws -> Void) -> String? {
+            do { try body(); return nil } catch { return error.localizedDescription }
+        }
         let replacement = try! repository.add(writeAs: "Airlearn", heardAs: "air learn")
-        let originalSpellingReceipt = repository.document.entry(id: replacement.id)!
-        expect(reloads == 1 && stateExistedAtReload,
-               "repository persists and projects before requesting one engine reload")
+        let originalSpellingReceipt = receipt(replacement)
+        expect(reloads == 1 && stateExistedAtReload, "repository persists and projects before requesting one engine reload")
         let config = AppConfig.manualDictionarySnapshot(at: fixture.config)
-        expect(config.replacements["air learn"] == "Airlearn"
-               && config.vocabulary.contains("Airlearn"),
+        expect(config.replacements["air learn"] == "Airlearn" && config.vocabulary.contains("Airlearn"),
                "heard-as entry immediately projects replacement and glossary term")
-
-        try! repository.update(
-            id: replacement.id, writeAs: "Airlearn AI", heardAs: "air learn")
-        expect(repository.rows.first(where: { $0.id == replacement.id })?.writeAs == "Airlearn AI",
+        try! repository.update(id: replacement.id, writeAs: "Airlearn AI", heardAs: "air learn")
+        expect(repository.rows.first { $0.id == replacement.id }?.writeAs == "Airlearn AI",
                "editing a manual rule updates the stable heard-as entry")
         expect((try? repository.undoAddition(originalSpellingReceipt)) == false,
                "an old spelling Undo cannot remove a newer entry revision")
         let newSpelling = try! repository.add(writeAs: "Velora", heardAs: "valora")
-        let spellingReceipt = repository.document.entry(id: newSpelling.id)!
-        let remoteSpelling = try! spellingReceipt.revising(writeAs: "Velora App", deviceID: "remote-device", at: Date(timeIntervalSince1970: 900))
+        let spellingReceipt = receipt(newSpelling)
+        let remoteSpelling = try! spellingReceipt.revising(
+            writeAs: "Velora App", deviceID: "remote-device", at: Date(timeIntervalSince1970: 900))
         try! repository.mergeRemote(repository.document.upserting(remoteSpelling))
         expect((try? repository.undoAddition(spellingReceipt)) == false
-            && repository.rows.contains(where: { $0.id == newSpelling.id && $0.writeAs == "Velora App" }),
-            "spelling Undo preserves a newer synced correction")
+               && repository.rows.contains { $0.id == newSpelling.id && $0.writeAs == "Velora App" },
+               "spelling Undo preserves a newer synced correction")
         let removable = try! repository.add(writeAs: "SnippetName", heardAs: "snippet name")
-        expect((try? repository.undoAddition(repository.document.entry(id: removable.id)!)) == true,
-               "an unchanged spelling addition can be undone")
-        do {
-            _ = try repository.add(writeAs: "Airline", heardAs: "air learn")
-            expect(false, "adding a conflicting heard-as rule requires an explicit decision")
-        } catch {
-            expect(error.localizedDescription.contains("Airlearn AI"),
-                   "heard-as collision identifies the existing output")
-        }
-        do {
-            _ = try repository.add(writeAs: "Airlearn AI", heardAs: "air learn")
-            expect(false, "adding an exact duplicate reports that it already exists")
-        } catch {
-            expect(error.localizedDescription.localizedCaseInsensitiveContains("already"),
-                   "exact duplicate has actionable messaging")
-        }
+        expect((try? repository.undoAddition(receipt(removable))) == true, "an unchanged spelling addition can be undone")
+        expect(failure { _ = try repository.add(writeAs: "Airline", heardAs: "air learn") }?.contains("Airlearn AI") == true,
+               "heard-as collision identifies the existing output")
+        expect(failure { _ = try repository.add(writeAs: "Airlearn AI", heardAs: "air learn") }?
+                .localizedCaseInsensitiveContains("already") == true,
+               "exact duplicate has actionable messaging")
         try! repository.remove(id: replacement.id)
-        expect(repository.rows.first(where: { $0.id == replacement.id }) == nil,
+        expect(repository.rows.first { $0.id == replacement.id } == nil,
                "deleting an entry removes it from the active dictionary")
         let persisted = try! DictionaryDocument.decode(Data(contentsOf: fixture.state))
-        expect(persisted.entries.contains(where: { $0.logicalKey == replacement.id && $0.deleted }),
+        expect(persisted.entries.contains { $0.logicalKey == replacement.id && $0.deleted },
                "deleting an entry persists a tombstone")
         let userExport = try! repository.exportData()
         expect(!String(decoding: userExport, as: UTF8.self).contains("Airlearn AI"),
                "user export excludes deleted terms and corrections")
         expect(try! DictionaryDocument.decode(userExport).entries.allSatisfy { !$0.deleted },
                "user export contains active dictionary entries only")
-
         _ = try! repository.add(writeAs: "node.js")
         let firstTerm = try! repository.add(writeAs: "FirstTerm")
         let secondTerm = try! repository.add(writeAs: "SecondTerm")
-        do {
-            try repository.update(id: secondTerm.id, writeAs: "FirstTerm")
-            expect(false, "editing into an existing logical key reports a collision")
-        } catch {
-            expect(error.localizedDescription.localizedCaseInsensitiveContains("already"),
-                   "edit collision identifies the existing dictionary entry")
-        }
-        expect(repository.rows.contains(where: { $0.id == firstTerm.id })
-               && repository.rows.contains(where: { $0.id == secondTerm.id }),
+        expect(failure { try repository.update(id: secondTerm.id, writeAs: "FirstTerm") }?
+                .localizedCaseInsensitiveContains("already") == true,
+               "edit collision identifies the existing dictionary entry")
+        expect(repository.rows.contains { $0.id == firstTerm.id } && repository.rows.contains { $0.id == secondTerm.id },
                "failed edit collision leaves both original entries active")
-        let exported = try! repository.exportData()
-        expect(String(decoding: exported, as: UTF8.self).contains("node.js"),
+        expect(String(decoding: try! repository.exportData(), as: UTF8.self).contains("node.js"),
                "complete repository export includes vocabulary-only entries")
-        fixture.remove()
-
         let failureFixture = DictionaryRepositoryFixture()
         let stateDirectory = failureFixture.directory.appendingPathComponent("sync")
-        let failureState = stateDirectory.appendingPathComponent("dictionary.json")
-        let failureRepository = DictionaryRepository(
-            stateURL: failureState,
-            configURL: failureFixture.config,
-            learnedURL: failureFixture.learned,
-            autoURL: failureFixture.auto,
-            deviceID: "mac-failure")
+        let failureRepository = dictionaryRepository(
+            failureFixture, state: stateDirectory.appendingPathComponent("dictionary.json"), deviceID: "mac-failure")
         let retained = try! failureRepository.add(writeAs: "RetainedAfterFailure")
         try! FileManager.default.removeItem(at: stateDirectory)
         try! Data("not a directory".utf8).write(to: stateDirectory)
-        do {
-            try failureRepository.remove(id: retained.id)
-            expect(false, "failed removal reports its persistence error")
-        } catch {
-            expect(error.localizedDescription.contains("could not save"),
-                   "failed removal returns actionable persistence messaging")
-        }
-        expect(failureRepository.rows.contains(where: { $0.id == retained.id }),
-               "failed removal leaves the in-memory entry active")
-        failureFixture.remove()
+        expect(failure { try failureRepository.remove(id: retained.id) }?.contains("could not save") == true,
+               "failed removal returns actionable persistence messaging")
+        expect(failureRepository.rows.contains { $0.id == retained.id }, "failed removal leaves the in-memory entry active")
     }
 
     private static func testDictionaryRepositoryRemoteMerge() {
-        let fixture = DictionaryRepositoryFixture()
-        let repository = makeSyncRepository(fixture)
+        let repository = makeSyncRepository(DictionaryRepositoryFixture())
         _ = try! repository.add(writeAs: "LocalTerm")
-
-        let remoteEntry = try! DictionaryEntry.manual(
-            writeAs: "RemoteTerm", deviceID: "mac-b", at: Date(timeIntervalSince1970: 200))
-        expect((try? repository.mergeRemote(DictionaryDocument(entries: [remoteEntry]))) != nil,
-               "valid remote document merges")
+        expect((try? repository.mergeRemote(DictionaryDocument(entries: [dictionaryManual("RemoteTerm", device: "mac-b", at: 200)])))
+                != nil, "valid remote document merges")
         expect(Set(repository.rows.map(\.writeAs)) == ["LocalTerm", "RemoteTerm"],
                "remote merge preserves independent local and remote additions")
-
-        let importedFixture = DictionaryRepositoryFixture()
         let imported = makeSyncRepository(
-            importedFixture, deviceID: "mac-c", now: { Date(timeIntervalSince1970: 300) })
+            DictionaryRepositoryFixture(), deviceID: "mac-c", now: { Date(timeIntervalSince1970: 300) })
         _ = try! imported.add(writeAs: "KeepLocalOnImport")
-        let firstImport = try! imported.importData(try! repository.exportData())
-        expect(firstImport == DictionaryImportResult(added: 2, keptExisting: 0),
+        expect(try! imported.importData(try! repository.exportData()) == DictionaryImportResult(added: 2, keptExisting: 0),
                "complete portable dictionary reports imported entry counts")
-        expect(Set(imported.rows.map(\.writeAs)) == [
-            "KeepLocalOnImport", "LocalTerm", "RemoteTerm",
-        ], "import adds portable entries without deleting local entries")
-
-        var clearedRemote = DictionaryDocument().clearing(
-            .manual, deviceID: "remote", at: Date(timeIntervalSince1970: 400))
+        expect(Set(imported.rows.map(\.writeAs)) == ["KeepLocalOnImport", "LocalTerm", "RemoteTerm"],
+               "import adds portable entries without deleting local entries")
+        var clearedRemote = DictionaryDocument().clearing(.manual, deviceID: "remote", at: Date(timeIntervalSince1970: 400))
         clearedRemote = clearedRemote.upserting(try! DictionaryEntry.manual(
-            writeAs: "AfterRemoteClear", deviceID: "remote",
-            at: Date(timeIntervalSince1970: 401),
+            writeAs: "AfterRemoteClear", deviceID: "remote", at: Date(timeIntervalSince1970: 401),
             generation: clearedRemote.generation(for: .manual)))
-        let clearedImport = try! imported.importData(try! clearedRemote.encoded())
-        expect(clearedImport == DictionaryImportResult(added: 1, keptExisting: 0),
+        expect(try! imported.importData(try! clearedRemote.encoded()) == DictionaryImportResult(added: 1, keptExisting: 0),
                "explicit import accepts active entries without importing clear generations")
         expect(Set(imported.rows.map(\.writeAs)).isSuperset(of: [
             "KeepLocalOnImport", "LocalTerm", "RemoteTerm", "AfterRemoteClear",
         ]), "imported clear generations never erase existing local entries")
-
         let offlineFixture = DictionaryRepositoryFixture()
-        let offlineAfterClear = try! DictionaryEntry.manual(
-            writeAs: "OfflineAfterClear",
-            deviceID: "offline-mac",
-            at: Date(timeIntervalSince1970: 350))
-        let offlineDocument = DictionaryDocument().clearing(
-            .manual,
-            deviceID: "online-mac",
-            at: Date(timeIntervalSince1970: 300))
-            .upserting(offlineAfterClear)
-        try! offlineDocument.encoded().write(to: offlineFixture.state)
+        let offlineAfterClear = dictionaryManual("OfflineAfterClear", device: "offline-mac", at: 350)
+        try! DictionaryDocument().clearing(.manual, deviceID: "online-mac", at: Date(timeIntervalSince1970: 300))
+            .upserting(offlineAfterClear).encoded().write(to: offlineFixture.state)
         let offlineRepository = makeSyncRepository(
             offlineFixture, deviceID: "online-mac", now: { Date(timeIntervalSince1970: 400) })
         expect(offlineRepository.rows.map(\.writeAs) == ["OfflineAfterClear"],
                "post-clear offline entry is manageable in repository UI")
-        do {
-            try offlineRepository.remove(id: offlineAfterClear.logicalKey)
-            expect(offlineRepository.rows.isEmpty,
-                   "post-clear offline entry can be removed normally")
-        } catch {
-            expect(false, "post-clear offline entry can be removed normally")
-        }
-        offlineFixture.remove()
-
+        expect((try? offlineRepository.remove(id: offlineAfterClear.logicalKey)) != nil && offlineRepository.rows.isEmpty,
+               "post-clear offline entry can be removed normally")
         let legacyExport = try! JSONSerialization.data(withJSONObject: [
-            "replacements": ["legacy heard": "LegacyName"],
-            "soft_replacements": ["cloud": "iCloud++"],
+            "replacements": ["legacy heard": "LegacyName"], "soft_replacements": ["cloud": "iCloud++"],
             "vocabulary": ["LegacyStandalone"],
         ])
-        do {
-            let legacyResult = try imported.importData(legacyExport)
-            expect(legacyResult.added == 3,
-                   "pre-Personal-Dictionary exports remain importable")
-            expect(Set(imported.rows.map(\.writeAs)).isSuperset(of: [
-                "LegacyName", "iCloud++", "LegacyStandalone",
-            ]), "legacy corrections and standalone vocabulary survive import")
-        } catch {
-            expect(false, "pre-Personal-Dictionary exports remain importable")
-        }
-        fixture.remove()
-        importedFixture.remove()
+        let legacyResult = try? imported.importData(legacyExport)
+        expect(legacyResult?.added == 3, "pre-Personal-Dictionary exports remain importable")
+        expect(Set(imported.rows.map(\.writeAs)).isSuperset(of: ["LegacyName", "iCloud++", "LegacyStandalone"]),
+               "legacy corrections and standalone vocabulary survive import")
     }
 
     private static func testDictionaryRepositoryCapturesLearning() {
         let fixture = DictionaryRepositoryFixture()
         var reloads = 0
         let repository = makeSyncRepository(fixture, reload: { reloads += 1 })
-        let committed = repository.observeCorrections([("velor", "Velora")])
-        expect(committed.count == 1, "repository owns edit-learning observation")
-        expect(repository.rows.contains(where: {
-            $0.writeAs == "Velora" && $0.source == .learned
-        }), "committed edit-learning is captured while Settings is closed")
+        expect(repository.observeCorrections([("velor", "Velora")]).count == 1, "repository owns edit-learning observation")
+        expect(dictionaryHasRow(repository, "Velora", .learned), "committed edit-learning is captured while Settings is closed")
         expect(reloads == 1, "captured edit-learning projects before one reload")
-
-        let learned = repository.rows.first(where: { $0.source == .learned })!
-        try! repository.promoteLearned(
-            id: learned.id, writeAs: learned.writeAs, heardAs: learned.heardAs!)
-        expect(repository.rows.contains(where: {
-            $0.writeAs == "Velora" && $0.source == .added
-        }) && !repository.rows.contains(where: { $0.source == .learned }),
-        "making a learned correction permanent atomically replaces its source")
-
-        AutoVocabStore(url: fixture.auto).applyPortableSnapshot(
-            .init(terms: ["BackgroundTerm"], banned: []))
+        let learned = repository.rows.first { $0.source == .learned }!
+        try! repository.promoteLearned(id: learned.id, writeAs: learned.writeAs, heardAs: learned.heardAs!)
+        expect(dictionaryHasRow(repository, "Velora", .added) && !repository.rows.contains { $0.source == .learned },
+               "making a learned correction permanent atomically replaces its source")
+        AutoVocabStore(url: fixture.auto).applyPortableSnapshot(.init(terms: ["BackgroundTerm"], banned: []))
         repository.captureAutoVocabulary()
-        expect(repository.rows.contains(where: {
-            $0.writeAs == "BackgroundTerm" && $0.source == .automatic
-        }), "background miner promotion is captured while Settings is closed")
+        expect(dictionaryHasRow(repository, "BackgroundTerm", .automatic),
+               "background miner promotion is captured while Settings is closed")
         expect(reloads == 3, "learned promotion and miner capture each request one reload")
-        expect(repository.observeCorrections([("vercel", "Netlify")]).isEmpty,
-               "first unconfirmed correction remains pending")
-        expect(reloads == 4,
-               "pending wrong side requests an immediate live Config reload")
-        fixture.remove()
-
+        expect(repository.observeCorrections([("vercel", "Netlify")]).isEmpty, "first unconfirmed correction remains pending")
+        expect(reloads == 4, "pending wrong side requests an immediate live Config reload")
         let persistenceFixture = DictionaryRepositoryFixture()
         let stateDirectory = persistenceFixture.directory.appendingPathComponent("canonical")
-        let persistenceRepository = DictionaryRepository(
-            stateURL: stateDirectory.appendingPathComponent("dictionary.json"),
-            configURL: persistenceFixture.config,
-            learnedURL: persistenceFixture.learned,
-            autoURL: persistenceFixture.auto,
+        let persistenceRepository = dictionaryRepository(
+            persistenceFixture, state: stateDirectory.appendingPathComponent("dictionary.json"),
             deviceID: "persistence-failure")
         try! FileManager.default.removeItem(at: stateDirectory)
         try! Data("blocked".utf8).write(to: stateDirectory)
@@ -4488,93 +3343,61 @@ enum Selftest {
         expect(tiers(persistenceFixture.learned).hard["velor"] == nil,
                "canonical failure rolls back the learned projection before restart")
         try! FileManager.default.removeItem(at: stateDirectory)
-        try! FileManager.default.createDirectory(
-            at: stateDirectory, withIntermediateDirectories: true)
+        try! FileManager.default.createDirectory(at: stateDirectory, withIntermediateDirectories: true)
         expect(persistenceRepository.observeCorrections([("velor", "Velora")]).count == 1,
                "the correction can commit normally after canonical persistence recovers")
-        expect(persistenceRepository.rows.contains(where: {
-            $0.writeAs == "Velora" && $0.source == .learned
-        }), "a later observation repairs a previously failed learning capture")
-        persistenceFixture.remove()
-
+        expect(dictionaryHasRow(persistenceRepository, "Velora", .learned),
+               "a later observation repairs a previously failed learning capture")
         let boundedFixture = DictionaryRepositoryFixture()
-        let boundedLetters = Array("abcdefghijklmnopqrstuvwxyz")
+        let letters = Array("abcdefghijklmnopqrstuvwxyz")
         var boundedReplacements = Dictionary(uniqueKeysWithValues: (0..<249).map { index in
-            ("qzx\(boundedLetters[index / 26])\(boundedLetters[index % 26])",
-             String(format: "Term%03d", index))
+            ("qzx\(letters[index / 26])\(letters[index % 26])", String(format: "Term%03d", index))
         })
         boundedReplacements["zzzwrong"] = "Zzzright"
-        try! JSONSerialization.data(withJSONObject: [
-            "replacements": boundedReplacements,
-            "soft_replacements": [:],
-            "vocabulary": Array(boundedReplacements.values),
-            "counts": [:],
-        ]).write(to: boundedFixture.learned)
+        dictionaryWriteJSON([
+            "replacements": boundedReplacements, "soft_replacements": [:],
+            "vocabulary": Array(boundedReplacements.values), "counts": [:],
+        ], to: boundedFixture.learned)
         let boundedRepository = makeSyncRepository(
-            boundedFixture, deviceID: "bounded-learning",
-            now: { Date(timeIntervalSince1970: 200) })
-        expect(boundedRepository.rows.contains(where: { $0.writeAs == "Zzzright" }),
+            boundedFixture, deviceID: "bounded-learning", now: { Date(timeIntervalSince1970: 200) })
+        expect(dictionaryHasRow(boundedRepository, "Zzzright"),
                "bounded fixture starts with the alphabetically-last learned rule")
-        let boundedCommitted = boundedRepository.observeCorrections([("aaanew", "Aaanew")])
-        expect(boundedCommitted.count == 1,
+        expect(boundedRepository.observeCorrections([("aaanew", "Aaanew")]).count == 1,
                "a surviving correction at capacity is reported learned")
-        expect(!boundedRepository.rows.contains(where: { $0.writeAs == "Zzzright" })
-               && boundedRepository.rows.contains(where: { $0.writeAs == "Aaanew" }),
+        expect(!dictionaryHasRow(boundedRepository, "Zzzright") && dictionaryHasRow(boundedRepository, "Aaanew"),
                "bounded-store eviction removes stale canonical learning")
-        let boundedPersisted = try! DictionaryDocument.decode(
-            Data(contentsOf: boundedFixture.state))
-        expect(!boundedPersisted.activeEntries.contains(where: { $0.writeAs == "Zzzright" }),
+        expect(!dictionaryOnDisk(boundedFixture.state).contains { $0.writeAs == "Zzzright" },
                "bounded-store eviction survives repository relaunch")
-        boundedFixture.remove()
     }
 
     private static func testDictionaryRepositoryRelearnAfterClear() {
         let fixture = DictionaryRepositoryFixture()
         let repository = makeSyncRepository(fixture)
-        expect(repository.observeCorrections([("velor", "Velora")]).count == 1,
-               "fixture correction is learned")
+        expect(repository.observeCorrections([("velor", "Velora")]).count == 1, "fixture correction is learned")
         try! repository.clear(.learned)
-        expect(!repository.rows.contains(where: { $0.source == .learned }),
-               "forget all hides prior learned corrections")
+        expect(!repository.rows.contains { $0.source == .learned }, "forget all hides prior learned corrections")
         expect(repository.observeCorrections([("velor", "Velora")]).count == 1,
                "the same correction can be learned again after forget all")
-        expect(repository.rows.contains(where: {
-            $0.writeAs == "Velora" && $0.source == .learned
-        }), "re-learned correction advances past the clear generation")
-        let reloaded = makeSyncRepository(fixture, deviceID: "mac-reloaded")
-        expect(reloaded.rows.contains(where: {
-            $0.writeAs == "Velora" && $0.source == .learned
-        }), "re-learned correction survives projection and relaunch")
-        fixture.remove()
+        expect(dictionaryHasRow(repository, "Velora", .learned), "re-learned correction advances past the clear generation")
+        expect(dictionaryHasRow(makeSyncRepository(fixture, deviceID: "mac-reloaded"), "Velora", .learned),
+               "re-learned correction survives projection and relaunch")
     }
 
     private static func testDictionaryRepositoryProjectionFailure() {
         let fixture = DictionaryRepositoryFixture()
         let blockedParent = fixture.directory.appendingPathComponent("blocked-config")
         try! Data("not a directory".utf8).write(to: blockedParent)
-        let repository = DictionaryRepository(
-            stateURL: fixture.state,
-            configURL: blockedParent.appendingPathComponent("config.json"),
-            learnedURL: fixture.learned,
-            autoURL: fixture.auto,
-            deviceID: "projection-failure")
+        let repository = dictionaryRepository(
+            fixture, config: blockedParent.appendingPathComponent("config.json"), deviceID: "projection-failure")
         expect(repository.observeCorrections([("velor", "Velora")]).isEmpty,
                "edit learning is not reported committed when engine projection fails")
-        expect(!repository.rows.contains(where: { $0.writeAs == "Velora" }),
-               "failed automatic learning rolls canonical UI state back")
-        let learningFailureDocument = try! DictionaryDocument.decode(
-            Data(contentsOf: fixture.state))
-        expect(!learningFailureDocument.activeEntries.contains(where: {
-            $0.writeAs == "Velora"
-        }), "failed automatic learning rolls canonical persistence back")
-        let recoveredRepository = DictionaryRepository(
-            stateURL: fixture.state,
-            configURL: fixture.directory.appendingPathComponent("recovered-config.json"),
-            learnedURL: fixture.learned,
-            autoURL: fixture.auto,
+        expect(!dictionaryHasRow(repository, "Velora"), "failed automatic learning rolls canonical UI state back")
+        expect(!dictionaryOnDisk(fixture.state).contains { $0.writeAs == "Velora" },
+               "failed automatic learning rolls canonical persistence back")
+        let recovered = dictionaryRepository(
+            fixture, config: fixture.directory.appendingPathComponent("recovered-config.json"),
             deviceID: "projection-relaunch")
-        expect(!recoveredRepository.rows.contains(where: { $0.writeAs == "Velora" }),
-               "a relaunch cannot resurrect learning that was reported uncommitted")
+        expect(!dictionaryHasRow(recovered, "Velora"), "a relaunch cannot resurrect learning that was reported uncommitted")
         do {
             _ = try repository.add(writeAs: "SavedDespiteProjectionFailure")
             expect(false, "projection failure is surfaced to the caller")
@@ -4582,64 +3405,38 @@ enum Selftest {
             expect(error.localizedDescription.contains("speech engine"),
                    "projection failure explains that canonical state was saved")
         }
-        expect(repository.rows.contains(where: { $0.writeAs == "SavedDespiteProjectionFailure" }),
+        expect(dictionaryHasRow(repository, "SavedDespiteProjectionFailure"),
                "UI state follows the canonical document after projection failure")
-        let persisted = try! DictionaryDocument.decode(Data(contentsOf: fixture.state))
-        expect(persisted.activeEntries.contains(where: {
-            $0.writeAs == "SavedDespiteProjectionFailure"
-        }), "projection failure keeps a valid canonical document on disk")
-        fixture.remove()
-
+        expect(dictionaryOnDisk(fixture.state).contains { $0.writeAs == "SavedDespiteProjectionFailure" },
+               "projection failure keeps a valid canonical document on disk")
         let syncFixture = DictionaryRepositoryFixture()
         let blockedSyncParent = syncFixture.directory.appendingPathComponent("blocked-config")
         try! Data("not a directory".utf8).write(to: blockedSyncParent)
-        let syncRepository = DictionaryRepository(
-            stateURL: syncFixture.state,
-            configURL: blockedSyncParent.appendingPathComponent("config.json"),
-            learnedURL: syncFixture.learned,
-            autoURL: syncFixture.auto,
+        let syncRepository = dictionaryRepository(
+            syncFixture, config: blockedSyncParent.appendingPathComponent("config.json"),
             deviceID: "sync-projection-failure")
-        let remoteEntry = try! DictionaryEntry.manual(
-            writeAs: "CloudTermSavedLocally",
-            deviceID: "remote",
-            at: Date(timeIntervalSince1970: 200))
         let transport = FakeDictionarySyncTransport()
-        transport.versionsResult = .success([
-            try! DictionaryDocument(entries: [remoteEntry]).encoded(),
-        ])
+        transport.versionsResult = .success([dictionaryPayload("CloudTermSavedLocally", device: "remote", at: 200)])
         let sync = ICloudDictionarySync(
-            repository: syncRepository,
-            transport: transport,
+            repository: syncRepository, transport: transport,
             identityURL: syncFixture.directory.appendingPathComponent("identity"))
         sync.start()
-        _ = waitUntil {
-            if case .error = sync.status { return true }
-            return false
-        }
+        _ = waitUntil { dictionarySyncFailed(sync) }
         if case .error(let message) = sync.status {
             expect(message.contains("speech engine") && !message.contains("unreadable"),
                    "sync reports projection failure instead of blaming valid cloud data")
-        } else {
-            expect(false, "sync surfaces a projection failure")
-        }
-        let syncedState = try! DictionaryDocument.decode(Data(contentsOf: syncFixture.state))
-        expect(syncedState.activeEntries.contains(where: {
-            $0.writeAs == "CloudTermSavedLocally"
-        }), "sync projection failure still preserves the merged canonical state")
-        expect(transport.writes.isEmpty,
-               "sync does not publish until the local speech-engine projection succeeds")
-
+        } else { expect(false, "sync surfaces a projection failure") }
+        expect(dictionaryOnDisk(syncFixture.state).contains { $0.writeAs == "CloudTermSavedLocally" },
+               "sync projection failure still preserves the merged canonical state")
+        expect(transport.writes.isEmpty, "sync does not publish until the local speech-engine projection succeeds")
         try! FileManager.default.removeItem(at: blockedSyncParent)
-        try! FileManager.default.createDirectory(
-            at: blockedSyncParent, withIntermediateDirectories: true)
+        try! FileManager.default.createDirectory(at: blockedSyncParent, withIntermediateDirectories: true)
         sync.syncNow()
         _ = waitUntil { sync.status == .synced }
-        let projected = AppConfig.manualDictionarySnapshot(
-            at: blockedSyncParent.appendingPathComponent("config.json"))
+        let projected = AppConfig.manualDictionarySnapshot(at: blockedSyncParent.appendingPathComponent("config.json"))
         expect(sync.status == .synced && projected.vocabulary.contains("CloudTermSavedLocally"),
                "retry reprojects durable canonical state before reporting synced")
         sync.stop()
-        syncFixture.remove()
     }
 
     final class FakeDictionarySyncTransport: DictionarySyncTransport {
@@ -4651,33 +3448,20 @@ enum Selftest {
         var resolvedConflicts = 0
         var observer: (() -> Void)?
         var deferIdentity = false
-        var pendingIdentityCompletion:
-            ((Result<DictionaryAccountIdentity, DictionarySyncTransportError>) -> Void)?
+        var pendingIdentityCompletion: ((Result<DictionaryAccountIdentity, DictionarySyncTransportError>) -> Void)?
         var persistWritesAsVersion = false
         var notifyAfterWrite = false
-
         func fetchAccountIdentity(
-            completion: @escaping (
-                Result<DictionaryAccountIdentity, DictionarySyncTransportError>
-            ) -> Void
+            completion: @escaping (Result<DictionaryAccountIdentity, DictionarySyncTransportError>) -> Void
         ) {
-            if deferIdentity {
-                pendingIdentityCompletion = completion
-            } else {
-                completion(identityResult)
-            }
+            if deferIdentity { pendingIdentityCompletion = completion } else { completion(identityResult) }
         }
-
-        func readVersions(
-            completion: @escaping (Result<[Data], DictionarySyncTransportError>) -> Void
-        ) {
+        func readVersions(completion: @escaping (Result<[Data], DictionarySyncTransportError>) -> Void) {
             reads += 1
             completion(versionsResult)
         }
-
         func write(
-            _ data: Data,
-            resolvingConflicts: Bool,
+            _ data: Data, resolvingConflicts: Bool,
             completion: @escaping (Result<Void, DictionarySyncTransportError>) -> Void
         ) {
             writes.append(data)
@@ -4686,7 +3470,6 @@ enum Selftest {
             completion(.success(()))
             if notifyAfterWrite { observer?() }
         }
-
         func startObserving(_ onChange: @escaping () -> Void) { observer = onChange }
         func stopObserving() { observer = nil }
         var folderURL: URL? { nil }
@@ -4699,11 +3482,9 @@ enum Selftest {
                "identity fixture proves archive bytes can differ for the same account token")
         expect(binary.matches(storedData: xml.archivedToken),
                "iCloud identity compares unarchived tokens rather than archive bytes")
-        let legacyBase64 = Data(xml.archivedToken.base64EncodedString().utf8)
-        expect(binary.matches(storedData: legacyBase64),
+        expect(binary.matches(storedData: Data(xml.archivedToken.base64EncodedString().utf8)),
                "existing base64 identity markers migrate without a false account change")
-        let other = DictionaryAccountIdentity.fixture("different-account")
-        expect(!binary.matches(storedData: other.archivedToken),
+        expect(!binary.matches(storedData: DictionaryAccountIdentity.fixture("different-account").archivedToken),
                "different iCloud identity tokens remain isolated")
     }
 
@@ -4716,13 +3497,8 @@ enum Selftest {
         reload: @escaping () -> Void = {}
     ) -> DictionaryRepository {
         DictionaryRepository(
-            stateURL: fixture.state,
-            configURL: fixture.config,
-            learnedURL: fixture.learned,
-            autoURL: fixture.auto,
-            deviceID: deviceID,
-            now: now,
-            reload: reload)
+            stateURL: fixture.state, configURL: fixture.config, learnedURL: fixture.learned, autoURL: fixture.auto,
+            deviceID: deviceID, now: now, reload: reload)
     }
 
     private static func testDictionarySyncAvailabilityAndPublish() {
@@ -4730,73 +3506,49 @@ enum Selftest {
         let repository = makeSyncRepository(fixture)
         _ = try! repository.add(writeAs: "LocalTerm")
         let identityURL = fixture.directory.appendingPathComponent("icloud_identity")
-
         let unavailable = FakeDictionarySyncTransport()
         unavailable.identityResult = .failure(.unavailable)
-        let localOnly = ICloudDictionarySync(
-            repository: repository, transport: unavailable, identityURL: identityURL)
+        let localOnly = ICloudDictionarySync(repository: repository, transport: unavailable, identityURL: identityURL)
         localOnly.start()
-        expect(localOnly.status == .localOnly,
-               "iCloud unavailable keeps dictionary local and usable")
-        expect(unavailable.reads == 0 && unavailable.writes.isEmpty,
-               "unavailable iCloud never starts cloud I/O")
+        expect(localOnly.status == .localOnly, "iCloud unavailable keeps dictionary local and usable")
+        expect(unavailable.reads == 0 && unavailable.writes.isEmpty, "unavailable iCloud never starts cloud I/O")
         localOnly.stop()
-
         let available = FakeDictionarySyncTransport()
-        let sync = ICloudDictionarySync(
-            repository: repository, transport: available, identityURL: identityURL)
+        let sync = ICloudDictionarySync(repository: repository, transport: available, identityURL: identityURL)
         sync.start()
         _ = waitUntil { available.writes.count == 1 && sync.status == .synced }
         expect(sync.status == .synced, "empty iCloud publishes the local dictionary")
-        expect(available.writes.count == 1,
-               "initial empty cloud receives exactly one canonical document")
-        if let payload = available.writes.first {
-            let published = try! DictionaryDocument.decode(payload)
-            expect(published.activeEntries.contains(where: { $0.writeAs == "LocalTerm" }),
-                   "published cloud document contains confirmed local entry")
-        } else {
-            expect(false, "published cloud document contains confirmed local entry")
-        }
+        expect(available.writes.count == 1, "initial empty cloud receives exactly one canonical document")
+        let published = available.writes.first.flatMap { try? DictionaryDocument.decode($0) }
+        expect(published?.activeEntries.contains { $0.writeAs == "LocalTerm" } == true,
+               "published cloud document contains confirmed local entry")
         sync.stop()
-
         let waiting = FakeDictionarySyncTransport()
         waiting.versionsResult = .failure(.waitingForDownload)
         let waitingSync = ICloudDictionarySync(
             repository: repository, transport: waiting,
             identityURL: fixture.directory.appendingPathComponent("waiting_identity"))
         waitingSync.start()
-        expect(waitingSync.status == .waitingForDownload,
-               "partially downloaded iCloud document reports waiting")
+        expect(waitingSync.status == .waitingForDownload, "partially downloaded iCloud document reports waiting")
         waitingSync.stop()
-        fixture.remove()
     }
 
     private static func testDictionarySyncMergeAndCorruption() {
         let fixture = DictionaryRepositoryFixture()
         let repository = makeSyncRepository(fixture)
         _ = try! repository.add(writeAs: "LocalTerm")
-        let remoteA = try! DictionaryDocument(entries: [
-            try! DictionaryEntry.manual(
-                writeAs: "RemoteA", deviceID: "mac-b", at: Date(timeIntervalSince1970: 200)),
-        ]).encoded()
-        let remoteB = try! DictionaryDocument(entries: [
-            try! DictionaryEntry.manual(
-                writeAs: "RemoteB", deviceID: "mac-c", at: Date(timeIntervalSince1970: 300)),
-        ]).encoded()
         let transport = FakeDictionarySyncTransport()
-        transport.versionsResult = .success([remoteA, remoteB])
+        transport.versionsResult = .success([
+            dictionaryPayload("RemoteA", device: "mac-b", at: 200), dictionaryPayload("RemoteB", device: "mac-c", at: 300),
+        ])
         let sync = ICloudDictionarySync(
-            repository: repository,
-            transport: transport,
-            identityURL: fixture.directory.appendingPathComponent("identity"))
+            repository: repository, transport: transport, identityURL: fixture.directory.appendingPathComponent("identity"))
         sync.start()
         _ = waitUntil { transport.resolvedConflicts == 1 && sync.status == .synced }
         expect(Set(repository.rows.map(\.writeAs)) == ["LocalTerm", "RemoteA", "RemoteB"],
                "all current and conflict versions merge with local additions")
-        expect(transport.resolvedConflicts == 1,
-               "canonical write resolves stale iCloud conflict versions")
+        expect(transport.resolvedConflicts == 1, "canonical write resolves stale iCloud conflict versions")
         sync.stop()
-
         let corruptFixture = DictionaryRepositoryFixture()
         let corruptRepository = makeSyncRepository(corruptFixture)
         _ = try! corruptRepository.add(writeAs: "KeepLocal")
@@ -4804,39 +3556,24 @@ enum Selftest {
         let corrupt = FakeDictionarySyncTransport()
         corrupt.versionsResult = .success([Data("not json".utf8)])
         let corruptSync = ICloudDictionarySync(
-            repository: corruptRepository,
-            transport: corrupt,
+            repository: corruptRepository, transport: corrupt,
             identityURL: corruptFixture.directory.appendingPathComponent("identity"))
         corruptSync.start()
-        _ = waitUntil {
-            if case .error = corruptSync.status { return true }
-            return false
-        }
-        if case .error = corruptSync.status {
-            expect(true, "corrupt cloud document surfaces an actionable error")
-        } else {
-            expect(false, "corrupt cloud document surfaces an actionable error")
-        }
+        expect(waitUntil { dictionarySyncFailed(corruptSync) }, "corrupt cloud document surfaces an actionable error")
         expect(corruptRepository.rows.map(\.writeAs) == ["KeepLocal"] && corrupt.writes.isEmpty,
                "corrupt cloud content never replaces or republishes valid local state")
         expect(try! Data(contentsOf: corruptFixture.state) == beforeCorrupt,
                "corrupt cloud content leaves the saved local dictionary untouched")
         corruptSync.stop()
-        fixture.remove()
-        corruptFixture.remove()
     }
 
     private static func testDictionarySyncAccountBoundary() {
         let fixture = DictionaryRepositoryFixture()
-        try! JSONSerialization.data(withJSONObject: [
-            "counts": ["old pending→Old Pending": 1],
-        ]).write(to: fixture.learned)
-        try! JSONSerialization.data(withJSONObject: [
-            "version": 1,
-            "checkpoint_id": 7,
-            "terms": ["OldAccountAutoTerm"],
+        dictionaryWriteJSON(["counts": ["old pending→Old Pending": 1]], to: fixture.learned)
+        dictionaryWriteJSON([
+            "version": 1, "checkpoint_id": 7, "terms": ["OldAccountAutoTerm"],
             "candidates": ["OldAccountCandidate": ["count": 1]],
-        ]).write(to: fixture.auto)
+        ], to: fixture.auto)
         let repository = makeSyncRepository(fixture)
         _ = try! repository.add(writeAs: "OldAccountLocal")
         let identityURL = fixture.directory.appendingPathComponent("identity")
@@ -4844,36 +3581,23 @@ enum Selftest {
         let cloud = FakeDictionarySyncTransport()
         let newIdentity = DictionaryAccountIdentity.fixture("account-new")
         cloud.identityResult = .success(newIdentity)
-        let remote = try! DictionaryDocument(entries: [
-            try! DictionaryEntry.manual(
-                writeAs: "NewAccountCloud", deviceID: "mac-new",
-                at: Date(timeIntervalSince1970: 200)),
-        ]).encoded()
+        let remote = dictionaryPayload("NewAccountCloud", device: "mac-new", at: 200)
         cloud.versionsResult = .success([remote])
-        let sync = ICloudDictionarySync(
-            repository: repository, transport: cloud, identityURL: identityURL,
-            debounceDelay: 0.01)
+        let sync = ICloudDictionarySync(repository: repository, transport: cloud, identityURL: identityURL, debounceDelay: 0.01)
         sync.start()
-        expect(sync.status == .accountChanged,
-               "Apple Account identity change pauses automatic sync")
-        expect(cloud.reads == 0 && cloud.writes.isEmpty,
-               "account boundary prevents silent read, merge, or upload")
-
+        expect(sync.status == .accountChanged, "Apple Account identity change pauses automatic sync")
+        expect(cloud.reads == 0 && cloud.writes.isEmpty, "account boundary prevents silent read, merge, or upload")
         cloud.deferIdentity = true
         cloud.observer?()
-        RunLoop.current.run(until: Date().addingTimeInterval(0.03))
-        expect(sync.status == .accountChanged,
-               "cloud notifications cannot displace a pending account decision")
+        settle(0.03) // past the 0.01 s debounce
+        expect(sync.status == .accountChanged, "cloud notifications cannot displace a pending account decision")
         sync.resolveAccountChange(.useCloud)
         _ = waitUntil { sync.status == .synced }
         expect(repository.rows.map(\.writeAs) == ["NewAccountCloud"],
                "use-cloud decision explicitly replaces old-account local names")
-        let learnedRoot = try! JSONSerialization.jsonObject(
-            with: Data(contentsOf: fixture.learned)) as! [String: Any]
-        expect((learnedRoot["counts"] as? [String: Int])?.isEmpty == true,
+        expect((dictionaryJSON(fixture.learned)["counts"] as? [String: Int])?.isEmpty == true,
                "account replacement clears old-account pending corrections")
-        let autoRoot = try! JSONSerialization.jsonObject(
-            with: Data(contentsOf: fixture.auto)) as! [String: Any]
+        let autoRoot = dictionaryJSON(fixture.auto)
         expect((autoRoot["terms"] as? [String])?.contains("OldAccountAutoTerm") == false,
                "account replacement removes old-account auto vocabulary")
         expect((autoRoot["candidates"] as? [String: Any])?.isEmpty == true,
@@ -4881,55 +3605,35 @@ enum Selftest {
         expect(newIdentity.matches(storedData: try! Data(contentsOf: identityURL)),
                "resolved account decision advances the stored identity")
         sync.stop()
-        fixture.remove()
-
         let failureFixture = DictionaryRepositoryFixture()
         let learnedParent = failureFixture.directory.appendingPathComponent("account-learning")
         let learnedURL = learnedParent.appendingPathComponent("learned.json")
-        try! FileManager.default.createDirectory(
-            at: learnedParent, withIntermediateDirectories: true)
-        try! JSONSerialization.data(withJSONObject: [
-            "counts": ["prior pending→Prior Pending": 1],
-        ]).write(to: learnedURL)
-        let failureRepository = DictionaryRepository(
-            stateURL: failureFixture.state,
-            configURL: failureFixture.config,
-            learnedURL: learnedURL,
-            autoURL: failureFixture.auto,
-            deviceID: "account-write-failure")
+        try! FileManager.default.createDirectory(at: learnedParent, withIntermediateDirectories: true)
+        dictionaryWriteJSON(["counts": ["prior pending→Prior Pending": 1]], to: learnedURL)
+        let failureRepository = dictionaryRepository(failureFixture, learned: learnedURL, deviceID: "account-write-failure")
         let failureIdentityURL = failureFixture.directory.appendingPathComponent("identity")
         let oldIdentity = DictionaryAccountIdentity.fixture("failure-account-old")
         try! oldIdentity.archivedToken.write(to: failureIdentityURL)
         let failureCloud = FakeDictionarySyncTransport()
-        failureCloud.identityResult = .success(
-            DictionaryAccountIdentity.fixture("failure-account-new"))
+        failureCloud.identityResult = .success(DictionaryAccountIdentity.fixture("failure-account-new"))
         failureCloud.versionsResult = .success([remote])
         let failureSync = ICloudDictionarySync(
-            repository: failureRepository,
-            transport: failureCloud,
-            identityURL: failureIdentityURL)
+            repository: failureRepository, transport: failureCloud, identityURL: failureIdentityURL)
         failureSync.start()
-        expect(failureSync.status == .accountChanged,
-               "account cleanup failure fixture reaches the explicit boundary")
+        expect(failureSync.status == .accountChanged, "account cleanup failure fixture reaches the explicit boundary")
         try! FileManager.default.removeItem(at: learnedParent)
         try! Data("not a directory".utf8).write(to: learnedParent)
         failureSync.resolveAccountChange(.useCloud)
-        _ = waitUntil {
-            if case .error = failureSync.status { return true }
-            return failureSync.status == .synced
-        }
+        _ = waitUntil { dictionarySyncFailed(failureSync) || failureSync.status == .synced }
         if case .error(let message) = failureSync.status {
             expect(message.contains("pending learning"),
                    "account switch explains why prior-account state could not be cleared")
-        } else {
-            expect(false, "account switch pauses when prior-account state is not durable")
-        }
+        } else { expect(false, "account switch pauses when prior-account state is not durable") }
         expect(failureCloud.reads == 0 && failureCloud.writes.isEmpty,
                "failed prior-account cleanup prevents all new-account dictionary I/O")
         expect(oldIdentity.matches(storedData: try! Data(contentsOf: failureIdentityURL)),
                "failed prior-account cleanup does not advance the account marker")
         failureSync.stop()
-        failureFixture.remove()
     }
 
     private static func testDictionarySyncSkipsSelfTriggeredRewrite() {
@@ -4940,17 +3644,15 @@ enum Selftest {
         transport.persistWritesAsVersion = true
         transport.notifyAfterWrite = true
         let sync = ICloudDictionarySync(
-            repository: repository,
-            transport: transport,
-            identityURL: fixture.directory.appendingPathComponent("identity"),
-            debounceDelay: 0.01)
+            repository: repository, transport: transport,
+            identityURL: fixture.directory.appendingPathComponent("identity"), debounceDelay: 0.01)
         sync.start()
-        RunLoop.current.run(until: Date().addingTimeInterval(0.12))
+        // The write's own notification triggers one more read; a loop would write again.
+        _ = waitUntil(timeout: 0.5) { transport.reads >= 2 && sync.status == .synced }
         expect(transport.writes.count == 1,
                "metadata notification from Velora's own write does not rewrite forever (writes: \(transport.writes.count))")
         expect(sync.status == .synced, "self-notification settles back to synced")
         sync.stop()
-        fixture.remove()
     }
 
     private static func testDictionarySyncRequiresIdentityMarker() {
@@ -4961,394 +3663,220 @@ enum Selftest {
         try! Data("not a directory".utf8).write(to: blockedParent)
         let transport = FakeDictionarySyncTransport()
         let sync = ICloudDictionarySync(
-            repository: repository,
-            transport: transport,
-            identityURL: blockedParent.appendingPathComponent("identity"))
+            repository: repository, transport: transport, identityURL: blockedParent.appendingPathComponent("identity"))
         sync.start()
-        if case .error = sync.status {
-            expect(true, "unwritable identity marker pauses iCloud sync")
-        } else {
-            expect(false, "unwritable identity marker pauses iCloud sync")
-        }
-        expect(transport.reads == 0 && transport.writes.isEmpty,
-               "iCloud is untouched until the account boundary is durable")
+        expect(dictionarySyncFailed(sync), "unwritable identity marker pauses iCloud sync")
+        expect(transport.reads == 0 && transport.writes.isEmpty, "iCloud is untouched until the account boundary is durable")
         sync.stop()
-        fixture.remove()
     }
 
     private static func testDictionarySyncDebouncesChanges() {
         let fixture = DictionaryRepositoryFixture()
-        let repository = makeSyncRepository(fixture)
         let transport = FakeDictionarySyncTransport()
         let sync = ICloudDictionarySync(
-            repository: repository,
-            transport: transport,
-            identityURL: fixture.directory.appendingPathComponent("identity"),
-            debounceDelay: 0.02)
+            repository: makeSyncRepository(fixture), transport: transport,
+            identityURL: fixture.directory.appendingPathComponent("identity"), debounceDelay: 0.02)
         sync.start()
         _ = waitUntil { sync.status == .synced && transport.writes.count == 1 }
         transport.reads = 0
         transport.writes = []
-        transport.observer?()
-        transport.observer?()
-        transport.observer?()
-        _ = waitUntil { transport.reads == 1 && transport.writes.count == 1 }
-        expect(transport.reads == 1 && transport.writes.count == 1,
+        for _ in 0..<3 { transport.observer?() }
+        expect(waitUntil { transport.reads == 1 && transport.writes.count == 1 },
                "bursty cloud notifications coalesce into one reconciliation")
         sync.stop()
-        fixture.remove()
     }
 
     private static func testDictionaryRowsOrderNewestFirst() {
-        let fixture = DictionaryRepositoryFixture()
-        let repository = makeSyncRepository(fixture)
-
+        let repository = makeSyncRepository(DictionaryRepositoryFixture())
         let day: TimeInterval = 86_400
         try! repository.replace(with: DictionaryDocument(entries: [
-            try! DictionaryEntry.manual(
-                writeAs: "Aardvark", deviceID: "mac-a",
-                at: Date(timeIntervalSince1970: day)),
-            try! DictionaryEntry.manual(
-                writeAs: "Beta", deviceID: "mac-a",
-                at: Date(timeIntervalSince1970: 2 * day)),
-            try! DictionaryEntry.manual(
-                writeAs: "Alpha", deviceID: "mac-a",
-                at: Date(timeIntervalSince1970: 2 * day)),
-            try! DictionaryEntry.manual(
-                writeAs: "Zephyr", deviceID: "mac-a",
-                at: Date(timeIntervalSince1970: 3 * day)),
+            dictionaryManual("Aardvark", device: "mac-a", at: day), dictionaryManual("Beta", device: "mac-a", at: 2 * day),
+            dictionaryManual("Alpha", device: "mac-a", at: 2 * day), dictionaryManual("Zephyr", device: "mac-a", at: 3 * day),
         ]))
-
         expect(repository.rows.map(\.writeAs) == ["Zephyr", "Alpha", "Beta", "Aardvark"],
                "dictionary rows sort newest first, alphabetical within one date")
-        fixture.remove()
     }
 
     private static func testDictionarySettingsLogic() {
         let rows = [
-            DictionaryRow(
-                id: "1", writeAs: "Airlearn", heardAs: "air learn",
-                source: .added, isSoftCorrection: false, modifiedAt: Date()),
-            DictionaryRow(
-                id: "2", writeAs: "Sushil Kumar", heardAs: "social kumar",
-                source: .learned, isSoftCorrection: true, modifiedAt: Date()),
-            DictionaryRow(
-                id: "3", writeAs: "node.js", heardAs: nil,
-                source: .automatic, isSoftCorrection: false, modifiedAt: Date()),
+            DictionaryRow(id: "1", writeAs: "Airlearn", heardAs: "air learn", source: .added,
+                          isSoftCorrection: false, modifiedAt: Date()),
+            DictionaryRow(id: "2", writeAs: "Sushil Kumar", heardAs: "social kumar", source: .learned,
+                          isSoftCorrection: true, modifiedAt: Date()),
+            DictionaryRow(id: "3", writeAs: "node.js", heardAs: nil, source: .automatic,
+                          isSoftCorrection: false, modifiedAt: Date()),
         ]
-        expect(DictionarySettingsLogic.filtered(rows, query: "AIR").map(\.id) == ["1"],
-               "dictionary search matches written and heard forms case-insensitively")
-        expect(DictionarySettingsLogic.filtered(rows, query: "learned").map(\.id) == ["2"],
-               "dictionary search matches source labels")
-        expect(DictionarySettingsLogic.filtered(rows, query: "").count == 3,
-               "empty dictionary search shows every entry")
-
+        let searches: [(String, [String], String)] = [
+            ("AIR", ["1"], "dictionary search matches written and heard forms case-insensitively"),
+            ("learned", ["2"], "dictionary search matches source labels"),
+            ("", ["1", "2", "3"], "empty dictionary search shows every entry"),
+        ]
+        for (query, ids, label) in searches {
+            expectEqual(DictionarySettingsLogic.filtered(rows, query: query).map(\.id), ids, label)
+        }
         let simple = try! DictionaryDraft(writeAs: "  node.js ", heardAs: " ").validated()
-        expect(simple.writeAs == "node.js" && simple.heardAs == nil,
-               "dictionary form keeps heard-as optional")
-        let rule = try! DictionaryDraft(
-            writeAs: "Airlearn", heardAs: " air learn ").validated()
-        expect(rule.heardAs == "air learn", "dictionary form normalizes an explicit heard-as rule")
+        expect(simple.writeAs == "node.js" && simple.heardAs == nil, "dictionary form keeps heard-as optional")
+        expect(try! DictionaryDraft(writeAs: "Airlearn", heardAs: " air learn ").validated().heardAs == "air learn",
+               "dictionary form normalizes an explicit heard-as rule")
         expect(DictionaryDraft(writeAs: "Airlearn", heardAs: "the").riskWarning != nil,
                "common-word heard forms warn before deterministic replacement")
-        do {
-            _ = try DictionaryDraft(
-                writeAs: String(repeating: "x", count: 61), heardAs: nil).validated()
-            expect(false, "dictionary form enforces prompt-safe length")
-        } catch {
-            expect(true, "dictionary form enforces prompt-safe length")
-        }
-
-        expect(DictionarySyncPresentation(.synced).title == "Synced with iCloud",
-               "synced status has concise truthful copy")
-        expect(DictionarySyncPresentation(.localOnly).title
-               == "Saved on this Mac. iCloud Drive is unavailable",
+        expect((try? DictionaryDraft(writeAs: String(repeating: "x", count: 61), heardAs: nil).validated()) == nil,
+               "dictionary form enforces prompt-safe length")
+        expect(DictionarySyncPresentation(.synced).title == "Synced with iCloud", "synced status has concise truthful copy")
+        expect(DictionarySyncPresentation(.localOnly).title == "Saved on this Mac. iCloud Drive is unavailable",
                "local-only status makes offline safety clear")
         expect(DictionarySyncPresentation(.accountChanged).needsAccountDecision,
                "account-change status exposes an explicit privacy decision")
-        expect(DictionarySyncPresentation(.syncing).isWorking,
-               "syncing status exposes in-progress state")
-        expect(DictionarySyncPresentation(.waitingForDownload).isWorking,
-               "download wait status exposes in-progress state")
-        expect(DictionarySyncPresentation(.error("Cloud failed")).canRetry,
-               "sync errors expose a retry action")
-        expect(DictionarySyncPresentation(.idle).title == "Saved on this Mac",
-               "idle status does not overclaim cloud sync")
-        expect([
-            DictionarySyncPresentation(.synced).indicator,
-            DictionarySyncPresentation(.syncing).indicator,
-            DictionarySyncPresentation(.waitingForDownload).indicator,
-            DictionarySyncPresentation(.localOnly).indicator,
-            DictionarySyncPresentation(.idle).indicator,
-            DictionarySyncPresentation(.accountChanged).indicator,
-            DictionarySyncPresentation(.error("x")).indicator,
-        ] == [.synced, .syncing, .syncing, .off, .off, .problem, .problem],
-               "the header indicator folds every sync state into synced, syncing, off or problem")
+        expect(DictionarySyncPresentation(.syncing).isWorking, "syncing status exposes in-progress state")
+        expect(DictionarySyncPresentation(.waitingForDownload).isWorking, "download wait status exposes in-progress state")
+        expect(DictionarySyncPresentation(.error("Cloud failed")).canRetry, "sync errors expose a retry action")
+        expect(DictionarySyncPresentation(.idle).title == "Saved on this Mac", "idle status does not overclaim cloud sync")
+        let indicators: [(DictionarySyncStatus, DictionarySyncPresentation.Indicator)] = [
+            (.synced, .synced), (.syncing, .syncing), (.waitingForDownload, .syncing), (.localOnly, .off),
+            (.idle, .off), (.accountChanged, .problem), (.error("x"), .problem),
+        ]
+        expectTable("the header indicator folds every sync state into synced, syncing, off or problem", indicators) {
+            DictionarySyncPresentation($0).indicator
+        }
     }
 
     // MARK: - CorrectionDiff
 
     private static func testCorrectionDiff() {
-        expect(
-            CorrectionDiff.normalizedTokens("  Valora, valora! ...  ")
-                == ["valora", "valora"],
-            "baseline membership reuses punctuation-trimmed lowercase tokens without deduplicating")
-
-        let nameFix = CorrectionDiff.corrections(
-            baseline: "i met airline at the office today",
-            edited: "i met Airlearn at the office today")
-        expect(
-            nameFix == [CorrectionDiff.Correction(wrong: "airline", right: "Airlearn")],
-            "1:1 name fix detected")
-
-        for (baseline, edited) in [
-            ("velor,", "Velora."),
-            ("meet velor,", "meet Velora."),
-            ("please meet velor,", "please meet Velora."),
-            ("velor Velora", "Velora Velora"),
-        ] {
-            expect(
-                CorrectionDiff.corrections(baseline: baseline, edited: edited)
-                    == [CorrectionDiff.Correction(wrong: "velor", right: "Velora")],
-                "one clean substitution is accepted in a \(baseline.split(separator: " ").count)-token utterance")
+        expect(CorrectionDiff.normalizedTokens("  Valora, valora! ...  ") == ["valora", "valora"],
+               "baseline membership reuses punctuation-trimmed lowercase tokens without deduplicating")
+        let velora = [CorrectionDiff.Correction(wrong: "velor", right: "Velora")]
+        let airlearn = [CorrectionDiff.Correction(wrong: "airline", right: "Airlearn")]
+        func velors(_ count: Int) -> String { Array(repeating: "velor", count: count).joined(separator: " ") }
+        let diffs: [(String, String, [CorrectionDiff.Correction], String)] = [
+            ("i met airline at the office today", "i met Airlearn at the office today", airlearn, "1:1 name fix detected"),
+            ("velor,", "Velora.", velora, "one clean substitution is accepted in a 1-token utterance"),
+            ("meet velor,", "meet Velora.", velora, "one clean substitution is accepted in a 2-token utterance"),
+            ("please meet velor,", "please meet Velora.", velora,
+             "one clean substitution is accepted in a 3-token utterance"),
+            ("velor Velora", "Velora Velora", velora, "one clean substitution is accepted beside its own fix"),
+            ("send status now", "buy groceries tomorrow", [], "an unrelated short rewrite is not learned"),
+            ("Frobnitz deploy", "QuuxCorp deploy", [], "a capitalized short content swap is not learned"),
+            ("meet airline", "meet Airlearn", airlearn, "a plausible short name mishearing remains learnable"),
+            ("please keep velor, exactly as written today", "please keep Velora. exactly as written today", velora,
+             "longer text keeps the 70-percent anchor with punctuation-normalized tokens"),
+            ("hello world how are you", "hello brave world how are you", [], "pure insertion learns nothing"),
+            ("the quarterly numbers look strong this week", "remember to buy milk and call the plumber", [],
+             "wholesale replacement learns nothing"),
+            (velors(500), velors(499) + " Velora", velora, "the aligned 500-token cap is accepted"),
+            (velors(501), velors(500) + " Velora", [], "token 501 is rejected before diffing"),
+            (String(repeating: "a", count: 61), "Velora", [],
+             "an oversized single token is rejected before edit-distance work"),
+        ]
+        for (baseline, edited, want, label) in diffs {
+            expectEqual(CorrectionDiff.corrections(baseline: baseline, edited: edited), want, label)
         }
-        expect(
-            CorrectionDiff.corrections(
-                baseline: "send status now", edited: "buy groceries tomorrow").isEmpty,
-            "an unrelated short rewrite is not learned")
-        expect(
-            CorrectionDiff.corrections(
-                baseline: "Frobnitz deploy", edited: "QuuxCorp deploy").isEmpty,
-            "a capitalized short content swap is not learned")
-        expect(
-            CorrectionDiff.corrections(
-                baseline: "meet airline", edited: "meet Airlearn")
-                == [CorrectionDiff.Correction(wrong: "airline", right: "Airlearn")],
-            "a plausible short name mishearing remains learnable")
-        expect(
-            CorrectionDiff.corrections(
-                baseline: "please keep velor, exactly as written today",
-                edited: "please keep Velora. exactly as written today")
-                == [CorrectionDiff.Correction(wrong: "velor", right: "Velora")],
-            "longer text keeps the 70-percent anchor with punctuation-normalized tokens")
-
-        let insertion = CorrectionDiff.corrections(
-            baseline: "hello world how are you",
-            edited: "hello brave world how are you")
-        expect(insertion.isEmpty, "pure insertion learns nothing")
-
-        let unrelated = CorrectionDiff.corrections(
-            baseline: "the quarterly numbers look strong this week",
-            edited: "remember to buy milk and call the plumber")
-        expect(unrelated.isEmpty, "wholesale replacement learns nothing")
-
-        let acceptedBaseline = Array(repeating: "velor", count: 500).joined(separator: " ")
-        let acceptedEdited = (
-            Array(repeating: "velor", count: 499) + ["Velora"]
-        ).joined(separator: " ")
-        expect(
-            CorrectionDiff.corrections(baseline: acceptedBaseline, edited: acceptedEdited)
-                == [CorrectionDiff.Correction(wrong: "velor", right: "Velora")],
-            "the aligned 500-token cap is accepted")
-        let rejectedBaseline = Array(repeating: "velor", count: 501).joined(separator: " ")
-        let rejectedEdited = (
-            Array(repeating: "velor", count: 500) + ["Velora"]
-        ).joined(separator: " ")
-        expect(
-            CorrectionDiff.corrections(baseline: rejectedBaseline, edited: rejectedEdited).isEmpty,
-            "token 501 is rejected before diffing")
-        expect(
-            CorrectionDiff.normalizedTokens(String(repeating: "!", count: 61)) == nil,
-            "a punctuation-only token cannot bypass the per-token work bound")
-        expect(
-            CorrectionDiff.corrections(
-                baseline: String(repeating: "a", count: 61), edited: "Velora").isEmpty,
-            "an oversized single token is rejected before edit-distance work")
+        expect(CorrectionDiff.normalizedTokens(String(repeating: "!", count: 61)) == nil,
+               "a punctuation-only token cannot bypass the per-token work bound")
     }
 
     // MARK: - EngineEvent parsing
 
     private static func testEventParsing() {
-        let ready = EngineEvent.parse([
-            "event": "ready", "setup_complete": true,
-            "stt_model": "mlx-community/whisper-large-v3-turbo",
-        ])
+        let ready = EngineEvent.parse(["event": "ready", "setup_complete": true,
+                                       "stt_model": "mlx-community/whisper-large-v3-turbo"])
         if case .ready(let setupComplete, let sttModel, _) = ready {
             expect(setupComplete, "ready event carries cached setup completion")
-            expect(sttModel == "mlx-community/whisper-large-v3-turbo",
-                   "ready event carries the engine's proven speech backend")
-        } else {
-            expect(false, "expected .ready, got \(ready)")
-        }
-
+            expect(sttModel == "mlx-community/whisper-large-v3-turbo", "ready event carries the engine's proven speech backend")
+        } else { expect(false, "expected .ready, got \(ready)") }
         let final = EngineEvent.parse([
-            "event": "final", "session": "s1", "text": "Hello.",
-            "cleanup_applied": true, "cleanup_wall_ms": 123, "total_ms": 321,
-            "auto_stopped": true, "failed_window_count": 1,
-            "failed_window_s": 37.5,
+            "event": "final", "session": "s1", "text": "Hello.", "cleanup_applied": true, "cleanup_wall_ms": 123,
+            "total_ms": 321, "auto_stopped": true, "failed_window_count": 1, "failed_window_s": 37.5,
         ])
-        if case .final(
-            let session, let text, let raw, _, _, let cleanupWallMs,
-            let applied, let totalMs, let audio, let autoStopped,
-            let failedCount, let failedSeconds, _
-        ) = final {
+        if case .final(let session, let text, let raw, _, _, let cleanupWallMs, let applied, let totalMs, let audio,
+                       let autoStopped, let failedCount, let failedSeconds, _) = final {
             expect(session == "s1" && text == "Hello." && raw == "Hello.", "final fields parse")
-            expect(
-                applied && cleanupWallMs == 123 && totalMs == 321 && audio == nil
-                    && autoStopped && failedCount == 1 && failedSeconds == 37.5,
-                "final flags parse")
-        } else {
-            expect(false, "expected .final, got \(final)")
-        }
-
-        let autoStop = EngineEvent.parse([
-            "event": "recording_auto_stopped", "session": "s-cap",
-            "duration_s": 3_600.1, "limit_s": 3_600,
-        ])
-        if case .recordingAutoStopped(
-            let session, let durationS, let limitS
-        ) = autoStop {
-            expect(
-                session == "s-cap" && durationS > 3_600 && limitS == 3_600,
-                "recording_auto_stopped fields parse")
-        } else {
-            expect(false, "expected .recordingAutoStopped, got \(autoStop)")
-        }
-
+            expect(applied && cleanupWallMs == 123 && totalMs == 321 && audio == nil && autoStopped && failedCount == 1
+                   && failedSeconds == 37.5, "final flags parse")
+        } else { expect(false, "expected .final, got \(final)") }
+        let autoStop = EngineEvent.parse(
+            ["event": "recording_auto_stopped", "session": "s-cap", "duration_s": 3_600.1, "limit_s": 3_600])
+        if case .recordingAutoStopped(let session, let durationS, let limitS) = autoStop {
+            expect(session == "s-cap" && durationS > 3_600 && limitS == 3_600, "recording_auto_stopped fields parse")
+        } else { expect(false, "expected .recordingAutoStopped, got \(autoStop)") }
         let progress = EngineEvent.parse([
-            "event": "finalize_progress", "session": "current",
-            "stage": "cleanup", "completed": 2, "total": 4,
+            "event": "finalize_progress", "session": "current", "stage": "cleanup", "completed": 2, "total": 4,
             "stall_after_s": 25.0,
         ])
-        if case .finalizeProgress(let session, let stage, let done, let total,
-                                  let bound) = progress {
-            expect(session == "current" && stage == "cleanup" && done == 2
-                   && total == 4 && bound == 25,
+        if case .finalizeProgress(let session, let stage, let done, let total, let bound) = progress {
+            expect(session == "current" && stage == "cleanup" && done == 2 && total == 4 && bound == 25,
                    "progress keeps its exact session and next-step bound")
-        } else {
-            expect(false, "expected .finalizeProgress, got \(progress)")
-        }
-
-        let finalizing = EngineEvent.parse([
-            "event": "finalize_started", "session": "current", "stall_after_s": 90.0,
-        ])
+        } else { expect(false, "expected .finalizeProgress, got \(progress)") }
+        let finalizing = EngineEvent.parse(["event": "finalize_started", "session": "current", "stall_after_s": 90.0])
         if case .finalizeStarted(let session, let bound) = finalizing {
-            expect(session == "current" && bound == 90,
-                   "finalize start carries its exact session and first-step bound")
-        } else {
-            expect(false, "expected .finalizeStarted, got \(finalizing)")
-        }
-
-        let started = EngineEvent.parse(
-            ["event": "transcribe_started", "id": "j", "duration_s": 62.5, "chunks": 2])
-        if case .transcribeStarted(let id, let duration, let chunks) = started {
+            expect(session == "current" && bound == 90, "finalize start carries its exact session and first-step bound")
+        } else { expect(false, "expected .finalizeStarted, got \(finalizing)") }
+        if case .transcribeStarted(let id, let duration, let chunks) = EngineEvent.parse(
+            ["event": "transcribe_started", "id": "j", "duration_s": 62.5, "chunks": 2]) {
             expect(id == "j" && abs(duration - 62.5) < 0.01 && chunks == 2, "transcribe_started parses")
-        } else {
-            expect(false, "expected .transcribeStarted")
-        }
-
-        let edited = EngineEvent.parse([
-            "event": "edited", "id": "e9", "text": "Fixed.", "applied": true, "ms": 412,
-        ])
+        } else { expect(false, "expected .transcribeStarted") }
+        let edited = EngineEvent.parse(["event": "edited", "id": "e9", "text": "Fixed.", "applied": true, "ms": 412])
         if case .edited(let id, let text, let applied, let ms, let reason) = edited {
-            expect(id == "e9" && text == "Fixed." && applied && ms == 412 && reason == nil,
-                   "edited event parses")
-        } else {
-            expect(false, "expected .edited, got \(edited)")
-        }
-        let editGuard = EngineEvent.parse([
-            "event": "edited", "id": "e10", "text": "orig", "applied": false,
-            "ms": 5, "reason": "instruction_echo",
-        ])
-        if case .edited(_, _, let applied, _, let reason) = editGuard {
+            expect(id == "e9" && text == "Fixed." && applied && ms == 412 && reason == nil, "edited event parses")
+        } else { expect(false, "expected .edited, got \(edited)") }
+        if case .edited(_, _, let applied, _, let reason) = EngineEvent.parse([
+            "event": "edited", "id": "e10", "text": "orig", "applied": false, "ms": 5, "reason": "instruction_echo",
+        ]) {
             expect(!applied && reason == "instruction_echo", "guarded edit parses as not applied")
-        } else {
-            expect(false, "expected .edited for guard case")
-        }
-        let editFailed = EngineEvent.parse([
-            "event": "edit_failed", "id": "e11", "error": "busy", "code": "busy",
-        ])
-        if case .editFailed(let id, _, let code) = editFailed {
+        } else { expect(false, "expected .edited for guard case") }
+        if case .editFailed(let id, _, let code) = EngineEvent.parse(
+            ["event": "edit_failed", "id": "e11", "error": "busy", "code": "busy"]) {
             expect(id == "e11" && code == "busy", "edit_failed parses")
-        } else {
-            expect(false, "expected .editFailed")
-        }
-
-        let done = EngineEvent.parse([
-            "event": "transcribed", "path": "/a/b.m4a", "text": "notes",
-            "mode": "Note", "duration_s": 12.3, "stt_ms": 1200,
-        ])
-        if case .transcribed(_, let path, let text, let mode, let duration, let ms) = done {
-            expect(path == "/a/b.m4a" && text == "notes" && ms == 1200,
-                   "transcribed parses")
-            expect(mode == "Note" && abs(duration - 12.3) < 0.01,
-                   "transcribed mode and duration parse")
-        } else {
-            expect(false, "expected .transcribed")
-        }
-
+        } else { expect(false, "expected .editFailed") }
+        if case .transcribed(_, let path, let text, let mode, let duration, let ms) = EngineEvent.parse([
+            "event": "transcribed", "path": "/a/b.m4a", "text": "notes", "mode": "Note", "duration_s": 12.3,
+            "stt_ms": 1200,
+        ]) {
+            expect(path == "/a/b.m4a" && text == "notes" && ms == 1200, "transcribed parses")
+            expect(mode == "Note" && abs(duration - 12.3) < 0.01, "transcribed mode and duration parse")
+        } else { expect(false, "expected .transcribed") }
         if case .transcribeFailed(_, let error) = EngineEvent.parse(["event": "transcribe_failed"]) {
             expect(error == "transcription failed", "transcribe_failed default message")
-        } else {
-            expect(false, "expected .transcribeFailed")
-        }
-
-        if case .unknown = EngineEvent.parse(["event": "from_the_future"]) {
-            // fine
-        } else {
+        } else { expect(false, "expected .transcribeFailed") }
+        if case .unknown = EngineEvent.parse(["event": "from_the_future"]) {} else {
             expect(false, "unknown events must parse as .unknown")
         }
-
-        if case .setupComplete = EngineEvent.parse(["event": "setup_complete"]) {
-            // fine
-        } else {
+        if case .setupComplete = EngineEvent.parse(["event": "setup_complete"]) {} else {
             expect(false, "setup_complete event must unlock onboarding")
         }
-
-        if case .vocabularyPromoted(let count) = EngineEvent.parse([
-            "event": "vocabulary_promoted", "count": 3,
-        ]) {
+        if case .vocabularyPromoted(let count) = EngineEvent.parse(["event": "vocabulary_promoted", "count": 3]) {
             expect(count == 3, "vocabulary promotion event carries only a count")
-        } else {
-            expect(false, "vocabulary promotion event must parse")
-        }
+        } else { expect(false, "vocabulary promotion event must parse") }
     }
 
     // MARK: - Voice commands
 
     private static func testVoiceCommands() {
-        expect(VoiceCommand.parse(text: "Scratch that.", raw: "scratch that") == .undoLastInsertion,
-               "punctuated 'Scratch that.' parses as undo")
-        expect(VoiceCommand.parse(text: "", raw: "scratch that") == .undoLastInsertion,
-               "cleanup-emptied retraction still parses via raw")
-        expect(VoiceCommand.parse(text: "New line", raw: "new line") == .pressReturn,
-               "'New line' parses as return")
-        expect(VoiceCommand.parse(text: "undo", raw: "undo") == nil,
-               "bare 'undo' is dictation, not a command")
-        expect(VoiceCommand.parse(
-            text: "Please scratch that idea and start over.",
-            raw: "please scratch that idea and start over") == nil,
-            "command words inside a sentence never intercept")
-        expect(VoiceCommand.parse(text: "Undo that", raw: "undo that") == .undoLastInsertion,
-               "'Undo that' parses as undo")
-        expect(VoiceCommand.parse(text: "New paragraph.", raw: "new paragraph") == .newParagraph,
-               "'New paragraph' is its own command (two Returns)")
-
-        var commandExecutions = 0
-        var clipboardStages = 0
+        let commands: [(String, String, VoiceCommand?, String)] = [
+            ("Scratch that.", "scratch that", .undoLastInsertion, "punctuated 'Scratch that.' parses as undo"),
+            ("", "scratch that", .undoLastInsertion, "cleanup-emptied retraction still parses via raw"),
+            ("New line", "new line", .pressReturn, "'New line' parses as return"),
+            ("undo", "undo", nil, "bare 'undo' is dictation, not a command"),
+            ("Please scratch that idea and start over.", "please scratch that idea and start over", nil,
+             "command words inside a sentence never intercept"),
+            ("Undo that", "undo that", .undoLastInsertion, "'Undo that' parses as undo"),
+            ("New paragraph.", "new paragraph", .newParagraph, "'New paragraph' is its own command (two Returns)"),
+        ]
+        for (text, raw, want, label) in commands {
+            expectEqual(VoiceCommand.parse(text: text, raw: raw), want, label)
+        }
         // A live AX range and a final-only fallback share this decision: the
         // command is recognized before either path may stage or insert text.
+        var commandExecutions = 0
+        var clipboardStages = 0
         for liveTargetAvailable in [true, false] {
             if StreamTypingFinalPolicy.voiceCommand(
-                enabled: true,
-                text: liveTargetAvailable ? "Scratch that." : "",
-                raw: "scratch that"
+                enabled: true, text: liveTargetAvailable ? "Scratch that." : "", raw: "scratch that"
             ) == .undoLastInsertion {
                 commandExecutions += 1
             } else {
                 StreamFinalOutputStagingPolicy.stage(
-                    "Scratch that.", alreadyStaged: false,
-                    write: { _ in clipboardStages += 1 })
+                    "Scratch that.", alreadyStaged: false, write: { _ in clipboardStages += 1 })
             }
         }
         expect(commandExecutions == 2 && clipboardStages == 0,
