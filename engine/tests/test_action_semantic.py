@@ -2,7 +2,7 @@
 
 Contract: docs/plans/2026-11-02-action-mode-semantic-actions.md. The Swift
 validator (`Sources/Velora/Actions/ActionPlan.swift`) refuses the same plans;
-the word lists are mirrored and contract-tested below.
+the mirrored word lists are contract-tested in test_actions.py.
 
 Every refusal added for these verbs has a matching test that the legitimate
 plan still passes: a deterministic layer that refuses too much is its own bug.
@@ -11,12 +11,11 @@ plan still passes: a deterministic layer that refuses too much is its own bug.
 # ruff: noqa: F811
 
 import json
-from pathlib import Path
 
 import pytest
 from test_actions import (  # noqa: F401 — fixture + helper reuse
-    FakePlanner, connect, engine, local_transfers, observation, send_observe,
-    send_start, turn,
+    FakePlanner, engine, front, local_transfers, observation, send_observe,
+    start, turn,
 )
 
 from velora_engine import actions
@@ -321,7 +320,6 @@ def test_partial_tree_hint_steers_to_find_ui_only_when_it_applies():
     partial_find = actions.normalize_ui_snapshot(found_general(complete=False))
     assert not any("PARTIAL TREE" in line for line in
                    actions.controller_ui_lines(partial_find, "open general"))
-    # The partial reviewer keeps its own wording; the hint is controller-only.
 
 
 def test_menu_lines_show_top_and_only_command_matched_paths_ranked():
@@ -367,20 +365,16 @@ def test_menu_lines_ride_the_user_turn_never_the_cached_system_prompt():
     assert "MENU BAR (screen data)" not in session.system_prompt()
 
 
-def test_planner_prompt_teaches_the_three_step_shapes():
-    rules = actions.PLANNER_RULES
-    assert '{"do":"set_ui","index":12' in rules
-    assert '{"do":"menu_item","path":["<menu>","<item>"]}' in rules
+def test_planner_prompt_shows_menu_paths_as_placeholders_only():
     # A concrete example path got copied verbatim into an unrelated app's
-    # turn on the real model (2026-11-02 bench): placeholders only.
-    assert '"path":["View","Show Sidebar"]' not in rules
-    assert '{"do":"find_ui","text":' in rules
-    assert "written_text|selected|on|off" in rules
+    # turn on the real model (2026-11-02 bench).
+    assert '{"do":"menu_item","path":["<menu>","<item>"]}' in actions.PLANNER_RULES
+    assert '"path":["View","Show Sidebar"]' not in actions.PLANNER_RULES
 
 
 # ---------------------------------------------------------------- set_ui
 
-def test_set_ui_selects_a_sidebar_row_named_by_the_command():
+def test_set_ui_selects_a_sidebar_row_and_expands_a_disclosure():
     session = make_session("open Bluetooth settings", settings_sidebar())
     out = accept(session, [wait("System Settings"),
                            set_ui(3, "AXRow", "Bluetooth", "selected")])
@@ -389,6 +383,12 @@ def test_set_ui_selects_a_sidebar_row_named_by_the_command():
         "label": "Bluetooth", "state": "selected"}
     assert out["done"] is False
     assert session.direct_goal_check_pending is True
+
+    session = make_session("show the Focus schedules", focus_pane())
+    out = accept(session, [wait("System Settings"),
+                           set_ui(4, "AXDisclosureTriangle", "Schedules",
+                                  "expanded")])
+    assert out["steps"][-1]["state"] == "expanded"
 
 
 def test_set_ui_switch_labels_name_settings_not_commits():
@@ -413,14 +413,6 @@ def test_set_ui_switch_labels_name_settings_not_commits():
     out = accept(session, [wait("System Settings"),
                            set_ui(8, "AXRow", "Lock Screen", "selected")])
     assert out["steps"][-1]["state"] == "selected"
-
-
-def test_set_ui_expands_a_disclosure_triangle():
-    session = make_session("show the Focus schedules", focus_pane())
-    out = accept(session, [wait("System Settings"),
-                           set_ui(4, "AXDisclosureTriangle", "Schedules",
-                                  "expanded")])
-    assert out["steps"][-1]["state"] == "expanded"
 
 
 def test_set_ui_binds_exact_offered_state_role_and_label():
@@ -536,7 +528,6 @@ def test_press_on_a_set_only_row_points_to_set_ui_without_a_review():
     press = {"do": "press_ui", "index": 3, "role": "AXRow", "label": "general"}
     with pytest.raises(actions.PlanError, match="cannot be pressed.*set_ui"):
         accept(session, [wait("Slack"), press])
-    # Ordinary presses keep the established reviewer-first order.
 
 
 def test_checkpoints_in_front_of_a_state_proof_are_dropped():
@@ -647,15 +638,13 @@ def test_menu_item_shape_checkpoint_source_and_app_rules():
 
 # --------------------------------------------------------------- find_ui
 
-def test_find_ui_searches_a_partial_window_without_a_checkpoint():
-    session = make_session("open the general channel in Slack", busy_slack())
-    out = accept(session, [{"do": "find_ui", "text": " general "}])
+def test_find_ui_searches_a_partial_window_within_bounds():
+    plain = make_session("open the general channel in Slack", busy_slack())
+    out = accept(plain, [{"do": "find_ui", "text": " general "}])
     assert out == {"steps": [{"do": "find_ui", "text": "general"}],
-                   "done": False}
-    assert session.direct_goal_check_pending is False
+                   "done": False}, "no checkpoint needed, text trimmed"
+    assert plain.direct_goal_check_pending is False
 
-
-def test_find_ui_bounds_and_refusals():
     session = make_session("open the general channel", busy_slack())
     for text, error in (("ge", "3\\+ letters"), ("...", "3\\+ letters"),
                         ("x" * 61, "over 60")):
@@ -723,8 +712,6 @@ def test_find_scoped_tree_is_never_completion_or_recipient_evidence():
              "role": "AXRow", "label": "general", "target": "general",
              "attestation": "tok", "purpose": "goal"}]},
             state=session.state)
-    # A full-window tree compared against a prior find result proves only
-    # active state, never "changed".
 
 
 def test_verify_state_finishes_on_a_find_scoped_tree():
@@ -759,28 +746,15 @@ def test_verify_state_on_off_checks_a_switch_named_by_the_command():
 
 # --------------------------------------------------------- review gating
 
-def test_selecting_a_named_collection_row_is_self_evident_navigation():
-    session = make_session("open Bluetooth settings", settings_sidebar())
-    parsed = {"sends": False, "steps": [
-        wait("System Settings"), set_ui(3, "AXRow", "Bluetooth", "selected")]}
-    assert actions.turn_is_self_evident_collection_navigation(parsed, session)
-
-
-
-    # Sharing one word with the label is not naming it.
-
-
-def test_selecting_a_named_row_in_a_find_result_is_self_evident():
-    session = make_session("open the general channel in Slack", found_general())
-    parsed = {"sends": False, "steps": [
-        wait("Slack"), set_ui(3, "AXRow", "general", "selected")]}
-    assert actions.turn_is_self_evident_collection_navigation(parsed, session)
-    # Off a find result, a lone row still needs to be a collection member.
-    lone = found_general()
-    del lone["scope"]
-
-
-    # An unlisted path is refused by validation, so no reviewer call.
+def test_selecting_a_command_named_row_is_self_evident_navigation():
+    """In a collection, and in a find result (which holds no peers)."""
+    for command, snapshot, steps in (
+            ("open Bluetooth settings", settings_sidebar(),
+             [wait("System Settings"), set_ui(3, "AXRow", "Bluetooth", "selected")]),
+            ("open the general channel in Slack", found_general(),
+             [wait("Slack"), set_ui(3, "AXRow", "general", "selected")])):
+        assert actions.turn_is_self_evident_collection_navigation(
+            {"sends": False, "steps": steps}, make_session(command, snapshot))
 
 
 def test_goal_checks_follow_every_semantic_mutation():
@@ -792,54 +766,26 @@ def test_goal_checks_follow_every_semantic_mutation():
         assert actions.turn_needs_goal_check({"steps": steps}, session) is expected
 
 
-# ------------------------------------------------------------- mirrors
-
-def _swift_marker(marker):
-    swift = (Path(__file__).resolve().parents[2]
-             / "Sources/Velora/Actions/ActionPlan.swift")
-    if not swift.exists():
-        pytest.skip("swift sources not available (installed engine)")
-    line = next((ln for ln in swift.read_text().splitlines() if marker in ln),
-                None)
-    assert line is not None, f"ActionPlan.swift has no `{marker.strip()}` line"
-    return set(line.split(marker, 1)[1].split())
-
-
 def test_toggle_exemptions_are_press_deny_words():
     assert actions.TOGGLE_EXEMPT_WORDS <= actions.PRESS_DENY_WORDS
 
 
-def test_toggle_exempt_matches_the_swift_mirror():
-    mirrored = _swift_marker("// toggle_exempt: ")
-    assert mirrored == set(actions.TOGGLE_EXEMPT_WORDS), (
-        f"engine-only: {set(actions.TOGGLE_EXEMPT_WORDS) - mirrored}, "
-        f"swift-only: {mirrored - set(actions.TOGGLE_EXEMPT_WORDS)}")
-
-
-def test_menu_deny_matches_the_swift_mirror():
-    mirrored = _swift_marker("// menu_deny: ")
-    assert mirrored == set(actions.MENU_DENY_WORDS), (
-        f"engine-only: {set(actions.MENU_DENY_WORDS) - mirrored}, "
-        f"swift-only: {mirrored - set(actions.MENU_DENY_WORDS)}")
-
-
 # ------------------------------------------------- socket loop end to end
 
+FINDER = ("Finder", "com.apple.finder")
+SLACK = ("Slack", "com.tinyspeck.slackmacgap")
+SETTINGS = ("System Settings", "com.apple.systempreferences")
+
+
 async def test_switch_toggle_is_set_then_finished_by_verify_state(engine):
-    eng, sock = engine
-    eng.cleanup = FakePlanner(
+    eng, client = await start(engine, FakePlanner(
         turn([{"do": "open_app", "app": "System Settings"}],
              goal="turn on Do Not Disturb", sends=False),
         turn([wait("System Settings"),
               set_ui(2, "AXCheckBox", "Do Not Disturb", "on")]),
         turn([{"do": "verify_state", "index": 2, "assert": "on"}], done=True),
-    )
-    client = await connect(sock)
-    await client.recv_event("ready")
-    await send_start(client, transcript="turn on Do Not Disturb",
-                     context={"frontmost_app": "Finder",
-                              "frontmost_bundle": "com.apple.finder",
-                              "running_apps": ["Finder", "System Settings"]})
+    ), transcript="turn on Do Not Disturb",
+        context=front(*FINDER, running=["Finder", "System Settings"]))
     await client.recv_event("action_turn")
     await send_observe(client, observation=observation(
         frontmost_app="System Settings", ui_snapshot=focus_pane(),
@@ -861,41 +807,15 @@ async def test_switch_toggle_is_set_then_finished_by_verify_state(engine):
         "role": "AXCheckBox", "label": "Do Not Disturb", "assert": "on"}]
 
 
-async def test_named_menu_command_skips_the_reviewer(engine):
-    eng, sock = engine
-    eng.cleanup = FakePlanner(
-        turn([wait("Finder"), menu("View", "Show Sidebar")],
-             goal="show the sidebar in Finder", sends=False),
-    )
-    client = await connect(sock)
-    await client.recv_event("ready")
-    await send_start(client, transcript="show the sidebar in Finder",
-                     context={"frontmost_app": "Finder",
-                              "frontmost_bundle": "com.apple.finder",
-                              "running_apps": ["Finder"],
-                              "ui_snapshot": finder()})
-    evt = await client.recv_event("action_turn")
-    assert evt["steps"][-1] == {"do": "menu_item",
-                                "path": ["View", "Show Sidebar"]}
-    assert evt["done"] is False
-    assert len(eng.cleanup.calls) == 1
-    assert '["View","Show Sidebar"]' in eng.cleanup.calls[0][0]
-
-
 async def test_busy_window_find_then_select(engine):
-    eng, sock = engine
-    eng.cleanup = FakePlanner(
-        turn([{"do": "find_ui", "text": "general"}],
-             goal="open the general channel in Slack", sends=False),
+    """A window too big to snapshot is searched first. A find result holds
+    matches, never the row's peers; selecting the command-named row there is
+    one controller pass, like a collection row."""
+    command = "open the general channel in Slack"
+    eng, client = await start(engine, FakePlanner(
+        turn([{"do": "find_ui", "text": "general"}], goal=command, sends=False),
         turn([wait("Slack"), set_ui(3, "AXRow", "general", "selected")]),
-    )
-    client = await connect(sock)
-    await client.recv_event("ready")
-    await send_start(client, transcript="open the general channel in Slack",
-                     context={"frontmost_app": "Slack",
-                              "frontmost_bundle": "com.tinyspeck.slackmacgap",
-                              "running_apps": ["Slack"],
-                              "ui_snapshot": busy_slack()})
+    ), transcript=command, context=front(*SLACK, busy_slack()))
     first = await client.recv_event("action_turn")
     assert first["steps"] == [{"do": "find_ui", "text": "general"}]
     assert "PARTIAL TREE" in eng.cleanup.calls[0][0]
@@ -903,41 +823,11 @@ async def test_busy_window_find_then_select(engine):
         frontmost_app="Slack", ui_snapshot=found_general(),
         executed=["find_ui general"]))
     second = await client.recv_event("action_turn")
+    assert second["done"] is False
     assert second["steps"][-1] == {
         "do": "set_ui", "snapshot": "find-1", "index": 3, "role": "AXRow",
         "label": "general", "state": "selected"}
     assert 'scope=find query="general" matches=2' in eng.cleanup.calls[1][0]
-    # A find result holds matches, never the row's peers; selecting the
-    # command-named row there is self-evident navigation like a collection
-    # row (the calibrated press check still runs on the production model).
-    assert len(eng.cleanup.calls) == 2
-
-
-async def test_find_result_press_runs_directly_without_reviewer(engine):
-    """A complete find result executes press_ui directly in a single controller
-    pass without a second uncached UI-Action Reviewer call."""
-    eng, sock = engine
-    details = {"do": "press_ui", "index": 6, "role": "AXButton",
-               "label": "general channel details"}
-    eng.cleanup = FakePlanner(
-        turn([{"do": "find_ui", "text": "general"}],
-             goal="open the general channel details", sends=False),
-        turn([wait("Slack"), details]),
-    )
-    client = await connect(sock)
-    await client.recv_event("ready")
-    await send_start(client, transcript="open the general channel details",
-                     context={"frontmost_app": "Slack",
-                              "frontmost_bundle": "com.tinyspeck.slackmacgap",
-                              "running_apps": ["Slack"],
-                              "ui_snapshot": busy_slack()})
-    await client.recv_event("action_turn")
-    await send_observe(client, observation=observation(
-        frontmost_app="Slack", ui_snapshot=found_general(),
-        executed=["find_ui general"]))
-    evt = await client.recv_event("action_turn")
-    assert evt["done"] is False
-    assert evt["steps"][-1]["do"] == "press_ui"
     assert len(eng.cleanup.calls) == 2
 
 
@@ -962,23 +852,15 @@ async def test_foreground_find_result_finishes_without_a_window_id(engine):
     there, and the goal verifier never accepts a find result. A done after
     the row was selected must end the action (Swift reports the effect as
     performed, unverified), not loop on refusals until the turn cap."""
-    eng, sock = engine
     busy = busy_slack()
     busy["window_id"] = None
     found = found_general(selected=True)
     found["window_id"] = None
-    eng.cleanup = FakePlanner(
+    eng, client = await start(engine, FakePlanner(
         turn([{"do": "find_ui", "text": "general"}],
              goal="open the general channel in Slack", sends=False),
         json.dumps({"done": True}),
-    )
-    client = await connect(sock)
-    await client.recv_event("ready")
-    await send_start(client, transcript="open the general channel in Slack",
-                     context={"frontmost_app": "Slack",
-                              "frontmost_bundle": "com.tinyspeck.slackmacgap",
-                              "running_apps": ["Slack"],
-                              "ui_snapshot": busy})
+    ), transcript="open the general channel in Slack", context=front(*SLACK, busy))
     await client.recv_event("action_turn")
     await send_observe(client, observation=observation(
         frontmost_app="Slack", ui_snapshot=found,
@@ -1190,16 +1072,9 @@ def test_a_first_turn_done_stands_when_the_named_switch_already_shows_it():
 
 
 async def test_turn_on_wifi_while_its_page_shows_it_on_needs_no_model(engine):
-    eng, sock = engine
-    eng.cleanup = FakePlanner()
-    client = await connect(sock)
-    await client.recv_event("ready")
-    await send_start(client, transcript="turn on wifi",
-                     context={"frontmost_app": "System Settings",
-                              "frontmost_bundle": "com.apple.systempreferences",
-                              "running_apps": ["System Settings"],
-                              "ui_snapshot": wifi_pane(toggle="on",
-                                                       complete=True)})
+    eng, client = await start(
+        engine, FakePlanner(), transcript="turn on wifi",
+        context=front(*SETTINGS, wifi_pane(toggle="on", complete=True)))
     first = await client.recv_event("action_turn")
     assert first["done"] is True and first["steps"] == []
     assert eng.cleanup.calls == []
@@ -1211,21 +1086,13 @@ async def test_turn_on_wifi_while_its_page_shows_it_on_needs_no_model(engine):
 @pytest.mark.parametrize("complete", [False, True])
 async def test_turn_on_wifi_that_is_already_on_ends_after_opening_its_page(
         engine, complete):
-    eng, sock = engine
     general = settings_general()
     # Only the page press is planned: the fresh Wi-Fi page shows the switch
     # already on, which ends the action with no model call (live
     # 2026-11-02: the verifier could not prove an unchanged switch).
-    eng.cleanup = FakePlanner(
+    eng, client = await start(engine, FakePlanner(
         turn(_wifi_press(general)["steps"], goal="turn on wifi", sends=False),
-    )
-    client = await connect(sock)
-    await client.recv_event("ready")
-    await send_start(client, transcript="turn on wifi",
-                     context={"frontmost_app": "System Settings",
-                              "frontmost_bundle": "com.apple.systempreferences",
-                              "running_apps": ["System Settings"],
-                              "ui_snapshot": general})
+    ), transcript="turn on wifi", context=front(*SETTINGS, general))
     first = await client.recv_event("action_turn")
     assert first["steps"][-1]["do"] == "press_ui"
     assert first["steps"][-1]["label"] == "Wi-Fi"

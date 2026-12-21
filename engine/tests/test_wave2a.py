@@ -6,9 +6,9 @@ from unittest.mock import AsyncMock, Mock
 
 import pytest
 
-from test_actions import HibernatedPlanner, _structured_send_ui, send_start, turn
+from test_actions import HibernatedPlanner, _structured_send_ui, start, turn
 from test_native_cleanup import backends, router  # noqa: F401
-from test_server import connect, engine  # noqa: F401
+from test_server import engine  # noqa: F401
 from velora_engine import action_brain, actions, formatting, native_runtime
 from velora_engine import server as server_mod
 from velora_engine.preview_agreement import PreviewState
@@ -90,12 +90,9 @@ def test_new_tab_spoken_url_and_static_target_verifier():
 
 @pytest.mark.parametrize("absent", [False, True])
 async def test_zero_llm_skill_never_wakes_model(engine, absent):
-    eng, sock = engine
     planner = HibernatedPlanner()
-    eng.cleanup = None if absent else planner
-    client = await connect(sock)
-    await client.recv_event("ready")
-    await send_start(client, transcript="what time is it")
+    _eng, client = await start(
+        engine, None if absent else planner, transcript="what time is it")
     event = await client.recv_event("action_turn")
     assert event["steps"] == [{"do": "answer", "info": "time"}]
     assert not planner.load_started.is_set() and not planner.calls
@@ -104,16 +101,13 @@ async def test_zero_llm_skill_never_wakes_model(engine, absent):
 
 @pytest.mark.parametrize("absent", [False, True])
 async def test_cli_brain_never_wakes_local_model(engine, monkeypatch, absent):
-    eng, sock = engine
     planner = HibernatedPlanner()
-    eng.cleanup = None if absent else planner
     cli = AsyncMock(return_value=action_brain.BrainReply(
         text=turn([{"do": "open_app", "app": "Notes"}], sends=False, done=True), applied=True))
     monkeypatch.setattr(action_brain, "plan_with_cli_brain", cli)
-    client = await connect(sock)
-    await client.recv_event("ready")
-    await send_start(client, transcript="open Notes for my meeting", context={
-        "running_apps": ["Notes"], "brain_backend": "claude"})
+    _eng, client = await start(
+        engine, None if absent else planner, transcript="open Notes for my meeting",
+        context={"running_apps": ["Notes"], "brain_backend": "claude"})
     event = await client.recv_event("action_turn")
     assert event["steps"] == [{"do": "open_app", "app": "Notes"}]
     assert cli.await_count == 1 and not planner.load_started.is_set() and not planner.calls
