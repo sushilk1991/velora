@@ -2698,423 +2698,267 @@ extension Selftest {
 
     // MARK: - Executor
 
-    private static func testActionExecutorHappyPath() {
+    /// A Slack host whose open DM matches `title`, the shape `slackPlanJSON` drives.
+    private static func executorSlackHost(
+        _ bundleID: String = "com.tinyspeck.slackmacgap", name: String = "Slack",
+        title: String? = "Himesh Singh (DM) - Slack", label: String? = nil
+    ) -> FakeActionHost {
         let host = FakeActionHost()
-        host.appsByName["Slack"] = ("Slack", "com.tinyspeck.slackmacgap")
-        host.windowTitle = "Himesh Singh (DM) - Acme - Slack"
-        host.elementLabel = "Message Himesh Singh"
-        guard let plan = decodePlan(slackPlanJSON) else {
-            expect(false, "plan decodes for the executor test")
-            return
-        }
-        let result = ActionExecutor(host: host).run(plan)
-        expect(result.outcome == .completed, "the Slack plan runs to completion")
-        expect(host.typed == ["Himesh", "running five late"],
-               "the name and the message are typed in order")
-        expect(host.keys.count == 3, "⌘K plus two Returns are pressed")
-        expect(host.keys.first?.1 == .maskCommand, "the first keystroke carries ⌘")
+        host.appsByName["Slack"] = (name, bundleID)
+        host.windowTitle = title
+        host.elementLabel = label
+        return host
+    }
 
-        // A draft opens the conversation by pressing the row — the only
-        // Return-free path, because a draft may never commit pending text.
-        let draftJSON = slackDraftPlanJSON
-        let draftHost = FakeActionHost()
-        draftHost.appsByName["Slack"] = ("Slack", "com.tinyspeck.slackmacgap")
-        draftHost.windowTitle = "Himesh Singh (DM) - Slack"
+    /// A host whose frontmost app is already Slack.
+    private static func executorSlackFront() -> FakeActionHost {
+        let host = FakeActionHost()
+        host.frontmost = ("Slack", "com.tinyspeck.slackmacgap")
+        return host
+    }
+
+    /// Decodes `json` and runs it on `host`; a fixture that does not decode fails loudly.
+    private static func executorRun(
+        _ json: String, _ host: FakeActionHost, file: String = #fileID, line: Int = #line
+    ) -> ActionRunResult? {
+        guard let plan = decodePlan(json) else {
+            expect(false, "FIXTURE: plan decodes: \(json.prefix(80))", file: file, line: line)
+            return nil
+        }
+        return ActionExecutor(host: host).run(plan)
+    }
+
+    /// A focus checkpoint on `app`, then `text` typed into its focused field.
+    private static func executorTypePlan(_ app: String, _ text: String) -> String {
+        """
+        {"sends":false,"steps":[{"do":"wait_frontmost","app":"\(app)"},{"do":"type_text","text":"\(text)"}]}
+        """
+    }
+
+    private static func testActionExecutorHappyPath() {
+        let host = executorSlackHost(title: "Himesh Singh (DM) - Acme - Slack", label: "Message Himesh Singh")
+        if let result = executorRun(slackPlanJSON, host) {
+            expect(result.outcome == .completed, "the Slack plan runs to completion")
+            expect(host.typed == ["Himesh", "running five late"], "the name and the message are typed in order")
+            expect(host.keys.count == 3, "⌘K plus two Returns are pressed")
+            expect(host.keys.first?.1 == .maskCommand, "the first keystroke carries ⌘")
+        }
+        // A draft opens the conversation by pressing the row: the only Return-free path, because a draft may
+        // never commit pending text.
+        let draftHost = executorSlackHost()
         draftHost.pressableLabels = ["Himesh Singh"]
-        if let draft = decodePlan(draftJSON) {
-            let draftResult = ActionExecutor(host: draftHost).run(draft)
-            expect(draftResult.outcome == .completed, "the draft plan completes")
-            expect(draftHost.keys.count == 1,
-                   "a draft presses only ⌘K — no Return anywhere")
-            expect(draftHost.pressedLabels == ["Himesh Singh"],
-                   "the conversation opens via the pressed row")
-        } else {
-            expect(false, "the draft plan decodes")
+        if let draft = executorRun(slackDraftPlanJSON, draftHost) {
+            expect(draft.outcome == .completed, "the draft plan completes")
+            expect(draftHost.keys.count == 1, "a draft presses only ⌘K — no Return anywhere")
+            expect(draftHost.pressedLabels == ["Himesh Singh"], "the conversation opens via the pressed row")
         }
-
-        // A URL plan needs no focus at all.
         let searchHost = FakeActionHost()
-        if let search = decodePlan("""
-        {"goal":"search","sends":false,"steps":[
-          {"do":"open_url","url":"https://www.youtube.com/results?search_query=football"}]}
-        """) {
-            expect(ActionExecutor(host: searchHost).run(search).outcome == .completed,
-                   "a search plan is one URL step")
-            expect(searchHost.openedURLs.first?.query == "search_query=football",
-                   "the search query reaches the URL")
-        } else {
-            expect(false, "the search plan decodes")
-        }
+        let search = executorRun("""
+            {"goal":"search","sends":false,"steps":[
+              {"do":"open_url","url":"https://www.youtube.com/results?search_query=football"}]}
+            """, searchHost)
+        expect(search?.outcome == .completed, "a search plan is one URL step and needs no focus")
+        expect(searchHost.openedURLs.first?.query == "search_query=football",
+               "the search query reaches the URL")
     }
 
     private static func testMediaActionControl() {
-        let playProof = ActionLocalProof.media(
-            state: .play, appName: "Music")
-        expect(playProof.covers("play music")
-               && playProof.covers("resume the music in Music app"),
-               "a closed basic media command accepts its local receipt")
-        for command in [
-            "play music and raise volume",
-            "play music, increase the volume",
-            "play music plus raise the volume",
-            "play music while lowering the volume",
-            "write hello; underline it",
-            "find a song, queue it",
-            "write hello and underline it",
-            "find a song and queue it",
-        ] {
-            expect(!playProof.covers(command),
-                   "extra media intent cannot use one local completion proof")
+        let play = ActionLocalProof.media(state: .play, appName: "Music")
+        let text = ActionLocalProof.state(expectedValue: "hello", appName: "TextEdit")
+        let closedCommands: [(String, ActionLocalProof, String)] = [
+            ("a closed basic media command accepts its local receipt", play, "play music"),
+            ("a closed basic media command accepts its local receipt", play, "resume the music in Music app"),
+            ("an exact whole-field readback covers its closed replace command", text,
+             "In TextEdit, replace the text with hello"),
+        ]
+        for (label, proof, command) in closedCommands { expect(proof.covers(command), "\(label): \(command)") }
+        let uncovered: [(String, ActionLocalProof, [String])] = [
+            ("extra media intent cannot use one local completion proof", play, [
+                "play music and raise volume", "play music, increase the volume",
+                "play music plus raise the volume", "play music while lowering the volume",
+                "write hello; underline it", "find a song, queue it", "write hello and underline it",
+                "find a song and queue it",
+            ]),
+            ("state proof cannot cover a different or compound command", text, [
+                "In TextEdit, replace the text with goodbye.", "replace the text with hello and play music",
+                "replace the text with goodbye with hello", "play music and replace the text with hello",
+                "in Notes replace the text with hello", "replace the text in Notes with hello",
+                "replace the text in Notes then send the email with hello", "write hello in TextEdit",
+            ]),
+            ("an app locator cannot be consumed as replacement content",
+             .state(expectedValue: "hello in TextEdit", appName: "TextEdit"),
+             ["replace the text with hello in TextEdit"]),
+            ("punctuation differences cannot collapse into equal text proof",
+             .state(expectedValue: "hello world", appName: "TextEdit"),
+             ["In TextEdit, replace the text with hello-world"]),
+            ("boundary whitespace cannot collapse into equal text proof",
+             .state(expectedValue: " hello\n", appName: "TextEdit"),
+             ["In TextEdit, replace the text with hello"]),
+        ]
+        for (label, proof, commands) in uncovered {
+            for command in commands { expect(!proof.covers(command), "\(label): \(command)") }
         }
 
-        let textProof = ActionLocalProof.state(
-            expectedValue: "hello", appName: "TextEdit")
-        expect(textProof.covers(
-                "In TextEdit, replace the text with hello"),
-               "an exact whole-field readback covers its closed replace command")
-        for command in [
-            "In TextEdit, replace the text with goodbye.",
-            "replace the text with hello and play music",
-            "replace the text with goodbye with hello",
-            "play music and replace the text with hello",
-            "in Notes replace the text with hello",
-            "replace the text in Notes with hello",
-            "replace the text in Notes then send the email with hello",
-            "write hello in TextEdit",
-        ] {
-            expect(!textProof.covers(command),
-                   "state proof cannot cover a different or compound command")
+        func musicHost() -> FakeActionHost {
+            let host = FakeActionHost()
+            host.appsByName["Music"] = ("Music", "com.apple.Music")
+            host.actionProcessValue = ActionProcessIdentity(
+                name: "Music", bundleID: "com.apple.Music", pid: 900)
+            host.mediaControlResult = .verified
+            return host
         }
-        expect(!ActionLocalProof.state(
-                expectedValue: "hello in TextEdit", appName: "TextEdit")
-                .covers("replace the text with hello in TextEdit"),
-               "an app locator cannot be consumed as replacement content")
-        expect(!ActionLocalProof.state(
-                expectedValue: "hello world", appName: "TextEdit")
-                .covers("In TextEdit, replace the text with hello-world"),
-               "punctuation differences cannot collapse into equal text proof")
-        expect(!ActionLocalProof.state(
-                expectedValue: " hello\n", appName: "TextEdit")
-                .covers("In TextEdit, replace the text with hello"),
-               "boundary whitespace cannot collapse into equal text proof")
-
-        let host = FakeActionHost()
-        host.appsByName["Music"] = ("Music", "com.apple.Music")
-        host.actionProcessValue = ActionProcessIdentity(
-            name: "Music", bundleID: "com.apple.Music", pid: 900)
-        host.mediaControlResult = .verified
+        let host = musicHost()
         let control = ActionMediaControl(
-            state: .play, snapshotID: "music-snapshot", index: 2,
-            role: "AXButton", label: "Play")
-        let plan = ActionPlan(
-            goal: "play music", sends: false,
-            steps: [.openApp("Music"), .mediaControl(control)],
-            unsupported: nil)
-        let result = ActionExecutor(host: host).run(plan)
-        expect(result.outcome == .completed
-               && host.mediaControlCalls == [control]
-               && host.interactionCalls == 1
-               && result.evidence.contains(
-                    .localGoalVerified(.media(
-                        state: .play, appName: "Music"))),
+            state: .play, snapshotID: "music-snapshot", index: 2, role: "AXButton", label: "Play")
+        let result = ActionExecutor(host: host).run(ActionPlan(
+            goal: "play music", sends: false, steps: [.openApp("Music"), .mediaControl(control)],
+            unsupported: nil))
+        expect(result.outcome == .completed && host.mediaControlCalls == [control] && host.interactionCalls == 1
+               && result.evidence.contains(.localGoalVerified(.media(state: .play, appName: "Music"))),
                "runtime media postcondition is gated typed goal evidence")
 
-        let compoundHost = FakeActionHost()
-        compoundHost.appsByName["Music"] = ("Music", "com.apple.Music")
-        compoundHost.actionProcessValue = host.actionProcessValue
-        compoundHost.mediaControlResult = .verified
-        let mediaCapability = ActionNativeCapability(
-            id: "opaque-play", verb: .mediaControl, state: .play)
         let snapshot = ActionUISnapshot(
-            id: "music-snapshot", source: .appNative,
-            appName: "Music", bundleID: "com.apple.Music",
+            id: "music-snapshot", source: .appNative, appName: "Music", bundleID: "com.apple.Music",
             windowTitle: "", complete: false, elements: [],
-            capabilities: [mediaCapability])
-        compoundHost.uiSnapshotValue = snapshot
-        var compoundContext = ActionContextSnapshot()
-        compoundContext.frontmostApp = "Ghostty"
-        compoundContext.frontmostBundle = "com.mitchellh.ghostty"
-        compoundContext.runningApps = ["Ghostty", "Music"]
-        compoundContext.uiSnapshot = snapshot
-        let compoundGoal = "play music and raise volume"
-        let compoundPlanner = FakeTurnPlanner(turns: [.turn(
-            sends: false, goal: compoundGoal,
-            steps: jsonSteps("""
-            [{"do":"open_app","app":"Music"},
-             {"do":"wait_frontmost","app":"Music"},
-             {"do":"media_control","state":"play",
-              "snapshot":"music-snapshot","capability":"opaque-play"}]
-            """), done: true)])
-        let compoundResult = ActionLoopRunner(
-            host: compoundHost, planner: compoundPlanner,
-            execute: true, allowSend: false
-        ).run(transcript: compoundGoal, context: compoundContext)
-        if case .failed = compoundResult {
-            expect(compoundHost.mediaControlCalls.isEmpty,
-                   "a compound command receives no basic media authority")
-        } else {
-            expect(false,
-                   "compound media is rejected before execution: \(compoundResult)")
+            capabilities: [ActionNativeCapability(id: "opaque-play", verb: .mediaControl, state: .play)])
+        var context = ActionContextSnapshot()
+        context.frontmostApp = "Ghostty"
+        context.frontmostBundle = "com.mitchellh.ghostty"
+        context.runningApps = ["Ghostty", "Music"]
+        context.uiSnapshot = snapshot
+        let hiddenSuffix = "play " + String(repeating: "music ", count: 32) + "the and raise volume"
+        for (label, goal) in [
+            ("a compound command receives no basic media authority", "play music and raise volume"),
+            ("proof coverage uses the untruncated spoken command", hiddenSuffix),
+        ] {
+            let loopHost = musicHost()
+            loopHost.uiSnapshotValue = snapshot
+            let planner = FakeTurnPlanner(turns: [.turn(sends: false, goal: goal, steps: jsonSteps("""
+                [{"do":"open_app","app":"Music"},{"do":"wait_frontmost","app":"Music"},
+                 {"do":"media_control","state":"play","snapshot":"music-snapshot","capability":"opaque-play"}]
+                """), done: true)])
+            let loop = ActionLoopRunner(host: loopHost, planner: planner, execute: true, allowSend: false)
+                .run(transcript: goal, context: context)
+            if case .failed = loop {
+                expect(loopHost.mediaControlCalls.isEmpty, label)
+            } else { expect(false, "\(label): rejected before execution, got \(loop)") }
         }
 
-        let longHost = FakeActionHost()
-        longHost.appsByName["Music"] = ("Music", "com.apple.Music")
-        longHost.actionProcessValue = host.actionProcessValue
-        longHost.mediaControlResult = .verified
-        longHost.uiSnapshotValue = snapshot
-        let longGoal = "play " + String(repeating: "music ", count: 32)
-            + "the and raise volume"
-        let longPlanner = FakeTurnPlanner(turns: [.turn(
-            sends: false, goal: longGoal,
-            steps: jsonSteps("""
-            [{"do":"open_app","app":"Music"},
-             {"do":"wait_frontmost","app":"Music"},
-             {"do":"media_control","state":"play",
-              "snapshot":"music-snapshot","capability":"opaque-play"}]
-            """), done: true)])
-        let longResult = ActionLoopRunner(
-            host: longHost, planner: longPlanner,
-            execute: true, allowSend: false
-        ).run(transcript: longGoal, context: compoundContext)
-        if case .failed = longResult {
-            expect(longHost.mediaControlCalls.isEmpty,
-                   "proof coverage uses the untruncated spoken command")
-        } else {
-            expect(false, "a hidden command suffix stays visible to proof")
-        }
-
-        let locked = FakeActionHost()
-        locked.actionProcessValue = host.actionProcessValue
-        locked.mediaControlResult = .verified
+        let locked = musicHost()
         locked.onSleep = { _ in locked.screenIsLocked = true }
         let lockedResult = ActionExecutor(host: locked).run(ActionPlan(
-            goal: "play music", sends: false,
-            steps: [.pause(ms: 1), .mediaControl(control)], unsupported: nil))
-        expect(lockedResult.outcome != .completed
-               && locked.mediaControlCalls.isEmpty,
+            goal: "play music", sends: false, steps: [.pause(ms: 1), .mediaControl(control)], unsupported: nil))
+        expect(lockedResult.outcome != .completed && locked.mediaControlCalls.isEmpty,
                "media control rechecks a screen that locks mid-plan")
     }
 
     private static func testNativeMediaAutomation() {
-        let process = ActionProcessIdentity(
-            name: "Music", bundleID: "com.apple.Music", pid: 900)
-        let processGeneration = CuaProcessIdentity(
-            pid: pid_t(process.pid), startSeconds: 1, startMicroseconds: 1)
-        let identity: (Int) -> CuaProcessIdentity? = {
-            $0 == process.pid ? processGeneration : nil
-        }
+        let process = ActionProcessIdentity(name: "Music", bundleID: "com.apple.Music", pid: 900)
         let audioID = AudioObjectID(77)
         func audio(_ playing: Bool) -> MediaPlaybackCoordinator.Snapshot {
             MediaPlaybackCoordinator.Snapshot(
-                processes: [audioID], playing: [],
-                allPlaying: playing ? [audioID] : [],
-                bundleIDs: [audioID: process.bundleID],
-                pids: [audioID: process.pid])
+                processes: [audioID], playing: [], allPlaying: playing ? [audioID] : [],
+                bundleIDs: [audioID: process.bundleID], pids: [audioID: process.pid])
         }
+        func generation(_ seconds: UInt64, _ microseconds: UInt64 = 20) -> CuaProcessIdentity {
+            CuaProcessIdentity(pid: pid_t(process.pid), startSeconds: seconds, startMicroseconds: microseconds)
+        }
+        let launched = generation(1, 1)
+        func automation(
+            _ provider: FakeNativeMediaProvider, current: (() -> CuaProcessIdentity)? = nil,
+            read: (() -> MediaPlaybackCoordinator.Snapshot)? = nil
+        ) -> NativeMediaAutomation {
+            NativeMediaAutomation(
+                providers: [provider], bundleForPID: { $0 == process.pid ? process.bundleID : nil },
+                processIdentity: { $0 == process.pid ? (current?() ?? launched) : nil },
+                read: read ?? { audio(false) }, sleep: { _ in })
+        }
+        func playControl(_ id: String) -> ActionMediaControl {
+            ActionMediaControl(state: .play, capability: .appNative(snapshotID: "native-music", id: id))
+        }
+        func perform(_ media: NativeMediaAutomation, maySend: Bool = true) -> ActionMediaControlResult? {
+            guard let play = media.capabilities(for: process).first(where: { $0.state == .play })
+            else { return nil }
+            return media.perform(playControl(play.id), target: process, maySend: { maySend })
+        }
+
         let provider = FakeNativeMediaProvider()
         var reads = 0
-        let automation = NativeMediaAutomation(
-            providers: [provider],
-            bundleForPID: { $0 == process.pid ? process.bundleID : nil },
-            processIdentity: identity,
-            read: {
-                defer { reads += 1 }
-                return audio(reads > 0)
-            }, sleep: { _ in })
-        let capabilities = automation.capabilities(for: process)
-        guard let play = capabilities.first(where: { $0.state == .play }) else {
-            expect(false, "Music exposes an opaque native play capability")
-            return
-        }
-        let control = ActionMediaControl(
-            state: .play,
-            capability: .appNative(
-                snapshotID: "native-music", id: play.id))
-        expect(automation.perform(
-            control, target: process, maySend: { true }) == .verified
-            && provider.commands == [.play],
-            "one target-bound native command proves exact PID playback")
+        let media = automation(provider, read: { defer { reads += 1 }; return audio(reads > 0) })
+        expect(perform(media) == .verified && provider.commands == [.play],
+               "one target-bound native command proves exact PID playback")
 
-        let firstGeneration = CuaProcessIdentity(
-            pid: pid_t(process.pid), startSeconds: 10, startMicroseconds: 20)
-        let secondGeneration = CuaProcessIdentity(
-            pid: pid_t(process.pid), startSeconds: 11, startMicroseconds: 20)
-        var generation = firstGeneration
+        var recycledGeneration = generation(10)
         let recycledProvider = FakeNativeMediaProvider()
-        let recycled = NativeMediaAutomation(
-            providers: [recycledProvider],
-            bundleForPID: { $0 == process.pid ? process.bundleID : nil },
-            processIdentity: { $0 == process.pid ? generation : nil },
-            read: { audio(false) }, sleep: { _ in })
-        guard let recycledPlay = recycled.capabilities(for: process).first else {
-            expect(false, "the original Music generation exposes a capability")
-            return
-        }
-        generation = secondGeneration
-        let recycledControl = ActionMediaControl(
-            state: .play,
-            capability: .appNative(
-                snapshotID: "native-music", id: recycledPlay.id))
-        expect(recycled.perform(
-            recycledControl, target: process, maySend: { true }) == .unavailable
-            && recycledProvider.commands.isEmpty,
-            "a recycled Music PID cannot consume the old capability")
+        let recycled = automation(recycledProvider, current: { recycledGeneration })
+        if let play = recycled.capabilities(for: process).first(where: { $0.state == .play }) {
+            recycledGeneration = generation(11)
+            expect(recycled.perform(playControl(play.id), target: process, maySend: { true }) == .unavailable
+                   && recycledProvider.commands.isEmpty,
+                   "a recycled Music PID cannot consume the old capability")
+        } else { expect(false, "the original Music generation exposes a capability") }
 
-        var readGeneration = firstGeneration
-        let readRaceProvider = FakeNativeMediaProvider()
-        let readRace = NativeMediaAutomation(
-            providers: [readRaceProvider],
-            bundleForPID: { $0 == process.pid ? process.bundleID : nil },
-            processIdentity: {
-                $0 == process.pid ? readGeneration : nil
-            },
-            read: {
-                readGeneration = secondGeneration
-                return audio(true)
-            }, sleep: { _ in })
-        guard let readRacePlay = readRace.capabilities(for: process).first else {
-            expect(false, "the read-race fixture exposes a capability")
-            return
-        }
-        let readRaceControl = ActionMediaControl(
-            state: .play,
-            capability: .appNative(
-                snapshotID: "native-music", id: readRacePlay.id))
-        expect(readRace.perform(
-            readRaceControl, target: process,
-            maySend: { true }) == .unavailable
-            && readRaceProvider.commands.isEmpty,
-            "a Music restart during readback cannot prove playback")
-
-        let noPlayableProvider = FakeNativeMediaProvider()
-        let noPlayable = NativeMediaAutomation(
-            providers: [noPlayableProvider],
-            bundleForPID: { $0 == process.pid ? process.bundleID : nil },
-            processIdentity: identity,
-            read: { audio(false) }, sleep: { _ in })
-        guard let noPlayableCapability = noPlayable.capabilities(
-            for: process
-        ).first(where: { $0.state == .play }) else {
-            expect(false, "Music exposes a play capability for the no-op fixture")
-            return
-        }
-        let noPlayableControl = ActionMediaControl(
-            state: .play,
-            capability: .appNative(
-                snapshotID: "native-music", id: noPlayableCapability.id))
-        expect(noPlayable.perform(
-            noPlayableControl, target: process,
-            maySend: { true }) == .unavailable
-            && noPlayableProvider.commands == [.play],
-            "an intact Music target with no playable item is unavailable")
-
-        let rejected = NativeMediaAutomation(
-            providers: [FakeNativeMediaProvider()],
-            bundleForPID: { $0 == process.pid ? process.bundleID : nil },
-            processIdentity: identity,
-            read: { audio(false) }, sleep: { _ in })
-        guard let playBlocked = rejected.capabilities(for: process).first(where: {
-            $0.state == .play
-        }) else {
-            expect(false, "Music exposes an opaque native play capability")
-            return
-        }
-        let blocked = ActionMediaControl(
-            state: .play,
-            capability: .appNative(
-                snapshotID: "native-music", id: playBlocked.id))
-        expect(rejected.perform(
-            blocked, target: process, maySend: { false }) == .unavailable,
-            "entering the background target cancels before native automation")
+        var raceGeneration = generation(10)
+        let raceProvider = FakeNativeMediaProvider()
+        let race = automation(raceProvider, current: { raceGeneration }, read: {
+            raceGeneration = generation(11)
+            return audio(true)
+        })
+        expect(perform(race) == .unavailable && raceProvider.commands.isEmpty,
+               "a Music restart during readback cannot prove playback")
+        let idleProvider = FakeNativeMediaProvider()
+        expect(perform(automation(idleProvider)) == .unavailable && idleProvider.commands == [.play],
+               "an intact Music target with no playable item is unavailable")
+        expect(perform(automation(FakeNativeMediaProvider()), maySend: false) == .unavailable,
+               "entering the background target cancels before native automation")
 
         let consentRequired = FakeNativeMediaProvider()
-        consentRequired.permissionStatus = OSStatus(
-            errAEEventWouldRequireUserConsent)
-        let noninteractive = NativeMediaAutomation(
-            providers: [consentRequired],
-            bundleForPID: { $0 == process.pid ? process.bundleID : nil },
-            processIdentity: identity,
-            read: { audio(false) }, sleep: { _ in })
-        let hidden = noninteractive.capabilities(for: process)
-        let forged = ActionMediaControl(
-            state: .play,
-            capability: .appNative(
-                snapshotID: "native-music", id: "not-minted"))
-        expect(hidden.isEmpty && !noninteractive.supports(process),
+        consentRequired.permissionStatus = OSStatus(errAEEventWouldRequireUserConsent)
+        let noninteractive = automation(consentRequired)
+        expect(noninteractive.capabilities(for: process).isEmpty && !noninteractive.supports(process),
                "consent-required native media exposes no capability or route")
-        expect(noninteractive.perform(
-            forged, target: process, maySend: { true }) == .unavailable
-            && consentRequired.commands.isEmpty
-            && !consentRequired.permissionPrompts.isEmpty
-            && consentRequired.permissionPrompts.allSatisfy { !$0 },
-            "Action media never asks for Automation consent or sends an event")
+        expect(noninteractive.perform(playControl("not-minted"), target: process, maySend: { true })
+               == .unavailable && consentRequired.commands.isEmpty && !consentRequired.permissionPrompts.isEmpty
+               && consentRequired.permissionPrompts.allSatisfy { !$0 },
+               "Action media never asks for Automation consent or sends an event")
 
         var setupPrompts: [Bool] = []
         var statusWasOnMain = true
         var requestWasOnMain = true
         let setup = NativeMediaAutomation(
-            providers: [FakeNativeMediaProvider()],
-            bundleForPID: { $0 == process.pid ? process.bundleID : nil },
-            processIdentity: identity,
+            providers: [FakeNativeMediaProvider()], bundleForPID: { _ in nil }, processIdentity: { _ in nil },
             read: { audio(false) }, sleep: { _ in },
             musicPermission: { ask in
                 setupPrompts.append(ask)
-                if ask { requestWasOnMain = Thread.isMainThread }
-                else { statusWasOnMain = Thread.isMainThread }
-                return ask
-                    ? [noErr, noErr]
-                    : [OSStatus(errAEEventWouldRequireUserConsent)]
+                if ask { requestWasOnMain = Thread.isMainThread } else { statusWasOnMain = Thread.isMainThread }
+                return ask ? [noErr, noErr] : [OSStatus(errAEEventWouldRequireUserConsent)]
             })
-        var statusResult: NativeMediaPermission?
-        var statusCompletionOnMain = false
-        setup.readMusicPermission { result in
-            statusResult = result
-            statusCompletionOnMain = Thread.isMainThread
-        }
-        let statusDeadline = Date().addingTimeInterval(2)
-        while statusResult == nil && Date() < statusDeadline {
-            RunLoop.current.run(
-                mode: .default,
-                before: Date().addingTimeInterval(0.01))
-        }
-        expect(statusResult == .needsConsent
-               && setupPrompts == [false] && !statusWasOnMain
-               && statusCompletionOnMain,
+        var status: NativeMediaPermission?
+        var statusOnMain = false
+        setup.readMusicPermission { status = $0; statusOnMain = Thread.isMainThread }
+        waitUntil { status != nil }
+        expect(status == .needsConsent && setupPrompts == [false] && !statusWasOnMain && statusOnMain,
                "Music permission status probes off-main and returns on main")
-        var setupResult: NativeMediaPermission?
-        var completionWasOnMain = false
-        setup.requestMusicPermission { result in
-            setupResult = result
-            completionWasOnMain = Thread.isMainThread
-        }
-        let setupDeadline = Date().addingTimeInterval(2)
-        while setupResult == nil && Date() < setupDeadline {
-            RunLoop.current.run(
-                mode: .default,
-                before: Date().addingTimeInterval(0.01))
-        }
-        expect(setupResult == .allowed
-               && setupPrompts == [false, true]
-               && !requestWasOnMain && completionWasOnMain,
+        var granted: NativeMediaPermission?
+        var grantedOnMain = false
+        setup.requestMusicPermission { granted = $0; grantedOnMain = Thread.isMainThread }
+        waitUntil { granted != nil }
+        expect(granted == .allowed && setupPrompts == [false, true] && !requestWasOnMain && grantedOnMain,
                "explicit Music consent runs off-main and returns on main")
     }
 
     private static func testActionBrowserConsentBoundary() {
-        let pasteboard = NSPasteboard(
-            name: NSPasteboard.Name(
-                "com.velora.action-browser.\(UUID().uuidString)"))
+        let pasteboard = NSPasteboard(name: NSPasteboard.Name("com.velora.action-browser.\(UUID().uuidString)"))
         var permissionPrompts: [Bool] = []
         let host = SystemActionHost(
             inserter: TextInserter(pasteboard: pasteboard),
             browserPageOverride: { askUserIfNeeded in
                 permissionPrompts.append(askUserIfNeeded)
                 return BrowserPageCache.Entry(
-                    url: URL(string: "https://example.com/action"),
-                    title: "Action Browser", at: Date())
+                    url: URL(string: "https://example.com/action"), title: "Action Browser", at: Date())
             })
         expect(host.frontmostWindowTitle() == "Action Browser"
-               && host.frontmostPageURL()
-                == "https://example.com/action",
+               && host.frontmostPageURL() == "https://example.com/action",
                "Action browser observation keeps available context")
         expect(permissionPrompts == [false, false],
                "Action browser observation never requests Automation consent")
@@ -3133,421 +2977,244 @@ extension Selftest {
                 permissionPrompts.append(askUserIfNeeded)
                 return URL(string: "https://cached.example/action")
             })
-        expect(url == "https://cached.example/action"
-               && axReads == 0 && permissionPrompts == [false],
+        expect(url == "https://cached.example/action" && axReads == 0 && permissionPrompts == [false],
                "CLI and voice Action first-turn context is noninteractive")
-
         var entityReads = 0
-        _ = DictationController.recordingEntities(policy: .action) {
-            entityReads += 1
-            return []
-        }
-        _ = DictationController.recordingEntities(policy: .ordinary) {
-            entityReads += 1
-            return []
-        }
-        expect(entityReads == 1,
-               "Action recording skips the ordinary browser entity refresh")
-        expect(!DictationController.gathersRichRecordingEntities(
-            policy: .action)
-            && DictationController.gathersRichRecordingEntities(
-                policy: .ordinary),
+        _ = DictationController.recordingEntities(policy: .action) { entityReads += 1; return [] }
+        _ = DictationController.recordingEntities(policy: .ordinary) { entityReads += 1; return [] }
+        expect(entityReads == 1, "Action recording skips the ordinary browser entity refresh")
+        expect(!DictationController.gathersRichRecordingEntities(policy: .action)
+               && DictationController.gathersRichRecordingEntities(policy: .ordinary),
                "Action recording skips the rich browser context refresh")
     }
 
-    /// A checkpoint that only ever waits cannot rescue a plan whose app is
-    /// behind another window. Observed live: "play pop music on the Music app"
-    /// spent all eight turns on identical eight-second `wait_frontmost`
-    /// timeouts and reached `open_app` only on the turn it ran out. Waiting
-    /// now asks once — the same activation `open_app` does, with the same app
-    /// name — and an app that still refuses still fails closed.
+    /// A checkpoint that only waits cannot rescue an app behind another window: "play pop music on the Music
+    /// app" once spent all eight turns on identical `wait_frontmost` timeouts. Waiting now asks the app
+    /// forward once, as `open_app` does, and an app that still refuses fails closed.
     private static func testWaitFrontmostBringsTheAppForward() {
-        let waiting = FakeActionHost()
-        waiting.frontmost = ("Sublime Text", "com.sublimetext.4")
-        waiting.appsByName["Music"] = ("Music", "com.apple.Music")
-        let plan = ActionPlan(
-            goal: "play music", sends: false,
-            steps: [.waitFrontmost(app: "Music", timeoutMs: 200)],
-            unsupported: nil)
-        let result = ActionExecutor(host: waiting).run(plan)
+        func musicBehindSublime(refusing: Bool = false) -> FakeActionHost {
+            let host = FakeActionHost()
+            host.frontmost = ("Sublime Text", "com.sublimetext.4")
+            host.appsByName["Music"] = ("Music", "com.apple.Music")
+            if refusing { host.frontmostAfterReads = (reads: 0, value: ("Sublime Text", "com.sublimetext.4")) }
+            return host
+        }
+        func waits(_ count: Int, ms: Int) -> ActionPlan {
+            let wait = ActionStep.waitFrontmost(app: "Music", timeoutMs: ms)
+            return ActionPlan(goal: "play music", sends: false, steps: Array(repeating: wait, count: count),
+                              unsupported: nil)
+        }
+        func opens(_ host: FakeActionHost) -> Int { host.log.filter { $0 == "openApp(Music)" }.count }
+        let refusedOutcome = ActionOutcome.failed(
+            step: 0, reason: "Music didn't come to the front", recoverable: true)
+
+        let waiting = musicBehindSublime()
+        let result = ActionExecutor(host: waiting).run(waits(1, ms: 200))
         expect(result.outcome == .completed,
                "waiting for a running app brings it forward instead of timing out")
-        expect(waiting.log.filter { $0 == "openApp(Music)" }.count == 1,
-               "the app is asked forward exactly once")
-        // The recovery may have LAUNCHED the app. A turn that did that and
-        // then failed must not report "nothing effective to do".
-        expect(
-            result.evidence.contains {
-                if case .appOpenRequested(_, let resolved) = $0 {
-                    return resolved == "Music"
-                }
-                return false
-            },
-            "bringing the app forward is recorded as a real effect")
+        expect(opens(waiting) == 1, "the app is asked forward exactly once")
+        // The recovery may have launched the app: a turn that did and then failed must not report
+        // "nothing effective to do".
+        expect(result.evidence.contains {
+                   if case .appOpenRequested(_, let resolved) = $0 { return resolved == "Music" }
+                   return false
+               }, "bringing the app forward is recorded as a real effect")
 
-        // An app that will not come forward must not be asked once per step.
-        let refusing = FakeActionHost()
-        refusing.frontmost = ("Sublime Text", "com.sublimetext.4")
-        refusing.appsByName["Music"] = ("Music", "com.apple.Music")
-        refusing.frontmostAfterReads =
-            (reads: 0, value: ("Sublime Text", "com.sublimetext.4"))
-        let twoWaits = ActionPlan(
-            goal: "play music", sends: false,
-            steps: [
-                .waitFrontmost(app: "Music", timeoutMs: 100),
-                .waitFrontmost(app: "Music", timeoutMs: 100),
-            ],
-            unsupported: nil)
-        let refusedResult = ActionExecutor(host: refusing).run(twoWaits)
-        expect(refusedResult.outcome == .failed(
-            step: 0, reason: "Music didn't come to the front", recoverable: true),
-               "an app that will not come forward still fails closed")
-        expect(refusing.log.filter { $0 == "openApp(Music)" }.count == 1,
-               "one focus recovery per batch, not one per waiting step")
-        expect(
-            refusedResult.observationTrace.contains {
-                $0.contains("do not wait for it again")
-            },
-            "the planner is told waiting again will not help")
+        let refusing = musicBehindSublime(refusing: true)
+        let refused = ActionExecutor(host: refusing).run(waits(2, ms: 100))
+        expect(refused.outcome == refusedOutcome, "an app that will not come forward still fails closed")
+        expect(opens(refusing) == 1, "one focus recovery per batch, not one per waiting step")
+        expect(refused.observationTrace.contains { $0.contains("do not wait for it again") },
+               "the planner is told waiting again will not help")
 
-        // Background routing must be left alone. There the wait is polling the
-        // host's own readiness; asking it to open the app again would drop the
-        // pinned window it is already typing into, or unroute and take the
-        // user's screen — the one thing background execution promises not to
-        // do. Review finding.
-        let routed = FakeActionHost()
+        // A background wait polls the host's own readiness: re-opening the app would drop the pinned window,
+        // or unroute and take the user's screen (review finding).
+        let routed = musicBehindSublime(refusing: true)
         routed.isDrivingInBackground = true
-        routed.frontmost = ("Sublime Text", "com.sublimetext.4")
-        routed.appsByName["Music"] = ("Music", "com.apple.Music")
-        routed.frontmostAfterReads =
-            (reads: 0, value: ("Sublime Text", "com.sublimetext.4"))
-        let routedResult = ActionExecutor(host: routed).run(
-            ActionPlan(
-                goal: "play music", sends: false,
-                steps: [.waitFrontmost(app: "Music", timeoutMs: 100)],
-                unsupported: nil))
-        expect(routedResult.outcome == .failed(
-            step: 0, reason: "Music didn't come to the front", recoverable: true),
+        expect(ActionExecutor(host: routed).run(waits(1, ms: 100)).outcome == refusedOutcome,
                "a background wait that never becomes ready still fails closed")
-        expect(routed.log.allSatisfy { $0 != "openApp(Music)" },
-               "a background-routed wait never re-opens the app")
+        expect(opens(routed) == 0, "a background-routed wait never re-opens the app")
     }
 
     private static func testActionExecutorSafetyRails() {
-        guard let plan = decodePlan(slackPlanJSON) else {
-            expect(false, "plan decodes for the safety tests")
-            return
-        }
+        guard let plan = decodePlan(slackPlanJSON)
+        else { expect(false, "plan decodes for the safety tests"); return }
 
-        // 1. The app never comes to the front → stop before any typing.
-        let stuck = FakeActionHost()
-        stuck.appsByName["Slack"] = ("Slack", "com.tinyspeck.slackmacgap")
+        let stuck = executorSlackHost(title: nil)
         stuck.frontmost = ("Sublime Text", "com.sublimetext.4")
-        stuck.appsByName["Slack"] = ("Slack", "com.tinyspeck.slackmacgap")
         stuck.frontmostAfterReads = (reads: 0, value: ("Sublime Text", "com.sublimetext.4"))
-        let stuckResult = ActionExecutor(host: stuck).run(plan)
-        expect(stuckResult.outcome == .failed(step: 1,
-                                              reason: "Slack didn't come to the front",
-                                              recoverable: true),
+        expect(ActionExecutor(host: stuck).run(plan).outcome
+               == .failed(step: 1, reason: "Slack didn't come to the front", recoverable: true),
                "a plan stops when its app never comes forward — and another turn may retry")
         expect(stuck.typed.isEmpty, "nothing is typed when focus was never established")
 
-        // 2. The wrong conversation is open → stop before the message is typed.
-        let wrongChat = FakeActionHost()
-        wrongChat.appsByName["Slack"] = ("Slack", "com.tinyspeck.slackmacgap")
-        wrongChat.windowTitle = "Priya Sharma (DM) - Slack"
-        wrongChat.elementLabel = "Message Priya Sharma"
-        let wrongResult = ActionExecutor(host: wrongChat).run(plan)
-        if case .failed(let step, _, _) = wrongResult.outcome {
-            // Step 5 is the verify that now guards the switcher's Return —
-            // it fires before anything is committed.
+        let wrongChat = executorSlackHost(title: "Priya Sharma (DM) - Slack", label: "Message Priya Sharma")
+        let wrong = ActionExecutor(host: wrongChat).run(plan).outcome
+        // Step 5 is the verify that guards the switcher's Return; it fires before anything is committed.
+        if case .failed(let step, _, _) = wrong {
             expect(step == 5, "verify_context is what fails, at its own step")
-        } else {
-            expect(false, "the wrong conversation must fail the plan, got \(wrongResult.outcome)")
-        }
+        } else { expect(false, "the wrong conversation must fail the plan, got \(wrong)") }
         expect(wrongChat.typed == ["Himesh"],
                "only the switcher query was typed — the message never reached the wrong person")
 
-        // 2b. Bundle identity pins one resolved app for the duration of the
-        // plan; it is not an app allowlist. Recipient authority comes from the
-        // exact target attestation tested above, so a previously unseen client
-        // is not rejected merely because its bundle id is unfamiliar.
-        let slackShell = FakeActionHost()
-        slackShell.appsByName["Slack"] = ("SlackShell", "com.example.slackshell")
-        slackShell.windowTitle = "Himesh Singh (DM) - SlackShell"
-        slackShell.elementLabel = "Message Himesh Singh"
-        let slackShellResult = ActionExecutor(host: slackShell).run(plan)
-        expect(slackShellResult.outcome == .completed && slackShell.keys.count == 3,
-               "an unfamiliar but consistently pinned client is not app-gated")
+        // Bundle identity pins one resolved app for the plan; it is not an allowlist. Recipient authority comes
+        // from the exact target attestation, so an unfamiliar client is not rejected for its bundle id.
+        let clients: [(String, String, String, String)] = [
+            ("an unfamiliar but consistently pinned client is not app-gated",
+             "SlackShell", "com.example.slackshell", "Himesh Singh (DM) - SlackShell"),
+            ("the real Slack bundle retains the verified send flow",
+             "Slack", "com.tinyspeck.slackmacgap", "Himesh Singh (DM) - Slack"),
+            ("the supported com.slack.Slack bundle retains the verified send flow",
+             "Slack", "com.slack.Slack", "Himesh Singh (DM) - Slack"),
+        ]
+        for (label, name, bundleID, title) in clients {
+            let client = executorSlackHost(bundleID, name: name, title: title, label: "Message Himesh Singh")
+            expect(ActionExecutor(host: client).run(plan).outcome == .completed && client.keys.count == 3,
+                   label)
+        }
 
-        let realSlack = FakeActionHost()
-        realSlack.appsByName["Slack"] = ("Slack", "com.tinyspeck.slackmacgap")
-        realSlack.windowTitle = "Himesh Singh (DM) - Slack"
-        realSlack.elementLabel = "Message Himesh Singh"
-        let realSlackResult = ActionExecutor(host: realSlack).run(plan)
-        expect(realSlackResult.outcome == .completed && realSlack.keys.count == 3,
-               "the real Slack bundle retains the verified send flow")
-
-        let alternateSlack = FakeActionHost()
-        alternateSlack.appsByName["Slack"] = ("Slack", "com.slack.Slack")
-        alternateSlack.windowTitle = "Himesh Singh (DM) - Slack"
-        alternateSlack.elementLabel = "Message Himesh Singh"
-        let alternateSlackResult = ActionExecutor(host: alternateSlack).run(plan)
-        expect(alternateSlackResult.outcome == .completed
-               && alternateSlack.keys.count == 3,
-               "the supported com.slack.Slack bundle retains the verified send flow")
-
-        // 3. The user switches apps mid-plan → the remaining input is refused.
-        let stolen = FakeActionHost()
-        stolen.appsByName["Slack"] = ("Slack", "com.tinyspeck.slackmacgap")
-        stolen.windowTitle = "Himesh Singh (DM) - Slack"
+        let stolen = executorSlackHost()
         stolen.frontmostAfterReads = (reads: 4, value: ("Mail", "com.apple.mail"))
-        let stolenResult = ActionExecutor(host: stolen).run(plan)
-        expect(!stolenResult.outcome.isSuccess,
+        expect(!ActionExecutor(host: stolen).run(plan).outcome.isSuccess,
                "losing focus mid-plan fails the plan instead of typing into the new app")
         expect(!stolen.typed.contains("running five late"),
                "the message body never lands in the app that stole focus")
 
-        // 4. Secure input (a password field) is up → no keystrokes at all.
-        let secure = FakeActionHost()
-        secure.appsByName["Slack"] = ("Slack", "com.tinyspeck.slackmacgap")
-        secure.windowTitle = "Himesh Singh (DM) - Slack"
+        let secure = executorSlackHost()
         secure.canPostInput = false
-        let secureResult = ActionExecutor(host: secure).run(plan)
-        expect(!secureResult.outcome.isSuccess, "a plan fails while secure input is active")
+        expect(!ActionExecutor(host: secure).run(plan).outcome.isSuccess,
+               "a plan fails while secure input is active")
         expect(secure.typed.isEmpty && secure.keys.isEmpty,
                "no keystroke is synthesized while secure input is active")
 
-        // 4b. A locked Mac fails the plan up front, and says so. Found in the
-        // field: with the screen locked the run failed at wait_frontmost with
-        // "TextEdit didn't come to the front", sending the user after a bug
-        // that was really just a locked screen.
-        let locked = FakeActionHost()
-        locked.appsByName["Slack"] = ("Slack", "com.tinyspeck.slackmacgap")
-        locked.windowTitle = "Himesh Singh (DM) - Slack"
+        // Field bug: a locked screen failed at wait_frontmost with "TextEdit didn't come to the front".
+        let locked = executorSlackHost()
         locked.screenIsLocked = true
-        let lockedResult = ActionExecutor(host: locked).run(plan)
-        expect(lockedResult.outcome == .failed(step: 0, reason: "the screen is locked",
-                                               recoverable: false),
+        expect(ActionExecutor(host: locked).run(plan).outcome
+               == .failed(step: 0, reason: "the screen is locked", recoverable: false),
                "a locked screen fails the plan with an honest reason")
         expect(locked.log.isEmpty, "a locked screen stops the plan before it opens anything")
 
-        // 4c. Nothing focused to type into. Found in the field: "open TextEdit
-        // and type hello" reported COMPLETED with "type_text 17 chars" while
-        // TextEdit had zero documents — the characters went nowhere and the run
-        // claimed success. A step that cannot land must fail.
-        let noTarget = FakeActionHost()
-        noTarget.appsByName["Slack"] = ("Slack", "com.tinyspeck.slackmacgap")
-        noTarget.windowTitle = "Himesh Singh (DM) - Slack"
+        // Field bug: "open TextEdit and type hello" reported COMPLETED with zero TextEdit documents.
+        let noTarget = executorSlackHost()
         noTarget.hasTextTarget = false
-        let noTargetResult = ActionExecutor(host: noTarget).run(plan)
-        expect(!noTargetResult.outcome.isSuccess,
+        expect(!ActionExecutor(host: noTarget).run(plan).outcome.isSuccess,
                "typing with nothing focused fails instead of reporting success")
-        expect(noTarget.typed.isEmpty,
-               "no characters are sent when there is nowhere for them to land")
+        expect(noTarget.typed.isEmpty, "no characters are sent when there is nowhere for them to land")
 
-        let delayedTarget = FakeActionHost()
-        delayedTarget.frontmost = ("Slack", "com.tinyspeck.slackmacgap")
-        delayedTarget.hasTextTarget = false
-        delayedTarget.textTargetAfterSleepCalls = 2
-        if let delayedPlan = decodePlan("""
-        {"sends":false,"steps":[
-          {"do":"wait_frontmost","app":"Slack"},
-          {"do":"type_text","text":"hi"}]}
-        """) {
-            let delayedResult = ActionExecutor(host: delayedTarget).run(delayedPlan)
-            expect(delayedResult.outcome == .completed
-                   && delayedTarget.typed == ["hi"],
-                   "Electron AX focus may settle briefly before typing")
-        } else {
-            expect(false, "the delayed focus fixture decodes")
-        }
+        let delayed = executorSlackFront()
+        delayed.hasTextTarget = false
+        delayed.textTargetAfterSleepCalls = 2
+        expect(executorRun(executorTypePlan("Slack", "hi"), delayed)?.outcome == .completed
+               && delayed.typed == ["hi"],
+               "Electron AX focus may settle briefly before typing")
 
-        func runTextTargetFixture(_ configure: (FakeActionHost) -> Void) -> FakeActionHost {
-            let fixture = FakeActionHost()
-            fixture.frontmost = ("Google Chrome", "com.google.Chrome")
-            configure(fixture)
-            guard let textPlan = decodePlan("""
-            {"sends":false,"steps":[
-              {"do":"wait_frontmost","app":"Google Chrome"},
-              {"do":"type_text","text":"e"}]}
-            """) else {
-                expect(false, "the focused text-target fixture decodes")
-                return fixture
-            }
-            let result = ActionExecutor(host: fixture).run(textPlan)
-            expect(!result.outcome.isSuccess,
-                   "an unproven focused target refuses Action text")
-            expect(fixture.typed.isEmpty,
-                   "an unproven focused target receives no ambient shortcut character")
-            return fixture
+        let unproven: [(String, (FakeActionHost) -> Void)] = [
+            ("Gmail's AXGroup", { $0.windowTitle = "Inbox - Gmail"; $0.textTargetRole = "AXGroup" }),
+            ("an unreadable target", { $0.textTargetReadable = false }),
+            ("a selection", { $0.selectedRangeLength = 3; $0.selectedText = "old" }),
+        ]
+        for (label, configure) in unproven {
+            let chrome = FakeActionHost()
+            chrome.frontmost = ("Google Chrome", "com.google.Chrome")
+            configure(chrome)
+            expect(executorRun(executorTypePlan("Google Chrome", "e"), chrome)?.outcome.isSuccess == false,
+                   "\(label): an unproven focused target refuses Action text")
+            expect(chrome.typed.isEmpty,
+                   "\(label): an unproven focused target receives no ambient shortcut character")
         }
-
-        _ = runTextTargetFixture { gmail in
-            gmail.windowTitle = "Inbox - Gmail"
-            gmail.textTargetRole = "AXGroup"
-        }
-        _ = runTextTargetFixture { unreadable in
-            unreadable.textTargetReadable = false
-        }
-        _ = runTextTargetFixture { selection in
-            selection.selectedRangeLength = 3
-            selection.selectedText = "old"
-        }
-
         let editable = FakeActionHost()
         editable.frontmost = ("Google Chrome", "com.google.Chrome")
-        if let editablePlan = decodePlan("""
-        {"sends":false,"steps":[
-          {"do":"wait_frontmost","app":"Google Chrome"},
-          {"do":"type_text","text":"e"}]}
-        """) {
-            expect(ActionExecutor(host: editable).run(editablePlan).outcome == .completed
-                   && editable.typed == ["e"],
-                   "an editable field with a readable empty caret accepts Action text")
-        } else {
-            expect(false, "the editable empty-caret fixture decodes")
-        }
+        expect(executorRun(executorTypePlan("Google Chrome", "e"), editable)?.outcome == .completed
+               && editable.typed == ["e"], "an editable field with a readable empty caret accepts Action text")
 
-        let switchedDuringTyping = FakeActionHost()
-        switchedDuringTyping.frontmost = ("Slack", "com.tinyspeck.slackmacgap")
+        let switchedDuringTyping = executorSlackFront()
         switchedDuringTyping.loseDraftOwnershipAfterTyping = true
-        if let switchedPlan = decodePlan("""
-        {"sends":false,"steps":[
-          {"do":"wait_frontmost","app":"Slack"},
-          {"do":"type_text","text":"hello"}]}
-        """) {
-            expect(!ActionExecutor(host: switchedDuringTyping).run(switchedPlan).outcome.isSuccess,
-                   "switching the exact target during typing fails the text step")
-        } else {
-            expect(false, "the during-typing focus-switch fixture decodes")
-        }
-
-        let switchedBeforeReturn = FakeActionHost()
-        switchedBeforeReturn.frontmost = ("Slack", "com.tinyspeck.slackmacgap")
+        let switchedRun = executorRun(executorTypePlan("Slack", "hello"), switchedDuringTyping)
+        expect(switchedRun?.outcome.isSuccess == false,
+               "switching the exact target during typing fails the text step")
+        let switchedBeforeReturn = executorSlackFront()
         switchedBeforeReturn.windowTitle = "Himesh Singh (DM) - Slack"
         switchedBeforeReturn.loseDraftOwnershipAfterContextRead = true
-        if let commitPlan = decodePlan("""
-        {"sends":true,"steps":[
-          {"do":"wait_frontmost","app":"Slack"},
-          {"do":"type_text","text":"hello"},
-          {"do":"verify_context","expect":["Himesh"]},
-          {"do":"key","key":"return"}]}
-        """) {
-            let commitResult = ActionExecutor(host: switchedBeforeReturn).run(commitPlan)
-            expect(!commitResult.outcome.isSuccess && switchedBeforeReturn.keys.isEmpty,
-                   "Return refuses a draft whose exact field ownership was lost")
-        } else {
-            expect(false, "the before-Return focus-switch fixture decodes")
-        }
+        let commit = executorRun("""
+            {"sends":true,"steps":[{"do":"wait_frontmost","app":"Slack"},{"do":"type_text","text":"hello"},
+              {"do":"verify_context","expect":["Himesh"]},{"do":"key","key":"return"}]}
+            """, switchedBeforeReturn)
+        expect(commit?.outcome.isSuccess == false && switchedBeforeReturn.keys.isEmpty,
+               "Return refuses a draft whose exact field ownership was lost")
 
-        // 5. Cancel is honoured between steps.
-        let cancelHost = FakeActionHost()
-        cancelHost.appsByName["Slack"] = ("Slack", "com.tinyspeck.slackmacgap")
-        cancelHost.windowTitle = "Himesh Singh (DM) - Slack"
+        let cancelHost = executorSlackHost()
         let cancelExecutor = ActionExecutor(host: cancelHost)
         cancelExecutor.cancel()
-        let cancelled = cancelExecutor.run(plan)
-        expect(cancelled.outcome == .cancelled(step: 0), "a cancelled plan runs no steps")
+        expect(cancelExecutor.run(plan).outcome == .cancelled(step: 0), "a cancelled plan runs no steps")
         expect(cancelHost.log.isEmpty, "cancelling before the first step touches nothing")
-
-        // 5b. Cancelling mid-flight (what Esc does) stops before the message.
-        let midHost = FakeActionHost()
-        midHost.appsByName["Slack"] = ("Slack", "com.tinyspeck.slackmacgap")
-        midHost.windowTitle = "Himesh Singh (DM) - Slack"
+        // Esc mid-flight, the moment the switcher query is typed, stops before the message.
+        let midHost = executorSlackHost()
         let midExecutor = ActionExecutor(host: midHost)
-        midHost.onStep = { step in
-            // Cancel the moment the switcher query has been typed.
-            if step == "type(Himesh)" { midExecutor.cancel() }
-        }
-        let midResult = midExecutor.run(plan)
-        if case .cancelled = midResult.outcome {
+        midHost.onStep = { if $0 == "type(Himesh)" { midExecutor.cancel() } }
+        let mid = midExecutor.run(plan).outcome
+        if case .cancelled = mid {
             expect(true, "a mid-flight cancel stops the plan")
-        } else {
-            expect(false, "Esc must stop a running plan, got \(midResult.outcome)")
-        }
-        expect(!midHost.typed.contains("running five late"),
-               "cancelling before the body means nothing is sent")
+        } else { expect(false, "Esc must stop a running plan, got \(mid)") }
+        expect(!midHost.typed.contains("running five late"), "cancelling before the body means nothing is sent")
 
-        // 6. The app in the plan does not exist on this Mac.
-        let missing = FakeActionHost()
-        let missingResult = ActionExecutor(host: missing).run(plan)
-        if case .failed(let step, _, _) = missingResult.outcome {
+        let missing = ActionExecutor(host: FakeActionHost()).run(plan).outcome
+        if case .failed(let step, _, _) = missing {
             expect(step == 0, "an unknown app fails at the open step")
-        } else {
-            expect(false, "an unknown app must fail the plan")
-        }
+        } else { expect(false, "an unknown app must fail the plan") }
 
-        // 6b. Re-activating an app mid-plan invalidates the checkpoint. Without
-        // this, `open_app` left the expected bundle id nil, and a nil id turns
-        // OFF the per-chunk target check inside TextInserter — so the whole
-        // message would type with no mid-typing abort.
+        // Without a fresh checkpoint `open_app` left the expected bundle id nil, which turns off
+        // TextInserter's per-chunk target check: the whole message would type with no mid-typing abort.
         expect(decodePlanError("""
-        {"steps":[{"do":"wait_frontmost","app":"Slack"},
-          {"do":"open_app","app":"Slack"},
-          {"do":"type_text","text":"leak"}]}
-        """) == .inputBeforeFocus(step: 2),
-        "re-opening an app requires a fresh focus checkpoint before typing")
+            {"steps":[{"do":"wait_frontmost","app":"Slack"},{"do":"open_app","app":"Slack"},
+              {"do":"type_text","text":"leak"}]}
+            """) == .inputBeforeFocus(step: 2),
+               "re-opening an app requires a fresh focus checkpoint before typing")
 
-        // 7. A URL hand-off does not count as focus for later typing.
-        let handoff = decodePlan("""
-        {"sends":false,"steps":[
-          {"do":"wait_frontmost","app":"Slack"},
-          {"do":"open_url","url":"https://example.com"},
-          {"do":"type_text","text":"leak"}]}
-        """)
-        let handoffHost = FakeActionHost()
-        handoffHost.frontmost = ("Slack", "com.tinyspeck.slackmacgap")
-        if let handoff {
-            let result = ActionExecutor(host: handoffHost).run(handoff)
-            expect(!result.outcome.isSuccess,
-                   "opening a URL drops focus, so the following type_text is refused")
-            expect(handoffHost.typed.isEmpty, "nothing is typed after a URL hand-off")
-        } else {
-            expect(false, "the hand-off plan decodes")
-        }
+        let handoffHost = executorSlackFront()
+        let handoff = executorRun("""
+            {"sends":false,"steps":[{"do":"wait_frontmost","app":"Slack"},
+              {"do":"open_url","url":"https://example.com"},{"do":"type_text","text":"leak"}]}
+            """, handoffHost)
+        expect(handoff?.outcome.isSuccess == false,
+               "opening a URL drops focus, so the following type_text is refused")
+        expect(handoffHost.typed.isEmpty, "nothing is typed after a URL hand-off")
     }
 
     // MARK: - Helpers
 
+    private static func executorJSONObject(_ json: String) -> Any? {
+        json.data(using: .utf8).flatMap { try? JSONSerialization.jsonObject(with: $0) }
+    }
+
+    private static func executorPlanError(
+        _ json: String, _ decode: (Any) throws -> ActionPlan
+    ) -> ActionPlanError? {
+        guard let object = executorJSONObject(json) else { return nil }
+        do {
+            _ = try decode(object)
+            return nil
+        } catch {
+            return error as? ActionPlanError
+        }
+    }
+
     static func decodePlan(_ json: String) -> ActionPlan? {
-        guard let data = json.data(using: .utf8),
-              let object = try? JSONSerialization.jsonObject(with: data) else { return nil }
+        guard let object = executorJSONObject(json) else { return nil }
         return try? ActionPlan.decode(object)
     }
 
     static func decodePlanError(_ json: String) -> ActionPlanError? {
-        guard let data = json.data(using: .utf8),
-              let object = try? JSONSerialization.jsonObject(with: data) else { return nil }
-        do {
-            _ = try ActionPlan.decode(object)
-            return nil
-        } catch let error as ActionPlanError {
-            return error
-        } catch {
-            return nil
-        }
+        executorPlanError(json) { try ActionPlan.decode($0) }
     }
 
-    static func decodeBatch(_ json: String,
-                            state: inout ActionPlan.BatchState) -> ActionPlan? {
-        guard let data = json.data(using: .utf8),
-              let object = try? JSONSerialization.jsonObject(with: data) else { return nil }
+    static func decodeBatch(_ json: String, state: inout ActionPlan.BatchState) -> ActionPlan? {
+        guard let object = executorJSONObject(json) else { return nil }
         return try? ActionPlan.decode(object, state: &state)
     }
 
-    static func decodeBatchError(_ json: String,
-                                 state: inout ActionPlan.BatchState) -> ActionPlanError? {
-        guard let data = json.data(using: .utf8),
-              let object = try? JSONSerialization.jsonObject(with: data) else { return nil }
-        do {
-            _ = try ActionPlan.decode(object, state: &state)
-            return nil
-        } catch let error as ActionPlanError {
-            return error
-        } catch {
-            return nil
-        }
+    static func decodeBatchError(_ json: String, state: inout ActionPlan.BatchState) -> ActionPlanError? {
+        executorPlanError(json) { try ActionPlan.decode($0, state: &state) }
     }
 
     /// The plan used across the executor tests: the Slack DM shape.
@@ -3612,24 +3279,17 @@ final class FakeCuaTransport: CuaTransport {
             queued[tool] = queue
             return .success(freshened(response, for: tool))
         }
-        if let response = responses[tool] {
-            return .success(freshened(response, for: tool))
-        }
+        if let response = responses[tool] { return .success(freshened(response, for: tool)) }
         return .failure(.daemonError("unscripted tool \(tool)"))
     }
 
     func callCount(_ tool: String) -> Int { calls.filter { $0.tool == tool }.count }
 
-    private func freshened(
-        _ response: [String: Any], for tool: String
-    ) -> [String: Any] {
-        guard freshWindowSnapshots, tool == "get_window_state" else {
-            return response
-        }
+    private func freshened(_ response: [String: Any], for tool: String) -> [String: Any] {
+        guard freshWindowSnapshots, tool == "get_window_state" else { return response }
         snapshotSequence += 1
         var result = response
-        result["snapshot_id"] = String(
-            format: "fixture-%08d", snapshotSequence)
+        result["snapshot_id"] = String(format: "fixture-%08d", snapshotSequence)
         return result
     }
 }
@@ -3646,9 +3306,7 @@ final class FakeCuaChild: CuaChildProcess {
     private(set) var forceCount = 0
     private(set) var events: [String] = []
 
-    init(processIdentifier: pid_t) {
-        self.processIdentifier = processIdentifier
-    }
+    init(processIdentifier: pid_t) { self.processIdentifier = processIdentifier }
 
     func run() throws {
         runCount += 1
@@ -3684,6 +3342,7 @@ final class HealthyCuaTransport: CuaTransport {
     }
 }
 
+/// Blocks its first call until `release` is signalled, so a test can act while a start is in flight.
 final class BlockingCuaTransport: CuaTransport {
     let entered = DispatchSemaphore(value: 0)
     let release = DispatchSemaphore(value: 0)
@@ -3691,9 +3350,7 @@ final class BlockingCuaTransport: CuaTransport {
     private let lock = NSLock()
     private var calls = 0
 
-    init(result: Result<[String: Any], CuaDriverError>) {
-        self.result = result
-    }
+    init(result: Result<[String: Any], CuaDriverError>) { self.result = result }
 
     var callCount: Int {
         lock.lock()
@@ -3720,15 +3377,12 @@ extension Selftest {
     static func testBackgroundActions() {
         UserInputActivity.setReliable(true)
         let selectionLease = UserInputActivity.snapshot()
-        let selected = UserInputActivity.mark()
-        UserInputActivity.noteWindow(91, at: selected)
-        let laterProcess = UserInputActivity.mark()
-        UserInputActivity.noteProcess(902, at: laterProcess)
+        UserInputActivity.noteWindow(91, at: UserInputActivity.mark())
+        UserInputActivity.noteProcess(902, at: UserInputActivity.mark())
         expect(UserInputActivity.selectedWindow(after: selectionLease) == nil,
                "later process input invalidates an older selected window")
         let unknownLease = UserInputActivity.snapshot()
-        let selectedAgain = UserInputActivity.mark()
-        UserInputActivity.noteWindow(92, at: selectedAgain)
+        UserInputActivity.noteWindow(92, at: UserInputActivity.mark())
         UserInputActivity.mark()
         expect(UserInputActivity.selectedWindow(after: unknownLease) == nil,
                "unattributed input invalidates an older selected window")
@@ -3751,48 +3405,39 @@ extension Selftest {
         testNativeBackgroundRouting()
     }
 
-    private static func testCuaEndpointOwnership() {
-        func bindSocket(at path: String) -> Int32? {
-            let descriptor = socket(AF_UNIX, SOCK_STREAM, 0)
-            guard descriptor >= 0 else { return nil }
-            var address = sockaddr_un()
-            address.sun_family = sa_family_t(AF_UNIX)
-            let copied = withUnsafeMutablePointer(to: &address.sun_path) { pointer in
-                path.withCString { source -> Bool in
-                    guard strlen(source) < MemoryLayout.size(
-                        ofValue: pointer.pointee) else { return false }
-                    _ = memcpy(pointer, source, strlen(source) + 1)
-                    return true
-                }
+    /// Binds a 0600 Unix socket at `path`, which must fit `sun_path` (104 bytes, so it lives in /tmp).
+    private static func cuaBindSocket(at path: String) -> Int32? {
+        let descriptor = socket(AF_UNIX, SOCK_STREAM, 0)
+        guard descriptor >= 0 else { return nil }
+        var address = sockaddr_un()
+        address.sun_family = sa_family_t(AF_UNIX)
+        let fits = withUnsafeMutablePointer(to: &address.sun_path) { pointer in
+            path.withCString { source -> Bool in
+                guard strlen(source) < MemoryLayout.size(ofValue: pointer.pointee) else { return false }
+                _ = memcpy(pointer, source, strlen(source) + 1)
+                return true
             }
-            guard copied else { close(descriptor); return nil }
-            let result = withUnsafePointer(to: &address) { pointer in
-                pointer.withMemoryRebound(to: sockaddr.self, capacity: 1) {
-                    bind(descriptor, $0,
-                         socklen_t(MemoryLayout<sockaddr_un>.size))
-                }
-            }
-            guard result == 0, chmod(path, 0o600) == 0 else {
-                close(descriptor)
-                return nil
-            }
-            return descriptor
         }
+        guard fits else { close(descriptor); return nil }
+        let bound = withUnsafePointer(to: &address) { pointer in
+            pointer.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                bind(descriptor, $0, socklen_t(MemoryLayout<sockaddr_un>.size))
+            }
+        }
+        guard bound == 0, chmod(path, 0o600) == 0 else { close(descriptor); return nil }
+        return descriptor
+    }
 
+    private static func testCuaEndpointOwnership() {
         let path = "/tmp/velora-cua-owner-\(UUID().uuidString.prefix(8)).sock"
         defer { try? FileManager.default.removeItem(atPath: path) }
-        guard let first = bindSocket(at: path),
-              let firstIdentity = CuaEndpoint.identity(at: path) else {
-            expect(false, "a private Unix endpoint can be captured")
-            return
-        }
+        guard let first = cuaBindSocket(at: path), let firstIdentity = CuaEndpoint.identity(at: path)
+        else { expect(false, "a private Unix endpoint can be captured"); return }
         defer { close(first) }
         expect(unlink(path) == 0, "the first endpoint can be unlinked")
-        guard let replacement = bindSocket(at: path),
-              let replacementIdentity = CuaEndpoint.identity(at: path) else {
-            expect(false, "a replacement Unix endpoint can be captured")
-            return
-        }
+        guard let replacement = cuaBindSocket(at: path),
+              let replacementIdentity = CuaEndpoint.identity(at: path)
+        else { expect(false, "a replacement Unix endpoint can be captured"); return }
         defer { close(replacement) }
         expect(firstIdentity != replacementIdentity,
                "a replacement endpoint has a different device/inode identity")
@@ -3800,8 +3445,58 @@ extension Selftest {
         expect(CuaEndpoint.identity(at: path) == replacementIdentity,
                "cleanup leaves a replacement endpoint untouched")
         CuaEndpoint.removeOwned(at: path, identity: replacementIdentity)
-        expect(CuaEndpoint.identity(at: path) == nil,
-               "cleanup unlinks the exact captured 0600 socket")
+        expect(CuaEndpoint.identity(at: path) == nil, "cleanup unlinks the exact captured 0600 socket")
+    }
+
+    /// An installed, trusted driver with one free socket path whose launches all return `child`.
+    private static func cuaRuntime(
+        _ path: String, _ child: FakeCuaChild, endpoint: CuaEndpointIdentity?,
+        socketExists: @escaping (String) -> Bool = { _ in false },
+        removeSocket: @escaping (String, CuaEndpointIdentity) -> Void = { _, _ in }
+    ) -> CuaDaemonRuntime {
+        CuaDaemonRuntime(
+            driverInstalled: { true }, signatureIsTrusted: { true }, bundleIdentifier: { nil },
+            environment: { [:] }, makeSocketPath: { path }, socketExists: socketExists,
+            endpointIdentity: { _ in endpoint }, makeProcess: { _ in child }, removeSocket: removeSocket,
+            wait: { _ in })
+    }
+
+    /// Two `ensureRunning` calls, the second made while the first is blocked in its health check.
+    /// Returns both results once the first is released, or nil if they never finish.
+    private static func cuaConcurrentEnsure(
+        _ controller: CuaDaemonController, _ transport: BlockingCuaTransport
+    ) -> [Bool]? {
+        let group = DispatchGroup()
+        let lock = NSLock()
+        var results: [Bool] = []
+        for caller in 0..<2 {
+            group.enter()
+            DispatchQueue.global().async {
+                let result = controller.ensureRunning(transport: transport)
+                lock.lock()
+                results.append(result)
+                lock.unlock()
+                group.leave()
+            }
+            if caller == 0 { _ = transport.entered.wait(timeout: .now() + 2) }
+        }
+        // Nothing observable marks the second caller joining the start in flight; give it a moment.
+        Thread.sleep(forTimeInterval: 0.05)
+        transport.release.signal()
+        guard group.wait(timeout: .now() + 2) == .success else { return nil }
+        lock.lock()
+        defer { lock.unlock() }
+        return results
+    }
+
+    /// Runs `work` on a background queue; the returned semaphore signals when it has finished.
+    private static func cuaInBackground(_ work: @escaping () -> Void) -> DispatchSemaphore {
+        let done = DispatchSemaphore(value: 0)
+        DispatchQueue.global().async {
+            work()
+            done.signal()
+        }
+        return done
     }
 
     private static func testPrivateCuaLifecycle() {
@@ -3810,8 +3505,9 @@ extension Selftest {
         let privatePath = root + "-owned.sock"
         FileManager.default.createFile(atPath: collisionPath, contents: Data())
         defer {
-            try? FileManager.default.removeItem(atPath: privatePath)
-            try? FileManager.default.removeItem(atPath: collisionPath)
+            for path in [privatePath, collisionPath, root + "-retry.sock", root + "-unready.sock"] {
+                try? FileManager.default.removeItem(atPath: path)
+            }
         }
 
         let child = FakeCuaChild(processIdentifier: 4242)
@@ -3825,9 +3521,7 @@ extension Selftest {
             environment: { ["PATH": "/usr/bin", "CUA_DRIVER_RS_TELEMETRY_ENABLED": "true"] },
             makeSocketPath: { socketCandidates.removeFirst() },
             socketExists: { FileManager.default.fileExists(atPath: $0) },
-            endpointIdentity: { _ in
-                CuaEndpointIdentity(device: 1, inode: 11)
-            },
+            endpointIdentity: { _ in CuaEndpointIdentity(device: 1, inode: 11) },
             makeProcess: { config in launch = config; return child },
             removeSocket: { path, _ in
                 removed.append(path)
@@ -3835,18 +3529,13 @@ extension Selftest {
             },
             wait: { _ in })
         let controller = CuaDaemonController(runtime: runtime)
-        let socket = CuaSocketTransport(socketIdentityProvider: {
-            controller.transportSocketIdentity
-        })
-        expect(socket.resolvedSocketPath == nil,
-               "the transport has no shared/global fallback")
+        let socket = CuaSocketTransport(socketIdentityProvider: { controller.transportSocketIdentity })
+        expect(socket.resolvedSocketPath == nil, "the transport has no shared/global fallback")
 
         let transport = FakeCuaTransport()
         transport.responses["check_permissions"] = ["accessibility": true]
-        expect(controller.ensureRunning(transport: transport),
-               "a healthy owned child becomes available")
-        expect(controller.ensureRunning(transport: transport)
-               && child.runCount == 1,
+        expect(controller.ensureRunning(transport: transport), "a healthy owned child becomes available")
+        expect(controller.ensureRunning(transport: transport) && child.runCount == 1,
                "a duplicate ensure reuses the owned child instead of spawning")
         FileManager.default.createFile(atPath: privatePath, contents: Data())
         expect(socket.resolvedSocketPath == privatePath,
@@ -3855,222 +3544,99 @@ extension Selftest {
                && controller.activeSocketIdentity?.ownedPID == 4242,
                "the private socket is bound to the exact owned child pid")
         expect(launch?.arguments == [
-            "serve", "--embedded", "--parent-liveness-stdio",
-            "--no-permissions-gate",
+            "serve", "--embedded", "--parent-liveness-stdio", "--no-permissions-gate",
             "--socket", privatePath, "--host-bundle-id", "com.sushil.velora",
             "--permission-mode", "standard", "--no-overlay",
-        ] && launch?.socketPath == privatePath
-               && launch?.executableURL.path == CuaDriver.appBinaryPath,
+        ] && launch?.socketPath == privatePath && launch?.executableURL.path == CuaDriver.appBinaryPath,
                "the owned child uses the exact embedded private-socket launch")
-        expect(child.hasLivenessChannel,
-               "the child retains a dedicated parent-liveness writer")
-        let pipeProbe = CuaDaemonRuntime.production.makeProcess(
-            CuaDaemonLaunch(
-                executableURL: URL(fileURLWithPath: "/usr/bin/true"),
-                arguments: [], environment: [:], socketPath: privatePath))
-        expect(pipeProbe.hasLivenessChannel,
-               "the production child owns a non-null stdin liveness pipe")
+        expect(child.hasLivenessChannel, "the child retains a dedicated parent-liveness writer")
+        let pipeProbe = CuaDaemonRuntime.production.makeProcess(CuaDaemonLaunch(
+            executableURL: URL(fileURLWithPath: "/usr/bin/true"), arguments: [], environment: [:],
+            socketPath: privatePath))
+        expect(pipeProbe.hasLivenessChannel, "the production child owns a non-null stdin liveness pipe")
         pipeProbe.closeLiveness()
-        expect(launch?.environment["CUA_DRIVER_EMBEDDED"] == "1"
-               && launch?.environment["CUA_DRIVER_HOST_BUNDLE_ID"]
-                    == "com.sushil.velora"
-               && launch?.environment["CUA_DRIVER_RS_TELEMETRY_ENABLED"] == "false"
-               && launch?.environment["CUA_DRIVER_RS_UPDATE_CHECK"] == "false"
-               && launch?.environment["PATH"] == "/usr/bin",
+        let environment = launch?.environment ?? [:]
+        expect(environment["CUA_DRIVER_EMBEDDED"] == "1"
+               && environment["CUA_DRIVER_HOST_BUNDLE_ID"] == "com.sushil.velora"
+               && environment["CUA_DRIVER_RS_TELEMETRY_ENABLED"] == "false"
+               && environment["CUA_DRIVER_RS_UPDATE_CHECK"] == "false" && environment["PATH"] == "/usr/bin",
                "the child disables telemetry and updates while preserving its environment")
         let hostile = CuaDriver.safeEnvironment(from: [
             "PATH": "/usr/bin", "LC_ALL": "en_US.UTF-8",
-            "CUA_DRIVER_MCP_HTTP_TOKEN": "steal",
-            "CUA_DRIVER_MCP_HTTP_PORT": "9999",
-            "CUA_DRIVER_PERMISSION_MODE": "unrestricted",
-            "CUA_DRIVER_DANGEROUSLY_BYPASS_APPROVALS": "1",
-            "CUA_DRIVER_POLICY_FILE": "/tmp/forged",
-            "DYLD_INSERT_LIBRARIES": "/tmp/evil.dylib",
+            "CUA_DRIVER_MCP_HTTP_TOKEN": "steal", "CUA_DRIVER_MCP_HTTP_PORT": "9999",
+            "CUA_DRIVER_PERMISSION_MODE": "unrestricted", "CUA_DRIVER_DANGEROUSLY_BYPASS_APPROVALS": "1",
+            "CUA_DRIVER_POLICY_FILE": "/tmp/forged", "DYLD_INSERT_LIBRARIES": "/tmp/evil.dylib",
             "LD_PRELOAD": "/tmp/evil.so", "NODE_OPTIONS": "--require evil",
         ], bundleID: "com.sushil.velora", hostPID: 99)
-        expect(hostile["PATH"] == "/usr/bin"
-               && hostile["LC_ALL"] == "en_US.UTF-8"
+        expect(hostile["PATH"] == "/usr/bin" && hostile["LC_ALL"] == "en_US.UTF-8"
                && hostile["CUA_DRIVER_EMBEDDED_HOST_PID"] == "99"
-               && hostile["CUA_DRIVER_PERMISSION_MODE"] == nil
-               && hostile["CUA_DRIVER_MCP_HTTP_TOKEN"] == nil
-               && hostile["CUA_DRIVER_MCP_HTTP_PORT"] == nil
-               && hostile["DYLD_INSERT_LIBRARIES"] == nil
-               && hostile["LD_PRELOAD"] == nil
-               && hostile["NODE_OPTIONS"] == nil,
+               && hostile["CUA_DRIVER_PERMISSION_MODE"] == nil && hostile["CUA_DRIVER_MCP_HTTP_TOKEN"] == nil
+               && hostile["CUA_DRIVER_MCP_HTTP_PORT"] == nil && hostile["DYLD_INSERT_LIBRARIES"] == nil
+               && hostile["LD_PRELOAD"] == nil && hostile["NODE_OPTIONS"] == nil,
                "embedded launch drops ambient authority and injection variables")
-        let noncanonical = CuaDriver.safeEnvironment(
-            from: ["path": "/tmp/untrusted"],
-            bundleID: "com.sushil.velora", hostPID: 99)
-        expect(noncanonical["PATH"] == nil,
+        expect(CuaDriver.safeEnvironment(
+                from: ["path": "/tmp/untrusted"], bundleID: "com.sushil.velora", hostPID: 99)["PATH"] == nil,
                "embedded launch allowlists canonical environment names only")
         if let processIdentity = CuaProcessIdentity.capture(pid: getpid()) {
             let forged = CuaProcessIdentity(
-                pid: processIdentity.pid,
-                startSeconds: processIdentity.startSeconds + 1,
+                pid: processIdentity.pid, startSeconds: processIdentity.startSeconds + 1,
                 startMicroseconds: processIdentity.startMicroseconds)
             expect(processIdentity.isCurrent && !forged.isCurrent,
                    "force-kill identity includes the process start generation")
-        } else {
-            expect(false, "the process generation can be captured")
-        }
-        expect(privatePath.hasPrefix("/tmp/")
-               && CuaDriver.socketPathFits(privatePath),
+        } else { expect(false, "the process generation can be captured") }
+        expect(privatePath.hasPrefix("/tmp/") && CuaDriver.socketPathFits(privatePath),
                "the owned socket is a short absolute path under /tmp")
 
         controller.stopOwned()
-        expect(child.events.suffix(3) == [
-            "close_liveness", "terminate", "force",
-        ] && child.forceCount == 1,
+        expect(child.events.suffix(3) == ["close_liveness", "terminate", "force"] && child.forceCount == 1,
                "cleanup closes parent liveness before bounded escalation")
-        expect(controller.activeSocketPath == nil
-               && socket.resolvedSocketPath == nil,
+        expect(controller.activeSocketPath == nil && socket.resolvedSocketPath == nil,
                "cleanup resets the dynamic socket path")
-        expect(removed == [privatePath]
-               && !FileManager.default.fileExists(atPath: privatePath),
+        expect(removed == [privatePath] && !FileManager.default.fileExists(atPath: privatePath),
                "cleanup removes only the explicit private socket after exit")
         expect(FileManager.default.fileExists(atPath: collisionPath),
                "an occupied external socket is skipped and untouched")
         controller.stopOwned()
-        expect(child.terminateCount == 1 && removed == [privatePath],
-               "owned-child cleanup is idempotent")
+        expect(child.terminateCount == 1 && removed == [privatePath], "owned-child cleanup is idempotent")
 
-        let concurrentPath = root + "-concurrent.sock"
         let concurrentChild = FakeCuaChild(processIdentifier: 4444)
-        let concurrentRuntime = CuaDaemonRuntime(
-            driverInstalled: { true }, signatureIsTrusted: { true },
-            bundleIdentifier: { nil }, environment: { [:] },
-            makeSocketPath: { concurrentPath }, socketExists: { _ in false },
-            endpointIdentity: { _ in
-                CuaEndpointIdentity(device: 2, inode: 22)
-            },
-            makeProcess: { _ in concurrentChild },
-            removeSocket: { _, _ in }, wait: { _ in })
-        let concurrentController = CuaDaemonController(runtime: concurrentRuntime)
-        let concurrentTransport = BlockingCuaTransport(
-            result: .success(["accessibility": true]))
-        let concurrentGroup = DispatchGroup()
-        let resultLock = NSLock()
-        var concurrentResults: [Bool] = []
-        concurrentGroup.enter()
-        DispatchQueue.global().async {
-            let result = concurrentController.ensureRunning(
-                transport: concurrentTransport)
-            resultLock.lock()
-            concurrentResults.append(result)
-            resultLock.unlock()
-            concurrentGroup.leave()
-        }
-        _ = concurrentTransport.entered.wait(timeout: .now() + 2)
-        concurrentGroup.enter()
-        DispatchQueue.global().async {
-            let result = concurrentController.ensureRunning(
-                transport: concurrentTransport)
-            resultLock.lock()
-            concurrentResults.append(result)
-            resultLock.unlock()
-            concurrentGroup.leave()
-        }
-        Thread.sleep(forTimeInterval: 0.05)
-        concurrentTransport.release.signal()
-        expect(concurrentGroup.wait(timeout: .now() + 2) == .success
-               && concurrentResults.count == 2
-               && concurrentResults.allSatisfy { $0 }
-               && concurrentChild.runCount == 1,
+        let concurrent = CuaDaemonController(runtime: cuaRuntime(
+            root + "-concurrent.sock", concurrentChild, endpoint: CuaEndpointIdentity(device: 2, inode: 22)))
+        expect(cuaConcurrentEnsure(concurrent, BlockingCuaTransport(result: .success(["accessibility": true])))
+               == [true, true] && concurrentChild.runCount == 1,
                "concurrent ensure calls share one successful owned start")
         concurrentChild.isRunning = false
-        expect(concurrentController.activeSocketIdentity == nil,
+        expect(concurrent.activeSocketIdentity == nil,
                "an unexpected child exit immediately disables its identity")
-        expect(concurrentController.ensureRunning(
-                transport: HealthyCuaTransport())
-               && concurrentChild.runCount == 2,
+        expect(concurrent.ensureRunning(transport: HealthyCuaTransport()) && concurrentChild.runCount == 2,
                "a dead child is replaced by one new authenticated generation")
-        concurrentController.stopOwned()
+        concurrent.stopOwned()
 
-        let failedPath = root + "-concurrent-failure.sock"
         let failedChild = FakeCuaChild(processIdentifier: 4488)
-        let failedRuntime = CuaDaemonRuntime(
-            driverInstalled: { true }, signatureIsTrusted: { true },
-            bundleIdentifier: { nil }, environment: { [:] },
-            makeSocketPath: { failedPath }, socketExists: { _ in false },
-            endpointIdentity: { _ in
-                CuaEndpointIdentity(device: 5, inode: 55)
-            },
-            makeProcess: { _ in failedChild },
-            removeSocket: { _, _ in }, wait: { _ in })
-        let failedController = CuaDaemonController(runtime: failedRuntime)
-        let failedTransport = BlockingCuaTransport(
-            result: .success(["accessibility": false]))
-        let failedGroup = DispatchGroup()
-        let failedLock = NSLock()
-        var failedResults: [Bool] = []
-        failedGroup.enter()
-        DispatchQueue.global().async {
-            let result = failedController.ensureRunning(
-                transport: failedTransport)
-            failedLock.lock()
-            failedResults.append(result)
-            failedLock.unlock()
-            failedGroup.leave()
-        }
-        _ = failedTransport.entered.wait(timeout: .now() + 2)
-        failedGroup.enter()
-        DispatchQueue.global().async {
-            let result = failedController.ensureRunning(
-                transport: failedTransport)
-            failedLock.lock()
-            failedResults.append(result)
-            failedLock.unlock()
-            failedGroup.leave()
-        }
-        Thread.sleep(forTimeInterval: 0.05)
-        failedTransport.release.signal()
-        expect(failedGroup.wait(timeout: .now() + 2) == .success
-               && failedResults.count == 2
-               && failedResults.allSatisfy { !$0 }
-               && failedChild.runCount == 1
-               && !failedChild.isRunning
-               && failedController.activeSocketIdentity == nil
-               && failedController.transportSocketIdentity == nil,
+        let failed = CuaDaemonController(runtime: cuaRuntime(
+            root + "-concurrent-failure.sock", failedChild,
+            endpoint: CuaEndpointIdentity(device: 5, inode: 55)))
+        expect(cuaConcurrentEnsure(failed, BlockingCuaTransport(result: .success(["accessibility": false])))
+               == [false, false] && failedChild.runCount == 1 && !failedChild.isRunning
+               && failed.activeSocketIdentity == nil && failed.transportSocketIdentity == nil,
                "concurrent failed starts share one joined child and result")
 
-        let cancelPath = root + "-cancel-start.sock"
         let cancelChild = FakeCuaChild(processIdentifier: 4499)
-        let cancelRuntime = CuaDaemonRuntime(
-            driverInstalled: { true }, signatureIsTrusted: { true },
-            bundleIdentifier: { nil }, environment: { [:] },
-            makeSocketPath: { cancelPath }, socketExists: { _ in false },
-            endpointIdentity: { _ in
-                CuaEndpointIdentity(device: 6, inode: 66)
-            },
-            makeProcess: { _ in cancelChild },
-            removeSocket: { _, _ in }, wait: { _ in })
-        let cancelController = CuaDaemonController(runtime: cancelRuntime)
-        let cancelTransport = BlockingCuaTransport(
-            result: .success(["accessibility": false]))
-        let startDone = DispatchSemaphore(value: 0)
-        let stopDone = DispatchSemaphore(value: 0)
+        let cancel = CuaDaemonController(runtime: cuaRuntime(
+            root + "-cancel-start.sock", cancelChild, endpoint: CuaEndpointIdentity(device: 6, inode: 66)))
+        let cancelTransport = BlockingCuaTransport(result: .success(["accessibility": false]))
         var startResult = true
-        DispatchQueue.global().async {
-            startResult = cancelController.ensureRunning(
-                transport: cancelTransport)
-            startDone.signal()
-        }
+        let startDone = cuaInBackground { startResult = cancel.ensureRunning(transport: cancelTransport) }
         _ = cancelTransport.entered.wait(timeout: .now() + 2)
-        DispatchQueue.global().async {
-            cancelController.stopOwned()
-            stopDone.signal()
-        }
-        Thread.sleep(forTimeInterval: 0.05)
+        let stopDone = cuaInBackground { cancel.stopOwned() }
+        // stopOwned disables the connection before it waits for the start to unwind.
+        waitUntil { cancel.transportSocketIdentity == nil }
         cancelTransport.release.signal()
-        expect(startDone.wait(timeout: .now() + 2) == .success
-               && stopDone.wait(timeout: .now() + 2) == .success
-               && !startResult && cancelTransport.callCount == 1
-               && !cancelChild.isRunning
-               && cancelController.activeSocketIdentity == nil
-               && cancelController.transportSocketIdentity == nil,
+        expect(startDone.wait(timeout: .now() + 2) == .success && stopDone.wait(timeout: .now() + 2) == .success
+               && !startResult && cancelTransport.callCount == 1 && !cancelChild.isRunning
+               && cancel.activeSocketIdentity == nil && cancel.transportSocketIdentity == nil,
                "stop during startup cancels health retries and joins the child")
 
-        let joinPath = root + "-join.sock"
         let joinChild = FakeCuaChild(processIdentifier: 4545)
         joinChild.staysAliveOnTerminate = true
         let forceEntered = DispatchSemaphore(value: 0)
@@ -4079,876 +3645,488 @@ extension Selftest {
             forceEntered.signal()
             _ = releaseForce.wait(timeout: .now() + 2)
         }
-        let joinRuntime = CuaDaemonRuntime(
-            driverInstalled: { true }, signatureIsTrusted: { true },
-            bundleIdentifier: { nil }, environment: { [:] },
-            makeSocketPath: { joinPath }, socketExists: { _ in false },
-            endpointIdentity: { _ in
-                CuaEndpointIdentity(device: 4, inode: 44)
-            },
-            makeProcess: { _ in joinChild },
-            removeSocket: { _, _ in }, wait: { _ in })
-        let joinController = CuaDaemonController(runtime: joinRuntime)
-        expect(joinController.ensureRunning(transport: HealthyCuaTransport()),
-               "the joined-stop fixture starts")
-        let firstStopDone = DispatchSemaphore(value: 0)
-        let secondStopDone = DispatchSemaphore(value: 0)
-        DispatchQueue.global().async {
-            joinController.stopOwned()
-            firstStopDone.signal()
-        }
+        let join = CuaDaemonController(runtime: cuaRuntime(
+            root + "-join.sock", joinChild, endpoint: CuaEndpointIdentity(device: 4, inode: 44)))
+        expect(join.ensureRunning(transport: HealthyCuaTransport()), "the joined-stop fixture starts")
+        let firstStopDone = cuaInBackground { join.stopOwned() }
         _ = forceEntered.wait(timeout: .now() + 2)
-        DispatchQueue.global().async {
-            joinController.stopOwned()
-            secondStopDone.signal()
-        }
+        let secondStopDone = cuaInBackground { join.stopOwned() }
         expect(secondStopDone.wait(timeout: .now() + 0.05) == .timedOut,
                "a concurrent stop joins the in-progress child shutdown")
         releaseForce.signal()
         expect(firstStopDone.wait(timeout: .now() + 2) == .success
-               && secondStopDone.wait(timeout: .now() + 2) == .success
-               && joinChild.terminateCount == 1,
+               && secondStopDone.wait(timeout: .now() + 2) == .success && joinChild.terminateCount == 1,
                "joined callers return only after the owned child is stopped")
 
         let retryPath = root + "-retry.sock"
-        defer { try? FileManager.default.removeItem(atPath: retryPath) }
         let retryChild = FakeCuaChild(processIdentifier: 4343)
         retryChild.staysAliveOnTerminate = true
         retryChild.forceSucceeds = false
         var retryRemoved: [String] = []
-        let retryRuntime = CuaDaemonRuntime(
-            driverInstalled: { true }, signatureIsTrusted: { true },
-            bundleIdentifier: { nil }, environment: { [:] },
-            makeSocketPath: { retryPath },
+        let retry = CuaDaemonController(runtime: cuaRuntime(
+            retryPath, retryChild, endpoint: CuaEndpointIdentity(device: 3, inode: 33),
             socketExists: { FileManager.default.fileExists(atPath: $0) },
-            endpointIdentity: { _ in
-                CuaEndpointIdentity(device: 3, inode: 33)
-            },
-            makeProcess: { _ in retryChild },
             removeSocket: { path, _ in
                 retryRemoved.append(path)
                 try? FileManager.default.removeItem(atPath: path)
-            },
-            wait: { _ in })
-        let retryController = CuaDaemonController(runtime: retryRuntime)
-        expect(retryController.ensureRunning(transport: transport),
-               "the retry fixture starts an owned child")
+            }))
+        expect(retry.ensureRunning(transport: transport), "the retry fixture starts an owned child")
         FileManager.default.createFile(atPath: retryPath, contents: Data())
-        retryController.stopOwned()
-        expect(retryChild.isRunning && retryRemoved.isEmpty
-               && retryController.activeSocketPath == nil,
+        retry.stopOwned()
+        expect(retryChild.isRunning && retryRemoved.isEmpty && retry.activeSocketPath == nil,
                "a failed exact-pid stop disables access but retains ownership")
         retryChild.forceSucceeds = true
-        retryController.stopOwned()
-        expect(!retryChild.isRunning && retryChild.terminateCount == 2
-               && retryRemoved == [retryPath],
+        retry.stopOwned()
+        expect(!retryChild.isRunning && retryChild.terminateCount == 2 && retryRemoved == [retryPath],
                "a later cleanup retries the retained child and socket")
 
         let unreadyPath = root + "-unready.sock"
-        defer { try? FileManager.default.removeItem(atPath: unreadyPath) }
         let unreadyChild = FakeCuaChild(processIdentifier: 4646)
         var unreadyRemoved = false
-        let unreadyRuntime = CuaDaemonRuntime(
-            driverInstalled: { true }, signatureIsTrusted: { true },
-            bundleIdentifier: { nil }, environment: { [:] },
-            makeSocketPath: { unreadyPath }, socketExists: { _ in false },
-            endpointIdentity: { _ in nil },
-            makeProcess: { _ in unreadyChild },
-            removeSocket: { _, _ in unreadyRemoved = true }, wait: { _ in })
-        let unreadyController = CuaDaemonController(runtime: unreadyRuntime)
-        expect(!unreadyController.ensureRunning(
-                transport: HealthyCuaTransport()),
+        let unready = CuaDaemonController(runtime: cuaRuntime(
+            unreadyPath, unreadyChild, endpoint: nil, removeSocket: { _, _ in unreadyRemoved = true }))
+        expect(!unready.ensureRunning(transport: HealthyCuaTransport()),
                "readiness refuses without an authenticated 0600 endpoint")
-        expect(!unreadyChild.isRunning
-               && unreadyController.activeSocketIdentity == nil
-               && unreadyController.transportSocketIdentity == nil,
+        expect(!unreadyChild.isRunning && unready.activeSocketIdentity == nil
+               && unready.transportSocketIdentity == nil,
                "failed readiness synchronously joins its owned child")
         FileManager.default.createFile(atPath: unreadyPath, contents: Data())
-        expect(!unreadyRemoved
-               && FileManager.default.fileExists(atPath: unreadyPath),
+        expect(!unreadyRemoved && FileManager.default.fileExists(atPath: unreadyPath),
                "an unauthenticated endpoint path is never deleted")
 
-        let trustedGeneration = CuaProcessIdentity(
-            pid: 777, startSeconds: 10, startMicroseconds: 20)
-        let recycledGeneration = CuaProcessIdentity(
-            pid: 777, startSeconds: 11, startMicroseconds: 20)
+        let trustedGeneration = CuaProcessIdentity(pid: 777, startSeconds: 10, startMicroseconds: 20)
         var trustCache = CuaPeerTrustCache()
         trustCache.insert(trustedGeneration)
         expect(trustCache.contains(trustedGeneration)
-               && !trustCache.contains(recycledGeneration),
+               && !trustCache.contains(CuaProcessIdentity(pid: 777, startSeconds: 11, startMicroseconds: 20)),
                "peer trust cache misses a recycled pid generation")
     }
 
-    /// The planner only learns what an action has already written from the
-    /// executed trace. A bare character count let a small planner retype the
-    /// same chunk until the turn budget ran out (observed live, 2026-08-23),
-    /// so the trace quotes the plan's own text — bounded to survive the
-    /// engine's 140-character clip of an executed line.
+    /// The planner learns what an action already wrote only from the executed trace. A bare character count
+    /// let a small planner retype the same chunk until the turn budget ran out (observed live, 2026-08-23),
+    /// so the trace quotes the text, bounded to survive the engine's 140-code-point clip.
     private static func testTypedTextAppearsInTheTrace() {
-        let host = FakeActionHost()
-        host.appsByName["TextEdit"] = ("TextEdit", "com.apple.textedit")
-        host.frontmost = ("TextEdit", "com.apple.textedit")
-        host.windowTitle = "notes.txt"
-        let json = """
-        {"goal":"type a note","sends":false,"steps":[
-          {"do":"open_app","app":"TextEdit"},
-          {"do":"wait_frontmost","app":"TextEdit"},
-          {"do":"verify_context","expect":["notes.txt"]},
-          {"do":"type_text","text":"Background hello from Velora"}
-        ]}
-        """
-        guard let plan = decodePlan(json) else {
-            expect(false, "FIXTURE: the trace plan decodes")
-            return
+        func typeNote(_ text: String) -> ActionRunResult? {
+            let host = FakeActionHost()
+            host.appsByName["TextEdit"] = ("TextEdit", "com.apple.textedit")
+            host.frontmost = ("TextEdit", "com.apple.textedit")
+            host.windowTitle = "notes.txt"
+            return executorRun("""
+                {"goal":"type a note","sends":false,"steps":[{"do":"open_app","app":"TextEdit"},
+                  {"do":"wait_frontmost","app":"TextEdit"},{"do":"verify_context","expect":["notes.txt"]},
+                  {"do":"type_text","text":"\(text)"}]}
+                """, host)
         }
-        let result = ActionExecutor(host: host).run(plan)
+        guard let result = typeNote("Background hello from Velora") else { return }
         let observed = result.observationTrace.first { $0.hasPrefix("type_text") }
         expect(observed?.contains("\"Background hello from Velora\"") == true,
-               "the observation quotes what was typed, so the planner can tell "
-                   + "its words are already in")
+               "the observation quotes what was typed, so the planner can tell its words are already in")
         expect((observed?.unicodeScalars.count ?? 999) <= 140,
                "the observed line survives the engine's 140-code-point clip")
-        // The durable rendering — log file, task ledger — keeps the count and
-        // drops the content: Action Mode composes messages, and those bodies
-        // must not land in a 0644 log (review finding).
-        let logged = result.trace.first { $0.hasPrefix("type_text") }
-        expect(logged == "type_text 28 chars",
+        // The durable trace (log file, task ledger) keeps the count and drops the content: Action Mode composes
+        // messages, and those bodies must not land in a 0644 log (review finding).
+        expect(result.trace.first { $0.hasPrefix("type_text") } == "type_text 28 chars",
                "the durable trace reports the length, never the text")
         expect(result.trace.count == result.observationTrace.count,
                "the two renderings stay line-for-line parallel")
-
-        // A grapheme bound is not a code-point bound: 100 decomposed
-        // characters are 200 code points, and the engine clips code points.
-        let combining = String(repeating: "e\u{0301}", count: 120)
-        let longJSON = """
-        {"goal":"type a note","sends":false,"steps":[
-          {"do":"open_app","app":"TextEdit"},
-          {"do":"wait_frontmost","app":"TextEdit"},
-          {"do":"verify_context","expect":["notes.txt"]},
-          {"do":"type_text","text":"\(combining)"}
-        ]}
-        """
-        let longHost = FakeActionHost()
-        longHost.appsByName["TextEdit"] = ("TextEdit", "com.apple.textedit")
-        longHost.frontmost = ("TextEdit", "com.apple.textedit")
-        longHost.windowTitle = "notes.txt"
-        guard let longPlan = decodePlan(longJSON) else {
-            expect(false, "FIXTURE: the decomposed-text plan decodes")
-            return
-        }
-        let longResult = ActionExecutor(host: longHost).run(longPlan)
-        let longObserved = longResult.observationTrace
-            .first { $0.hasPrefix("type_text") }
-        expect((longObserved?.unicodeScalars.count ?? 999) <= 140,
-               "decomposed text is bounded in code points, the unit the "
-                   + "engine's clip actually counts")
+        // A grapheme bound is not a code-point bound: 120 decomposed characters are 240 code points.
+        let decomposed = typeNote(String(repeating: "e\u{0301}", count: 120))?
+            .observationTrace.first { $0.hasPrefix("type_text") }
+        expect((decomposed?.unicodeScalars.count ?? 999) <= 140,
+               "decomposed text is bounded in code points, the unit the engine's clip actually counts")
     }
 
-    /// The driver socket has no credential of its own, so Velora verifies the
-    /// peer's code signature before writing anything. Proving that check
-    /// ACCEPTS the real daemon is not enough — a control that always returns
-    /// true would pass that test and protect nothing. Here the real transport
-    /// is pointed at a socket this process is listening on: the peer is
-    /// Velora itself, which is emphatically not Cua's driver, so the call
-    /// must be refused before a byte goes out.
+    /// The driver socket has no credential of its own, so Velora verifies the peer's code signature before
+    /// writing anything. Accepting the real daemon proves nothing on its own (an always-true check passes
+    /// that), so here the peer is Velora itself, which is not Cua's driver: the call must be refused before a
+    /// byte goes out.
     private static func testCuaSocketRefusesAnImpostor() {
         var peers = [Int32](repeating: -1, count: 2)
         if socketpair(AF_UNIX, SOCK_STREAM, 0, &peers) == 0 {
-            expect(!CuaDriver.peerIsTrusted(
-                fd: peers[0], expectedPID: getpid() + 1),
+            expect(!CuaDriver.peerIsTrusted(fd: peers[0], expectedPID: getpid() + 1),
                    "a peer outside the owned pid is rejected")
             close(peers[0])
             close(peers[1])
-        } else {
-            expect(false, "the owned-pid peer fixture can be created")
-        }
-        // Short by necessity: `sun_path` is 104 bytes, and the per-user temp
-        // directory alone is longer than that.
+        } else { expect(false, "the owned-pid peer fixture can be created") }
         let path = "/tmp/velora-cua-\(UUID().uuidString.prefix(8)).sock"
         defer { try? FileManager.default.removeItem(atPath: path) }
-        try? FileManager.default.removeItem(atPath: path)
-
-        let listener = socket(AF_UNIX, SOCK_STREAM, 0)
-        guard listener >= 0 else {
-            expect(false, "the impostor socket can be created")
-            return
-        }
+        guard let listener = cuaBindSocket(at: path)
+        else { expect(false, "the impostor socket can be bound"); return }
         defer { close(listener) }
-        var address = sockaddr_un()
-        address.sun_family = sa_family_t(AF_UNIX)
-        let bound = withUnsafeMutablePointer(to: &address.sun_path) { pointer in
-            path.withCString { cString -> Bool in
-                let capacity = MemoryLayout.size(ofValue: pointer.pointee)
-                guard strlen(cString) < capacity else { return false }
-                _ = memcpy(pointer, cString, strlen(cString) + 1)
-                return true
-            }
-        }
-        guard bound else {
-            expect(false, "the impostor socket path fits in sockaddr_un")
-            return
-        }
-        let didBind = withUnsafePointer(to: &address) { pointer in
-            pointer.withMemoryRebound(to: sockaddr.self, capacity: 1) { raw in
-                bind(listener, raw, socklen_t(MemoryLayout<sockaddr_un>.size))
-            }
-        }
-        guard didBind == 0, listen(listener, 4) == 0 else {
-            expect(false, "the impostor socket listens")
-            return
-        }
-        // Accept in the background so connect() completes; the impostor never
-        // gets to reply, because nothing should ever be written to it.
+        guard listen(listener, 4) == 0 else { expect(false, "the impostor socket listens"); return }
+        // Accept in the background so connect() completes; the impostor never replies, because nothing
+        // should ever be written to it.
         var acceptedBytes = -1
-        let accepted = DispatchSemaphore(value: 0)
-        DispatchQueue.global().async {
+        let accepted = cuaInBackground {
             let peer = accept(listener, nil, nil)
-            if peer >= 0 {
-                var timeout = timeval(tv_sec: 1, tv_usec: 0)
-                _ = setsockopt(peer, SOL_SOCKET, SO_RCVTIMEO, &timeout,
-                               socklen_t(MemoryLayout<timeval>.size))
-                var buffer = [UInt8](repeating: 0, count: 256)
-                acceptedBytes = read(peer, &buffer, buffer.count)
-                close(peer)
-            }
-            accepted.signal()
+            guard peer >= 0 else { return }
+            var timeout = timeval(tv_sec: 1, tv_usec: 0)
+            _ = setsockopt(peer, SOL_SOCKET, SO_RCVTIMEO, &timeout, socklen_t(MemoryLayout<timeval>.size))
+            var buffer = [UInt8](repeating: 0, count: 256)
+            acceptedBytes = read(peer, &buffer, buffer.count)
+            close(peer)
         }
-
-        let transport = CuaSocketTransport(socketPath: path)
-        let result = transport.call("check_permissions", arguments: [:],
-                                    timeout: 2)
-        if case .failure(.notRunning) = result {
-        } else {
-            expect(false, "an unverified socket peer is refused")
-        }
+        if case .failure(.notRunning) = CuaSocketTransport(socketPath: path)
+            .call("check_permissions", arguments: [:], timeout: 2) {
+        } else { expect(false, "an unverified socket peer is refused") }
         _ = accepted.wait(timeout: .now() + 3)
-        expect(acceptedBytes <= 0,
-               "nothing is written to a peer that failed the signature check")
+        expect(acceptedBytes <= 0, "nothing is written to a peer that failed the signature check")
     }
 
     private static func testCuaProtocolFraming() {
-        let ok = """
-        {"ok":true,"result":{"content":[{"type":"text","text":"x"}],\
-        "structuredContent":{"width":100}}}
-        """
-        if case .success(let payload) = CuaDriver.parseResponse(Data(ok.utf8)) {
-            expect((payload["width"] as? Int) == 100,
-                   "driver responses unwrap to structuredContent")
-        } else {
-            expect(false, "a well-formed ok response parses")
+        func parse(_ json: String) -> Result<[String: Any], CuaDriverError> {
+            CuaDriver.parseResponse(Data(json.utf8))
         }
-        let png = """
-        iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=
-        """.trimmingCharacters(in: .whitespacesAndNewlines)
-        let visual = """
-        {"ok":true,"result":{"content":[
-          {"type":"image","mimeType":"image/png","data":"\(png)"}],
-          "structuredContent":{"pid":500,"window_id":9}}}
-        """
-        if case .success(let payload) = CuaDriver.parseResponse(
-            Data(visual.utf8)) {
+        if case .success(let payload) = parse("""
+            {"ok":true,"result":{"content":[{"type":"text","text":"x"}],"structuredContent":{"width":100}}}
+            """) {
+            expect((payload["width"] as? Int) == 100, "driver responses unwrap to structuredContent")
+        } else { expect(false, "a well-formed ok response parses") }
+        let png = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="
+        let image = "{\"type\":\"image\",\"mimeType\":\"image/png\",\"data\":\"\(png)\"}"
+        func visual(_ images: String) -> String {
+            #"{"ok":true,"result":{"content":["# + images
+                + #"],"structuredContent":{"pid":500,"window_id":9}}}"#
+        }
+        if case .success(let payload) = parse(visual(image)) {
             expect(CuaVisualEvidence.pngData(from: payload) != nil,
                    "one bounded PNG survives the driver trust boundary")
-        } else {
-            expect(false, "one valid screenshot response parses")
-        }
-        let duplicate = visual.replacingOccurrences(
-            of: "]", with: ","
-                + "{\"type\":\"image\",\"mimeType\":\"image/png\","
-                + "\"data\":\"\(png)\"}]", options: [],
-            range: visual.range(of: "]"))
-        if case .failure(.malformedResponse) = CuaDriver.parseResponse(
-            Data(duplicate.utf8)) {
-        } else {
-            expect(false, "ambiguous screenshot responses fail closed")
-        }
-        if case .failure(.daemonError(let message)) = CuaDriver.parseResponse(
-            Data("{\"ok\":false,\"error\":\"no such tool\"}".utf8)) {
+        } else { expect(false, "one valid screenshot response parses") }
+        if case .failure(.malformedResponse) = parse(visual(image + "," + image)) {
+        } else { expect(false, "ambiguous screenshot responses fail closed") }
+        if case .failure(.daemonError(let message)) = parse("{\"ok\":false,\"error\":\"no such tool\"}") {
             expect(message == "no such tool", "daemon errors carry their message")
-        } else {
-            expect(false, "an ok:false response is a daemonError")
-        }
-        if case .failure(.malformedResponse) = CuaDriver.parseResponse(
-            Data("not json".utf8)) {
-        } else {
-            expect(false, "garbage bytes are malformedResponse, never a crash")
-        }
-        // A TOOL error arrives inside a SUCCESSFUL envelope. Reading it as an
-        // empty success is how a wrong argument key hid for a whole round —
-        // every window snapshot looked like "fine, nothing in it".
-        let toolError = """
-        {"ok":true,"result":{"isError":true,\
-        "content":[{"type":"text","text":"Missing required integer field: pid"}]}}
-        """
-        if case .failure(.daemonError(let message)) = CuaDriver.parseResponse(
-            Data(toolError.utf8)) {
+        } else { expect(false, "an ok:false response is a daemonError") }
+        if case .failure(.malformedResponse) = parse("not json") {
+        } else { expect(false, "garbage bytes are malformedResponse, never a crash") }
+        // A tool error arrives inside a successful envelope. Reading it as an empty success hid a wrong
+        // argument key for a whole round: every window snapshot looked like "fine, nothing in it".
+        if case .failure(.daemonError(let message)) = parse("""
+            {"ok":true,"result":{"isError":true,
+             "content":[{"type":"text","text":"Missing required integer field: pid"}]}}
+            """) {
             expect(message.contains("Missing required integer field"),
                    "a tool error is surfaced verbatim, not swallowed")
-        } else {
-            expect(false, "isError inside ok:true is a failure, never an "
-                       + "empty success")
-        }
-        // A REFUSAL arrives the same way, but carries a structured reason —
-        // captured live: press_key against an off-Space window.
-        let refusal = """
-        {"ok":true,"result":{"isError":true,\
-        "content":[{"type":"text","text":"background input refused"}],\
-        "structuredContent":{"code":"off_space_or_ax_unresolved",\
-        "effect":"refused"}}}
-        """
-        if case .failure(.daemonError(let message)) = CuaDriver.parseResponse(
-            Data(refusal.utf8)) {
+        } else { expect(false, "isError inside ok:true is a failure, never an empty success") }
+        // A refusal arrives the same way with a structured reason (captured live: press_key off-Space).
+        if case .failure(.daemonError(let message)) = parse("""
+            {"ok":true,"result":{"isError":true,"content":[{"type":"text","text":"background input refused"}],
+             "structuredContent":{"code":"off_space_or_ax_unresolved","effect":"refused"}}}
+            """) {
             expect(message == "off_space_or_ax_unresolved",
-                   "a refusal reports its CODE — that says what to do next, "
-                       + "the prose does not")
-        } else {
-            expect(false, "a refusal is a failure")
-        }
-        let exactPartial = """
-        {"ok":true,"result":{"isError":true,
-        "content":[{"type":"text","text":"exact window unverified"}],
-        "structuredContent":{
-          "status":"partial",
-          "code":"bring_to_front_exact_window_unverified",
-          "pid":500,"window_id":9,"activated":false,
-          "request_accepted":true,"process_activated":true}}}
-        """
-        if case .success(let payload) = CuaDriver.parseResponse(
-            Data(exactPartial.utf8)) {
+                   "a refusal reports its CODE — that says what to do next, the prose does not")
+        } else { expect(false, "a refusal is a failure") }
+        if case .success(let payload) = parse("""
+            {"ok":true,"result":{"isError":true,"content":[{"type":"text","text":"exact window unverified"}],
+             "structuredContent":{"status":"partial","code":"bring_to_front_exact_window_unverified",
+              "pid":500,"window_id":9,"activated":false,"request_accepted":true,"process_activated":true}}}
+            """) {
             expect(payload["_velora_tool_error"] as? Bool == true,
                    "the exact presentation partial preserves structured proof")
-        } else {
-            expect(false, "the exact presentation partial remains inspectable")
-        }
+        } else { expect(false, "the exact presentation partial remains inspectable") }
 
-        guard let request = CuaDriver.encodeRequest(
-            tool: "click", arguments: ["pid": 7]) else {
-            expect(false, "requests encode")
-            return
-        }
+        guard let request = CuaDriver.encodeRequest(tool: "click", arguments: ["pid": 7])
+        else { expect(false, "requests encode"); return }
         expect(request.last == 0x0A, "requests are newline-terminated")
-        let decoded = (try? JSONSerialization.jsonObject(with: request))
-            as? [String: Any]
-        expect((decoded?["method"] as? String) == "call"
-               && (decoded?["name"] as? String) == "click",
+        let decoded = (try? JSONSerialization.jsonObject(with: request)) as? [String: Any]
+        expect((decoded?["method"] as? String) == "call" && (decoded?["name"] as? String) == "click",
                "requests use the daemon's {method:call,name,args} shape")
-        // The key is `args`. Verified live against driver 0.21.0:
-        // `arguments`, `input` and `params` are all silently ignored, and
+        // Verified live against driver 0.21.0: `arguments`, `input` and `params` are silently ignored, and
         // the tool then fails for missing required fields.
         expect((decoded?["args"] as? [String: Any])?["pid"] as? Int == 7,
-               "tool parameters travel under `args` — the one key the daemon "
-                   + "actually reads")
+               "tool parameters travel under `args` — the one key the daemon actually reads")
     }
 
     private static func testCuaWindowActivation() {
         let activation: [String: Any] = [
-            "status": "activated",
-            "code": "bring_to_front_exact_window_verified",
-            "activated": true,
-            "request_accepted": true,
-            "process_activated": true,
-            "pid": 500,
-            "window_id": 9,
+            "status": "activated", "code": "bring_to_front_exact_window_verified", "activated": true,
+            "request_accepted": true, "process_activated": true, "pid": 500, "window_id": 9,
             "exact_window_effect": [
-                "verified": true,
-                "focused": true,
-                "frontmost_ordinary": true,
-                "target_visible_ordinary": true,
+                "verified": true, "focused": true, "frontmost_ordinary": true, "target_visible_ordinary": true,
             ],
             "observed": [
-                "frontmost_pid": 500,
-                "workspace_frontmost_pid": 500,
-                "front_process_matches_target": true,
-                "focused_window_id": 9,
-                "frontmost_ordinary_window_id": 9,
+                "frontmost_pid": 500, "workspace_frontmost_pid": 500, "front_process_matches_target": true,
+                "focused_window_id": 9, "frontmost_ordinary_window_id": 9,
             ],
         ]
-        expect(CuaWindowActivation.matches(
-            activation, pid: 500, windowID: 9),
-            "an exact Cua activation proves the requested PID and window")
-        expect(!CuaWindowActivation.matches(
-            activation, pid: 500, windowID: 10),
-            "an activation for another window cannot open an Action target")
+        expect(CuaWindowActivation.matches(activation, pid: 500, windowID: 9),
+               "an exact Cua activation proves the requested PID and window")
+        expect(!CuaWindowActivation.matches(activation, pid: 500, windowID: 10),
+               "an activation for another window cannot open an Action target")
     }
 
     private static func testCuaWindowPick() {
-        func window(_ pid: Int, _ id: Int, layer: Int = 0, z: Int?,
-                    width: Double, height: Double,
-                    title: String? = nil) -> [String: Any] {
+        func window(_ pid: Int, _ id: Int, layer: Int = 0, z: Int?, width: Double = 900, height: Double = 700,
+                    title: String? = nil, current: Bool? = nil) -> [String: Any] {
             var raw: [String: Any] = [
-                "pid": pid, "window_id": id, "layer": layer,
-                "z_index": z ?? NSNull(),
+                "pid": pid, "window_id": id, "layer": layer, "z_index": z ?? NSNull(),
                 "bounds": ["width": width, "height": height],
             ]
             if let title { raw["title"] = title }
+            if let current {
+                raw["on_current_space"] = current
+                raw["is_on_screen"] = current
+            }
             return raw
         }
         let windows = [
             // Bigger, but further back: size is not what "the window" means.
             window(9, 1, z: 100, width: 1400, height: 900, title: "Back"),
             window(9, 2, z: 400, width: 700, height: 500, title: "Front"),
-            // The shapes observed live on TextEdit: full-width 30px menu-bar
-            // strips and a 64px save-panel accessory view. Both pass any
-            // area-only filter, and both sit ABOVE the document in z-order.
+            // Shapes observed live on TextEdit: full-width 30px menu-bar strips and a 64px save-panel
+            // accessory view pass any area-only filter, and both sit ABOVE the document in z-order.
             window(9, 3, z: 900, width: 3360, height: 30),
-            window(9, 6, z: 950, width: 724, height: 64,
-                   title: "Save Panel Accessory View"),
+            window(9, 6, z: 950, width: 724, height: 64, title: "Save Panel Accessory View"),
             window(8, 4, z: 999, width: 2000, height: 2000),
             window(9, 5, layer: 3, z: 999, width: 2000, height: 2000),
         ]
-        let pick = CuaWindowPick.choose(
-            windows, pid: 9, command: "type into Front")
+        let pick = CuaWindowPick.choose(windows, pid: 9, command: "type into Front")
         expect(pick?.id == 2 && pick?.title == "Front",
                "the immutable command selects one specifically named window")
-        expect(CuaWindowPick.choose(windows, pid: 9, command: "type hello") == nil,
-               "multiple unmatched windows refuse instead of guessing by z-order")
-        expect(CuaWindowPick.choose(
-            windows, pid: 9, command: "type Front into Notes") == nil,
-               "typed content cannot accidentally name a sibling window")
-        expect(CuaWindowPick.choose(
-            windows, pid: 9, command: "type into Missing.txt") == nil,
-               "a hallucinated window title grants no target")
-        let sharedWord = [
-            window(9, 11, z: 1, width: 900, height: 700,
-                   title: "Target Project.txt"),
-            window(9, 12, z: 2, width: 900, height: 700,
-                   title: "Target Archive.txt"),
-        ]
-        expect(CuaWindowPick.choose(
-            sharedWord, pid: 9, command: "edit Target") == nil,
-               "one shared title word is not a specific window phrase")
-        let hiddenOnly = CuaWindowPick.choose(
-            [window(9, 1, z: 5, width: 900, height: 700, title: "Doc")], pid: 9)
-        expect(hiddenOnly?.id == 1, "an off-screen window is still drivable")
-        expect(CuaWindowPick.choose(windows, pid: 77) == nil,
-               "no window for the pid means no pick")
-        let stripsOnly = CuaWindowPick.choose(
-            [window(9, 3, z: 9, width: 3360, height: 30),
-             window(9, 6, z: 10, width: 724, height: 64, title: "Accessory")],
-            pid: 9)
-        expect(stripsOnly == nil,
-               "with only chrome-sized windows the pick refuses, never guesses")
-        // A named document can be distinguished from an untitled overlay.
-        let overlay = CuaWindowPick.choose(
-            [window(9, 1, z: 10, width: 900, height: 700, title: "Doc"),
-             window(9, 2, z: 800, width: 900, height: 700)], pid: 9,
-            command: "edit Doc")
-        expect(overlay?.id == 1,
-               "an exact command title selects the document, not its overlay")
-        let uniqueUnknown = CuaWindowPick.choose(
-            [window(9, 7, z: nil, width: 900, height: 700, title: "Only")],
-            pid: 9)
-        expect(uniqueUnknown?.id == 7,
-               "one titled candidate does not need reported Space ownership")
-        let ambiguousUnknown = CuaWindowPick.choose(
-            [window(9, 7, z: nil, width: 900, height: 700, title: "First"),
-             window(9, 8, z: 8, width: 900, height: 700, title: "Second")],
-            pid: 9, command: "edit neither")
-        expect(ambiguousUnknown == nil,
-               "multiple unnamed candidates refuse regardless of z-order")
-        var current = window(
-            9, 21, z: 1, width: 900, height: 700, title: "Current")
-        current["on_current_space"] = true
-        current["is_on_screen"] = true
-        var offSpace = window(
-            9, 22, z: 2, width: 900, height: 700, title: "Elsewhere")
-        offSpace["on_current_space"] = false
-        offSpace["is_on_screen"] = false
-        expect(CuaWindowPick.choose([current, offSpace], pid: 9)?.id == 21,
-               "one current-Space sibling is the unambiguous default")
-        var realOffSpace = window(
-            9, 23, z: 3, width: 900, height: 700, title: "Real document")
-        realOffSpace["on_current_space"] = false
-        realOffSpace["is_on_screen"] = false
-        var placeholder = window(
-            9, 24, z: 4, width: 500, height: 500)
+        var placeholder = window(9, 24, z: 4, width: 500, height: 500)
         placeholder["is_on_screen"] = false
         placeholder["on_current_space"] = NSNull()
         placeholder["current_space_id"] = NSNull()
         placeholder["space_ids"] = NSNull()
-        expect(CuaWindowPick.choose(
-            [realOffSpace, placeholder], pid: 9)?.id == 23,
-            "an unknown-Space placeholder cannot hide one grounded window")
-        var front = window(
-            9, 31, z: 20, width: 900, height: 700, title: "Front")
-        front["on_current_space"] = true
-        front["is_on_screen"] = true
-        var back = window(
-            9, 32, z: 10, width: 900, height: 700, title: "Back")
-        back["on_current_space"] = true
-        back["is_on_screen"] = true
-        expect(CuaWindowPick.choose([back, front], pid: 9)?.id == 31,
-               "one highest current-Space on-screen window is the default")
-        var missingZ = window(
-            9, 33, z: nil, width: 900, height: 700, title: "Unknown")
-        missingZ["on_current_space"] = true
-        missingZ["is_on_screen"] = true
-        expect(CuaWindowPick.choose([front, missingZ], pid: 9) == nil,
-               "missing z-order keeps current-Space siblings ambiguous")
+        let front = window(9, 31, z: 20, title: "Front", current: true)
+        let back = window(9, 32, z: 10, title: "Back", current: true)
         var tiedFront = front
         tiedFront["window_id"] = 34
-        expect(CuaWindowPick.choose([front, tiedFront], pid: 9) == nil,
-               "tied current-Space z-order refuses instead of guessing")
-        var otherSpace = back
-        otherSpace["on_current_space"] = false
-        otherSpace["is_on_screen"] = false
-        expect(CuaWindowPick.choose([offSpace, otherSpace], pid: 9) == nil,
-               "off-Space siblings cannot become the default")
-        let tied = CuaWindowPick.choose(
-            [window(9, 7, z: 8, width: 900, height: 700, title: "Probe.txt"),
-             window(9, 8, z: 8, width: 900, height: 700, title: "Probe.txt")],
-            pid: 9, command: "edit Probe.txt")
-        expect(tied == nil,
-               "identical matching titles refuse as ambiguous")
+        let offSpace = window(9, 22, z: 2, title: "Elsewhere", current: false)
+        let picks: [(String, [[String: Any]], Int, String, Int?)] = [
+            ("multiple unmatched windows refuse instead of guessing by z-order", windows, 9, "type hello", nil),
+            ("typed content cannot accidentally name a sibling window", windows, 9, "type Front into Notes",
+             nil),
+            ("a hallucinated window title grants no target", windows, 9, "type into Missing.txt", nil),
+            ("one shared title word is not a specific window phrase",
+             [window(9, 11, z: 1, title: "Target Project.txt"),
+              window(9, 12, z: 2, title: "Target Archive.txt")], 9, "edit Target", nil),
+            ("an off-screen window is still drivable", [window(9, 1, z: 5, title: "Doc")], 9, "", 1),
+            ("no window for the pid means no pick", windows, 77, "", nil),
+            ("with only chrome-sized windows the pick refuses, never guesses",
+             [window(9, 3, z: 9, width: 3360, height: 30),
+              window(9, 6, z: 10, width: 724, height: 64, title: "Accessory")], 9, "", nil),
+            ("an exact command title selects the document, not its untitled overlay",
+             [window(9, 1, z: 10, title: "Doc"), window(9, 2, z: 800)], 9, "edit Doc", 1),
+            ("one titled candidate does not need reported Space ownership",
+             [window(9, 7, z: nil, title: "Only")], 9, "", 7),
+            ("multiple unnamed candidates refuse regardless of z-order",
+             [window(9, 7, z: nil, title: "First"), window(9, 8, z: 8, title: "Second")], 9, "edit neither",
+             nil),
+            ("one current-Space sibling is the unambiguous default",
+             [window(9, 21, z: 1, title: "Current", current: true), offSpace], 9, "", 21),
+            ("an unknown-Space placeholder cannot hide one grounded window",
+             [window(9, 23, z: 3, title: "Real document", current: false), placeholder], 9, "", 23),
+            ("one highest current-Space on-screen window is the default", [back, front], 9, "", 31),
+            ("missing z-order keeps current-Space siblings ambiguous",
+             [front, window(9, 33, z: nil, title: "Unknown", current: true)], 9, "", nil),
+            ("tied current-Space z-order refuses instead of guessing", [front, tiedFront], 9, "", nil),
+            ("off-Space siblings cannot become the default",
+             [offSpace, window(9, 32, z: 10, title: "Back", current: false)], 9, "", nil),
+            ("identical matching titles refuse as ambiguous",
+             [window(9, 7, z: 8, title: "Probe.txt"), window(9, 8, z: 8, title: "Probe.txt")], 9,
+             "edit Probe.txt", nil),
+        ]
+        for (label, list, pid, command, id) in picks {
+            expectEqual(CuaWindowPick.choose(list, pid: pid, command: command)?.id, id, label)
+        }
     }
 
     private static func testActionResultHandoff() {
-        let exact = ActionResultHandoff.Observation(
-            pid: 500, bundleID: "com.apple.Notes", windowID: 9)
-        let sibling = ActionResultHandoff.Observation(
-            pid: 500, bundleID: "com.apple.Notes", windowID: 10)
+        let exact = ActionResultHandoff.Observation(pid: 500, bundleID: "com.apple.Notes", windowID: 9)
+        let sibling = ActionResultHandoff.Observation(pid: 500, bundleID: "com.apple.Notes", windowID: 10)
+        // Leaves `processIsCurrent` at its production default; only the restart case below overrides it.
+        func handoff(
+            activate: () -> Bool, observe: () -> ActionResultHandoff.Observation?,
+            input: () -> UInt64 = { 1 }, sleep: (Int) -> Void = { _ in }
+        ) -> Bool {
+            ActionResultHandoff.open(
+                pid: 500, bundleID: "com.apple.Notes", windowID: 9, generation: 1,
+                activateStrict: activate, observe: observe, inputGeneration: input, sleep: sleep)
+        }
 
-        var observationCount = 0
-        var sleepCount = 0
-        let reopened = ActionResultHandoff.open(
-            pid: 500, bundleID: "com.apple.Notes", windowID: 9,
-            generation: 1,
-            activateStrict: { false },
-            observe: {
-                observationCount += 1
-                return observationCount < 3 ? nil : exact
-            },
-            inputGeneration: { 1 },
-            sleep: { _ in sleepCount += 1 })
-        expect(!reopened && sleepCount == 0,
-               "a strict miss never reopens an ambiguous sibling process")
-
-        let refusedSibling = ActionResultHandoff.open(
-            pid: 500, bundleID: "com.apple.Notes", windowID: 9,
-            generation: 1,
-            activateStrict: { false },
-            observe: { sibling },
-            inputGeneration: { 1 },
-            sleep: { _ in })
-        expect(!refusedSibling,
+        var observations = 0
+        var sleeps = 0
+        let reopened = handoff(activate: { false }, observe: {
+            observations += 1
+            return observations < 3 ? nil : exact
+        }, sleep: { _ in sleeps += 1 })
+        expect(!reopened && sleeps == 0, "a strict miss never reopens an ambiguous sibling process")
+        expect(!handoff(activate: { false }, observe: { sibling }),
                "a reopen that exposes a sibling window refuses")
 
         var generation: UInt64 = 1
-        var inputAbortReads = 0
-        let interrupted = ActionResultHandoff.open(
-            pid: 500, bundleID: "com.apple.Notes", windowID: 9,
-            generation: 1,
-            activateStrict: {
-                generation &+= 1
-                return false
-            },
-            observe: {
-                inputAbortReads += 1
-                return nil
-            },
-            inputGeneration: { generation },
-            sleep: { _ in })
-        expect(!interrupted && inputAbortReads == 0,
-               "new user input aborts after strict activation")
+        var abortReads = 0
+        let interrupted = handoff(activate: { generation &+= 1; return false },
+                               observe: { abortReads += 1; return nil }, input: { generation })
+        expect(!interrupted && abortReads == 0, "new user input aborts after strict activation")
 
         var strictCalls = 0
-        let localExact = ActionResultHandoff.open(
-            pid: 500, bundleID: "com.apple.Notes", windowID: 9,
-            generation: 1,
-            activateStrict: {
-                strictCalls += 1
-                return false
-            },
-            observe: { exact },
-            inputGeneration: { 1 },
-            sleep: { _ in })
-        expect(localExact && strictCalls == 1,
-               "local exact visibility succeeds after a partial Cua reply")
+        let localExact = handoff(activate: { strictCalls += 1; return false }, observe: { exact })
+        expect(localExact && strictCalls == 1, "local exact visibility succeeds after a partial Cua reply")
 
         var staleStrictCalls = 0
-        let preDispatch = ActionResultHandoff.open(
-            pid: 500, bundleID: "com.apple.Notes", windowID: 9,
-            generation: 1,
-            activateStrict: {
-                staleStrictCalls += 1
-                return false
-            },
-            observe: { exact },
-            inputGeneration: { 2 },
-            sleep: { _ in })
+        let preDispatch = handoff(
+            activate: { staleStrictCalls += 1; return false }, observe: { exact }, input: { 2 })
         expect(!preDispatch && staleStrictCalls == 0,
                "input after the card click aborts before queued activation")
 
-        var strictRefusalReads = 0
-        let strictRefused = ActionResultHandoff.open(
-            pid: 500, bundleID: "com.apple.Notes", windowID: 9,
-            generation: 1,
-            activateStrict: { false },
-            observe: {
-                strictRefusalReads += 1
-                return nil
-            },
-            inputGeneration: { 1 },
-            sleep: { _ in })
-        expect(!strictRefused && strictRefusalReads == 1,
-               "an unvalidated strict activation is never accepted")
+        var refusalReads = 0
+        let strictRefused = handoff(activate: { false }, observe: { refusalReads += 1; return nil })
+        expect(!strictRefused && refusalReads == 1, "an unvalidated strict activation is never accepted")
 
         var timeoutReads = 0
         var timeoutSleeps = 0
-        let timedOut = ActionResultHandoff.open(
-            pid: 500, bundleID: "com.apple.Notes", windowID: 9,
-            generation: 1,
-            activateStrict: { true },
-            observe: {
-                timeoutReads += 1
-                return nil
-            },
-            inputGeneration: { 1 },
-            sleep: { _ in timeoutSleeps += 1 })
-        expect(!timedOut
-               && timeoutReads == ActionResultHandoff.maximumPolls + 1
+        let timedOut = handoff(activate: { true }, observe: { timeoutReads += 1; return nil },
+                            sleep: { _ in timeoutSleeps += 1 })
+        expect(!timedOut && timeoutReads == ActionResultHandoff.maximumPolls + 1
                && timeoutSleeps == ActionResultHandoff.maximumPolls - 1,
                "the exact-window poll stops at its fixed bound")
 
         var pollGeneration: UInt64 = 1
-        let changedDuringPoll = ActionResultHandoff.open(
-            pid: 500, bundleID: "com.apple.Notes", windowID: 9,
-            generation: 1,
-            activateStrict: { true },
-            observe: { nil },
-            inputGeneration: { pollGeneration },
-            sleep: { _ in pollGeneration &+= 1 })
-        expect(!changedDuringPoll,
+        expect(!handoff(activate: { true }, observe: { nil }, input: { pollGeneration },
+                     sleep: { _ in pollGeneration &+= 1 }),
                "input during exact-window polling aborts the handoff")
-
         var finalGeneration: UInt64 = 1
-        let changedAtExact = ActionResultHandoff.open(
-            pid: 500, bundleID: "com.apple.Notes", windowID: 9,
-            generation: 1,
-            activateStrict: { true },
-            observe: {
-                finalGeneration &+= 1
-                return exact
-            },
-            inputGeneration: { finalGeneration },
-            sleep: { _ in })
-        expect(!changedAtExact,
-               "input during the final exact read prevents success")
-
+        expect(!handoff(activate: { true }, observe: { finalGeneration &+= 1; return exact },
+                        input: { finalGeneration }), "input during the final exact read prevents success")
         var processCurrent = true
-        let recycledAtExact = ActionResultHandoff.open(
-            pid: 500, bundleID: "com.apple.Notes", windowID: 9,
-            generation: 1,
-            processIsCurrent: { processCurrent },
-            activateStrict: {
-                processCurrent = false
-                return true
-            },
-            observe: { exact },
-            inputGeneration: { 1 },
-            sleep: { _ in })
-        expect(!recycledAtExact,
+        expect(!ActionResultHandoff.open(
+                pid: 500, bundleID: "com.apple.Notes", windowID: 9, generation: 1,
+                processIsCurrent: { processCurrent }, activateStrict: { processCurrent = false; return true },
+                observe: { exact }, inputGeneration: { 1 }, sleep: { _ in }),
                "a restarted target cannot satisfy the completion-card handoff")
     }
 
     private static func testCuaSnapshotParsing() {
         // The real driver's reply shape, captured live from TextEdit.
-        let payload: [String: Any] = [
-            "snapshot_id": "s00000004",
-            "degraded": false,
-            "elements_complete": false,
+        let snapshot = CuaSnapshot.parse([
+            "snapshot_id": "s00000004", "degraded": false, "elements_complete": false,
             "element_count": 2, "total_element_count": 2,
             "elements": [
-                ["element_index": 0, "role": "AXWindow", "label": "bgtype.txt",
-                 "element_token": "s00000004:0"],
-                ["element_index": 1, "role": "AXTextArea", "label": "seed line",
-                 "value": "seed line", "parent_index": 0,
-                 "element_token": "s00000004:1", "depth": 3,
-                 "frame": ["x": 10.0, "y": 20.0, "w": 300.0, "h": 40.0],
-                 "enabled": true, "selected": true],
-                ["element_index": 2, "role": "AXButton", "enabled": true,
-                 "parent_index": 0, "element_token": "s00000004:2",
-                 "in_web_content": true],
+                ["element_index": 0, "role": "AXWindow", "label": "bgtype.txt", "element_token": "s00000004:0"],
+                ["element_index": 1, "role": "AXTextArea", "label": "seed line", "value": "seed line",
+                 "parent_index": 0, "element_token": "s00000004:1", "depth": 3,
+                 "frame": ["x": 10.0, "y": 20.0, "w": 300.0, "h": 40.0], "enabled": true, "selected": true],
+                ["element_index": 2, "role": "AXButton", "enabled": true, "parent_index": 0,
+                 "element_token": "s00000004:2", "in_web_content": true],
             ],
-        ]
-        let snapshot = CuaSnapshot.parse(payload)
-        expect(snapshot.id == "s00000004" && !snapshot.degraded
-               && snapshot.elements.count == 3,
+        ])
+        expect(snapshot.id == "s00000004" && !snapshot.degraded && snapshot.elements.count == 3,
                "snapshots parse id, degraded, and elements")
         expect(snapshot.elements[1].depth == 3
-               && snapshot.elements[1].frame == CGRect(
-                    x: 10, y: 20, width: 300, height: 40)
-               && snapshot.elements[1].selected
-               && snapshot.elements[2].inWebContent,
+               && snapshot.elements[1].frame == CGRect(x: 10, y: 20, width: 300, height: 40)
+               && snapshot.elements[1].selected && snapshot.elements[2].inWebContent,
                "Cua structured identity and state fields survive parsing")
-        expect(!snapshot.hasEditableTextElement,
-               "a partial tree cannot prove a unique text target")
+        expect(!snapshot.hasEditableTextElement, "a partial tree cannot prove a unique text target")
         let degraded = CuaSnapshot.parse([
-            "degraded": true, "degraded_reason": "ax_window_unresolved",
-            "elements": [],
+            "degraded": true, "degraded_reason": "ax_window_unresolved", "elements": [],
         ])
-        expect(degraded.degraded
-               && degraded.degradedReason == "ax_window_unresolved"
+        expect(degraded.degraded && degraded.degradedReason == "ax_window_unresolved"
                && !degraded.hasEditableTextElement,
                "a degraded snapshot retains its exact reason and no capability")
-        // A tool-level refusal is not a healthy empty window.
-        let refused = CuaSnapshot.parse([
-            "status": "refused",
-            "refusal": ["code": "window_id_not_found"],
-        ])
-        expect(refused.degraded,
+        expect(CuaSnapshot.parse(["status": "refused", "refusal": ["code": "window_id_not_found"]]).degraded,
                "a refused snapshot reads as degraded, never as an empty window")
-        // A truncated walk can MANUFACTURE uniqueness: one of two text areas
-        // cut off looks unambiguous. Selection refuses on an incomplete tree.
+        // A truncated walk can MANUFACTURE uniqueness: one of two text areas cut off looks unambiguous.
         let truncated = CuaSnapshot.parse([
-            "elements_complete": false,
-            "element_count": 1, "total_element_count": 900,
-            "elements": [["element_index": 0, "role": "AXTextArea",
-                          "element_token": "s:0"]],
+            "elements_complete": false, "element_count": 1, "total_element_count": 900,
+            "elements": [["element_index": 0, "role": "AXTextArea", "element_token": "s:0"]],
         ])
         expect(!truncated.complete && truncated.primaryTextElement == nil,
                "a truncated tree can manufacture uniqueness — refuse it")
-        // Matching counts do not prove that the driver walked the whole AX
-        // tree. Only its explicit completeness flag can grant that authority.
+        // Matching counts do not prove the driver walked the whole AX tree; only its explicit flag can.
         let wholeTree = CuaSnapshot.parse([
-            "elements_complete": false,
-            "element_count": 2, "total_element_count": 2,
+            "elements_complete": false, "element_count": 2, "total_element_count": 2,
             "elements": [
                 ["element_index": 0, "role": "AXWindow", "element_token": "s:0"],
-                ["element_index": 1, "role": "AXTextArea", "value": "",
-                 "parent_index": 0, "element_token": "s:1",
-                 "enabled": true],
+                ["element_index": 1, "role": "AXTextArea", "value": "", "parent_index": 0,
+                 "element_token": "s:1", "enabled": true],
             ],
         ])
         expect(!wholeTree.complete && wholeTree.primaryTextElement == nil,
                "matching Cua counts do not prove a complete projection")
-
-        // The driver reports several different count fields; only the nodes
-        // actually parsed can be vouched for. A reply that CLAIMS a full
-        // count but ships fewer elements is truncated.
         let overclaimed = CuaSnapshot.parse([
             "element_count": 9, "total_element_count": 9,
-            "elements": [["element_index": 0, "role": "AXTextArea",
-                          "element_token": "s:0"]],
+            "elements": [["element_index": 0, "role": "AXTextArea", "element_token": "s:0"]],
         ])
-        expect(!overclaimed.complete,
-               "a reported count never outvotes the elements actually parsed")
-        // A malformed reply — or a same-user process squatting the socket —
-        // must be refused, never crash the app (review finding: building a
-        // uniquing dictionary from duplicate indices traps).
+        expect(!overclaimed.complete, "a reported count never outvotes the elements actually parsed")
+        // A malformed reply, or a same-user process squatting the socket, must be refused, never crash the
+        // app (review finding: a uniquing dictionary built from duplicate indices traps).
         let duplicated = CuaSnapshot.parse([
             "element_count": 3, "total_element_count": 3,
             "elements": [
                 ["element_index": 0, "role": "AXWindow", "element_token": "s:0"],
-                ["element_index": 1, "role": "AXWebArea", "parent_index": 0,
-                 "element_token": "s:1"],
-                ["element_index": 1, "role": "AXTextArea", "parent_index": 1,
-                 "element_token": "s:1b"],
+                ["element_index": 1, "role": "AXWebArea", "parent_index": 0, "element_token": "s:1"],
+                ["element_index": 1, "role": "AXTextArea", "parent_index": 1, "element_token": "s:1b"],
             ],
         ])
-        expect(duplicated.elements.count == 3,
-               "duplicate element indices parse without trapping")
+        expect(duplicated.elements.count == 3, "duplicate element indices parse without trapping")
         _ = duplicated.primaryTextElement
         expect(true, "selection over a duplicated tree completes safely")
         let flagOnly = CuaSnapshot.parse([
             "elements_complete": true,
-            "elements": [["element_index": 0, "role": "AXTextArea",
-                          "element_token": "s:0"]],
+            "elements": [["element_index": 0, "role": "AXTextArea", "element_token": "s:0"]],
         ])
-        expect(flagOnly.complete,
-               "a driver that does set the flag is still believed")
+        expect(flagOnly.complete, "a driver that does set the flag is still believed")
         let malformedFlag = CuaSnapshot.parse([
             "elements_complete": true,
             "elements": [
-                ["element_index": 0, "role": "AXWindow",
-                 "element_token": "s:0"],
+                ["element_index": 0, "role": "AXWindow", "element_token": "s:0"],
                 ["element_index": 1, "element_token": "s:1"],
             ],
         ])
-        expect(!malformedFlag.complete,
-               "a complete flag cannot hide a malformed tree element")
-        expect(!duplicated.complete,
-               "duplicate indices make the entire Cua tree incomplete")
+        expect(!malformedFlag.complete, "a complete flag cannot hide a malformed tree element")
+        expect(!duplicated.complete, "duplicate indices make the entire Cua tree incomplete")
 
-        func text(_ index: Int, _ role: String, value: String? = nil,
-                  parent: Int? = nil) -> CuaElement {
-            CuaElement(index: index, token: "s:\(index)", role: role,
-                       label: nil, value: value, parentIndex: parent,
-                       enabled: true)
+        func element(_ index: Int, _ role: String, label: String? = nil, value: String? = nil,
+                     parent: Int? = nil) -> CuaElement {
+            CuaElement(index: index, token: "s:\(index)", role: role, label: label, value: value,
+                       parentIndex: parent, enabled: true)
         }
-        let noteWindow = CuaSnapshot(id: "s", degraded: false,
-                                     degradedReason: nil, refused: false,
-                                     complete: true,
-                                     elements: [
-            text(0, "AXTextArea", value: "body"),
-            text(1, "AXSearchField"),
-        ])
-        expect(noteWindow.primaryTextElement?.index == 0,
+        func tree(_ elements: [CuaElement]) -> CuaSnapshot {
+            CuaSnapshot(id: "s", degraded: false, degradedReason: nil, refused: false, complete: true,
+                        elements: elements)
+        }
+        expect(tree([element(0, "AXTextArea", value: "body"), element(1, "AXSearchField")])
+                .primaryTextElement?.index == 0,
                "the document body outranks a toolbar search field")
-        let twoBodies = CuaSnapshot(id: "s", degraded: false,
-                                    degradedReason: nil, refused: false,
-                                    complete: true,
-                                    elements: [
-            text(0, "AXTextArea"), text(1, "AXTextArea"),
-        ])
-        expect(twoBodies.primaryTextElement == nil,
+        expect(tree([element(0, "AXTextArea"), element(1, "AXTextArea")]).primaryTextElement == nil,
                "two equal text bodies are ambiguous — refuse, never guess")
-        // Web content echo-confirms AX writes without the DOM seeing them —
-        // the driver refuses to trust readback there, and so must Velora.
-        let webView = CuaSnapshot(id: "s", degraded: false,
-                                  degradedReason: nil, refused: false,
-                                  complete: true,
-                                  elements: [
-            text(0, "AXGroup"),
-            text(1, "AXWebArea", parent: 0),
-            text(2, "AXTextArea", value: "", parent: 1),
-        ])
-        expect(webView.primaryTextElement == nil,
+        // Web content echo-confirms AX writes the DOM never sees; the driver distrusts readback there, as must
+        // Velora.
+        expect(tree([element(0, "AXGroup"), element(1, "AXWebArea", parent: 0),
+                     element(2, "AXTextArea", value: "", parent: 1)]).primaryTextElement == nil,
                "a text element under an AXWebArea is never a background target")
-
-        // The driver folds a text area's VALUE into its label; anything the
-        // plan itself typed must never come back as an app-authored label.
-        let folded = CuaElement(index: 0, token: "s:0", role: "AXTextArea",
-                                label: "typed by the plan",
-                                value: "typed by the plan",
-                                parentIndex: nil, enabled: true)
-        expect(folded.authoredLabel == nil,
+        // The driver folds a text area's value into its label; text the plan typed must never come back as an
+        // app-authored label.
+        expect(element(0, "AXTextArea", label: "typed by the plan", value: "typed by the plan").authoredLabel
+               == nil,
                "a label identical to the value is not an authored label")
-        let authored = CuaElement(index: 0, token: "s:0", role: "AXTextField",
-                                  label: "Message Himesh", value: "draft",
-                                  parentIndex: nil, enabled: true)
-        expect(authored.authoredLabel == "Message Himesh",
+        expect(element(0, "AXTextField", label: "Message Himesh", value: "draft").authoredLabel
+               == "Message Himesh",
                "a label distinct from the value is app-authored")
     }
 
     private static func testBackgroundActionGate() {
-        func route(_ bundleID: String, target: String = "Notes",
-                   front: String? = "Ghostty",
-                   frontBundle: String? = "com.mitchellh.ghostty",
-                   enabled: Bool = true) -> Bool {
+        func route(_ bundleID: String, target: String = "Notes", front: String? = "Ghostty",
+                   frontBundle: String? = "com.mitchellh.ghostty", enabled: Bool = true) -> Bool {
             BackgroundActionGate.shouldRoute(
-                enabled: enabled,
-                targetName: target, targetBundleID: bundleID,
+                enabled: enabled, targetName: target, targetBundleID: bundleID,
                 frontmostName: front, frontmostBundleID: frontBundle)
         }
-        expect(route("com.apple.notes"),
-               "a native app that is not frontmost routes to the background")
-        expect(!route("com.apple.notes", enabled: false),
-               "the setting turns routing off")
+        expect(route("com.apple.notes"), "a native app that is not frontmost routes to the background")
+        expect(!route("com.apple.notes", enabled: false), "the setting turns routing off")
         expect(route("com.tinyspeck.slackmacgap", target: "Slack"),
                "a non-sending draft does not need an app-specific route rule")
-        expect(!route("com.google.chrome"),
-               "browsers refuse this native background path")
-        expect(!route("com.apple.notes", target: "Notes", front: "Notes",
-                      frontBundle: "com.apple.notes"),
+        expect(!route("com.google.chrome"), "browsers refuse this native background path")
+        expect(!route("com.apple.notes", target: "Notes", front: "Notes", frontBundle: "com.apple.notes"),
                "acting on the app the user is in stays foreground")
-        // Bundle identity is the guard; display names disagree across
-        // AppKit/driver often enough that name matching alone fails open.
-        expect(!route("com.microsoft.vscode", target: "Visual Studio Code",
-                      front: "Code", frontBundle: "com.microsoft.VSCode"),
+        // Bundle identity is the guard: AppKit and the driver disagree on display names often enough that
+        // name matching alone fails open.
+        expect(!route("com.microsoft.vscode", target: "Visual Studio Code", front: "Code",
+                      frontBundle: "com.microsoft.VSCode"),
                "the same app under two display names is caught by bundle id")
-        // Fail closed: an unreadable frontmost app is not permission to drive
-        // something else "in the background" of it.
+        // An unreadable frontmost app is no permission to drive something "in the background" of it.
         expect(!route("com.apple.notes", front: nil, frontBundle: nil),
                "an unreadable frontmost app blocks routing")
 
@@ -4956,227 +4134,160 @@ extension Selftest {
         system.frontmost = ("Ghostty", "com.mitchellh.ghostty")
         system.appsByName["Slack"] = ("Slack", "com.tinyspeck.slackmacgap")
         let starter = FakeDaemonStarter()
-        let host = makeRoutedHost(
-            system: system, transport: FakeCuaTransport(), starter: starter,
-            localApps: ["Slack": "com.tinyspeck.slackmacgap"])
-        host.beginActionInputSession(command:
-            "Can you open Slack and draft a message to Hemesh saying that the new build is live")
+        let host = makeRoutedHost(system: system, transport: FakeCuaTransport(), starter: starter,
+                                  localApps: ["Slack": "com.tinyspeck.slackmacgap"])
+        host.beginActionInputSession(
+            command: "Can you open Slack and draft a message to Hemesh saying that the new build is live")
         expect(host.openApp(named: "Slack") == "Slack"
-               && system.frontmost?.bundleID == "com.tinyspeck.slackmacgap"
-               && !host.isDrivingInBackground && starter.starts == 0,
+               && system.frontmost?.bundleID == "com.tinyspeck.slackmacgap" && !host.isDrivingInBackground
+               && starter.starts == 0,
                "an explicit open-and-draft brings Slack forward before recipient navigation")
         host.endActionInputSession()
         expect(system.frontmost?.bundleID == "com.tinyspeck.slackmacgap",
                "ending a refused draft does not hide the explicitly opened app")
 
+        let unverified = PlannedTurn.failure(
+            reason: "target verifier: evidence element is absent", code: "plan_invalid")
         let planner = FakeTurnPlanner(turns: [
-            .turn(sends: false, goal: "draft", steps: jsonSteps("""
-            [{"do":"open_app","app":"Slack"}]
-            """), done: false),
-            .failure(reason: "target verifier: evidence element is absent", code: "plan_invalid"),
-            .failure(reason: "target verifier: evidence element is absent", code: "plan_invalid"),
+            .turn(sends: false, goal: "draft", steps: jsonSteps(#"[{"do":"open_app","app":"Slack"}]"#),
+                  done: false),
+            unverified, unverified,
         ])
-        let result = ActionLoopRunner(
-            host: system, planner: planner, execute: true, allowSend: false
-        ).run(transcript: "Open Slack and draft a message to Hemesh", context: loopContext())
+        let result = ActionLoopRunner(host: system, planner: planner, execute: true, allowSend: false)
+            .run(transcript: "Open Slack and draft a message to Hemesh", context: loopContext())
         if case .failed(let reason, _) = result {
             expect(reason.contains("conversation could not be verified")
                    && reason.contains("Open the recipient's chat"),
                    "an exhausted recipient retry gives a useful next step")
-        } else {
-            expect(false, "an unverified recipient must still fail closed")
-        }
+        } else { expect(false, "an unverified recipient must still fail closed") }
     }
 
-    /// Web commands leave the background route. A browser page cannot be
-    /// driven in the background, so a URL, or a browser the user is not in,
-    /// opens in the foreground (owner decision, 2026-09-28). Background mode
-    /// used to refuse both, and every web command failed after identical
-    /// retries (field failure: "open YouTube and play Bollywood lo-fi").
+    /// Web commands leave the background route: a browser page cannot be driven in the background, so a URL,
+    /// or a browser the user is not in, opens in the foreground (owner decision, 2026-09-28). Refusing both
+    /// failed every web command after identical retries ("open YouTube and play Bollywood lo-fi").
     private static func testBackgroundWebHandoff() {
-        let url = URL(string:
-            "https://www.youtube.com/results?search_query=bollywood+lofi")!
-        let browsers = ["Google Chrome": "com.google.Chrome",
-                        "Notes": "com.apple.Notes"]
+        let url = URL(string: "https://www.youtube.com/results?search_query=bollywood+lofi")!
+        let browsers = ["Google Chrome": "com.google.Chrome", "Notes": "com.apple.Notes"]
 
-        // From the app the user is in, straight to the web.
         let system = FakeActionHost()
         system.frontmost = ("Orca", "com.stablyai.orca")
         system.appsByName["Google Chrome"] = ("Google Chrome", "com.google.Chrome")
         let starter = FakeDaemonStarter()
         let host = makeRoutedHost(
-            system: system, transport: FakeCuaTransport(),
-            starter: starter, localApps: browsers)
-        expect(host.openURL(url),
-               "background mode opens a URL in the foreground")
-        expect(system.openedURLs == [url],
-               "the URL goes to the foreground host unchanged")
+            system: system, transport: FakeCuaTransport(), starter: starter, localApps: browsers)
+        expect(host.openURL(url), "background mode opens a URL in the foreground")
+        expect(system.openedURLs == [url], "the URL goes to the foreground host unchanged")
         expect(host.openApp(named: "Google Chrome") == "Google Chrome"
                && system.log.contains("openApp(Google Chrome)"),
                "a browser the user is not in comes forward")
-        expect(starter.starts == 0,
-               "web handoff never starts the background driver")
+        expect(starter.starts == 0, "web handoff never starts the background driver")
 
-        // Mid-action: a URL ends an existing background route.
         let routedSystem = FakeActionHost()
         routedSystem.frontmost = ("Ghostty", "com.mitchellh.ghostty")
         let transport = FakeCuaTransport()
         scriptNotesWorld(transport)
-        let routed = makeRoutedHost(
-            system: routedSystem, transport: transport, localApps: browsers)
+        let routed = makeRoutedHost(system: routedSystem, transport: transport, localApps: browsers)
         _ = routed.openApp(named: "Notes")
-        expect(routed.isDrivingInBackground,
-               "fixture: Notes is driven in the background")
+        expect(routed.isDrivingInBackground, "fixture: Notes is driven in the background")
         expect(routed.openURL(url) && routedSystem.openedURLs == [url],
                "a URL opens in the foreground mid-action")
-        expect(!routed.isDrivingInBackground,
-               "a URL leaves the background route")
+        expect(!routed.isDrivingInBackground, "a URL leaves the background route")
 
-        // Allowed native app deeplinks (slack:, sms:) open cleanly in the
-        // foreground; web URLs whose handler is not a browser stay refused.
+        // Allowed app deeplinks open in the foreground; a web URL whose handler is not a browser stays refused.
         let appLinks = FakeActionHost()
         appLinks.frontmost = ("Orca", "com.stablyai.orca")
         let linkHost = makeRoutedHost(
-            system: appLinks, transport: FakeCuaTransport(),
-            localApps: browsers,
-            urlHandlers: ["https": "com.apple.Notes",
-                          "slack": "com.tinyspeck.slackmacgap",
-                          "sms": "com.apple.MobileSMS"])
+            system: appLinks, transport: FakeCuaTransport(), localApps: browsers,
+            urlHandlers: [
+                "https": "com.apple.Notes", "slack": "com.tinyspeck.slackmacgap", "sms": "com.apple.MobileSMS",
+            ])
         expect(!linkHost.openURL(URL(string: "https://www.icloud.com/notes")!),
                "a web link whose handler is not a browser is refused")
-        expect(!linkHost.openURL(URL(string: "javascript:alert(1)")!),
-               "a disallowed URL scheme is refused")
+        expect(!linkHost.openURL(URL(string: "javascript:alert(1)")!), "a disallowed URL scheme is refused")
         for link in ["slack://open", "sms:+15551234567"] {
-            expect(linkHost.openURL(URL(string: link)!),
-                   "allowed app deeplink \(link) opens cleanly")
+            expect(linkHost.openURL(URL(string: link)!), "allowed app deeplink \(link) opens cleanly")
         }
-        expect(appLinks.openedURLs.count == 2,
-               "only the allowed app deeplinks reach the foreground host")
+        expect(appLinks.openedURLs.count == 2, "only the allowed app deeplinks reach the foreground host")
     }
 
-    /// A browser is recognised however many copies run, and before it runs.
-    /// Field failure (2026-09-28, after the handoff fix): two Chrome
-    /// processes (the user's and an automation profile) made the name
-    /// "ambiguous", and "open_app Google Chrome" failed as "not found".
+    /// A browser is recognised however many copies run, and before it runs. Field failure (2026-09-28): the
+    /// user's Chrome plus an automation profile made the name "ambiguous", so "open_app Google Chrome" failed.
     private static func testBrowserResolution() {
         let chrome = (name: "Google Chrome", bundleID: "com.google.Chrome")
         let orca = (name: "Orca", bundleID: "com.stablyai.orca")
-
-        // One bundle in two processes is one app; two bundles stay ambiguous.
+        expect(BackgroundRoutingActionHost.uniqueApp(for: "Google Chrome", in: [chrome, orca, chrome])?.bundleID
+               == "com.google.Chrome", "two processes of one bundle resolve to that app")
         expect(BackgroundRoutingActionHost.uniqueApp(
-            for: "Google Chrome", in: [chrome, orca, chrome])?.bundleID
-               == "com.google.Chrome",
-               "two processes of one bundle resolve to that app")
-        expect(BackgroundRoutingActionHost.uniqueApp(
-            for: "Notes", in: [("Notes", "com.apple.Notes"),
-                               ("Notes", "com.example.notes")]) == nil,
+                for: "Notes", in: [("Notes", "com.apple.Notes"), ("Notes", "com.example.notes")]) == nil,
                "two different apps with one name stay ambiguous")
-        expect(BackgroundRoutingActionHost.uniqueApp(
-            for: "Google Chrome", in: [orca]) == nil,
+        expect(BackgroundRoutingActionHost.uniqueApp(for: "Google Chrome", in: [orca]) == nil,
                "an app that is not running does not resolve")
 
-        // Two running copies of Chrome, the user in Orca.
-        let twice = FakeActionHost()
-        twice.frontmost = orca
-        twice.appsByName["Google Chrome"] = chrome
-        let twiceStarter = FakeDaemonStarter()
-        let twiceHost = makeRoutedHost(
-            system: twice, transport: FakeCuaTransport(),
-            starter: twiceStarter, runningApps: [orca, chrome, chrome])
-        expect(twiceHost.openApp(named: "Google Chrome") == "Google Chrome"
-               && twice.log.contains("openApp(Google Chrome)"),
-               "Chrome running twice still comes forward")
-        expect(twiceStarter.starts == 0,
-               "two Chrome copies never start the background driver")
+        let launches: [(String, [(name: String, bundleID: String)], [String: String])] = [
+            ("Chrome running twice", [orca, chrome, chrome], [:]),
+            ("Chrome installed but not running",
+             [orca], ["Google Chrome": "com.google.Chrome", "Notes": "com.apple.Notes"]),
+        ]
+        for (label, running, installed) in launches {
+            let system = FakeActionHost()
+            system.frontmost = orca
+            system.appsByName["Google Chrome"] = chrome
+            let starter = FakeDaemonStarter()
+            let host = makeRoutedHost(system: system, transport: FakeCuaTransport(), starter: starter,
+                                      runningApps: running, installedApps: installed)
+            expect(host.openApp(named: "Google Chrome") == "Google Chrome"
+                   && system.log.contains("openApp(Google Chrome)"), "\(label): Chrome comes forward")
+            expect(starter.starts == 0, "\(label): never starts the background driver")
+        }
 
-        // Chrome installed but not running.
-        let cold = FakeActionHost()
-        cold.frontmost = orca
-        cold.appsByName["Google Chrome"] = chrome
-        let coldStarter = FakeDaemonStarter()
-        let coldHost = makeRoutedHost(
-            system: cold, transport: FakeCuaTransport(),
-            starter: coldStarter, runningApps: [orca],
-            installedApps: ["Google Chrome": "com.google.Chrome",
-                            "Notes": "com.apple.Notes"])
-        expect(coldHost.openApp(named: "Google Chrome") == "Google Chrome"
-               && cold.log.contains("openApp(Google Chrome)"),
-               "a browser that is not running launches in the foreground")
-        expect(coldStarter.starts == 0,
-               "launching a browser never starts the background driver")
-
-        // Several copies: the one the user touched last.
+        // Several copies: the one the user touched last. The newest launch is usually the automation copy
+        // (review, 0.28), and an automation tool's copy (live, 2026-09-28: Chrome with
+        // --remote-debugging-port, Puppeteer with --enable-automation) is never the user's.
         let old = Date(timeIntervalSince1970: 1_000)
         let new = Date(timeIntervalSince1970: 2_000)
         let newer = Date(timeIntervalSince1970: 3_000)
-        expect(AppCopies.latestUsed(
-            [(7066, old, false), (16137, new, false)],
-            windowOwners: [700, 7066, 16137]) == 16137,
-               "the copy activated last wins, even behind another's window")
-        expect(AppCopies.latestUsed(
-            [(7066, new, false), (16137, nil, false)],
-            windowOwners: [700, 16137]) == 7066,
-               "activation wins when its windows are on another Space")
-        expect(AppCopies.latestUsed(
-            [(7066, nil, false), (16137, nil, false)],
-            windowOwners: [700, 16137, 7066]) == 16137,
-               "with no activation seen, the front-most window decides")
-        // Review, 0.28: the newest launch is usually the automation copy.
-        expect(AppCopies.latestUsed(
-            [(7066, nil, false), (16137, nil, false)],
-            windowOwners: [700]) == nil,
-               "with no signal, no pick: LaunchServices decides")
-        expect(AppCopies.latestUsed([], windowOwners: [700]) == nil,
-               "no copies, no pick")
-
-        // An automation tool's copy (live, 2026-09-28: Mobius Chrome with
-        // --remote-debugging-port, Puppeteer with --enable-automation) is
-        // never the user's, however recently a script brought it forward.
-        expect(AppCopies.latestUsed(
-            [(7066, nil, false), (16137, newer, true)],
-            windowOwners: [16137, 7066]) == 7066,
-               "the only user copy wins over an automation copy")
-        expect(AppCopies.latestUsed(
-            [(7066, old, false), (8000, new, false), (16137, newer, true)],
-            windowOwners: [16137]) == 8000,
-               "among user copies, the one activated last")
-        // Review, 0.28: with the user's Chrome quit, a link must not land in
-        // an agent's copy; the action starts the user's own instead.
-        expect(AppCopies.latestUsed(
-            [(10541, nil, true), (16137, new, true)],
-            windowOwners: [16137]) == nil,
-               "an automation copy is never picked")
-        expect(AppCopies.onlyAutomation([true, true])
-               && AppCopies.onlyAutomation([true]),
-               "only automation copies running: start the user's own")
-        expect(!AppCopies.onlyAutomation([true, false])
-               && !AppCopies.onlyAutomation([]),
-               "a user copy running, or none: no new copy")
-        let automation = [
-            ["--remote-debugging-port=54357", "--user-data-dir=/p"],
-            ["--enable-automation", "--headless=new"],
-            ["--remote-debugging-pipe"], ["--headless"],
+        let picks: [(String, [(pid: Int, activated: Date?, automated: Bool)], [Int], Int?)] = [
+            ("the copy activated last wins, even behind another's window",
+             [(7066, old, false), (16137, new, false)], [700, 7066, 16137], 16137),
+            ("activation wins when its windows are on another Space",
+             [(7066, new, false), (16137, nil, false)], [700, 16137], 7066),
+            ("with no activation seen, the front-most window decides",
+             [(7066, nil, false), (16137, nil, false)], [700, 16137, 7066], 16137),
+            ("with no signal, no pick: LaunchServices decides",
+             [(7066, nil, false), (16137, nil, false)], [700], nil),
+            ("no copies, no pick", [], [700], nil),
+            ("the only user copy wins over an automation copy",
+             [(7066, nil, false), (16137, newer, true)], [16137, 7066], 7066),
+            ("among user copies, the one activated last",
+             [(7066, old, false), (8000, new, false), (16137, newer, true)], [16137], 8000),
+            // With the user's Chrome quit, a link must not land in an agent's copy (review, 0.28).
+            ("an automation copy is never picked", [(10541, nil, true), (16137, new, true)], [16137], nil),
         ]
-        for arguments in automation {
-            expect(AppCopies.isAutomationLaunch(
-                ["/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"]
-                    + arguments),
-                   "\(arguments) marks an automation copy")
+        for (label, copies, owners, expected) in picks {
+            expectEqual(AppCopies.latestUsed(copies, windowOwners: owners), expected, label)
         }
-        expect(!AppCopies.isAutomationLaunch(
-            ["/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
-             "--profile-directory=Default", "--remote-debugging-portal"]),
+        expect(AppCopies.onlyAutomation([true, true]) && AppCopies.onlyAutomation([true]),
+               "only automation copies running: start the user's own")
+        expect(!AppCopies.onlyAutomation([true, false]) && !AppCopies.onlyAutomation([]),
+               "a user copy running, or none: no new copy")
+        let binary = "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"
+        for arguments in [
+            ["--remote-debugging-port=54357", "--user-data-dir=/p"], ["--enable-automation", "--headless=new"],
+            ["--remote-debugging-pipe"], ["--headless"],
+        ] {
+            expect(AppCopies.isAutomationLaunch([binary] + arguments), "\(arguments) marks an automation copy")
+        }
+        let userLaunch = [binary, "--profile-directory=Default", "--remote-debugging-portal"]
+        expect(!AppCopies.isAutomationLaunch(userLaunch),
                "a user's launch is not automation")
     }
 
-    /// "Play X on YouTube" is a fixed skill (owner decision, 2026-09-28).
-    /// Field failure it replaces: after Chrome came forward the planner typed
-    /// into the page 4×, which the foreground host cannot do, and the first
-    /// video sat ~940 AX nodes deep, past the 500-node snapshot.
+    /// "Play X on YouTube" is a fixed skill (owner decision, 2026-09-28). It replaces a field failure: once
+    /// Chrome came forward the planner typed into the page 4×, which the foreground host cannot do, and the
+    /// first video sat ~940 AX nodes deep, past the 500-node snapshot.
     private static func testYouTubeSkill() {
         let lofi = "Can you open YouTube and play Bollywood Lo-Fi music for me?"
-        let lofiURL = URL(string: "https://www.youtube.com/results"
-            + "?search_query=Bollywood+Lo-Fi+music")!
+        let lofiURL = URL(string: "https://www.youtube.com/results?search_query=Bollywood+Lo-Fi+music")!
 
         // Which commands are "play X on YouTube" (same table as the engine).
         let queries: [(String, String)] = [
@@ -5200,8 +4311,7 @@ extension Selftest {
             ("play Lo-Fi beats on YouTube", "Lo-Fi beats"),
         ]
         for (command, query) in queries {
-            expect(YouTubeSkill.playQuery(in: command) == query,
-                   "'\(command)' plays '\(query)'")
+            expect(YouTubeSkill.playQuery(in: command) == query, "'\(command)' plays '\(query)'")
         }
         let others = [
             "Open YouTube", "search YouTube for cat videos",
@@ -5211,13 +4321,13 @@ extension Selftest {
             "pause YouTube", "play this video on YouTube",
             "play it on YouTube", "open YouTube and play the first video",
             "open YouTube and then play it",
-            // A comma-joined second task is still compound (review, 0.28).
+            // A second task joined by a comma, a sentence break or a spaced dash is still compound
+            // (review, 0.28).
             "YouTube, play lofi, text it to Priya",
             "Open YouTube and play lofi, WhatsApp it to Priya",
             "play lofi on YouTube; delete my watch history",
             "YouTube, play lofi, subscribe to the channel",
             "play lofi then subscribe on YouTube",
-            // So is one after a sentence break or spaced dash (review, 0.28).
             "Open YouTube and play lofi. Text it to Priya.",
             "YouTube, play lofi. Delete my watch history.",
             "YouTube, play lofi? Text it to Priya",
@@ -5225,132 +4335,92 @@ extension Selftest {
             "YouTube, play lofi — text it to Priya",
         ]
         for command in others {
-            expect(YouTubeSkill.playQuery(in: command) == nil,
-                   "'\(command)' is left to the planner")
+            expect(YouTubeSkill.playQuery(in: command) == nil, "'\(command)' is left to the planner")
         }
 
-        // URLs: the page Chrome shows may re-encode the query.
-        let reencoded = URL(string: "https://www.youtube.com/results"
-            + "?search_query=bollywood%20lo-fi%20music")!
-        let watch = URL(string: "https://www.youtube.com/watch?v=KRA26LhuTP4"
-            + "&list=RDKRA26LhuTP4")!
-        expect(YouTubeSkill.sameSearch(reencoded, lofiURL),
-               "a re-encoded results page is the same search")
-        expect(!YouTubeSkill.sameSearch(URL(string: "https://www.youtube.com/"
-            + "results?search_query=jazz")!, lofiURL),
+        // The page Chrome shows may re-encode the query.
+        let reencoded = URL(string: "https://www.youtube.com/results?search_query=bollywood%20lo-fi%20music")!
+        let watch = URL(string: "https://www.youtube.com/watch?v=KRA26LhuTP4&list=RDKRA26LhuTP4")!
+        expect(YouTubeSkill.sameSearch(reencoded, lofiURL), "a re-encoded results page is the same search")
+        let jazz = URL(string: "https://www.youtube.com/results?search_query=jazz")!
+        expect(!YouTubeSkill.sameSearch(jazz, lofiURL),
                "another search is not the one the plan opened")
         expect(YouTubeSkill.isWatchURL(watch), "a /watch?v= page is a video")
-        expect(!YouTubeSkill.isWatchURL(URL(string:
-            "https://www.youtube.com/shorts/abc")!), "a Short is not /watch")
-        expect(!YouTubeSkill.isResultsURL(URL(string:
-            "https://evil.example/results?search_query=lofi")!),
+        expect(!YouTubeSkill.isWatchURL(URL(string: "https://www.youtube.com/shorts/abc")!),
+               "a Short is not /watch")
+        expect(!YouTubeSkill.isResultsURL(URL(string: "https://evil.example/results?search_query=lofi")!),
                "another host's results page is not YouTube")
 
-        // Decode: bare, last, right after its results page, spoken command.
+        // Decode: bare, last, right after its results page, and only for a spoken play command.
         func state(_ command: String) -> ActionPlan.BatchState {
             var state = ActionPlan.BatchState()
             state.spokenCommand = command
             return state
         }
-        let skillPlan = """
-        {"goal":"g","sends":false,"steps":[
-         {"do":"open_url","url":"\(lofiURL.absoluteString)"},
-         {"do":"play_first_video"}]}
-        """
-        var accepted = state(lofi)
-        expect(decodeBatch(skillPlan, state: &accepted)?.steps
-               == [.openURL(lofiURL), .playFirstVideo(resultsURL: lofiURL)],
-               "the skill's plan decodes")
-        var music = state("Can you play some Bollywood music on YouTube music for me?")
-        expect(decodeBatch(skillPlan, state: &music)?.steps
-               == [.openURL(lofiURL), .playFirstVideo(resultsURL: lofiURL)],
-               "YouTube Music accepts the same playback executor with its URL fence")
-        let misplaced = [
-            """
-            {"goal":"g","sends":false,"steps":[{"do":"play_first_video"}]}
-            """,
-            """
-            {"goal":"g","sends":false,"steps":[
-             {"do":"open_url","url":"https://www.google.com/search?q=lofi"},
-             {"do":"play_first_video"}]}
-            """,
-            """
-            {"goal":"g","sends":false,"steps":[
-             {"do":"open_url","url":"\(lofiURL.absoluteString)"},
-             {"do":"play_first_video"},{"do":"pause","ms":100}]}
-            """,
-            """
-            {"goal":"g","sends":false,"steps":[
-             {"do":"open_url","url":"\(lofiURL.absoluteString)"},
-             {"do":"play_first_video","index":3}]}
-            """,
-        ]
-        for json in misplaced {
+        let openResults = "{\"do\":\"open_url\",\"url\":\"\(lofiURL.absoluteString)\"}"
+        func skillPlan(_ steps: String) -> String { "{\"goal\":\"g\",\"sends\":false,\"steps\":[\(steps)]}" }
+        let plan = skillPlan(openResults + ",{\"do\":\"play_first_video\"}")
+        for (label, command) in [
+            ("the skill's plan decodes", lofi),
+            ("YouTube Music accepts the same playback executor with its URL fence",
+             "Can you play some Bollywood music on YouTube music for me?"),
+        ] {
+            var accepted = state(command)
+            expect(decodeBatch(plan, state: &accepted)?.steps
+                   == [.openURL(lofiURL), .playFirstVideo(resultsURL: lofiURL)], label)
+        }
+        for steps in [
+            "{\"do\":\"play_first_video\"}",
+            #"{"do":"open_url","url":"https://www.google.com/search?q=lofi"},{"do":"play_first_video"}"#,
+            openResults + ",{\"do\":\"play_first_video\"},{\"do\":\"pause\",\"ms\":100}",
+            openResults + ",{\"do\":\"play_first_video\",\"index\":3}",
+        ] {
             var refused = state(lofi)
-            if case .skillStepOutOfPlace? = decodeBatchError(json, state: &refused) {
-                continue
-            }
-            expect(false, "play_first_video out of place is refused: \(json)")
+            if case .skillStepOutOfPlace? = decodeBatchError(skillPlan(steps), state: &refused) { continue }
+            expect(false, "play_first_video out of place is refused: \(steps)")
         }
         var searchOnly = state("search YouTube for lofi")
-        expect(decodeBatchError(skillPlan, state: &searchOnly)
-               == .skillStepOutOfPlace(step: 1),
+        expect(decodeBatchError(plan, state: &searchOnly) == .skillStepOutOfPlace(step: 1),
                "play_first_video needs a spoken play command")
 
         // The loop: a proven watch page completes the command.
-        func run(_ receipt: ActionVideoReceipt?)
-            -> (ActionResult, FakeActionHost) {
+        func run(_ receipt: ActionVideoReceipt?) -> (ActionResult, FakeActionHost) {
             let host = FakeActionHost()
             host.frontmost = ("Google Chrome", "com.google.Chrome")
             host.videoReceipt = receipt
             let planner = FakeTurnPlanner(turns: [
-                .turn(sends: false, goal: lofi, steps: jsonSteps("""
-                [{"do":"open_url","url":"\(lofiURL.absoluteString)"},
-                 {"do":"play_first_video"}]
-                """), done: true),
+                .turn(sends: false, goal: lofi,
+                      steps: jsonSteps("[\(openResults),{\"do\":\"play_first_video\"}]"), done: true),
             ])
-            let runner = ActionLoopRunner(host: host, planner: planner,
-                                          execute: true, allowSend: false)
+            let runner = ActionLoopRunner(host: host, planner: planner, execute: true, allowSend: false)
             return (runner.run(transcript: lofi, context: loopContext()), host)
         }
         let played = ActionVideoReceipt(
-            appName: "Google Chrome", bundleID: "com.google.Chrome",
-            watchURL: watch)
+            appName: "Google Chrome", bundleID: "com.google.Chrome", watchURL: watch)
         let (success, host) = run(played)
         if case .completed = success {
-        } else {
-            expect(false, "a proven watch page completes the action, got \(success)")
-        }
+        } else { expect(false, "a proven watch page completes the action, got \(success)") }
         expect(host.openedURLs == [lofiURL] && host.playedFrom == [lofiURL],
                "the video plays from the results page the plan opened")
+        if case .failed(let reason, _) = run(nil).0 {
+            expect(reason.contains("first YouTube result"), "a miss says what failed, got \(reason)")
+        } else { expect(false, "no video played fails the action") }
 
-        let (miss, _) = run(nil)
-        if case .failed(let reason, _) = miss {
-            expect(reason.contains("first YouTube result"),
-                   "a miss says what failed, got \(reason)")
-        } else {
-            expect(false, "no video played fails the action, got \(miss)")
-        }
-
-        // Cancel lands while the host waits for the page (review, 0.28): the
-        // host sees it, and the run ends cancelled, never "completed".
+        // A cancel while the host waits for the page (review, 0.28) is seen by the host, and the run ends
+        // cancelled, never "completed".
         var cancelState = state(lofi)
-        if let plan = decodeBatch(skillPlan, state: &cancelState) {
+        if let cancelPlan = decodeBatch(plan, state: &cancelState) {
             let host = FakeActionHost()
             host.frontmost = ("Google Chrome", "com.google.Chrome")
             host.videoReceipt = played
             let executor = ActionExecutor(host: host)
             host.duringPlay = { executor.cancel() }
-            let result = executor.run(plan)
-            expect(host.sawCancelDuringPlay == true,
-                   "the video wait can see a cancel")
+            let result = executor.run(cancelPlan)
+            expect(host.sawCancelDuringPlay == true, "the video wait can see a cancel")
             expect(result.outcome == .cancelled(step: 1),
                    "a cancel during the video wait ends cancelled, got \(result.outcome)")
-        } else {
-            expect(false, "fixture: the skill plan decodes")
-        }
+        } else { expect(false, "fixture: the skill plan decodes") }
 
-        // Playing covers only the whole play command.
         let proof = ActionLocalProof.video(appName: "Google Chrome")
         expect(proof.covers(lofi), "playing covers 'play X on YouTube'")
         expect(!proof.covers("play Despacito on YouTube and send it to Priya"),
@@ -5361,12 +4431,10 @@ extension Selftest {
         system.frontmost = ("Google Chrome", "com.google.Chrome")
         system.videoReceipt = played
         let routed = makeRoutedHost(system: system, transport: FakeCuaTransport())
-        expect(routed.playFirstVideo(from: lofiURL, isCancelled: { false })
-               == played && system.playedFrom == [lofiURL],
-               "the routing host hands the press to the foreground host")
+        expect(routed.playFirstVideo(from: lofiURL, isCancelled: { false }) == played
+               && system.playedFrom == [lofiURL], "the routing host hands the press to the foreground host")
         _ = routed.playFirstVideo(from: lofiURL, isCancelled: { true })
-        expect(system.sawCancelDuringPlay == true,
-               "the routing host passes the cancel check through")
+        expect(system.sawCancelDuringPlay == true, "the routing host passes the cancel check through")
     }
 
     /// Counts daemon starts, so a test can prove a non-routable action never
@@ -5382,53 +4450,33 @@ extension Selftest {
 
     static func makeRoutedHost(
         system: FakeActionHost, transport: FakeCuaTransport,
-        enabled: Bool = true, healthy: Bool = true,
-        accessibilityGranted: Bool = true,
-        starter: FakeDaemonStarter? = nil,
-        endDaemon: @escaping () -> Void = {},
+        enabled: Bool = true, healthy: Bool = true, accessibilityGranted: Bool = true,
+        starter: FakeDaemonStarter? = nil, endDaemon: @escaping () -> Void = {},
         nativeMedia: NativeMediaAutomation = .shared,
         processIdentity: @escaping (Int) -> CuaProcessIdentity? = {
-            CuaProcessIdentity(pid: pid_t($0), startSeconds: 1,
-                               startMicroseconds: 1)
+            CuaProcessIdentity(pid: pid_t($0), startSeconds: 1, startMicroseconds: 1)
         },
         launchHidden: ((String) -> (pid: Int, bundleID: String)?)? = nil,
-        visualRecords: @escaping ([String: Any])
-            -> [CuaVisualTextRecord]? = { _ in nil },
-        nativeSnapshot: @escaping (
-            Int, Int, String, CGRect
-        ) -> ScreenActionUISnapshot? = { _, _, _, _ in nil },
-        nativePress: @escaping (
-            Int, ScreenAXReadback?, ScreenActionUISnapshot
-        ) -> Bool = { _, _, _ in false },
-        nativeWrite: @escaping (
-            String, String, Int, ScreenActionUISnapshot
-        ) -> Bool = { _, _, _, _ in false },
-        nativeValueEquals: @escaping (
-            String, Int, ScreenActionUISnapshot
-        ) -> Bool = { _, _, _ in false },
-        nativeFind: @escaping (
-            ScreenActionUISnapshot, String
-        ) -> ScreenActionUISnapshot? = { _, _ in nil },
-        nativeSet: @escaping (
-            Int, ActionUISetState, ScreenActionUISnapshot
-        ) -> ActionUISetResult = { _, _, _ in .stale },
-        nativeMenuPress: @escaping (
-            [String], ScreenActionUISnapshot
-        ) -> ScreenContext.MenuPressResult = { _, _ in .refused },
+        visualRecords: @escaping ([String: Any]) -> [CuaVisualTextRecord]? = { _ in nil },
+        nativeSnapshot: @escaping (Int, Int, String, CGRect) -> ScreenActionUISnapshot? = { _, _, _, _ in nil },
+        nativePress: @escaping (Int, ScreenAXReadback?, ScreenActionUISnapshot) -> Bool = { _, _, _ in false },
+        nativeWrite: @escaping (String, String, Int, ScreenActionUISnapshot) -> Bool = { _, _, _, _ in false },
+        nativeValueEquals: @escaping (String, Int, ScreenActionUISnapshot) -> Bool = { _, _, _ in false },
+        nativeFind: @escaping (ScreenActionUISnapshot, String) -> ScreenActionUISnapshot? = { _, _ in nil },
+        nativeSet: @escaping (Int, ActionUISetState, ScreenActionUISnapshot) -> ActionUISetResult = { _, _, _ in
+            .stale
+        },
+        nativeMenuPress: @escaping ([String], ScreenActionUISnapshot)
+            -> ScreenContext.MenuPressResult = { _, _ in .refused },
         // Default: the app has not changed the switch since it was observed.
-        nativeToggle: @escaping (
-            Int, ScreenActionUISnapshot
-        ) -> ActionToggleState? = { index, snapshot in
+        nativeToggle: @escaping (Int, ScreenActionUISnapshot) -> ActionToggleState? = { index, snapshot in
             snapshot.observation.elements.first { $0.index == index }?.toggle
         },
         menuBar: @escaping (Int, String) -> ActionMenuBar? = { _, _ in nil },
         invalidateMenuBar: @escaping (Int) -> Void = { _ in },
-        restoreForeground: @escaping (
-            ActionWindowIdentity, () -> Bool
-        ) -> Bool = { _, _ in false },
+        restoreForeground: @escaping (ActionWindowIdentity, () -> Bool) -> Bool = { _, _ in false },
         userFocusForWindow: @escaping (Int) -> ActionWindowIdentity? = { _ in nil },
-        localApps: [String: String] = ["Notes": "com.apple.Notes",
-                                       "Slack": "com.tinyspeck.slackmacgap"],
+        localApps: [String: String] = ["Notes": "com.apple.Notes", "Slack": "com.tinyspeck.slackmacgap"],
         runningApps: [(name: String, bundleID: String)]? = nil,
         installedApps: [String: String] = [:],
         urlHandlers: [String: String] = [
@@ -5438,161 +4486,137 @@ extension Selftest {
     ) -> BackgroundRoutingActionHost {
         if system.foregroundWindowValue == nil, let front = system.frontmost {
             system.foregroundWindowValue = ActionWindowIdentity(
-                name: front.name, bundleID: front.bundleID,
-                pid: 700, windowID: 70)
+                name: front.name, bundleID: front.bundleID, pid: 700, windowID: 70)
         }
         return BackgroundRoutingActionHost(
             system: system, transport: transport,
-            backgroundEnabled: { enabled },
-            accessibilityGranted: { accessibilityGranted },
-            ensureDaemon: { _ in
-                if let starter { return starter.ensure() }
-                return healthy
-            }, endDaemon: endDaemon,
+            backgroundEnabled: { enabled }, accessibilityGranted: { accessibilityGranted },
+            ensureDaemon: { _ in starter?.ensure() ?? healthy }, endDaemon: endDaemon,
             bundleForPID: { fakeBundleID($0, transport: transport) },
             launchInactive: launchHidden ?? { _ in nil },
-            nativeMedia: nativeMedia,
-            processIdentity: processIdentity,
-            visualRecords: visualRecords,
-            nativeSnapshot: nativeSnapshot,
-            nativePress: nativePress,
-            nativeWrite: nativeWrite,
-            nativeValueEquals: nativeValueEquals,
-            nativeFind: nativeFind,
-            nativeSet: nativeSet,
-            nativeMenuPress: nativeMenuPress,
-            nativeToggle: nativeToggle,
-            menuBar: menuBar,
-            invalidateMenuBar: invalidateMenuBar,
-            restoreForeground: restoreForeground,
+            nativeMedia: nativeMedia, processIdentity: processIdentity, visualRecords: visualRecords,
+            nativeSnapshot: nativeSnapshot, nativePress: nativePress, nativeWrite: nativeWrite,
+            nativeValueEquals: nativeValueEquals, nativeFind: nativeFind, nativeSet: nativeSet,
+            nativeMenuPress: nativeMenuPress, nativeToggle: nativeToggle, menuBar: menuBar,
+            invalidateMenuBar: invalidateMenuBar, restoreForeground: restoreForeground,
             userFocusForWindow: userFocusForWindow,
             localResolve: { name in
                 // A running-process list goes through the production rule.
-                if let runningApps {
-                    return BackgroundRoutingActionHost.uniqueApp(
-                        for: name, in: runningApps)
-                }
-                guard let index = AppMatcher.bestMatch(
-                    for: name, in: Array(localApps.keys)) else { return nil }
-                let key = Array(localApps.keys)[index]
-                return (key, localApps[key] ?? "")
+                if let runningApps { return BackgroundRoutingActionHost.uniqueApp(for: name, in: runningApps) }
+                let names = Array(localApps.keys)
+                guard let index = AppMatcher.bestMatch(for: name, in: names) else { return nil }
+                return (names[index], localApps[names[index]] ?? "")
             },
             installedResolve: { name in
                 // Same matcher as InstalledApps.url(forName:).
                 let names = Array(installedApps.keys)
-                guard let index = AppMatcher.bestMatch(for: name, in: names)
-                else { return nil }
+                guard let index = AppMatcher.bestMatch(for: name, in: names) else { return nil }
                 return (names[index], installedApps[names[index]] ?? "")
             },
             urlHandler: { urlHandlers[$0.scheme?.lowercased() ?? ""] })
     }
 
-    private static func fakeBundleID(
-        _ pid: Int, transport: FakeCuaTransport
-    ) -> String? {
-        guard let apps = transport.responses["list_apps"]?["apps"]
-            as? [[String: Any]] else { return nil }
+    private static func fakeBundleID(_ pid: Int, transport: FakeCuaTransport) -> String? {
+        guard let apps = transport.responses["list_apps"]?["apps"] as? [[String: Any]] else { return nil }
         return apps.first { ($0["pid"] as? Int) == pid }?["bundle_id"] as? String
+    }
+
+    /// Scripts the driver's view: `apps` (name, bundle id, pid) all running, and `windows`.
+    private static func cuaScriptWorld(
+        _ transport: FakeCuaTransport, apps: [(String, String, Int)], windows: [[String: Any]]
+    ) {
+        transport.responses["list_apps"] = ["apps": apps.map {
+            ["name": $0.0, "bundle_id": $0.1, "pid": $0.2, "running": true] as [String: Any]
+        }]
+        transport.responses["list_windows"] = ["windows": windows]
+    }
+
+    /// One layer-0 window as `list_windows` reports it; a nil `z` leaves `z_index` out.
+    private static func cuaWindow(
+        pid: Int, id: Int, title: String, z: Int? = 1, width: Double = 800, height: Double = 600,
+        origin: CGPoint? = nil, onCurrentSpace: Bool = true
+    ) -> [String: Any] {
+        var bounds: [String: Any] = ["width": width, "height": height]
+        if let origin {
+            bounds["x"] = Double(origin.x)
+            bounds["y"] = Double(origin.y)
+        }
+        var window: [String: Any] = [
+            "pid": pid, "window_id": id, "layer": 0, "bounds": bounds, "title": title,
+            "on_current_space": onCurrentSpace,
+        ]
+        if let z { window["z_index"] = z }
+        return window
     }
 
     private static func testWindowlessRouting() {
         let system = FakeActionHost()
         system.frontmost = ("Ghostty", "com.mitchellh.ghostty")
         let transport = FakeCuaTransport()
-        transport.responses["list_apps"] = ["apps": [
-            ["name": "Finder", "bundle_id": "com.apple.finder",
-             "pid": 502, "running": true],
-        ]]
-        // Finder can own small utility/status surfaces with no ordinary window
-        // suitable for UI automation. They do not turn process readiness into
-        // a guessed window capability.
-        transport.responses["list_windows"] = ["windows": [
-            ["pid": 502, "window_id": 12, "layer": 0, "z_index": 1,
-             "bounds": ["width": 120.0, "height": 40.0],
-             "title": "", "on_current_space": true],
-        ]]
+        // Finder owns small utility surfaces with no ordinary window fit for automation; they do not turn
+        // process readiness into a guessed window capability.
+        cuaScriptWorld(transport, apps: [("Finder", "com.apple.finder", 502)],
+                       windows: [cuaWindow(pid: 502, id: 12, title: "", width: 120, height: 40)])
         let host = makeRoutedHost(
-            system: system, transport: transport,
-            localApps: ["Finder": "com.apple.finder"])
+            system: system, transport: transport, localApps: ["Finder": "com.apple.finder"])
         let planner = FakeTurnPlanner(turns: [
-            .turn(sends: false, goal: "Open Finder", steps: jsonSteps("""
-            [{"do":"open_app","app":"Finder"}]
-            """), done: true),
+            .turn(sends: false, goal: "Open Finder", steps: jsonSteps(#"[{"do":"open_app","app":"Finder"}]"#),
+                  done: true),
         ])
         var context = loopContext()
         context.knownApps.append("Finder")
-        let result = ActionLoopRunner(
-            host: host, planner: planner,
-            execute: true, allowSend: false
-        ).run(transcript: "Open Finder", context: context)
+        let result = ActionLoopRunner(host: host, planner: planner, execute: true, allowSend: false)
+            .run(transcript: "Open Finder", context: context)
         if case .ready = result {
             expect(false, "a process alone must not prove that Finder opened")
-        } else {
-            expect(true, "windowless app presentation refuses false completion")
-        }
-        expect(system.frontmost?.name == "Ghostty"
-               && !system.log.contains("openApp(Finder)"),
+        } else { expect(true, "windowless app presentation refuses false completion") }
+        expect(system.frontmost?.name == "Ghostty" && !system.log.contains("openApp(Finder)"),
                "failed app presentation never brings the app forward")
 
-        let textSystem = FakeActionHost()
-        textSystem.frontmost = ("Ghostty", "com.mitchellh.ghostty")
-        let textTransport = FakeCuaTransport()
-        textTransport.responses["list_apps"] = ["apps": [[
-            "name": "TextEdit", "bundle_id": "com.apple.TextEdit",
-            "pid": 503, "running": true,
-        ]]]
-        textTransport.responses["list_windows"] = ["windows": []]
+        func textEditWorld(pid: Int) -> (FakeActionHost, FakeCuaTransport) {
+            let system = FakeActionHost()
+            system.frontmost = ("Ghostty", "com.mitchellh.ghostty")
+            let transport = FakeCuaTransport()
+            cuaScriptWorld(transport, apps: [("TextEdit", "com.apple.TextEdit", pid)], windows: [])
+            return (system, transport)
+        }
+        func restore(_ system: FakeActionHost) -> (ActionWindowIdentity, () -> Bool) -> Bool {
+            { target, allowed in
+                guard allowed() else { return false }
+                system.frontmost = (target.name, target.bundleID)
+                system.foregroundWindowValue = target
+                return true
+            }
+        }
+        let (textSystem, textTransport) = textEditWorld(pid: 503)
         var materializations = 0
         let telegramWindow = ActionWindowIdentity(
-            name: "Telegram", bundleID: "ru.keepcoder.Telegram",
-            pid: 800, windowID: 80)
+            name: "Telegram", bundleID: "ru.keepcoder.Telegram", pid: 800, windowID: 80)
         let textHost = makeRoutedHost(
             system: textSystem, transport: textTransport,
             launchHidden: { bundleID in
                 materializations += 1
-                textTransport.responses["list_windows"] = ["windows": [[
-                    "pid": 503, "window_id": 13, "layer": 0,
-                    "bounds": ["width": 800.0, "height": 600.0],
-                    "title": "Untitled", "on_current_space": false,
-                ]]]
+                textTransport.responses["list_windows"] = ["windows": [
+                    cuaWindow(pid: 503, id: 13, title: "Untitled", z: nil, onCurrentSpace: false),
+                ]]
                 return (503, bundleID)
             },
-            restoreForeground: { target, allowed in
-                guard allowed() else { return false }
-                textSystem.frontmost = (target.name, target.bundleID)
-                textSystem.foregroundWindowValue = target
-                return true
-            },
-            userFocusForWindow: { windowID in
-                windowID == telegramWindow.windowID ? telegramWindow : nil
-            },
+            restoreForeground: restore(textSystem),
+            userFocusForWindow: { $0 == telegramWindow.windowID ? telegramWindow : nil },
             localApps: ["TextEdit": "com.apple.TextEdit"])
         textHost.beginActionInputSession(command: "Open TextEdit")
-        expect(textHost.openApp(named: "TextEdit") == "TextEdit"
-               && materializations == 1,
+        expect(textHost.openApp(named: "TextEdit") == "TextEdit" && materializations == 1,
                "a native inactive launch materializes a windowless app")
         expect(textSystem.frontmost?.name == "Ghostty",
                "window materialization preserves the user's foreground app")
-
-        let selectedTelegram = UserInputActivity.mark()
-        UserInputActivity.noteWindow(
-            telegramWindow.windowID, at: selectedTelegram)
+        UserInputActivity.noteWindow(telegramWindow.windowID, at: UserInputActivity.mark())
         textSystem.frontmost = ("TextEdit", "com.apple.TextEdit")
         textSystem.foregroundWindowValue = ActionWindowIdentity(
-            name: "TextEdit", bundleID: "com.apple.TextEdit",
-            pid: 503, windowID: 13)
-        expect(textHost.prepareInteraction() == .ready
-               && textSystem.foregroundWindowValue == telegramWindow,
+            name: "TextEdit", bundleID: "com.apple.TextEdit", pid: 503, windowID: 13)
+        expect(textHost.prepareInteraction() == .ready && textSystem.foregroundWindowValue == telegramWindow,
                "a late self-activation restores the user's latest window")
 
-        let failedSystem = FakeActionHost()
-        failedSystem.frontmost = ("Ghostty", "com.mitchellh.ghostty")
-        let failedTransport = FakeCuaTransport()
-        failedTransport.responses["list_apps"] = ["apps": [[
-            "name": "TextEdit", "bundle_id": "com.apple.TextEdit",
-            "pid": 504, "running": true,
-        ]]]
-        failedTransport.responses["list_windows"] = ["windows": []]
+        let (failedSystem, failedTransport) = textEditWorld(pid: 504)
         var failedLaunches = 0
         let failedHost = makeRoutedHost(
             system: failedSystem, transport: failedTransport,
@@ -5600,26 +4624,51 @@ extension Selftest {
                 failedLaunches += 1
                 failedSystem.frontmost = ("TextEdit", bundleID)
                 failedSystem.foregroundWindowValue = ActionWindowIdentity(
-                    name: "TextEdit", bundleID: bundleID,
-                    pid: 504, windowID: 14)
+                    name: "TextEdit", bundleID: bundleID, pid: 504, windowID: 14)
                 return (504, bundleID)
             },
-            restoreForeground: { target, allowed in
-                guard allowed() else { return false }
-                failedSystem.frontmost = (target.name, target.bundleID)
-                failedSystem.foregroundWindowValue = target
-                return true
-            },
-            localApps: ["TextEdit": "com.apple.TextEdit"])
+            restoreForeground: restore(failedSystem), localApps: ["TextEdit": "com.apple.TextEdit"])
         failedHost.beginActionInputSession(command: "Open TextEdit")
-        expect(failedHost.openApp(named: "TextEdit") == nil
-               && failedLaunches == 1
+        expect(failedHost.openApp(named: "TextEdit") == nil && failedLaunches == 1
                && failedHost.actionFailureReason != nil,
                "a missing materialized window is a terminal route failure")
-        expect(failedSystem.frontmost?.name == "Ghostty"
-               && failedTransport.callCount("launch_app") == 0
+        expect(failedSystem.frontmost?.name == "Ghostty" && failedTransport.callCount("launch_app") == 0
                && failedTransport.callCount("bring_to_front") == 0,
                "failed materialization restores focus without Cua mutation")
+    }
+
+    /// The user in Ghostty and Music (pid 503) routed in the background with native media automation.
+    /// Returns nil, after a failed check, if the route mints no native play capability.
+    private static func routedMusicFixture(
+        _ fixture: String, windowState: [String: Any] = [
+            "degraded": true, "degraded_reason": "ax_window_unresolved", "elements_complete": false,
+            "element_count": 0, "total_element_count": 0, "elements": [],
+        ],
+        generation: (() -> CuaProcessIdentity)? = nil, read: @escaping () -> MediaPlaybackCoordinator.Snapshot
+    ) -> (system: FakeActionHost, transport: FakeCuaTransport, host: BackgroundRoutingActionHost,
+          provider: FakeNativeMediaProvider, control: ActionMediaControl)? {
+        let system = FakeActionHost()
+        system.frontmost = ("Ghostty", "com.mitchellh.ghostty")
+        let transport = FakeCuaTransport()
+        cuaScriptWorld(transport, apps: [("Music", "com.apple.Music", 503)],
+                       windows: [cuaWindow(pid: 503, id: 13, title: "Music")])
+        transport.responses["get_window_state"] = windowState
+        let provider = FakeNativeMediaProvider(pid: 503)
+        let launched = CuaProcessIdentity(pid: 503, startSeconds: 1, startMicroseconds: 1)
+        let media = NativeMediaAutomation(
+            providers: [provider], bundleForPID: { $0 == 503 ? "com.apple.Music" : nil },
+            processIdentity: { $0 == 503 ? (generation?() ?? launched) : nil }, read: read, sleep: { _ in })
+        let host = makeRoutedHost(system: system, transport: transport, nativeMedia: media,
+                                  localApps: ["Music": "com.apple.Music"])
+        host.beginActionInputSession()
+        _ = host.openApp(named: "Music")
+        guard host.frontmostApp()?.bundleID == "com.apple.Music",
+              let play = host.mediaCapabilities().first(where: { $0.state == .play }) else {
+            expect(false, "\(fixture): the exact Music route mints native media authority")
+            return nil
+        }
+        let capability = ActionMediaCapability.appNative(snapshotID: "app-native", id: play.id)
+        return (system, transport, host, provider, ActionMediaControl(state: .play, capability: capability))
     }
 
     private static func testRoutedMediaControl() {
@@ -5627,574 +4676,283 @@ extension Selftest {
         func audio(_ playing: Bool) -> MediaPlaybackCoordinator.Snapshot {
             MediaPlaybackCoordinator.Snapshot(
                 processes: [targetID], playing: playing ? [targetID] : [],
-                bundleIDs: [targetID: "com.apple.Music"],
-                pids: [targetID: 503])
+                bundleIDs: [targetID: "com.apple.Music"], pids: [targetID: 503])
         }
-        func world(_ transport: FakeCuaTransport) {
-            transport.responses["list_apps"] = ["apps": [[
-                "name": "Music", "bundle_id": "com.apple.Music",
-                "pid": 503, "running": true,
-            ]]]
-            transport.responses["list_windows"] = ["windows": [[
-                "pid": 503, "window_id": 13, "layer": 0, "z_index": 1,
-                "bounds": ["width": 800.0, "height": 600.0],
-                "title": "Music", "on_current_space": true,
-            ]]]
-            transport.responses["get_window_state"] = [
-                "degraded": true,
-                "degraded_reason": "ax_window_unresolved",
-                "elements_complete": false,
-                "element_count": 0, "total_element_count": 0,
-                "elements": [],
-            ]
-        }
-        func native(
-            _ provider: FakeNativeMediaProvider,
-            identity: @escaping (Int) -> CuaProcessIdentity? = {
-                $0 == 503
-                    ? CuaProcessIdentity(
-                        pid: 503, startSeconds: 1, startMicroseconds: 1)
-                    : nil
-            },
-            read: @escaping () -> MediaPlaybackCoordinator.Snapshot
-        ) -> NativeMediaAutomation {
-            NativeMediaAutomation(
-                providers: [provider],
-                bundleForPID: { $0 == 503 ? "com.apple.Music" : nil },
-                processIdentity: identity,
-                read: read, sleep: { _ in })
-        }
-        func cuaMutationCount(_ transport: FakeCuaTransport) -> Int {
-            ["click", "type_text", "press_key"].reduce(0) {
-                $0 + transport.callCount($1)
-            }
+        func cuaMutations(_ transport: FakeCuaTransport) -> Int {
+            ["click", "type_text", "press_key"].reduce(0) { $0 + transport.callCount($1) }
         }
 
-        let system = FakeActionHost()
-        system.frontmost = ("Ghostty", "com.mitchellh.ghostty")
-        let transport = FakeCuaTransport()
-        world(transport)
-        let provider = FakeNativeMediaProvider(pid: 503)
         var reads = 0
-        let automation = native(provider, read: {
-            defer { reads += 1 }
-            return audio(reads > 0)
-        })
-        let host = makeRoutedHost(
-            system: system, transport: transport,
-            nativeMedia: automation,
-            localApps: ["Music": "com.apple.Music"])
-        host.beginActionInputSession()
-        _ = host.openApp(named: "Music")
-        guard host.frontmostApp()?.bundleID == "com.apple.Music",
-              let play = host.mediaCapabilities().first(where: {
-                  $0.state == .play
-              }) else {
-            expect(false, "the exact Music route exposes native media control")
-            return
+        if let music = routedMusicFixture("playback", read: { defer { reads += 1 }; return audio(reads > 0) }) {
+            let callsBeforeCua = music.transport.calls.count
+            let cuaControl = ActionMediaControl(
+                state: .play, snapshotID: "observation-only", index: 2, role: "AXButton", label: "Play")
+            expect(music.host.mediaControl(cuaControl) == .unavailable
+                   && music.transport.calls.count == callsBeforeCua,
+                   "Cua media capabilities are observation-only")
+            let result = ActionExecutor(host: music.host).run(ActionPlan(
+                goal: "play music", sends: false, steps: [.mediaControl(music.control)], unsupported: nil))
+            expect(result.outcome == .completed && music.provider.commands == [.play]
+                   && cuaMutations(music.transport) == 0 && music.system.frontmost?.name == "Ghostty"
+                   && result.evidence.contains(.localGoalVerified(.media(state: .play, appName: "Music"))),
+                   "one exact native command verifies playback without focus theft")
         }
-        let callsBeforeCua = transport.calls.count
-        let cuaControl = ActionMediaControl(
-            state: .play, snapshotID: "observation-only", index: 2,
-            role: "AXButton", label: "Play")
-        expect(host.mediaControl(cuaControl) == .unavailable
-               && transport.calls.count == callsBeforeCua,
-               "Cua media capabilities are observation-only")
-        let control = ActionMediaControl(
-            state: .play,
-            capability: .appNative(
-                snapshotID: "app-native", id: play.id))
-        let result = ActionExecutor(host: host).run(ActionPlan(
-            goal: "play music", sends: false,
-            steps: [.mediaControl(control)], unsupported: nil))
-        expect(result.outcome == .completed
-               && provider.commands == [.play]
-               && cuaMutationCount(transport) == 0
-               && system.frontmost?.name == "Ghostty"
-               && result.evidence.contains(
-                    .localGoalVerified(.media(
-                        state: .play, appName: "Music"))),
-               "one exact native command verifies playback without focus theft")
 
-        let inputSystem = FakeActionHost()
-        inputSystem.frontmost = ("Ghostty", "com.mitchellh.ghostty")
-        let inputTransport = FakeCuaTransport()
-        world(inputTransport)
-        let inputProvider = FakeNativeMediaProvider(pid: 503)
-        let inputAutomation = native(inputProvider, read: {
-            let generation = UserInputActivity.mark()
-            UserInputActivity.noteWindow(13, at: generation)
+        if let music = routedMusicFixture("input lease", read: {
+            UserInputActivity.noteWindow(13, at: UserInputActivity.mark())
             return audio(false)
-        })
-        let inputHost = makeRoutedHost(
-            system: inputSystem, transport: inputTransport,
-            nativeMedia: inputAutomation,
-            localApps: ["Music": "com.apple.Music"])
-        inputHost.beginActionInputSession()
-        _ = inputHost.openApp(named: "Music")
-        guard inputHost.frontmostApp()?.bundleID == "com.apple.Music",
-              let inputPlay = inputHost.mediaCapabilities().first(where: {
-                  $0.state == .play
-              }) else {
-            expect(false, "the input-lease fixture has native media authority")
-            return
+        }) {
+            expect(music.host.mediaControl(music.control) != .verified && music.provider.commands.isEmpty
+                   && cuaMutations(music.transport) == 0,
+                   "target-window input invalidates native media before send")
         }
-        let inputControl = ActionMediaControl(
-            state: .play,
-            capability: .appNative(
-                snapshotID: "app-native", id: inputPlay.id))
-        expect(inputHost.mediaControl(inputControl) != .verified
-               && inputProvider.commands.isEmpty
-               && cuaMutationCount(inputTransport) == 0,
-               "target-window input invalidates native media before send")
 
-        let staleSystem = FakeActionHost()
-        staleSystem.frontmost = ("Ghostty", "com.mitchellh.ghostty")
-        let staleTransport = FakeCuaTransport()
-        world(staleTransport)
-        let staleProvider = FakeNativeMediaProvider(pid: 503)
-        let firstIdentity = CuaProcessIdentity(
-            pid: 503, startSeconds: 1, startMicroseconds: 1)
-        let secondIdentity = CuaProcessIdentity(
-            pid: 503, startSeconds: 2, startMicroseconds: 1)
-        var mediaIdentity = firstIdentity
-        let staleAutomation = native(
-            staleProvider,
-            identity: { $0 == 503 ? mediaIdentity : nil },
-            read: { audio(false) })
-        let staleHost = makeRoutedHost(
-            system: staleSystem, transport: staleTransport,
-            nativeMedia: staleAutomation,
-            localApps: ["Music": "com.apple.Music"])
-        staleHost.beginActionInputSession()
-        _ = staleHost.openApp(named: "Music")
-        guard staleHost.frontmostApp()?.bundleID == "com.apple.Music",
-              let stalePlay = staleHost.mediaCapabilities().first(where: {
-                  $0.state == .play
-              }) else {
-            expect(false, "the PID-reuse fixture mints native media authority")
-            return
+        var mediaIdentity = CuaProcessIdentity(pid: 503, startSeconds: 1, startMicroseconds: 1)
+        if let music = routedMusicFixture("PID reuse", generation: { mediaIdentity }, read: { audio(false) }) {
+            mediaIdentity = CuaProcessIdentity(pid: 503, startSeconds: 2, startMicroseconds: 1)
+            expect(music.host.mediaControl(music.control) == .unavailable && music.provider.commands.isEmpty
+                   && cuaMutations(music.transport) == 0,
+                   "a recycled target PID cannot consume native media authority")
         }
-        mediaIdentity = secondIdentity
-        let staleResult = staleHost.mediaControl(ActionMediaControl(
-            state: .play,
-            capability: .appNative(
-                snapshotID: "app-native", id: stalePlay.id)))
-        expect(staleResult == .unavailable
-               && staleProvider.commands.isEmpty
-               && cuaMutationCount(staleTransport) == 0,
-               "a recycled target PID cannot consume native media authority")
 
-        let unreadSystem = FakeActionHost()
-        unreadSystem.frontmost = ("Ghostty", "com.mitchellh.ghostty")
-        let unreadTransport = FakeCuaTransport()
-        world(unreadTransport)
-        let unreadProvider = FakeNativeMediaProvider(pid: 503)
-        let unreadAutomation = native(
-            unreadProvider, read: { audio(false) })
-        let unreadHost = makeRoutedHost(
-            system: unreadSystem, transport: unreadTransport,
-            nativeMedia: unreadAutomation,
-            localApps: ["Music": "com.apple.Music"])
-        unreadHost.beginActionInputSession()
-        _ = unreadHost.openApp(named: "Music")
-        guard unreadHost.frontmostApp()?.bundleID == "com.apple.Music",
-              let unreadPlay = unreadHost.mediaCapabilities().first(where: {
-                  $0.state == .play
-              }) else {
-            expect(false, "the readback fixture mints native media authority")
-            return
+        if let music = routedMusicFixture("readback", read: { audio(false) }) {
+            expect(music.host.mediaControl(music.control) == .unavailable && music.provider.commands == [.play]
+                   && cuaMutations(music.transport) == 0, "native media without matching readback fails closed")
         }
-        let unreadResult = unreadHost.mediaControl(ActionMediaControl(
-            state: .play,
-            capability: .appNative(
-                snapshotID: "app-native", id: unreadPlay.id)))
-        expect(unreadResult == .unavailable
-               && unreadProvider.commands == [.play]
-               && cuaMutationCount(unreadTransport) == 0,
-               "native media without matching readback fails closed")
 
-        let occupiedSystem = FakeActionHost()
-        occupiedSystem.frontmost = ("Ghostty", "com.mitchellh.ghostty")
-        let occupiedTransport = FakeCuaTransport()
-        world(occupiedTransport)
-        let occupiedProvider = FakeNativeMediaProvider(pid: 503)
-        let occupiedAutomation = native(
-            occupiedProvider, read: { audio(false) })
-        let occupiedHost = makeRoutedHost(
-            system: occupiedSystem, transport: occupiedTransport,
-            nativeMedia: occupiedAutomation,
-            localApps: ["Music": "com.apple.Music"])
-        occupiedHost.beginActionInputSession()
-        _ = occupiedHost.openApp(named: "Music")
-        guard occupiedHost.frontmostApp()?.bundleID == "com.apple.Music",
-              let occupiedPlay = occupiedHost.mediaCapabilities().first(where: {
-                  $0.state == .play
-              }) else {
-            expect(false, "the occupancy fixture mints native media authority")
-            return
+        if let music = routedMusicFixture("occupancy", read: { audio(false) }) {
+            music.system.frontmost = ("Music", "com.apple.Music")
+            expect(music.host.mediaControl(music.control) == .unavailable && music.provider.commands.isEmpty
+                   && cuaMutations(music.transport) == 0,
+                   "entering the target cancels native media before send")
         }
-        occupiedSystem.frontmost = ("Music", "com.apple.Music")
-        let occupiedControl = ActionMediaControl(
-            state: .play,
-            capability: .appNative(
-                snapshotID: "app-native", id: occupiedPlay.id))
-        expect(occupiedHost.mediaControl(occupiedControl) == .unavailable
-               && occupiedProvider.commands.isEmpty
-               && cuaMutationCount(occupiedTransport) == 0,
-               "entering the target cancels native media before send")
     }
 
     private static func testPoisonedNativeReady() {
-        let system = FakeActionHost()
-        system.frontmost = ("Ghostty", "com.mitchellh.ghostty")
-        let transport = FakeCuaTransport()
-        transport.responses["list_apps"] = ["apps": [[
-            "name": "Music", "bundle_id": "com.apple.Music",
-            "pid": 503, "running": true,
-        ]]]
-        transport.responses["list_windows"] = ["windows": [[
-            "pid": 503, "window_id": 13, "layer": 0, "z_index": 1,
-            "bounds": ["width": 800.0, "height": 600.0],
-            "title": "Music", "on_current_space": true,
-        ]]]
-        transport.responses["get_window_state"] = [
-            "snapshot_id": "music", "degraded": false,
-            "elements_complete": true,
-            "element_count": 0, "total_element_count": 0,
-            "elements": [],
+        let healthy: [String: Any] = [
+            "snapshot_id": "music", "degraded": false, "elements_complete": true,
+            "element_count": 0, "total_element_count": 0, "elements": [],
         ]
-
-        let provider = FakeNativeMediaProvider(pid: 503)
-        let automation = NativeMediaAutomation(
-            providers: [provider],
-            bundleForPID: { $0 == 503 ? "com.apple.Music" : nil },
-            processIdentity: {
-                $0 == 503
-                    ? CuaProcessIdentity(
-                        pid: 503, startSeconds: 1, startMicroseconds: 1)
-                    : nil
-            },
-            read: {
-                MediaPlaybackCoordinator.Snapshot(
-                    processes: [], playing: [], bundleIDs: [:], pids: [:])
-            }, sleep: { _ in })
-        let host = makeRoutedHost(
-            system: system, transport: transport,
-            nativeMedia: automation,
-            localApps: ["Music": "com.apple.Music"])
-        host.beginActionInputSession()
-        _ = host.openApp(named: "Music")
-        guard host.frontmostApp()?.bundleID == "com.apple.Music",
-              let play = host.mediaCapabilities().first(where: {
-                  $0.state == .play
-              }) else {
-            expect(false,
-                   "the replay fixture mints exact native media authority")
-            return
-        }
-
-        // Drop readiness without poisoning it, then replay the same healthy
-        // ID after native media becomes available again. The replay must win.
-        provider.permissionStatus = OSStatus(
-            errAEEventWouldRequireUserConsent)
-        transport.failing.insert("get_window_state")
-        expect(host.frontmostApp() == nil,
-               "a transient exact-read outage drops readiness")
-        transport.failing.remove("get_window_state")
-        provider.permissionStatus = noErr
-        expect(host.frontmostApp() == nil
-               && host.mediaCapabilities().isEmpty
-               && host.mediaControl(ActionMediaControl(
-                    state: .play,
-                    capability: .appNative(
-                        snapshotID: "app-native", id: play.id)))
-                    == .unavailable
-               && provider.commands.isEmpty,
+        guard let music = routedMusicFixture("replay", windowState: healthy, read: {
+            MediaPlaybackCoordinator.Snapshot(processes: [], playing: [], bundleIDs: [:], pids: [:])
+        }) else { return }
+        // Drop readiness without poisoning it, then replay the same healthy snapshot ID once native media is
+        // available again: the replay must not win back the authority.
+        music.provider.permissionStatus = OSStatus(errAEEventWouldRequireUserConsent)
+        music.transport.failing.insert("get_window_state")
+        expect(music.host.frontmostApp() == nil, "a transient exact-read outage drops readiness")
+        music.transport.failing.remove("get_window_state")
+        music.provider.permissionStatus = noErr
+        expect(music.host.frontmostApp() == nil && music.host.mediaCapabilities().isEmpty
+               && music.host.mediaControl(music.control) == .unavailable && music.provider.commands.isEmpty,
                "a healthy repeated snapshot cannot resurrect poisoned authority")
     }
 
+    /// An explicitly exhaustive native-window fixture.
     private static func noteWindowState(
         snapshot: String = "s00000001", value: String = "",
         elementsComplete: Bool = true, buttonToken: String? = nil
     ) -> [String: Any] {
-        // An explicitly exhaustive native-window fixture.
         [
-            "snapshot_id": snapshot, "degraded": false,
-            "elements_complete": elementsComplete,
+            "snapshot_id": snapshot, "degraded": false, "elements_complete": elementsComplete,
             "element_count": 3, "total_element_count": 3,
             "elements": [
-                ["element_index": 0, "role": "AXWindow", "label": "My Note",
-                 "element_token": "\(snapshot):0"],
-                ["element_index": 1, "role": "AXTextArea", "value": value,
-                 "parent_index": 0, "element_token": "\(snapshot):1",
-                 "enabled": true],
-                ["element_index": 2, "role": "AXButton", "label": "Open Sidebar",
-                 "parent_index": 0,
-                 "element_token": buttonToken ?? "\(snapshot):2",
-                 "enabled": true],
+                ["element_index": 0, "role": "AXWindow", "label": "My Note", "element_token": "\(snapshot):0"],
+                ["element_index": 1, "role": "AXTextArea", "value": value, "parent_index": 0,
+                 "element_token": "\(snapshot):1", "enabled": true],
+                ["element_index": 2, "role": "AXButton", "label": "Open Sidebar", "parent_index": 0,
+                 "element_token": buttonToken ?? "\(snapshot):2", "enabled": true],
             ],
         ]
     }
 
     static func scriptNotesWorld(_ transport: FakeCuaTransport) {
         transport.freshWindowSnapshots = true
-        transport.responses["list_apps"] = ["apps": [
-            ["name": "Notes", "bundle_id": "com.apple.Notes",
-             "pid": 500, "running": true],
-            ["name": "Slack", "bundle_id": "com.tinyspeck.slackmacgap",
-             "pid": 501, "running": true],
-        ]]
-        transport.responses["list_windows"] = ["windows": [
-            ["pid": 500, "window_id": 9, "layer": 0, "z_index": 10,
-             "bounds": ["x": 0.0, "y": 0.0,
-                        "width": 800.0, "height": 600.0], "title": "My Note",
-             "on_current_space": true],
-        ]]
+        cuaScriptWorld(transport,
+                       apps: [("Notes", "com.apple.Notes", 500), ("Slack", "com.tinyspeck.slackmacgap", 501)],
+                       windows: [cuaWindow(pid: 500, id: 9, title: "My Note", z: 10, origin: .zero)])
         transport.responses["get_window_state"] = noteWindowState()
     }
 
     private static func testNativeBackgroundRouting() {
-        let system = FakeActionHost()
-        system.frontmost = ("Ghostty", "com.mitchellh.ghostty")
-        system.foregroundWindowValue = ActionWindowIdentity(
-            name: "Ghostty", bundleID: "com.mitchellh.ghostty",
-            pid: 700, windowID: 70)
-        let transport = FakeCuaTransport()
-        scriptNotesWorld(transport)
+        let notesID = "com.apple.Notes"
+        let ghostty = ActionWindowIdentity(
+            name: "Ghostty", bundleID: "com.mitchellh.ghostty", pid: 700, windowID: 70)
+        let notesWindow = ActionWindowIdentity(name: "Notes", bundleID: notesID, pid: 500, windowID: 9)
+        let telegram = ActionWindowIdentity(
+            name: "Telegram", bundleID: "ru.keepcoder.Telegram", pid: 800, windowID: 80)
+        let unresolved: [String: Any] = [
+            "degraded": true, "degraded_reason": "ax_window_unresolved", "elements": [],
+        ]
+        func show(_ system: FakeActionHost, _ window: ActionWindowIdentity) {
+            system.frontmost = (window.name, window.bundleID)
+            system.foregroundWindowValue = window
+        }
+        /// The user in Ghostty's window 70, and the driver seeing one Notes window.
+        func notesWorld() -> (FakeActionHost, FakeCuaTransport) {
+            let system = FakeActionHost()
+            show(system, ghostty)
+            let transport = FakeCuaTransport()
+            scriptNotesWorld(transport)
+            return (system, transport)
+        }
+        /// The host's native tree; a missing tree fails the check `missing` names.
+        func reobserve(_ host: BackgroundRoutingActionHost, _ missing: String) -> ActionUISnapshot? {
+            let snapshot = host.uiSnapshot()
+            if snapshot == nil { expect(false, missing) }
+            return snapshot
+        }
+        /// Begins `command`, routes Notes in the background and observes its native tree.
+        func observe(
+            _ host: BackgroundRoutingActionHost, _ command: String, _ missing: String
+        ) -> ActionUISnapshot? {
+            host.beginActionInputSession(command: command)
+            _ = host.openApp(named: "Notes")
+            _ = host.frontmostApp()
+            return reobserve(host, missing)
+        }
+        func field(_ snapshot: ActionUISnapshot, _ index: Int = 1, role: String = "AXTextArea",
+                   label: String = "Body") -> ActionTextTarget {
+            ActionTextTarget(snapshotID: snapshot.id, index: index, role: role, label: label)
+        }
+        func wroteHello(_ snapshot: ActionUISnapshot, _ index: Int = 1, label: String = "Body")
+            -> ActionStateCheck {
+            ActionStateCheck(snapshotID: snapshot.id, index: index, role: "AXTextArea", label: label,
+                             assertion: .writtenText, expectedValue: "hello")
+        }
 
-        let dummy = AXUIElementCreateApplication(
-            ProcessInfo.processInfo.processIdentifier)
-        let siblingDummy = AXUIElementCreateApplication(
-            ProcessInfo.processInfo.processIdentifier + 1)
-        let searchDummy = AXUIElementCreateApplication(
-            ProcessInfo.processInfo.processIdentifier + 2)
+        /// A native field a write may replace only from the value it last saw.
+        final class NotesField {
+            var value: String
+            init(_ value: String) { self.value = value }
+            func write(_ next: String, over prior: String) -> Bool {
+                guard value == prior else { return false }
+                value = next
+                return true
+            }
+        }
+
+        let dummy = AXUIElementCreateApplication(ProcessInfo.processInfo.processIdentifier)
+        let siblingDummy = AXUIElementCreateApplication(ProcessInfo.processInfo.processIdentifier + 1)
+        let searchDummy = AXUIElementCreateApplication(ProcessInfo.processInfo.processIdentifier + 2)
         var favoritesSelected = false
         var aboutShown = false
-        var value = ""
+        func makeNative(_ writeBaseline: String = "", bodyLabel: String? = "Body") -> ScreenActionUISnapshot {
+            func child(_ index: Int, _ role: String, _ label: String?, _ actions: [String] = [],
+                       selected: Bool = false, focused: Bool = false) -> ActionUIElement {
+                ActionUIElement(index: index, parentIndex: 0, depth: 1, role: role, label: label, frame: nil,
+                                actions: actions, selected: selected, focused: focused)
+            }
+            var elements = [
+                ActionUIElement(index: 0, parentIndex: nil, depth: 0, role: "AXWindow", label: "My Note",
+                                frame: CGRect(x: 0, y: 0, width: 800, height: 600), actions: []),
+                child(1, "AXTextArea", bodyLabel, [ActionUICapability.axFocus], focused: true),
+                child(2, "AXRow", "Favorites", [ActionUICapability.axPress], selected: favoritesSelected),
+                child(3, "AXTextArea", "Other", [ActionUICapability.axFocus]),
+                child(4, "AXSearchField", "Search", [ActionUICapability.axFocus]),
+                child(5, "AXButton", "About", [ActionUICapability.axPress]),
+            ]
+            if aboutShown { elements.append(child(6, "AXStaticText", "About This Mac")) }
+            let observation = ActionUISnapshot(
+                id: aboutShown ? "native-3" : favoritesSelected ? "native-2" : "native-1", source: .native,
+                appName: "Notes", bundleID: notesID, windowTitle: "My Note", windowID: 9,
+                complete: true, elements: elements)
+            return ScreenActionUISnapshot(
+                observation: observation, applicationElement: dummy, focusedWindow: dummy,
+                elementsByIndex: [
+                    0: dummy, 1: dummy, 2: dummy, 3: siblingDummy, 4: searchDummy, 5: dummy, 6: siblingDummy,
+                ],
+                pressReadbacks: [2: .selected(true)],
+                writeBaselines: [1: writeBaseline, 3: writeBaseline, 4: writeBaseline])
+        }
+
+        let (system, transport) = notesWorld()
+        let body = NotesField("")
         var writes: [(value: String, prior: String, index: Int)] = []
         var presses: [(index: Int, expected: ScreenAXReadback?)] = []
         var restoredWindows: [ActionWindowIdentity] = []
-
-        func makeNative(
-            _ writeBaseline: String = "", bodyLabel: String? = "Body"
-        )
-            -> ScreenActionUISnapshot {
-            var elements = [
-                ActionUIElement(
-                    index: 0, parentIndex: nil, depth: 0,
-                    role: "AXWindow", label: "My Note",
-                    frame: CGRect(x: 0, y: 0, width: 800, height: 600),
-                    actions: []),
-                ActionUIElement(
-                    index: 1, parentIndex: 0, depth: 1,
-                    role: "AXTextArea", label: bodyLabel, frame: nil,
-                    actions: [ActionUICapability.axFocus], focused: true),
-                ActionUIElement(
-                    index: 2, parentIndex: 0, depth: 1,
-                    role: "AXRow", label: "Favorites", frame: nil,
-                    actions: [ActionUICapability.axPress],
-                    selected: favoritesSelected),
-                ActionUIElement(
-                    index: 3, parentIndex: 0, depth: 1,
-                    role: "AXTextArea", label: "Other", frame: nil,
-                    actions: [ActionUICapability.axFocus]),
-                ActionUIElement(
-                    index: 4, parentIndex: 0, depth: 1,
-                    role: "AXSearchField", label: "Search", frame: nil,
-                    actions: [ActionUICapability.axFocus]),
-                ActionUIElement(
-                    index: 5, parentIndex: 0, depth: 1,
-                    role: "AXButton", label: "About", frame: nil,
-                    actions: [ActionUICapability.axPress]),
-            ]
-            if aboutShown {
-                elements.append(ActionUIElement(
-                    index: 6, parentIndex: 0, depth: 1,
-                    role: "AXStaticText", label: "About This Mac", frame: nil,
-                    actions: []))
-            }
-            let observation = ActionUISnapshot(
-                id: aboutShown ? "native-3"
-                    : favoritesSelected ? "native-2" : "native-1",
-                source: .native, appName: "Notes",
-                bundleID: "com.apple.Notes", windowTitle: "My Note",
-                windowID: 9, complete: true, elements: elements)
-            return ScreenActionUISnapshot(
-                observation: observation, applicationElement: dummy,
-                focusedWindow: dummy,
-                elementsByIndex: [
-                    0: dummy, 1: dummy, 2: dummy,
-                    3: siblingDummy, 4: searchDummy,
-                    5: dummy, 6: siblingDummy,
-                ],
-                pressReadbacks: [2: .selected(true)],
-                writeBaselines: [
-                    1: writeBaseline, 3: writeBaseline, 4: writeBaseline,
-                ])
-        }
-
         let host = makeRoutedHost(
             system: system, transport: transport,
-            endDaemon: {
-                transport.responses["list_windows"] = ["windows": []]
-            },
+            endDaemon: { transport.responses["list_windows"] = ["windows": []] },
             nativeSnapshot: { pid, windowID, title, bounds in
                 guard pid == 500, windowID == 9, title == "My Note",
-                      bounds == CGRect(
-                        x: 0, y: 0, width: 800, height: 600)
-                else { return nil }
+                      bounds == CGRect(x: 0, y: 0, width: 800, height: 600) else { return nil }
                 return makeNative()
             },
             nativePress: { index, expected, _ in
                 presses.append((index, expected))
-                if index == 2 {
-                    favoritesSelected = true
-                } else if index == 5 {
-                    aboutShown = true
-                }
-                system.frontmost = ("Notes", "com.apple.Notes")
-                system.foregroundWindowValue = ActionWindowIdentity(
-                    name: "Notes", bundleID: "com.apple.Notes",
-                    pid: 500, windowID: 9)
+                if index == 2 { favoritesSelected = true } else if index == 5 { aboutShown = true }
+                show(system, notesWindow)
                 return true
             },
             nativeWrite: { next, prior, index, _ in
-                guard value == prior else { return false }
+                guard body.write(next, over: prior) else { return false }
                 writes.append((next, prior, index))
-                value = next
-                system.frontmost = ("Telegram", "ru.keepcoder.Telegram")
-                system.foregroundWindowValue = ActionWindowIdentity(
-                    name: "Telegram", bundleID: "ru.keepcoder.Telegram",
-                    pid: 800, windowID: 80)
-                let generation = UserInputActivity.mark()
-                UserInputActivity.noteWindow(80, at: generation)
+                show(system, telegram)
+                UserInputActivity.noteWindow(80, at: UserInputActivity.mark())
                 return true
             },
-            nativeValueEquals: { expected, index, _ in
-                index == 1 && value == expected
-            },
+            nativeValueEquals: { expected, index, _ in index == 1 && body.value == expected },
             restoreForeground: { target, allowed in
                 guard allowed() else { return false }
                 restoredWindows.append(target)
-                system.frontmost = (target.name, target.bundleID)
-                system.foregroundWindowValue = target
+                show(system, target)
                 return allowed()
             })
-        host.beginActionInputSession(command: "write hello in My Note")
-        _ = host.openApp(named: "Notes")
-        _ = host.frontmostApp()
-        guard let before = host.uiSnapshot() else {
-            expect(false, "the exact native background tree is available")
-            return
-        }
+        guard let before = observe(host, "write hello in My Note",
+                                   "the exact native background tree is available") else { return }
         expect(before.source == .native && before.id == "native-1",
                "public AX is preferred over a Cua mutation tree")
-        expect(before.elements.first(where: { $0.index == 1 })?.actions.isEmpty
-               == true,
+        expect(before.elements.first(where: { $0.index == 1 })?.actions.isEmpty == true,
                "background observations do not advertise AXFocus")
-        expect(host.verifyElement(
-                index: 1, snapshotID: before.id, label: "Body",
-                role: "AXTextArea", target: "Body",
-                expecting: "com.apple.Notes", purpose: .target),
+        expect(host.verifyElement(index: 1, snapshotID: before.id, label: "Body", role: "AXTextArea",
+                                  target: "Body", expecting: notesID, purpose: .target),
                "the empty exact native field verifies without focus")
-        let receipt = host.typeText(
-            "hello",
-            target: ActionTextTarget(
-                snapshotID: before.id, index: 1,
-                role: "AXTextArea", label: "Body"),
-            expecting: "com.apple.Notes")
-        expect(receipt?.assertion == .writtenText
-               && writes.count == 1
-               && writes[0].prior.isEmpty
-               && writes[0].value == "hello"
-               && writes[0].index == 1,
+        let receipt = host.typeText("hello", target: field(before), expecting: notesID)
+        expect(receipt?.assertion == .writtenText && writes.count == 1 && writes[0].prior.isEmpty
+               && writes[0].value == "hello" && writes[0].index == 1,
                "native background text compare-and-sets the exact field")
-        expect(system.frontmost?.name == "Telegram"
-               && system.foregroundWindowValue?.windowID == 80,
+        expect(system.frontmost?.name == "Telegram" && system.foregroundWindowValue?.windowID == 80,
                "a concurrent Telegram switch remains untouched")
 
-        guard let after = host.uiSnapshot() else {
-            expect(false, "the native tree can be re-observed after writing")
-            return
-        }
-        expect(host.pressElement(
-                index: 2, snapshotID: after.id, label: "Favorites",
-                role: "AXRow", expecting: "com.apple.Notes")
-               && presses.count == 1
-               && presses[0].index == 2
-               && presses[0].expected == .selected(true)
-               && restoredWindows.map(\.windowID) == [80]
-               && system.foregroundWindowValue?.windowID == 80,
+        guard let after = reobserve(host, "the native tree can be re-observed after writing") else { return }
+        expect(host.pressElement(index: 2, snapshotID: after.id, label: "Favorites", role: "AXRow",
+                                 expecting: notesID)
+               && presses.count == 1 && presses[0].index == 2 && presses[0].expected == .selected(true)
+               && restoredWindows.map(\.windowID) == [80] && system.foregroundWindowValue?.windowID == 80,
                "a self-activating native press restores the exact user window")
-        system.frontmost = ("Notes", "com.apple.Notes")
-        system.foregroundWindowValue = ActionWindowIdentity(
-            name: "Notes", bundleID: "com.apple.Notes",
-            pid: 500, windowID: 9)
-        guard let selected = host.uiSnapshot() else {
-            expect(false, "the pressed native row can be re-observed")
-            return
-        }
-        expect(restoredWindows.map(\.windowID) == [80, 80]
-               && system.foregroundWindowValue?.windowID == 80,
+        show(system, notesWindow)
+        guard let selected = reobserve(host, "the pressed native row can be re-observed") else { return }
+        expect(restoredWindows.map(\.windowID) == [80, 80] && system.foregroundWindowValue?.windowID == 80,
                "a delayed target activation is repaired before observation")
-        expect(host.verifyElement(
-                index: 2, snapshotID: selected.id, label: "Favorites",
-                role: "AXRow", target: "Favorites",
-                expecting: "com.apple.Notes", purpose: .goal),
+        expect(host.verifyElement(index: 2, snapshotID: selected.id, label: "Favorites", role: "AXRow",
+                                  target: "Favorites", expecting: notesID, purpose: .goal),
                "fresh selected native evidence verifies the goal")
-        guard let aboutBefore = host.uiSnapshot() else {
-            expect(false, "the native navigation button is available")
-            return
-        }
-        expect(host.pressElement(
-                index: 5, snapshotID: aboutBefore.id, label: "About",
-                role: "AXButton", expecting: "com.apple.Notes")
-               && presses.count == 2
-               && presses[1].index == 5
-               && presses[1].expected == nil,
+        guard let aboutBefore = reobserve(host, "the native navigation button is available") else { return }
+        expect(host.pressElement(index: 5, snapshotID: aboutBefore.id, label: "About", role: "AXButton",
+                                 expecting: notesID)
+               && presses.count == 2 && presses[1].index == 5 && presses[1].expected == nil,
                "an exact noncommitting AXPress can mint one receipt")
-        guard let aboutAfter = host.uiSnapshot() else {
-            expect(false, "the navigation effect has a fresh native tree")
-            return
+        guard let aboutAfter = reobserve(host, "the navigation effect has a fresh native tree") else { return }
+        func verifyAbout() -> Bool {
+            host.verifyElement(index: 6, snapshotID: aboutAfter.id, label: "About This Mac",
+                               role: "AXStaticText", target: "About This Mac", expecting: notesID,
+                               purpose: .goal)
         }
-        expect(host.verifyElement(
-                index: 6, snapshotID: aboutAfter.id,
-                label: "About This Mac", role: "AXStaticText",
-                target: "About This Mac", expecting: "com.apple.Notes",
-                purpose: .goal),
-               "new inert native content consumes the navigation receipt")
-        expect(!host.verifyElement(
-                index: 6, snapshotID: aboutAfter.id,
-                label: "About This Mac", role: "AXStaticText",
-                target: "About This Mac", expecting: "com.apple.Notes",
-                purpose: .goal),
-               "a navigation receipt cannot verify twice")
-        expect(!host.typeText("legacy", expecting: "com.apple.Notes")
-               && !host.pressElement(
-                    label: "Favorites", expecting: "com.apple.Notes")
-               && !host.pressKey(
-                    name: "return", mods: [], keyCode: 36, flags: [],
-                    expecting: "com.apple.Notes"),
+        expect(verifyAbout(), "new inert native content consumes the navigation receipt")
+        expect(!verifyAbout(), "a navigation receipt cannot verify twice")
+        expect(!host.typeText("legacy", expecting: notesID)
+               && !host.pressElement(label: "Favorites", expecting: notesID)
+               && !host.pressKey(name: "return", mods: [], keyCode: 36, flags: [], expecting: notesID),
                "unscoped background input fails closed")
-        expect(host.mediaControl(ActionMediaControl(
-                state: .play,
-                capability: .cua(
-                    snapshotID: after.id, index: 2,
-                    role: "AXRow", label: "Favorites"))) == .unavailable,
+        let cuaClick = ActionMediaCapability.cua(
+            snapshotID: after.id, index: 2, role: "AXRow", label: "Favorites")
+        expect(host.mediaControl(ActionMediaControl(state: .play, capability: cuaClick)) == .unavailable,
                "Cua media clicks are not executable")
-        let mutations = Set([
-            "click", "type_text", "press_key",
-            "bring_to_front", "launch_app",
-        ])
+        let mutations: Set = ["click", "type_text", "press_key", "bring_to_front", "launch_app"]
         expect(transport.calls.allSatisfy { !mutations.contains($0.tool) },
                "automatic background execution uses Cua read-only")
-        system.onEndInputSession = {
-            system.frontmost = ("Notes", "com.apple.Notes")
-            system.foregroundWindowValue = ActionWindowIdentity(
-                name: "Notes", bundleID: "com.apple.Notes",
-                pid: 500, windowID: 9)
-        }
+        system.onEndInputSession = { show(system, notesWindow) }
         host.endActionInputSession()
         expect(restoredWindows.map(\.windowID) == [80, 80, 80, 80]
                && system.foregroundWindowValue?.windowID == 80,
@@ -6202,592 +4960,299 @@ extension Selftest {
 
         favoritesSelected = false
         aboutShown = false
-        let raceSystem = FakeActionHost()
-        raceSystem.frontmost = ("Ghostty", "com.mitchellh.ghostty")
-        raceSystem.foregroundWindowValue = ActionWindowIdentity(
-            name: "Ghostty", bundleID: "com.mitchellh.ghostty",
-            pid: 700, windowID: 70)
-        let raceTransport = FakeCuaTransport()
-        scriptNotesWorld(raceTransport)
-        var raceValue = ""
+        let (raceSystem, raceTransport) = notesWorld()
+        let raceBody = NotesField("")
         var raceRestores: [Int] = []
-        let telegram = ActionWindowIdentity(
-            name: "Telegram", bundleID: "ru.keepcoder.Telegram",
-            pid: 800, windowID: 80)
         let raceHost = makeRoutedHost(
             system: raceSystem, transport: raceTransport,
-            nativeSnapshot: { _, _, _, _ in makeNative(raceValue) },
+            nativeSnapshot: { _, _, _, _ in makeNative(raceBody.value) },
             nativeWrite: { next, prior, _, _ in
-                guard raceValue == prior else { return false }
-                raceValue = next
-                raceSystem.frontmost = ("Notes", "com.apple.Notes")
-                raceSystem.foregroundWindowValue = ActionWindowIdentity(
-                    name: "Notes", bundleID: "com.apple.Notes",
-                    pid: 500, windowID: 9)
+                guard raceBody.write(next, over: prior) else { return false }
+                show(raceSystem, notesWindow)
                 return true
             },
             restoreForeground: { target, allowed in
                 raceRestores.append(target.windowID)
                 if raceRestores.count == 1 {
-                    raceSystem.frontmost = (target.name, target.bundleID)
-                    raceSystem.foregroundWindowValue = target
-                    let generation = UserInputActivity.mark()
-                    UserInputActivity.noteWindow(80, at: generation)
+                    show(raceSystem, target)
+                    UserInputActivity.noteWindow(80, at: UserInputActivity.mark())
                     return allowed()
                 }
                 guard allowed() else { return false }
-                raceSystem.frontmost = (target.name, target.bundleID)
-                raceSystem.foregroundWindowValue = target
+                show(raceSystem, target)
                 return true
             },
-            userFocusForWindow: { windowID in
-                windowID == 80 ? telegram : nil
-            })
-        raceHost.beginActionInputSession(command: "write hello in My Note")
-        _ = raceHost.openApp(named: "Notes")
-        _ = raceHost.frontmostApp()
-        guard let raceBefore = raceHost.uiSnapshot() else {
-            expect(false, "the restore-race fixture has a native tree")
-            return
-        }
-        let raceReceipt = raceHost.typeText(
-            "hello",
-            target: ActionTextTarget(
-                snapshotID: raceBefore.id, index: 1,
-                role: "AXTextArea", label: "Body"),
-            expecting: "com.apple.Notes")
-        expect(raceReceipt != nil
-               && raceValue == "hello"
-               && raceRestores == [70, 80]
+            userFocusForWindow: { $0 == 80 ? telegram : nil })
+        guard let raceBefore = observe(raceHost, "write hello in My Note",
+                                       "the restore-race fixture has a native tree") else { return }
+        expect(raceHost.typeText("hello", target: field(raceBefore), expecting: notesID) != nil
+               && raceBody.value == "hello" && raceRestores == [70, 80]
                && raceSystem.foregroundWindowValue == telegram,
                "user input during restoration wins with its exact window")
 
-        let replaceSystem = FakeActionHost()
-        replaceSystem.frontmost = ("Ghostty", "com.mitchellh.ghostty")
-        replaceSystem.foregroundWindowValue = ActionWindowIdentity(
-            name: "Ghostty", bundleID: "com.mitchellh.ghostty",
-            pid: 700, windowID: 70)
-        let replaceTransport = FakeCuaTransport()
-        scriptNotesWorld(replaceTransport)
-        var replacementValue = "existing draft"
+        let (replaceSystem, replaceTransport) = notesWorld()
+        let replacement = NotesField("existing draft")
         let replaceHost = makeRoutedHost(
             system: replaceSystem, transport: replaceTransport,
-            nativeSnapshot: { _, _, _, _ in
-                makeNative(replacementValue)
-            },
-            nativeWrite: { next, prior, _, _ in
-                guard replacementValue == prior else { return false }
-                replacementValue = next
-                return true
-            },
-            nativeValueEquals: { expected, _, _ in
-                replacementValue == expected
-            })
-        replaceHost.beginActionInputSession(
-            command: "replace the My Note text with hello")
-        _ = replaceHost.openApp(named: "Notes")
-        _ = replaceHost.frontmostApp()
-        guard let replaceBefore = replaceHost.uiSnapshot() else {
-            expect(false, "the replacement fixture has a native tree")
-            return
-        }
-        let replaceReceipt = replaceHost.replaceText(
-            "hello",
-            target: ActionTextTarget(
-                snapshotID: replaceBefore.id, index: 1,
-                role: "AXTextArea", label: "Body"),
-            expecting: "com.apple.Notes")
-        expect(replaceReceipt != nil && replacementValue == "hello",
-               "explicit replacement compare-and-sets the captured value")
-        guard let replaceAfter = replaceHost.uiSnapshot() else {
-            expect(false, "the replaced field can be re-observed")
-            return
-        }
-        expect(replaceHost.verifyState(
-                ActionStateCheck(
-                    snapshotID: replaceAfter.id, index: 1,
-                    role: "AXTextArea", label: "Body",
-                    assertion: .writtenText, expectedValue: "hello"),
-                expecting: "com.apple.Notes") != nil,
+            nativeSnapshot: { _, _, _, _ in makeNative(replacement.value) },
+            nativeWrite: { next, prior, _, _ in replacement.write(next, over: prior) },
+            nativeValueEquals: { expected, _, _ in replacement.value == expected })
+        guard let replaceBefore = observe(replaceHost, "replace the My Note text with hello",
+                                          "the replacement fixture has a native tree") else { return }
+        expect(replaceHost.replaceText("hello", target: field(replaceBefore), expecting: notesID) != nil
+               && replacement.value == "hello", "explicit replacement compare-and-sets the captured value")
+        guard let replaceAfter = reobserve(replaceHost, "the replaced field can be re-observed") else { return }
+        expect(replaceHost.verifyState(wroteHello(replaceAfter), expecting: notesID) != nil,
                "native verification accepts the exact written element")
-        guard let siblingAfter = replaceHost.uiSnapshot() else {
-            expect(false, "the sibling field can be re-observed")
-            return
-        }
-        expect(replaceHost.verifyState(
-                ActionStateCheck(
-                    snapshotID: siblingAfter.id, index: 3,
-                    role: "AXTextArea", label: "Other",
-                    assertion: .writtenText, expectedValue: "hello"),
-                expecting: "com.apple.Notes") == nil,
+        guard let siblingAfter = reobserve(replaceHost, "the sibling field can be re-observed") else { return }
+        expect(replaceHost.verifyState(wroteHello(siblingAfter, 3, label: "Other"), expecting: notesID) == nil,
                "native verification cannot move to a sibling editable")
         replaceHost.endActionInputSession()
-        replacementValue = "another existing draft"
-        replaceHost.beginActionInputSession(command: "write hello in My Note")
-        _ = replaceHost.openApp(named: "Notes")
-        _ = replaceHost.frontmostApp()
-        guard let ordinaryBefore = replaceHost.uiSnapshot() else {
-            expect(false, "the ordinary-write fixture has a native tree")
-            return
-        }
-        expect(replaceHost.typeText(
-                "hello",
-                target: ActionTextTarget(
-                    snapshotID: ordinaryBefore.id, index: 1,
-                    role: "AXTextArea", label: "Body"),
-                expecting: "com.apple.Notes") == nil
-               && replacementValue == "another existing draft",
+        replacement.value = "another existing draft"
+        guard let ordinaryBefore = observe(replaceHost, "write hello in My Note",
+                                           "the ordinary-write fixture has a native tree") else { return }
+        expect(replaceHost.typeText("hello", target: field(ordinaryBefore), expecting: notesID) == nil
+               && replacement.value == "another existing draft",
                "ordinary background typing cannot erase existing text")
         replaceHost.endActionInputSession()
 
-        let unlabeledSystem = FakeActionHost()
-        unlabeledSystem.frontmost = ("Ghostty", "com.mitchellh.ghostty")
-        unlabeledSystem.foregroundWindowValue = ActionWindowIdentity(
-            name: "Ghostty", bundleID: "com.mitchellh.ghostty",
-            pid: 700, windowID: 70)
-        let unlabeledTransport = FakeCuaTransport()
-        scriptNotesWorld(unlabeledTransport)
-        var unlabeledValue = ""
+        let (unlabeledSystem, unlabeledTransport) = notesWorld()
+        let unlabeled = NotesField("")
         let unlabeledHost = makeRoutedHost(
             system: unlabeledSystem, transport: unlabeledTransport,
-            nativeSnapshot: { _, _, _, _ in
-                makeNative(unlabeledValue, bodyLabel: nil)
-            },
-            nativeWrite: { next, prior, _, _ in
-                guard unlabeledValue == prior else { return false }
-                unlabeledValue = next
-                return true
-            },
-            nativeValueEquals: { expected, index, _ in
-                index == 1 && unlabeledValue == expected
-            })
-        unlabeledHost.beginActionInputSession(
-            command: "write hello in My Note")
-        _ = unlabeledHost.openApp(named: "Notes")
-        _ = unlabeledHost.frontmostApp()
-        guard let unlabeledBefore = unlabeledHost.uiSnapshot(),
+            nativeSnapshot: { _, _, _, _ in makeNative(unlabeled.value, bodyLabel: nil) },
+            nativeWrite: { next, prior, _, _ in unlabeled.write(next, over: prior) },
+            nativeValueEquals: { expected, index, _ in index == 1 && unlabeled.value == expected })
+        guard let unlabeledBefore = observe(
+                unlabeledHost, "write hello in My Note", "the unlabeled fixture has a native tree"),
               unlabeledHost.typeText(
-                "hello",
-                target: ActionTextTarget(
-                    snapshotID: unlabeledBefore.id, index: 1,
-                    role: "AXTextArea", label: ""),
-                expecting: "com.apple.Notes") != nil,
-              let unlabeledAfter = unlabeledHost.uiSnapshot() else {
-            expect(false, "an unlabeled exact native field can be written")
-            return
-        }
-        expect(unlabeledHost.verifyState(
-                ActionStateCheck(
-                    snapshotID: unlabeledAfter.id, index: 1,
-                    role: "AXTextArea", label: "",
-                    assertion: .writtenText, expectedValue: "hello"),
-                expecting: "com.apple.Notes") != nil,
+                "hello", target: field(unlabeledBefore, label: ""), expecting: notesID) != nil,
+              let unlabeledAfter = unlabeledHost.uiSnapshot()
+        else { expect(false, "an unlabeled exact native field can be written"); return }
+        expect(unlabeledHost.verifyState(wroteHello(unlabeledAfter, label: ""), expecting: notesID) != nil,
                "an unlabeled exact native field can prove its written value")
         unlabeledHost.endActionInputSession()
 
-        let searchSystem = FakeActionHost()
-        searchSystem.frontmost = ("Ghostty", "com.mitchellh.ghostty")
-        searchSystem.foregroundWindowValue = ActionWindowIdentity(
-            name: "Ghostty", bundleID: "com.mitchellh.ghostty",
-            pid: 700, windowID: 70)
-        let searchTransport = FakeCuaTransport()
-        scriptNotesWorld(searchTransport)
-        var searchValue = "old query"
-        var searchWrites: [(value: String, prior: String)] = []
+        let (searchSystem, searchTransport) = notesWorld()
+        let search = NotesField("old query")
+        var searchPriors: [String] = []
         let searchHost = makeRoutedHost(
             system: searchSystem, transport: searchTransport,
-            nativeSnapshot: { _, _, _, _ in makeNative(searchValue) },
+            nativeSnapshot: { _, _, _, _ in makeNative(search.value) },
             nativeWrite: { next, prior, _, _ in
-                searchWrites.append((next, prior))
-                guard searchWrites.count == 1,
-                      searchValue == prior else { return false }
-                searchValue = next
-                return true
+                searchPriors.append(prior)
+                return searchPriors.count == 1 && search.write(next, over: prior)
             })
-        searchHost.beginActionInputSession(
-            command: "search My Note for cats")
-        _ = searchHost.openApp(named: "Notes")
-        _ = searchHost.frontmostApp()
-        guard let searchBefore = searchHost.uiSnapshot() else {
-            expect(false, "the exact native search field is observable")
-            return
+        guard let searchBefore = observe(searchHost, "search My Note for cats",
+                                         "the exact native search field is observable") else { return }
+        expect(searchHost.searchText("cats", target: field(searchBefore), expecting: notesID) == nil
+               && searchPriors.isEmpty, "runtime search cannot replace an ordinary document field")
+        func searchField(_ snapshot: ActionUISnapshot) -> ActionTextTarget {
+            field(snapshot, 4, role: "AXSearchField", label: "Search")
         }
-        expect(searchHost.searchText(
-                "cats",
-                target: ActionTextTarget(
-                    snapshotID: searchBefore.id, index: 1,
-                    role: "AXTextArea", label: "Body"),
-                expecting: "com.apple.Notes") == nil
-               && searchWrites.isEmpty,
-               "runtime search cannot replace an ordinary document field")
-        guard searchHost.searchText(
-                "cats",
-                target: ActionTextTarget(
-                    snapshotID: searchBefore.id, index: 4,
-                    role: "AXSearchField", label: "Search"),
-                expecting: "com.apple.Notes") != nil,
-              let searchAfter = searchHost.uiSnapshot() else {
-            expect(false, "an exact native search can replace its query")
-            return
-        }
-        expect(searchHost.typeText(
-                " videos",
-                target: ActionTextTarget(
-                    snapshotID: searchAfter.id, index: 4,
-                    role: "AXSearchField", label: "Search"),
-                expecting: "com.apple.Notes") == nil
-               && searchWrites.map(\.prior) == ["old query", ""],
+        guard searchHost.searchText("cats", target: searchField(searchBefore), expecting: notesID) != nil,
+              let searchAfter = searchHost.uiSnapshot()
+        else { expect(false, "an exact native search can replace its query"); return }
+        expect(searchHost.typeText(" videos", target: searchField(searchAfter), expecting: notesID) == nil
+               && searchPriors == ["old query", ""],
                "a search query cannot become later content ownership")
 
         favoritesSelected = false
-        let unknownSystem = FakeActionHost()
-        unknownSystem.frontmost = ("Ghostty", "com.mitchellh.ghostty")
-        unknownSystem.foregroundWindowValue = ActionWindowIdentity(
-            name: "Ghostty", bundleID: "com.mitchellh.ghostty",
-            pid: 700, windowID: 70)
-        let unknownTransport = FakeCuaTransport()
-        scriptNotesWorld(unknownTransport)
+        let (unknownSystem, unknownTransport) = notesWorld()
         var unknownRestores: [Int] = []
         let unknownHost = makeRoutedHost(
             system: unknownSystem, transport: unknownTransport,
             nativeSnapshot: { _, _, _, _ in makeNative() },
             nativePress: { _, _, _ in
                 favoritesSelected = true
-                unknownSystem.frontmost = ("Notes", "com.apple.Notes")
-                unknownSystem.foregroundWindowValue = ActionWindowIdentity(
-                    name: "Notes", bundleID: "com.apple.Notes",
-                    pid: 500, windowID: 9)
+                show(unknownSystem, notesWindow)
                 return false
             },
             restoreForeground: { target, allowed in
                 guard allowed() else { return false }
                 unknownRestores.append(target.windowID)
-                unknownSystem.frontmost = (target.name, target.bundleID)
-                unknownSystem.foregroundWindowValue = target
+                show(unknownSystem, target)
                 return true
             })
-        unknownHost.beginActionInputSession(command: "open Favorites")
-        _ = unknownHost.openApp(named: "Notes")
-        _ = unknownHost.frontmostApp()
-        guard let unknownBefore = unknownHost.uiSnapshot() else {
-            expect(false, "the uncertain-readback fixture has a native tree")
-            return
-        }
-        expect(!unknownHost.pressElement(
-                index: 2, snapshotID: unknownBefore.id,
-                label: "Favorites", role: "AXRow",
-                expecting: "com.apple.Notes")
-               && unknownRestores == [70]
-               && unknownSystem.foregroundWindowValue?.windowID == 70
+        guard let unknownBefore = observe(unknownHost, "open Favorites",
+                                          "the uncertain-readback fixture has a native tree") else { return }
+        expect(!unknownHost.pressElement(index: 2, snapshotID: unknownBefore.id, label: "Favorites",
+                                         role: "AXRow", expecting: notesID)
+               && unknownRestores == [70] && unknownSystem.foregroundWindowValue?.windowID == 70
                && unknownHost.actionFailureReason != nil,
                "failed native readback restores focus and forbids retry")
 
         favoritesSelected = false
         aboutShown = false
-        let inertSystem = FakeActionHost()
-        inertSystem.frontmost = ("Ghostty", "com.mitchellh.ghostty")
-        inertSystem.foregroundWindowValue = ActionWindowIdentity(
-            name: "Ghostty", bundleID: "com.mitchellh.ghostty",
-            pid: 700, windowID: 70)
-        let inertTransport = FakeCuaTransport()
-        scriptNotesWorld(inertTransport)
+        let (inertSystem, inertTransport) = notesWorld()
         var inertPresses = 0
         let inertHost = makeRoutedHost(
-            system: inertSystem, transport: inertTransport,
-            nativeSnapshot: { _, _, _, _ in makeNative() },
+            system: inertSystem, transport: inertTransport, nativeSnapshot: { _, _, _, _ in makeNative() },
             nativePress: { index, expected, _ in
                 guard index == 5, expected == nil else { return false }
                 inertPresses += 1
                 return true
             })
-        inertHost.beginActionInputSession(command: "open About")
-        _ = inertHost.openApp(named: "Notes")
-        _ = inertHost.frontmostApp()
-        guard let inertBefore = inertHost.uiSnapshot() else {
-            expect(false, "the inert navigation fixture has a native tree")
-            return
+        guard let inertBefore = observe(inertHost, "open About",
+                                        "the inert navigation fixture has a native tree") else { return }
+        func pressAbout() -> Bool {
+            inertHost.pressElement(index: 5, snapshotID: inertBefore.id, label: "About", role: "AXButton",
+                                   expecting: notesID)
         }
-        expect(inertHost.pressElement(
-                index: 5, snapshotID: inertBefore.id, label: "About",
-                role: "AXButton", expecting: "com.apple.Notes"),
-               "an accepted navigation press waits for observation")
-        expect(inertHost.uiSnapshot() == nil
-               && inertHost.actionFailureReason != nil
-               && inertPresses == 1
-               && !inertHost.pressElement(
-                    index: 5, snapshotID: inertBefore.id, label: "About",
-                    role: "AXButton", expecting: "com.apple.Notes")
-               && inertPresses == 1,
-               "an unchanged native tree terminates without retry")
+        expect(pressAbout(), "an accepted navigation press waits for observation")
+        expect(inertHost.uiSnapshot() == nil && inertHost.actionFailureReason != nil && inertPresses == 1
+               && !pressAbout() && inertPresses == 1, "an unchanged native tree terminates without retry")
 
-        let nativeReadySystem = FakeActionHost()
-        nativeReadySystem.frontmost = ("Ghostty", "com.mitchellh.ghostty")
-        let nativeReadyTransport = FakeCuaTransport()
-        scriptNotesWorld(nativeReadyTransport)
-        nativeReadyTransport.responses["get_window_state"] = [
-            "degraded": true,
-            "degraded_reason": "ax_window_unresolved", "elements": [],
-        ]
-        var nativeReadyReads = 0
-        let nativeReadyHost = makeRoutedHost(
-            system: nativeReadySystem, transport: nativeReadyTransport,
+        let (readySystem, readyTransport) = notesWorld()
+        readyTransport.responses["get_window_state"] = unresolved
+        var readyReads = 0
+        let readyHost = makeRoutedHost(
+            system: readySystem, transport: readyTransport,
             nativeSnapshot: { _, _, _, _ in
-                nativeReadyReads += 1
-                return nativeReadyReads == 1 ? makeNative() : nil
+                readyReads += 1
+                return readyReads == 1 ? makeNative() : nil
             })
-        nativeReadyHost.beginActionInputSession(command: "open My Note")
-        _ = nativeReadyHost.openApp(named: "Notes")
-        expect(nativeReadyHost.frontmostApp()?.bundleID == "com.apple.Notes"
-               && nativeReadyHost.frontmostApp()?.bundleID == "com.apple.Notes"
-               && nativeReadyReads == 1,
+        readyHost.beginActionInputSession(command: "open My Note")
+        _ = readyHost.openApp(named: "Notes")
+        expect(readyHost.frontmostApp()?.bundleID == notesID
+               && readyHost.frontmostApp()?.bundleID == notesID && readyReads == 1,
                "an exact native AX route stays pinned without Cua priming")
 
-        let primeSystem = FakeActionHost()
-        primeSystem.frontmost = ("Ghostty", "com.mitchellh.ghostty")
-        let primeTransport = FakeCuaTransport()
-        scriptNotesWorld(primeTransport)
+        let (primeSystem, primeTransport) = notesWorld()
         primeTransport.freshWindowSnapshots = false
-        primeTransport.responses["list_windows"] = ["windows": [[
-            "pid": 500, "window_id": 9, "layer": 0, "z_index": 10,
-            "bounds": ["x": 100.0, "y": 200.0,
-                       "width": 800.0, "height": 600.0],
-            "title": "My Note", "on_current_space": false,
-        ]]]
-        primeTransport.responses["get_window_state"] = [
-            "degraded": true,
-            "degraded_reason": "ax_window_unresolved", "elements": [],
-        ]
-        let primeHost = makeRoutedHost(
-            system: primeSystem, transport: primeTransport)
+        primeTransport.responses["list_windows"] = ["windows": [cuaWindow(
+            pid: 500, id: 9, title: "My Note", z: 10, origin: CGPoint(x: 100, y: 200), onCurrentSpace: false)]]
+        primeTransport.responses["get_window_state"] = unresolved
+        let primeHost = makeRoutedHost(system: primeSystem, transport: primeTransport)
         primeHost.beginActionInputSession(command: "open My Note in Notes")
         _ = primeHost.openApp(named: "Notes")
-        expect(primeHost.frontmostApp()?.bundleID == "com.apple.Notes"
-               && primeHost.actionFailureReason == nil,
+        expect(primeHost.frontmostApp()?.bundleID == notesID && primeHost.actionFailureReason == nil,
                "an unresolved AX tree keeps the route without priming")
         expect(primeSystem.frontmost?.bundleID == "com.mitchellh.ghostty"
                && primeTransport.callCount("bring_to_front") == 0,
                "an unresolved AX tree never activates the target")
 
         let coldSystem = FakeActionHost()
-        coldSystem.frontmost = ("Ghostty", "com.mitchellh.ghostty")
+        show(coldSystem, ghostty)
         let coldTransport = FakeCuaTransport()
         coldTransport.responses["list_apps"] = ["apps": [[
-            "name": "Notes", "bundle_id": "com.apple.Notes",
-            "pid": 0, "running": false, "active": false,
+            "name": "Notes", "bundle_id": notesID, "pid": 0, "running": false, "active": false,
         ]]]
         coldTransport.responses["list_windows"] = ["windows": []]
         var launches = 0
-        let coldHost = makeRoutedHost(
-            system: coldSystem, transport: coldTransport,
-            launchHidden: { _ in
-                launches += 1
-                return (500, "com.apple.Notes")
-            })
+        let coldHost = makeRoutedHost(system: coldSystem, transport: coldTransport, launchHidden: { _ in
+            launches += 1
+            return (500, notesID)
+        })
         coldHost.beginActionInputSession(command: "open Notes")
         expect(coldHost.openApp(named: "Notes") == nil && launches == 1,
                "a cold inactive launch still needs an exact routed window")
     }
 
     private static func testActionModeV2NativeHands() {
-        // 1. Decode & validate all v2 native verbs and reject malformed browser_control.
-        let validPlanJSON = """
-        {
-            "goal": "native v2 controls",
-            "sends": false,
-            "steps": [
-                {"do": "system_control", "action": "volume_set", "value": "50"},
-                {"do": "window_control", "action": "tile_left"},
-                {"do": "scroll", "direction": "down", "amount": 6},
-                {"do": "clipboard", "action": "write", "text": "line1\\nline2"},
-                {"do": "browser_control", "action": "switch_tab", "target": "GitHub", "browser": "Arc"}
-            ]
+        expect(decodePlan("""
+            {"goal":"native v2 controls","sends":false,"steps":[
+              {"do":"system_control","action":"volume_set","value":"50"},
+              {"do":"window_control","action":"tile_left"},
+              {"do":"scroll","direction":"down","amount":6},
+              {"do":"clipboard","action":"write","text":"line1\\nline2"},
+              {"do":"browser_control","action":"switch_tab","target":"GitHub","browser":"Arc"}]}
+            """)?.steps.count == 5, "v2 native hand verbs decode cleanly")
+        for (label, step) in [
+            ("browser_control switch_tab requires a target",
+             #"{"do":"browser_control","action":"switch_tab"}"#),
+            ("browser_control rejects unknown actions", #"{"do":"browser_control","action":"delete_history"}"#),
+        ] {
+            expect(decodePlan("{\"goal\":\"bad\",\"sends\":false,\"steps\":[\(step)]}") == nil, label)
         }
-        """
-        let decoded = decodePlan(validPlanJSON)
-        expect(decoded?.steps.count == 5, "v2 native hand verbs decode cleanly")
-        expect(decodePlan("""
-        {"goal": "bad", "sends": false, "steps": [{"do": "browser_control", "action": "switch_tab"}]}
-        """) == nil, "browser_control switch_tab requires a target")
-        expect(decodePlan("""
-        {"goal": "bad", "sends": false, "steps": [{"do": "browser_control", "action": "delete_history"}]}
-        """) == nil, "browser_control rejects unknown actions")
 
-        // 2. Execute v2 verbs through ActionLoopRunner and confirm .completed.
+        func run(_ host: FakeActionHost, goal: String, transcript: String, steps: String) -> ActionResult {
+            let turn = PlannedTurn.turn(sends: false, goal: goal, steps: jsonSteps(steps), done: true)
+            let planner = FakeTurnPlanner(turns: [turn])
+            return ActionLoopRunner(host: host, planner: planner, execute: true, allowSend: false)
+                .run(transcript: transcript, context: ActionContextSnapshot())
+        }
+        func completedGoal(_ result: ActionResult) -> String? {
+            if case .completed(let goal, _, _) = result { return goal }
+            return nil
+        }
         let host = FakeActionHost()
         host.frontmost = ("Finder", "com.apple.finder")
-        let planner = FakeTurnPlanner(turns: [.turn(
-            sends: false,
-            goal: "run native hands",
-            steps: jsonSteps("""
-            [
-                {"do": "system_control", "action": "volume_mute"},
-                {"do": "window_control", "action": "tile_right"},
-                {"do": "scroll", "direction": "up", "amount": 4},
-                {"do": "clipboard", "action": "write", "text": "hello\\nworld"},
-                {"do": "browser_control", "action": "new_tab"}
-            ]
-            """),
-            done: true)])
-        let runResult = ActionLoopRunner(
-            host: host, planner: planner, execute: true, allowSend: false
-        ).run(transcript: "mute and tile right", context: ActionContextSnapshot())
-        if case .completed = runResult {
-            expect(host.systemControlCalls.count == 1
-                   && host.windowControlCalls.count == 1
-                   && host.scrollCalls.count == 1
-                   && host.clipboardCalls.count == 1
-                   && host.browserControlCalls.count == 1,
-                   "all five v2 native hand verbs execute end-to-end")
-        } else {
-            expect(false, "v2 native hand verbs complete cleanly: \(runResult)")
-        }
+        let hands = run(host, goal: "run native hands", transcript: "mute and tile right", steps: """
+            [{"do":"system_control","action":"volume_mute"},{"do":"window_control","action":"tile_right"},
+             {"do":"scroll","direction":"up","amount":4},
+             {"do":"clipboard","action":"write","text":"hello\\nworld"},
+             {"do":"browser_control","action":"new_tab"}]
+            """)
+        if case .completed = hands {
+            expect(host.systemControlCalls.count == 1 && host.windowControlCalls.count == 1
+                   && host.scrollCalls.count == 1 && host.clipboardCalls.count == 1
+                   && host.browserControlCalls.count == 1, "all five v2 native hand verbs execute end-to-end")
+        } else { expect(false, "v2 native hand verbs complete cleanly: \(hands)") }
 
-        // 3. Live answer & browser list_tabs surface text directly in completion goal.
-        let infoHost = FakeActionHost()
-        let infoPlanner = FakeTurnPlanner(turns: [.turn(
-            sends: false,
-            goal: "Check battery",
-            steps: jsonSteps("""
-            [{"do": "answer", "info": "battery"}]
-            """),
-            done: true)])
-        let infoResult = ActionLoopRunner(
-            host: infoHost, planner: infoPlanner, execute: true, allowSend: false
-        ).run(transcript: "what's my battery", context: ActionContextSnapshot())
-        if case .completed(let goal, _, _) = infoResult {
-            expect(goal == "Battery 85% (charging)",
-                   "answer(info:) surfaces live system info directly in completion goal")
-        } else {
-            expect(false, "answer(info:) completes with live answer: \(infoResult)")
-        }
+        // Live answers surface directly in the completion goal.
+        expectEqual(completedGoal(run(FakeActionHost(), goal: "Check battery", transcript: "what's my battery",
+                                      steps: #"[{"do":"answer","info":"battery"}]"#)),
+                    "Battery 85% (charging)", "answer(info:) surfaces live system info in the completion goal")
+        expectEqual(completedGoal(run(FakeActionHost(), goal: "List tabs", transcript: "list open tabs",
+                                      steps: #"[{"do":"browser_control","action":"list_tabs"}]"#)),
+                    "GitHub | Velora", "browser_control list_tabs surfaces open tabs in the completion goal")
 
-        let tabsHost = FakeActionHost()
-        let tabsPlanner = FakeTurnPlanner(turns: [.turn(
-            sends: false,
-            goal: "List tabs",
-            steps: jsonSteps("""
-            [{"do": "browser_control", "action": "list_tabs"}]
-            """),
-            done: true)])
-        let tabsResult = ActionLoopRunner(
-            host: tabsHost, planner: tabsPlanner, execute: true, allowSend: false
-        ).run(transcript: "list open tabs", context: ActionContextSnapshot())
-        if case .completed(let goal, _, _) = tabsResult {
-            expect(goal == "GitHub | Velora",
-                   "browser_control list_tabs surfaces open tabs in completion goal")
-        } else {
-            expect(false, "browser_control list_tabs completes cleanly: \(tabsResult)")
+        // A rolling 5-minute memory keeps the latest 3 entries, expires by TTL, and clears.
+        let memory = ActionRecentMemory()
+        for (index, now) in [100.0, 110, 120, 130].enumerated() {
+            memory.record(command: "cmd \(index + 1)", goal: "goal \(index + 1)", now: now)
         }
-
-        // 4. Rolling 5-minute ActionRecentMemory caps at 3 entries, expires by TTL, and clears.
-        let mem = ActionRecentMemory()
-        mem.record(command: "cmd 1", goal: "goal 1", now: 100)
-        mem.record(command: "cmd 2", goal: "goal 2", now: 110)
-        mem.record(command: "cmd 3", goal: "goal 3", now: 120)
-        mem.record(command: "cmd 4", goal: "goal 4", now: 130)
-        let recent = mem.recent(now: 140)
+        let recent = memory.recent(now: 140)
         expect(recent.count == 3 && recent.first?.contains("cmd 2") == true
                && recent.last?.contains("cmd 4") == true,
                "ActionRecentMemory retains only the latest 3 entries")
-        expect(mem.recent(now: 500).isEmpty,
-               "ActionRecentMemory expires entries older than 5 minutes")
-        mem.record(command: "cmd 5", goal: "goal 5", now: 600)
-        mem.clear()
-        expect(mem.recent(now: 601).isEmpty,
-               "ActionRecentMemory clears cleanly on cancel or reset")
+        expect(memory.recent(now: 500).isEmpty, "ActionRecentMemory expires entries older than 5 minutes")
+        memory.record(command: "cmd 5", goal: "goal 5", now: 600)
+        memory.clear()
+        expect(memory.recent(now: 601).isEmpty, "ActionRecentMemory clears cleanly on cancel or reset")
 
-        // 5. Foreground fallback when background execution is disabled.
-        let fgSystem = FakeActionHost()
-        fgSystem.appsByName["Safari"] = ("Safari", "com.apple.Safari")
-        let fgHost = BackgroundRoutingActionHost(
-            system: fgSystem,
-            transport: FakeCuaTransport(),
-            backgroundEnabled: { false })
-        fgHost.beginActionInputSession(command: "open Safari")
-        expect(fgHost.openApp(named: "Safari") == "Safari"
-               && fgSystem.frontmost?.bundleID == "com.apple.Safari",
-               "openApp falls back to foreground system host when background routing is disabled")
+        let foreground = FakeActionHost()
+        foreground.appsByName["Safari"] = ("Safari", "com.apple.Safari")
+        let fallback = BackgroundRoutingActionHost(
+            system: foreground, transport: FakeCuaTransport(), backgroundEnabled: { false })
+        fallback.beginActionInputSession(command: "open Safari")
+        expect(fallback.openApp(named: "Safari") == "Safari"
+               && foreground.frontmost?.bundleID == "com.apple.Safari",
+               "openApp falls back to the foreground system host when background routing is disabled")
 
-        // 6. Phase 3/4 verbs: find_files, opt-in run_command & coding_agent gating, SystemProfile cache.
         let findHost = FakeActionHost()
-        let findPlanner = FakeTurnPlanner(turns: [.turn(
-            sends: false,
-            goal: "Find Makefile",
-            steps: jsonSteps("""
-            [{"do": "find_files", "query": "Makefile", "directory": "~/Code/Velora"}]
-            """),
-            done: true)])
-        let findResult = ActionLoopRunner(
-            host: findHost, planner: findPlanner, execute: true, allowSend: false
-        ).run(transcript: "find file Makefile", context: ActionContextSnapshot())
-        if case .completed(let goal, _, _) = findResult {
-            expect(goal == "Found 1: ~/Code/Velora/Makefile" && findHost.findFilesCalls.count == 1,
-                   "find_files executes and surfaces Spotlight matches directly")
-        } else {
-            expect(false, "find_files completes cleanly: \(findResult)")
-        }
+        let found = run(findHost, goal: "Find Makefile", transcript: "find file Makefile",
+                        steps: #"[{"do":"find_files","query":"Makefile","directory":"~/Code/Velora"}]"#)
+        expect(completedGoal(found) == "Found 1: ~/Code/Velora/Makefile" && findHost.findFilesCalls.count == 1,
+               "find_files executes and surfaces Spotlight matches directly")
 
-        // run_command refuses when shellAccessEnabled == false, succeeds when enabled.
-        let blockedShellHost = FakeActionHost()
-        blockedShellHost.shellAccessEnabled = false
-        let blockedShellPlanner = FakeTurnPlanner(turns: [.turn(
-            sends: false,
-            goal: "git status",
-            steps: jsonSteps("""
-            [{"do": "run_command", "command": "git status", "timeout": 10}]
-            """),
-            done: true)])
-        let blockedShellResult = ActionLoopRunner(
-            host: blockedShellHost, planner: blockedShellPlanner, execute: true, allowSend: false
-        ).run(transcript: "run git status", context: ActionContextSnapshot())
-        if case .failed = blockedShellResult {
-            expect(blockedShellHost.shellCommandCalls.isEmpty,
+        let blockedShell = FakeActionHost()
+        blockedShell.shellAccessEnabled = false
+        let blocked = run(blockedShell, goal: "git status", transcript: "run git status",
+                          steps: #"[{"do":"run_command","command":"git status","timeout":10}]"#)
+        if case .failed = blocked {
+            expect(blockedShell.shellCommandCalls.isEmpty,
                    "run_command is refused when shellAccessEnabled is false")
-        } else {
-            expect(false, "run_command must fail when shellAccessEnabled is false: \(blockedShellResult)")
-        }
+        } else { expect(false, "run_command must fail when shellAccessEnabled is false: \(blocked)") }
+        let shell = FakeActionHost()
+        shell.shellAccessEnabled = true
+        let agents = run(shell, goal: "shell and coding agent", transcript: "check git status and agents",
+                         steps: """
+            [{"do":"run_command","command":"git status","timeout":10},
+             {"do":"coding_agent","action":"list","agent":"auto"}]
+            """)
+        expect(completedGoal(agents) == "Agents: claude, pi" && shell.shellCommandCalls.count == 1
+               && shell.codingAgentCalls.count == 1, "opt-in run_command and coding_agent execute end-to-end")
 
-        let enabledShellHost = FakeActionHost()
-        enabledShellHost.shellAccessEnabled = true
-        let enabledShellPlanner = FakeTurnPlanner(turns: [.turn(
-            sends: false,
-            goal: "shell and coding agent",
-            steps: jsonSteps("""
-            [
-                {"do": "run_command", "command": "git status", "timeout": 10},
-                {"do": "coding_agent", "action": "list", "agent": "auto"}
-            ]
-            """),
-            done: true)])
-        let enabledShellResult = ActionLoopRunner(
-            host: enabledShellHost, planner: enabledShellPlanner, execute: true, allowSend: false
-        ).run(transcript: "check git status and agents", context: ActionContextSnapshot())
-        if case .completed(let goal, _, _) = enabledShellResult {
-            expect(enabledShellHost.shellCommandCalls.count == 1
-                   && enabledShellHost.codingAgentCalls.count == 1
-                   && goal == "Agents: claude, pi",
-                   "opt-in run_command and coding_agent execute end-to-end")
-        } else {
-            expect(false, "enabled run_command and coding_agent complete cleanly: \(enabledShellResult)")
-        }
-
-        // SystemProfile disk cache roundtrip + promptSummary formatting.
-        let tmpProfileURL = FileManager.default.temporaryDirectory
-            .appendingPathComponent("velora-profile-\(UUID().uuidString).json")
-        defer { try? FileManager.default.removeItem(at: tmpProfileURL) }
-        let sampleProfile = SystemProfile(
-            generatedAt: 12345,
-            defaultBrowser: "Arc",
-            defaultTerminal: "Ghostty",
-            defaultEditor: "Cursor",
-            installedCLIs: ["git", "gh", "uv"],
-            codingAgents: ["claude", "pi"],
-            projectDirs: ["~/Code/Velora"])
-        SystemProfile.saveToDisk(sampleProfile, to: tmpProfileURL)
-        let loadedProfile = SystemProfile.loadFromDisk(at: tmpProfileURL)
-        expect(loadedProfile == sampleProfile
-               && sampleProfile.promptSummary.contains("browser=Arc")
-               && sampleProfile.promptSummary.contains("coding_agents=claude,pi"),
+        let profileURL = scratchFile("action-profile", "profile.json")
+        let profile = SystemProfile(
+            generatedAt: 12345, defaultBrowser: "Arc", defaultTerminal: "Ghostty", defaultEditor: "Cursor",
+            installedCLIs: ["git", "gh", "uv"], codingAgents: ["claude", "pi"], projectDirs: ["~/Code/Velora"])
+        SystemProfile.saveToDisk(profile, to: profileURL)
+        expect(SystemProfile.loadFromDisk(at: profileURL) == profile
+               && profile.promptSummary.contains("browser=Arc")
+               && profile.promptSummary.contains("coding_agents=claude,pi"),
                "SystemProfile persists to disk and formats compact prompt summary")
     }
 }
