@@ -233,8 +233,10 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
 
     /// The chrome both shell windows share: full-size content so the glass
     /// sidebar starts at the very top with the traffic lights inside it, a
-    /// transparent titlebar on the canvas colour, and no visible title text
+    /// transparent titlebar over the glass, and no visible title text
     /// (the window keeps its name for Mission Control and accessibility).
+    /// The content's `WindowBackdrop` is the ground: its material shows what
+    /// is behind the window only through a clear, non-opaque one.
     static func applyShellChrome(to window: NSWindow, title: String) {
         window.styleMask = [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView]
         window.titlebarAppearsTransparent = true
@@ -243,12 +245,12 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
         // traffic lights look offset from the glass rail.
         window.titlebarSeparatorStyle = .none
         // An empty unified toolbar moves the traffic lights from (9, 9) to
-        // (19, 19): 11 pt inside the glass rail instead of 1 pt from its
-        // rounded corner, and level with the pane title (WindowShellMetrics).
+        // (19, 19), inside the glass rail instead of on its rounded corner.
         window.toolbar = NSToolbar(identifier: shellToolbarID)
         window.toolbarStyle = .unified
         window.isMovableByWindowBackground = true
-        window.backgroundColor = VeloraPanel.canvasColor
+        window.isOpaque = false
+        window.backgroundColor = .clear
         window.title = title
     }
 
@@ -478,7 +480,7 @@ struct SettingsPane: View {
     let openSetupAssistant: () -> Void
 
     var body: some View {
-        VStack(alignment: .leading, spacing: VeloraSpacing.l) {
+        VStack(alignment: .leading, spacing: WindowShellMetrics.headerGap) {
             PaneHeader(title: MainPane.settings.title)
             SettingsPage(
                 model: model, scrollTarget: $selection.settingsSection,
@@ -508,7 +510,7 @@ struct HistoryPane: View {
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: VeloraSpacing.m) {
+        VStack(alignment: .leading, spacing: VeloraSpacing.section) {
             PaneHeader(title: MainPane.history.title) {
                 HistoryHeaderControls(viewModel: viewModel)
             }
@@ -568,11 +570,6 @@ struct MainSidebar: View {
                     .buttonStyle(.pressable)
                 }
                 Spacer(minLength: VeloraSpacing.m)
-                Rectangle()
-                    .fill(VeloraPanel.hairline)
-                    .frame(height: 1)
-                    .padding(.horizontal, VeloraSpacing.s)
-                    .padding(.bottom, VeloraSpacing.xs)
                 Button {
                     selection.request(.settings)
                 } label: {
@@ -594,12 +591,12 @@ struct MainSidebar: View {
             .onMoveCommand { direction in
                 selection.request(selection.current.moved(direction))
             }
-            VStack(alignment: .leading, spacing: 6) {
+            VStack(alignment: .leading, spacing: 8) {
                 EngineStatusLine(supervisor: supervisor)
                 SidebarUpdateRow(model: model)
             }
-            .padding(.horizontal, 10)
-            .padding(.vertical, 8)
+            .padding(.horizontal, 12)
+            .padding(.vertical, 10)
         }
     }
 }

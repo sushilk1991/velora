@@ -518,9 +518,7 @@ struct WritingBackendView<Local: View>: View {
                 EmptyView()
             }
         }
-        .padding(.horizontal, 14)
-        .padding(.vertical, VeloraSpacing.s)
-        .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
+        .groupRowInsets()
     }
 
     /// Where the text goes, with the one switch that turns it on.
@@ -555,9 +553,7 @@ struct WritingBackendView<Local: View>: View {
                     .labelStyle(.titleAndIcon)
             }
         }
-        .padding(.horizontal, 14)
-        .padding(.vertical, VeloraSpacing.s)
-        .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
+        .groupRowInsets()
     }
 
     private func noteRow(_ text: String, symbol: String? = nil) -> some View {
@@ -573,8 +569,8 @@ struct WritingBackendView<Local: View>: View {
                 .foregroundStyle(VeloraPanel.ink2)
                 .fixedSize(horizontal: false, vertical: true)
         }
-        .padding(.horizontal, 14)
-        .padding(.vertical, VeloraSpacing.s)
+        .padding(.horizontal, VeloraSpacing.cardInset)
+        .padding(.vertical, VeloraSpacing.rowInset)
         .frame(maxWidth: .infinity, alignment: .leading)
     }
 }

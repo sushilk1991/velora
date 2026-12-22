@@ -348,7 +348,7 @@ struct ModelSettingsView: View {
                     alertLine(error)
                 }
             }
-            .padding(.horizontal, 14)
+            .padding(.horizontal, VeloraSpacing.cardInset)
             .padding(.vertical, VeloraSpacing.m)
         }
     }
@@ -492,8 +492,8 @@ struct ModelSettingsView: View {
                     .transition(.opacity)
             }
         }
-        .padding(.horizontal, 14)
-        .padding(.vertical, 10)
+        .padding(.horizontal, VeloraSpacing.cardInset)
+        .padding(.vertical, VeloraSpacing.m)
         .background(isChosen ? VeloraBrand.accent.opacity(0.07) : Color.clear)
         .animation(reduceMotion ? nil : VeloraMotion.quick, value: phase)
     }

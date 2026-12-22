@@ -74,7 +74,7 @@ struct KeyboardRoutingSettingsView: View {
                             )
                         }
                     }
-                    .padding(.horizontal, 14)
+                    .padding(.horizontal, VeloraSpacing.cardInset)
                     .padding(.vertical, VeloraSpacing.m)
                 }
                 GroupDivider()

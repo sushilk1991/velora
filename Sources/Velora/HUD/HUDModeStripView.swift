@@ -11,8 +11,6 @@ struct HUDModeStripView: View {
     let onPick: (String) -> Void
     let onHover: (Bool) -> Void
 
-    @Environment(\.colorSchemeContrast) private var colorSchemeContrast
-    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     /// The selected chip's lit pill, matched across chips so Tab, a digit
     /// or an app switch slides it to the new mode.
@@ -54,10 +52,11 @@ struct HUDModeStripView: View {
             .frame(maxHeight: .infinity)
         }
         .frame(width: width, height: HUDGeometry.stripHeight)
-        .background(surface)
-        .overlay(HUDGeometry.stripSurface.strokeBorder(HUDPalette.hairline, lineWidth: 1))
+        .background(HUDGlass(shape: HUDGeometry.stripSurface))
+        .overlay(HUDGlassRim(shape: HUDGeometry.stripSurface))
         .clipShape(HUDGeometry.stripSurface)
-        .shadow(color: .black.opacity(0.40), radius: 14, x: 0, y: 6)
+        .shadow(color: .black.opacity(0.36), radius: 18, x: 0, y: 8)
+        .shadow(color: .black.opacity(0.18), radius: 4, x: 0, y: 1)
         .onHover(perform: onHover)
         .accessibilityElement(children: .contain)
         .accessibilityLabel(L10n.text(strip.title ?? "Modes"))
@@ -71,14 +70,6 @@ struct HUDModeStripView: View {
             .foregroundStyle(Color.white.opacity(on ? 0.55 : 0))
             .frame(width: HUDGeometry.stripHintWidth)
             .accessibilityHidden(true)
-    }
-
-    private var surface: some View {
-        ZStack {
-            HUDGeometry.stripSurface.fill(.ultraThinMaterial)
-            HUDGeometry.stripSurface
-                .fill(HUDPalette.obsidian.opacity(reduceTransparency ? 0.97 : 0.90))
-        }
     }
 
     private static var chipShape: RoundedRectangle {
@@ -122,9 +113,7 @@ struct HUDModeStripView: View {
                         .font(Font(HUDGeometry.stripDigitFont))
                         .foregroundStyle(selected ? VeloraBrand.skyLink.color : Color.white.opacity(0.62))
                         .frame(width: 14, height: 16)
-                        .background(
-                            RoundedRectangle(cornerRadius: 4, style: .continuous)
-                                .fill(selected ? VeloraBrand.sky.color.opacity(0.22) : Color.white.opacity(0.08)))
+                        .hudKeycap(radius: 4, tint: selected ? VeloraBrand.sky.color : .white)
                 }
             }
             .padding(.horizontal, HUDGeometry.stripChipInset)

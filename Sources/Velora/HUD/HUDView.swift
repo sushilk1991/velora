@@ -221,7 +221,6 @@ struct HUDView: View {
             content
                 .frame(width: width, height: height)
                 .clipShape(HUDGeometry.surface)
-            topSpecularRim
             border
             listeningRing
         }
@@ -241,31 +240,11 @@ struct HUDView: View {
         // empty one blanked the hints above. HUDPanel owns the tooltip.
     }
 
+    /// Obsidian Glass (`HUDGlass`): smoked graphite with no muddy blue cast,
+    /// dark enough to hold contrast over both light and dark apps.
     @ViewBuilder private var background: some View {
-        if #available(macOS 26.0, *) {
-            Color.clear.glassEffect(.regular, in: HUDGeometry.surface)
-        } else {
-            HUDGeometry.surface.fill(.ultraThinMaterial)
-        }
-        // Obsidian Glass surface: deep neutral graphite without muddy blue cast,
-        // keeping a crisp dark contrast contract over both light and dark apps.
-        HUDGeometry.surface.fill(HUDPalette.obsidian.opacity(reduceTransparency ? 0.97 : 0.88))
+        HUDGlass(shape: HUDGeometry.surface)
         HUDGeometry.surface.fill(Color.white.opacity(hovering ? 0.045 : 0))
-    }
-
-    private var topSpecularRim: some View {
-        VStack(spacing: 0) {
-            LinearGradient(
-                colors: [.clear, HUDPalette.specularHighlight, .clear],
-                startPoint: .leading,
-                endPoint: .trailing)
-                .frame(height: 1)
-                .padding(.horizontal, 18)
-            Spacer(minLength: 0)
-        }
-        .frame(width: width, height: height)
-        .clipShape(HUDGeometry.surface)
-        .allowsHitTesting(false)
     }
 
     private var isAutoSendArmed: Bool {
@@ -274,12 +253,12 @@ struct HUDView: View {
             && (model.state == .listening || model.state == .transcribing)
     }
 
+    /// The glass rim, with a sky edge over it while Send is armed.
     private var border: some View {
-        HUDGeometry.surface.strokeBorder(
-            isAutoSendArmed
-                ? VeloraBrand.sky.color.opacity(0.62)
-                : (hovering ? HUDPalette.hairlineHover : HUDPalette.hairline),
-            lineWidth: isAutoSendArmed ? 1.25 : 1)
+        HUDGlassRim(shape: HUDGeometry.surface, lit: hovering)
+            .overlay(
+                HUDGeometry.surface.strokeBorder(
+                    VeloraBrand.sky.color.opacity(isAutoSendArmed ? 0.62 : 0), lineWidth: 1.25))
     }
 
     /// Subtle orbiting perimeter light while listening or finalizing at native
@@ -550,10 +529,7 @@ struct HUDView: View {
                                 .foregroundStyle(hudPrimaryText)
                                 .padding(.horizontal, 5)
                                 .padding(.vertical, 1.5)
-                                .background(
-                                    RoundedRectangle(cornerRadius: 4, style: .continuous)
-                                        .fill(Color.white.opacity(0.14))
-                                )
+                                .hudKeycap(radius: 4)
                         }
                         .padding(.horizontal, 7)
                         .padding(.vertical, 3)
@@ -572,14 +548,7 @@ struct HUDView: View {
                     .foregroundStyle(hudSecondaryText)
                     .padding(.horizontal, 6)
                     .padding(.vertical, 3)
-                    .background(
-                        RoundedRectangle(cornerRadius: 6, style: .continuous)
-                            .fill(Color.white.opacity(0.06))
-                    )
-                    .overlay(
-                        RoundedRectangle(cornerRadius: 6, style: .continuous)
-                            .strokeBorder(Color.white.opacity(0.11), lineWidth: 0.75)
-                    )
+                    .hudKeycap()
             }
             .padding(.horizontal, 14)
             .frame(height: 38)

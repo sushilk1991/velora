@@ -1,10 +1,6 @@
 import AppKit
 import SwiftUI
 
-enum SettingsLayoutMetrics {
-    static let sectionSpacing: CGFloat = 18
-}
-
 /// Sets `scrollerStyle = .overlay` on the enclosing `NSScrollView` so macOS
 /// "Always show scroll bars" doesn't narrow a scrolling pane by 15 pt and
 /// shift its cards.
@@ -19,6 +15,10 @@ struct OverlayScrollStyle: NSViewRepresentable {
 }
 
 private final class OverlayScrollAnchorView: NSView {
+    /// SwiftUI puts the system's style back while it builds the scroll view,
+    /// which left a track on the first pane shown: hold it at overlay.
+    private var styleHold: NSKeyValueObservation?
+
     override func hitTest(_ point: NSPoint) -> NSView? { nil }
 
     override func viewDidMoveToSuperview() {
@@ -35,7 +35,8 @@ private final class OverlayScrollAnchorView: NSView {
         var current: NSView? = superview
         while let candidate = current {
             if let scrollView = candidate as? NSScrollView {
-                if scrollView.scrollerStyle != .overlay {
+                styleHold = scrollView.observe(\.scrollerStyle, options: .initial) { scrollView, _ in
+                    guard scrollView.scrollerStyle != .overlay else { return }
                     scrollView.scrollerStyle = .overlay
                 }
                 return
@@ -66,7 +67,7 @@ struct SettingsToggleRow: View {
     }
 }
 
-/// Expandable row inside a `GroupCard` that keeps `GroupRow`'s exact 14 pt
+/// Expandable row inside a `GroupCard` that keeps `GroupRow`'s exact
 /// inset, minimum height, and typography instead of SwiftUI's misaligned
 /// default `DisclosureGroup` chrome.
 struct SettingsDisclosureRow<Content: View>: View {
@@ -104,7 +105,7 @@ struct SettingsDisclosureRow<Content: View>: View {
             if isExpanded {
                 GroupDivider()
                 content
-                    .padding(.horizontal, 14)
+                    .padding(.horizontal, VeloraSpacing.cardInset)
                     .padding(.vertical, VeloraSpacing.m)
             }
         }

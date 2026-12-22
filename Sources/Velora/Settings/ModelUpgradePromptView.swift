@@ -151,7 +151,7 @@ struct ModelUpgradePromptView: View {
         .padding(.top, 28)
         .padding(.bottom, VeloraSpacing.xl)
         .frame(width: Self.width, alignment: .leading)
-        .background(VeloraPanel.canvas)
+        .background(WindowBackdrop())
     }
 
     private var header: some View {
@@ -253,12 +253,7 @@ struct ModelUpgradePromptView: View {
                 .padding(.leading, 4)
                 .accessibilityAddTraits(.isHeader)
             VStack(alignment: .leading, spacing: 0) { content() }
-                .background(
-                    RoundedRectangle(cornerRadius: VeloraRadius.card, style: .continuous)
-                        .fill(VeloraPanel.card))
-                .overlay(
-                    RoundedRectangle(cornerRadius: VeloraRadius.card, style: .continuous)
-                        .strokeBorder(VeloraPanel.hairline, lineWidth: 1))
+                .veloraCard()
         }
     }
 
@@ -297,8 +292,8 @@ struct ModelUpgradePromptView: View {
                 }
                 Spacer(minLength: 0)
             }
-            .padding(.horizontal, 12)
-            .padding(.vertical, 11)
+            .padding(.horizontal, VeloraSpacing.cardInset)
+            .padding(.vertical, VeloraSpacing.m)
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)

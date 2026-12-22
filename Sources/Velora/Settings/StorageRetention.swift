@@ -367,7 +367,7 @@ struct RetentionSettingsView: View {
                     .font(.caption)
                     .foregroundStyle(.secondary)
                     .textSelection(.enabled)
-                    .padding(.horizontal, 14)
+                    .padding(.horizontal, VeloraSpacing.cardInset)
                     .padding(.bottom, 10)
             }
         }

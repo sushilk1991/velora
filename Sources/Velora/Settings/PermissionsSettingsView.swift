@@ -51,9 +51,7 @@ struct PermissionsCard: View {
             PermissionPill(status: status)
             action(kind, status)
         }
-        .padding(.horizontal, 14)
-        .padding(.vertical, VeloraSpacing.s)
-        .frame(maxWidth: .infinity, minHeight: 52, alignment: .leading)
+        .groupRowInsets()
         .accessibilityElement(children: .contain)
     }
 

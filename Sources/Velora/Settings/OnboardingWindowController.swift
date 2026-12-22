@@ -25,10 +25,11 @@ final class OnboardingWindowController: NSWindowController, NSWindowDelegate {
         window.titlebarAppearsTransparent = true
         window.titleVisibility = .hidden
         window.isMovableByWindowBackground = true
-        // Same paper/ink canvas and seamless titlebar as the main window, so
+        // Same glass backdrop and seamless titlebar as the main window, so
         // the first window a new user sees matches the app they land in.
         window.titlebarSeparatorStyle = .none
-        window.backgroundColor = VeloraPanel.canvasColor
+        window.isOpaque = false
+        window.backgroundColor = .clear
         window.center()
 
         super.init(window: window)

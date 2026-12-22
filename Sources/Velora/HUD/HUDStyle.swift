@@ -2,7 +2,7 @@ import AppKit
 import SwiftUI
 
 /// Velora's spacing scale. Every HUD inset and gap (and the settings /
-/// onboarding layout constants) picks from these five steps so padding stays
+/// onboarding layout constants) picks from these steps so padding stays
 /// consistent across the app instead of accreting one-off values.
 enum VeloraSpacing {
     static let xs: CGFloat = 4
@@ -10,6 +10,13 @@ enum VeloraSpacing {
     static let m: CGFloat = 12
     static let l: CGFloat = 16
     static let xl: CGFloat = 20
+    /// Between the cards of a pane.
+    static let section: CGFloat = 24
+    /// A card's text edge, on both sides.
+    static let cardInset: CGFloat = 18
+    /// Above and below a card row's text, and the row's least height.
+    static let rowInset: CGFloat = 11
+    static let rowMinHeight: CGFloat = 50
 }
 
 /// Brand v2 palette sampled from `Resources/branding/velora-mark.svg`:
@@ -181,11 +188,6 @@ enum HUDPalette {
     static let obsidian = Color(.sRGB, red: 16 / 255, green: 18 / 255, blue: 24 / 255, opacity: 1)
     /// Subtle tonal footer ground inside the Live View Card.
     static let footerWash = Color.white.opacity(0.032)
-    /// Hairline border stroke around the floating capsule.
-    static let hairline = Color.white.opacity(0.14)
-    static let hairlineHover = Color.white.opacity(0.24)
-    /// Top specular highlight simulating a machined glass rim.
-    static let specularHighlight = Color.white.opacity(0.28)
     /// Dual-channel meeting waveform colors: warm coral for your mic, cool
     /// sky-cyan for Mac/remote audio.
     static let meetingMic = Color(.sRGB, red: 1.0, green: 118 / 255, blue: 102 / 255, opacity: 1)
@@ -194,6 +196,84 @@ enum HUDPalette {
     static let auroraInner = Color(.sRGB, red: 92 / 255, green: 158 / 255, blue: 1.0, opacity: 1)
     static let auroraMid = Color(.sRGB, red: 155 / 255, green: 130 / 255, blue: 1.0, opacity: 1)
     static let auroraOuter = Color(.sRGB, red: 61 / 255, green: 217 / 255, blue: 214 / 255, opacity: 1)
+}
+
+/// The body of a floating HUD surface: live glass under smoked obsidian,
+/// lit from above. The smoke thins toward the top, where the glass shows
+/// most; at its thinnest (76 %) secondary text still clears 4.5:1 over
+/// pure white. Reduce Transparency closes it.
+struct HUDGlass<S: InsettableShape>: View {
+    let shape: S
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+
+    var body: some View {
+        ZStack {
+            if #available(macOS 26.0, *) {
+                Color.clear.glassEffect(.regular, in: shape)
+            } else {
+                shape.fill(.ultraThinMaterial)
+            }
+            shape.fill(LinearGradient(
+                colors: [
+                    HUDPalette.obsidian.opacity(reduceTransparency ? 0.97 : 0.76),
+                    HUDPalette.obsidian.opacity(reduceTransparency ? 0.97 : 0.90),
+                ],
+                startPoint: .top, endPoint: .bottom))
+            // The dome: light pooling in the upper half of the glass.
+            shape.fill(LinearGradient(
+                stops: [
+                    .init(color: .white.opacity(0.10), location: 0),
+                    .init(color: .white.opacity(0.03), location: 0.45),
+                    .init(color: .clear, location: 0.75),
+                ],
+                startPoint: .top, endPoint: .bottom))
+        }
+    }
+}
+
+/// The edge of a floating HUD surface, two strokes: an outer bevel that
+/// catches light on top, dies at the shoulder and returns faintly at the
+/// foot, and a softer inner rim one point in, which gives the glass its
+/// thickness.
+struct HUDGlassRim<S: InsettableShape>: View {
+    let shape: S
+    /// Brightens the bevel, as under the pointer.
+    var lit = false
+
+    var body: some View {
+        ZStack {
+            shape.strokeBorder(
+                LinearGradient(
+                    stops: [
+                        .init(color: .white.opacity(lit ? 0.72 : 0.58), location: 0),
+                        .init(color: .white.opacity(lit ? 0.30 : 0.20), location: 0.22),
+                        .init(color: .white.opacity(lit ? 0.16 : 0.09), location: 0.6),
+                        .init(color: .white.opacity(lit ? 0.30 : 0.20), location: 1),
+                    ],
+                    startPoint: .top, endPoint: .bottom),
+                lineWidth: 1)
+            shape.inset(by: 1).strokeBorder(
+                LinearGradient(
+                    colors: [.white.opacity(0.12), .clear],
+                    startPoint: .top, endPoint: .center),
+                lineWidth: 1)
+        }
+        .allowsHitTesting(false)
+    }
+}
+
+extension View {
+    /// A key drawn on the HUD's glass: a translucent cap, lit on top. `tint`
+    /// lights the key for the mode it already names.
+    func hudKeycap(radius: CGFloat = 5, tint: Color = .white) -> some View {
+        let shape = RoundedRectangle(cornerRadius: radius, style: .continuous)
+        return background(shape.fill(LinearGradient(
+            colors: [tint.opacity(0.20), tint.opacity(0.10)], startPoint: .top, endPoint: .bottom)))
+        .overlay(shape.strokeBorder(
+            LinearGradient(
+                colors: [tint.opacity(0.42), tint.opacity(0.12)], startPoint: .top, endPoint: .bottom),
+            lineWidth: 0.75))
+    }
 }
 
 /// HUD capsule geometry. Recording stays a single row; only deliberate state

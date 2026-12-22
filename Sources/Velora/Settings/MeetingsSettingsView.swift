@@ -132,7 +132,7 @@ struct MeetingsSettingsView: View {
                     listHeader
                 }
             }
-            .padding(.bottom, VeloraSpacing.m)
+            .padding(.bottom, WindowShellMetrics.headerGap)
 
             if importer.importing {
                 HStack {
@@ -161,11 +161,7 @@ struct MeetingsSettingsView: View {
                 if let selected {
                     // One scroller for notes and transcript: a nested same-axis
                     // scroller captures wheel events and strands the outer one.
-                    ScrollView {
-                        meetingDetail(selected)
-                            .padding(.bottom, VeloraSpacing.xl)
-                            .background(OverlayScrollStyle())
-                    }
+                    PaneScroll { meetingDetail(selected) }
                 } else if isSearching {
                     searchResults
                 } else if !loaded {
@@ -295,7 +291,7 @@ struct MeetingsSettingsView: View {
 
     private func meetingRow(_ record: MeetingRecord) -> some View {
         HStack(alignment: .center, spacing: VeloraSpacing.m) {
-            VStack(alignment: .leading, spacing: 2) {
+            VStack(alignment: .leading, spacing: 3) {
                 Text(record.title)
                     .font(.system(size: 13.5, weight: .semibold))
                     .lineLimit(1)
@@ -315,9 +311,8 @@ struct MeetingsSettingsView: View {
             }
             disclosureChevron
         }
-        .padding(.horizontal, 14)
-        .padding(.vertical, 9)
-        .frame(minHeight: 48)
+        .groupRowInsets()
+        .frame(minHeight: 60)
     }
 
     /// "Sep 24, 2026 at 3:00 PM · 42 min · Zoom"
@@ -422,7 +417,7 @@ struct MeetingsSettingsView: View {
                             Button("Show transcript") { transcript.setExpanded(true) }
                         }
                         .buttonStyle(.capsule)
-                    }.padding(14)
+                    }.cardBodyInsets()
                 }
             }
             MeetingIntelligenceCards(record: record, store: store, playback: playback, onToggleAction: { action, completed, completion in
@@ -1197,11 +1192,7 @@ struct MeetingRowList<Item: Identifiable, Row: View>: View where Item.ID == Stri
         let ids = items.map(\.id)
         let tabStop = MeetingListKeys.tabStop(lastFocusedID, in: ids)
         ScrollViewReader { proxy in
-            ScrollView {
-                card(ids: ids, tabStop: tabStop)
-                    .padding(.bottom, VeloraSpacing.xl)
-                    .background(OverlayScrollStyle())
-            }
+            PaneScroll { card(ids: ids, tabStop: tabStop) }
             // Keep the focused row on screen as Tab and the arrows move,
             // and remember it as the list's Tab stop.
             .onChange(of: focusedID) { _, id in
@@ -1374,7 +1365,7 @@ struct MeetingFollowUpCard: View {
                     .buttonStyle(.capsule)
                 }
             }
-            .padding(14)
+            .cardBodyInsets()
         }
         .onAppear { draft = text }
         .onChange(of: text) { _, fresh in draft = fresh }

@@ -55,21 +55,19 @@ reserved for the headline's full stop and "learned" moments.
 | Sky link | `#71bfff` `VeloraBrand.skyLink` | links on dark surfaces |
 | Apricot | `#e78a45` `VeloraBrand.apricot` | the full stop; warm accent on dark, site `--accent-2` |
 | Apricot-deep | `#c06325` `VeloraBrand.apricotDeep` | warm accent on light |
-| Ink window / card / raised | `#161311` / `#201d1b` / `#2c2927` | `VeloraPanel.canvas` / `.card` / `.raised` in dark |
-| Paper window / card / sunk | `#faf8f5` / `#ffffff` / `#f3f1ee` | `VeloraPanel.canvas` / `.card` / `.raised` in light |
+| Ink window / opaque plate | `#161311` / `#201d1b` | `VeloraPanel.canvas` / `.card` in dark |
+| Paper window / opaque plate | `#f4f1ed` / `#ffffff` | `VeloraPanel.canvas` / `.card` in light |
 
 Dynamic pairs pick the right side per appearance: `VeloraBrand.accent`
 (sky / sky-deep), `VeloraBrand.warm` (apricot / apricot-deep),
-`VeloraBrand.link`. The sidebar is opaque `#1b1816` on dark (darker than a
-card, a step up from the canvas) and white 62 % glass on light
-(`VeloraPanel.sidebar`, border `.sidebarLine`, top highlight
-`.sidebarHighlight`); the selected row and quiet pills are white 12 % / ink
-8.5 % (`.selection`); card borders and dividers use `.hairline` (white 9 %
-/ ink 11 %). Secondary text is `.ink2`, hints and placeholders `.ink3`. A
+`VeloraBrand.link`. Surfaces above the window are translucent (§3); the
+selected row and quiet pills are white 11 % / ink 7.5 % (`.selection`);
+card edges and dividers use `.hairline` (white 7 % / ink 6 %, 35 % under
+Increase Contrast). Secondary text is `.ink2`, hints and placeholders `.ink3`. A
 selected or active surface takes `.accentSoft` (sky 14 % / sky-deep 10 %)
 with accent text; `.warmSoft` with `.warmInk` marks a kind or a caution tag. A primary button is sky with ink text on dark, sky-deep with
 white text on light (`VeloraPanel.onAccent`). The HUD keeps its warm-dark
-material fill; only its accent hue changed. Apricot is never a status
+smoked fill; only its accent hue changed. Apricot is never a status
 colour. The app takes system semantic colours for everything that is not
 brand: `VeloraStatus.success`, `.warning`, `.danger` map to the system
 green/orange/red and are the only status colours.
@@ -88,9 +86,9 @@ green/orange/red and are the only status colours.
   second webfont.
 - **Mono:** system monospace for shortcuts, timers, ledgers, and anything
   measured (`0 B audio`).
-- App text sizes: 24 pt serif for pane titles (`PaneTitle`, tracking −0.25;
-  22 pt for a rail title), 11.5 pt semibold capitals for card headers
-  (`CardHeaderLabel`, tracking 0.4, `.ink2`), 13 pt medium for row labels,
+- App text sizes: 26 pt serif for pane titles (`PaneTitle`, tracking −0.3),
+  11 pt semibold capitals for card headers
+  (`CardHeaderLabel`, tracking 0.6, `.ink3`), 13 pt medium for row labels,
   12 pt `.ink2` for sub-captions, `.caption` for helper text, 20 pt serif
   with monospaced digits for stat values.
   Do not introduce a new size without a token in `SettingsDesign.swift`.
@@ -102,16 +100,23 @@ App (`HUDStyle.swift`, `SettingsDesign.swift`):
 | Token | Value |
 |---|---|
 | `VeloraSpacing.xs / s / m / l / xl` | 4 / 8 / 12 / 16 / 20 pt |
-| `VeloraRadius.control / tile / row / card` | 6 / 8 / 9 / 12 pt |
-| `VeloraRadius.sidebar / capsule / window` | 14 / 14 / 18 pt (window is cosmetic; AppKit owns the corners) |
+| `VeloraSpacing.section` | 24 pt between the cards of a pane (20 pt in the Stats and Modes grids) |
+| `VeloraSpacing.cardInset` | 18 pt: a card's text edge on both sides |
+| `VeloraSpacing.rowInset / rowMinHeight` | 11 / 50 pt: a card row (`.groupRowInsets()`) |
+| `WindowShellMetrics.detailTop / Leading / Trailing` | 20 / 24 / 36 pt around a pane |
+| `WindowShellMetrics.headerGap / scrollFoot` | 20 pt under a pane header, 36 pt under the last card |
+| `VeloraRadius.control / tile / row / card` | 6 / 8 / 10 / 16 pt |
+| `VeloraRadius.sidebar / capsule / window` | 18 / 14 / 18 pt (window is cosmetic; AppKit owns the corners) |
 | `HUDGeometry.height` | 56 pt pill |
-| Card | `VeloraPanel.card` fill, hairline `separatorColor` at 0.8, shadow black 5 % radius 2 y 1 |
-| Group card | `VeloraPanel.card` fill, `VeloraPanel.hairline` border; on light a contact shadow (ink 5 %, radius 0.5, y 0.5) under a paper shadow (ink 4.5 %, radius 6, y 2), on dark a 0.5 pt top sheen (`.veloraCard()`) |
+| Card | `.veloraCard()`: a glass fill lit from the top (white 7.5 → 4.5 % on dark, 90 → 72 % on light), a hairline, a `GlassRim`; on light a contact shadow (ink 5 %, radius 1, y 0.5) under an ambient one (ink 5 %, radius 14, y 6) |
+| Opaque plate | `VeloraPanel.card`, only where a surface floats over other content (a chart callout) |
 | Icon tile | flat tile colour, lit from the top (white 20 % fading out by mid-height, black 10 % at the foot), a 0.5 pt rim bright at the top, a hairline shadow under the white symbol (`IconTile`) |
-| Card header | `CardHeaderBar`: 13 pt above, 9 pt below, 14 pt sides, then a 0.5 pt hairline |
-| Well | `VeloraPanel.raised` fill, `VeloraPanel.hairline` border (`.veloraWell()`): fields, editors, segmented tracks, chips, sample boxes |
-| Sidebar | inset 8 pt, glass over `VeloraPanel.sidebar`, rows 32 pt |
-| Window glow | `WindowGlow`, behind About, Onboarding, Update and Meeting Notes only. The main window is plain `VeloraPanel.canvas` |
+| Card header | `CardHeaderBar`: 18 pt above, 6 pt below, no rule under it |
+| Divider | `GroupDivider`: 1 pt hairline, inset to the card's text edge |
+| Well | `VeloraPanel.raised` fill (white 6 % / ink 4.5 %), 0.5 pt hairline (`.veloraWell()`): fields, editors, segmented tracks, chips, sample boxes |
+| Key | `VeloraPanel.key` (white 16 % / white): what stands proud of a well, a selected segment or a keycap |
+| Sidebar | `SidebarSurface`, inset 10 pt, rows 36 pt, 4 pt apart |
+| Window ground | `WindowBackdrop`: material, `VeloraPanel.canvasTint`, then `WindowGlow` at 38 % (100 % in Onboarding, About and Update) |
 
 Site (`styles.css :root`): `--r-xs … --r-xl` (0.5 → 2.25 rem), shadows
 `--shadow-sm/md/lg/accent`, shell 76 rem, gutter `clamp(1.25rem, 4.5vw, 3rem)`.
@@ -119,12 +124,33 @@ Site (`styles.css :root`): `--r-xs … --r-xl` (0.5 → 2.25 rem), shadows
 Rules:
 
 - **Concentric corners.** A nested surface's radius = outer radius − padding.
-  A 12 pt card with 16 pt padding holds 8 pt tiles, not 12 pt ones.
-- Solid backgrounds in the settings window. Materials render blank in the
-  snapshot pipeline; `VeloraPanel.canvas` and `.card` are the only grounds.
-  `FloatingSidebar` is the one exception: it draws its translucent fill
-  first and adds `glassEffect` on macOS 26 only, so the snapshot still shows
-  the sidebar.
+  A 16 pt card with an editor 6 pt inside it gives the editor 10 pt.
+- **Glass is three layers** (`VeloraGlass.swift`): a live material, a
+  calibrated tint, a specular rim.
+
+  ```
+  rim ────── bright along the top edge, gone by the middle
+  tint ───── canvasTint 86 / 84 %, sidebar 76 / 72 %, HUD smoke 76 → 90 %
+  material ─ NSVisualEffectView behind the window; Liquid Glass on macOS 26
+  ```
+
+  Only surfaces that float take a material: the window, the sidebar, the
+  HUD, popovers. Cards scroll, so they are drawn glass, never a material.
+- **The tint carries the contrast.** Taking the material as pure black or
+  pure white, which it never is, body text still clears 9:1 on the canvas,
+  6:1 in the sidebar and 6:1 on the HUD. Thinning a tint means redoing that
+  sum. Reduce Transparency swaps the material and canvas tint for the solid
+  `VeloraPanel.canvas`.
+- A window with a `WindowBackdrop` must be clear and non-opaque, which
+  `MainWindowController.applyShellChrome` sets.
+- A window parked off-display has nothing behind it, so a material draws a
+  flat grey in `--window-snapshot` (never blank) and the tint, glow and rim
+  show the look. `--snapshot` draws no material at all.
+- **No box in a box.** A card's rows are plain; a well is for something you
+  type in or pick from. An editor that is the whole card shows its well only
+  while focused. No dashed outlines on an add control: a quiet fill.
+- **Panes scroll to the window's edge.** Use `PaneScroll`: overlay scroller,
+  a 16 pt fade under the header, the pane's margins inside the scroll view.
 - Feature bands on the site are always the deep sky `--feature`, in both
   themes. They do not flip with the theme.
 
@@ -252,6 +278,9 @@ The pill by the cursor is the product's face. Rules:
   one to three lines of changes (88 pt at most), sized once on entry. Deleted
   words are struck through in red, inserted words green, each on a tint of
   its own colour (`HUDDiffPalette`); long unchanged stretches shrink to `…`.
+- The pill and the mode strip are the same smoked glass (`HUDGlass`, thinner
+  at the top where light pools) with the same two-stroke bevel
+  (`HUDGlassRim`). A key drawn on them is a `hudKeycap`.
 - The HUD never takes focus and never appears over a secure input field.
 - Copy in the HUD is ≤ 4 words, present tense: `Listening`, `Transcribing`,
   `Pasted at your cursor`, `Proofread text on clipboard`. Two phrases join
@@ -267,7 +296,7 @@ The pill by the cursor is the product's face. Rules:
 - The main window's sidebar is a `FloatingSidebar` of `SidebarRow`s, each a
   22 pt flat-colour `IconTile` (`VeloraTileColor`), a title and a ghost
   `Kbd` shortcut hint (text only, no box). Modes take a tile colour too (`VeloraTileColor.mode(named:)`).
-  The window ground is plain `VeloraPanel.canvas`. Rows run Modes ⌘1,
+  Rows run Modes ⌘1,
   History ⌘2, Stats ⌘3, Dictionary ⌘4, Meetings ⌘5, then Settings ⌘, at the
   foot.
 - The selected sidebar row is always the neutral `sidebarSelection` pill
@@ -285,22 +314,21 @@ The pill by the cursor is the product's face. Rules:
   The share card (`IntelligenceShareCard`) carries totals only, never
   dictated words or app names. History keeps a one-line strip linking to it.
 - Both windows carry an empty unified `NSToolbar` (`applyShellChrome`), so
-  the traffic lights sit inside the floating sidebar's rounded corner and
-  level with the pane title (`WindowShellMetrics.detailTop`,
-  `sidebarTopClearance`). The selftest checks this geometry.
-- Every pane opens with a `PaneHeader` (24 pt serif title, trailing
-  controls). Main-window panes stack `GroupCard`s on `VeloraPanel.canvas`;
-  Settings panes (Shortcuts included) are grouped `Form`s that scroll to the
-  window edge (`WindowShell(detailEdges: .formScrolls)`), with the header
-  inset `formInset` to line up with the cards.
-- One card style. `GroupCard` is a radius-12 `VeloraPanel.card` with a
-  hairline border. Its header sits inside the card in small capitals (with
-  an optional trailing link or caption), then `GroupRow`s (13 pt medium
-  label, 12 pt sub-caption, trailing control, 44 pt minimum) separated by
-  full-width `GroupDivider`s, and an optional `SettingsFooter` below.
-  `VeloraPanel.groupFill` is for the other windows only.
-- A choice among two to four options is a `VeloraSegmented` (raised track,
-  one `card` pill with a hairline rim that slides to the selection, a
+  the traffic lights sit inside the floating sidebar's rounded corner. The
+  pane title has its own line 12 pt lower (`WindowShellMetrics.detailTop`);
+  header controls stay inside the 52 pt title band, which the selftest
+  checks.
+- Every pane opens with a `PaneHeader` (26 pt serif title, trailing
+  controls), then `GroupCard`s in a `PaneScroll`. The Modes rail's title
+  shares the other panes' left edge, so switching panes never shifts it.
+- One card style. `GroupCard` is a `.veloraCard()`. Its header sits inside
+  the card in small capitals (with an optional trailing link or caption),
+  then `GroupRow`s (13 pt medium label, 12 pt sub-caption, trailing control,
+  50 pt minimum) separated by `GroupDivider`s, and an optional
+  `SettingsFooter` below. Free-form content under a header takes
+  `.cardBodyInsets()`.
+- A choice among two to four options is a `VeloraSegmented` (a well,
+  one `key` pill with a hairline rim that slides to the selection, a
   hover wash on the others), not a native segmented picker. A badge on
   a list row is a `VeloraBadge`, tinted with its mode's colour or neutral;
   `VeloraTag` (small capitals) is for a header only.
@@ -311,7 +339,7 @@ The pill by the cursor is the product's face. Rules:
   colour, the word in its text shade (`VeloraStatus.successText`,
   `.warningText`, `.dangerText`), a hairline rim of the colour.
 - A pane's one sentence of welcome or celebration is a `SerifHeadline`.
-  Onboarding uses the same canvas, `WindowGlow`, `SerifHeadline` step titles
+  Onboarding uses the same `WindowBackdrop`, `SerifHeadline` step titles
   and `.primaryCapsule` buttons.
 - One SF Symbol per concept, fixed (sidebar symbols in `SettingsTab.symbol`,
   feature cards in the Shortcuts pane, menu items in
@@ -371,8 +399,8 @@ The pill by the cursor is the product's face. Rules:
 2. Copy follows §5: casing, canonical names, ellipsis, shortcut glyphs.
 3. Symbol is the one from §7's table.
 4. Works in light and dark, and in `prefers-reduced-motion`.
-5. Screenshot both themes (`.build/debug/Velora --snapshot` for the app;
-   the local server for the site) and look at them before claiming done.
+5. Screenshot both themes (`.build/debug/Velora --window-snapshot <dir> --all`
+   for the app's real windows; the local server for the site) and look at them before claiming done.
 6. `make test` is green; for site changes `make test-site` specifically.
 7. Icon or brand change ⇒ re-run `scripts/make-icon.py` and commit every
    output together.

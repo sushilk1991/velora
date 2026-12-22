@@ -51,9 +51,9 @@ struct AdvancedSettingsView: View {
         VStack(alignment: .leading, spacing: 0) {
             GroupDivider()
             CardHeaderLabel(title)
-                .padding(.horizontal, 14)
-                .padding(.top, 12)
-                .padding(.bottom, 4)
+                .padding(.horizontal, VeloraSpacing.cardInset)
+                .padding(.top, 18)
+                .padding(.bottom, 6)
             rows()
         }
     }
@@ -175,7 +175,7 @@ struct AdvancedSettingsView: View {
                     Label(error, systemImage: "exclamationmark.triangle.fill")
                         .font(.system(size: 12))
                         .foregroundStyle(VeloraStatus.warningText)
-                        .padding(.horizontal, 14)
+                        .padding(.horizontal, VeloraSpacing.cardInset)
                         .padding(.vertical, VeloraSpacing.s)
                 }
             }
@@ -219,7 +219,7 @@ struct AdvancedSettingsView: View {
                         }
                     }
                     .font(.system(size: 12))
-                    .padding(.horizontal, 14)
+                    .padding(.horizontal, VeloraSpacing.cardInset)
                     .padding(.bottom, VeloraSpacing.s)
                 }
             }

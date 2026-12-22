@@ -66,13 +66,12 @@ struct StatsChartCard<Content: View>: View {
     var caption: String?
     @ViewBuilder var content: Content
 
-    private static var inset: CGFloat { 14 }
-
     var body: some View {
         GroupCard(header: title, headerCaption: caption) {
             content
-                .padding(.horizontal, Self.inset)
-                .padding(.vertical, VeloraSpacing.m)
+                .padding(.horizontal, VeloraSpacing.cardInset)
+                .padding(.top, VeloraSpacing.m)
+                .padding(.bottom, VeloraSpacing.cardInset)
             Spacer(minLength: 0)
         }
         .frame(maxHeight: .infinity, alignment: .top)
@@ -189,7 +188,7 @@ struct StatTile<Caption: View>: View {
                 .frame(minWidth: 0, idealWidth: 0, maxWidth: .infinity)
                 .padding(.top, VeloraSpacing.xs)
         }
-        .padding(VeloraSpacing.l)
+        .padding(VeloraSpacing.cardInset)
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
         // The same card surface as the GroupCards below the tiles.
         .veloraCard()

@@ -270,7 +270,7 @@ struct MeetingIntelligenceCards: View {
                         }
                         Text("Chapter times follow transcript audio blocks; they are approximate topic boundaries.")
                             .font(.caption).foregroundStyle(.secondary)
-                    }.padding(14)
+                    }.cardBodyInsets()
                 }
             }
             MeetingNotesCards(notes: record.notes, onToggleAction: onToggleAction,
@@ -324,7 +324,7 @@ struct MeetingPersonalNotesCard: View {
                     Spacer()
                 }
                 if let error { Text(error).font(.caption).foregroundStyle(VeloraStatus.warningText) }
-            }.padding(14)
+            }.cardBodyInsets()
         }
         .onAppear { reset(record) }
         .onChange(of: draft) { _, _ in scheduleSave() }
@@ -419,12 +419,12 @@ struct MeetingPassagesCard: View {
                 if !intelligence.asked && !intelligence.selectedSources.isEmpty {
                     Button("Show full transcript", action: showTranscript)
                 }
-            }.padding(14)
+            }.cardBodyInsets()
         }
     }
 
     private func sourceRow(_ reference: MeetingSourceReference) -> some View {
-        VStack(alignment: .leading, spacing: VeloraSpacing.xs) {
+        VStack(alignment: .leading, spacing: VeloraSpacing.s) {
             Text(reference.text).font(.callout).textSelection(.enabled)
             Button("Play at " + MeetingAudioPlayback.clock(Double(reference.startMs) / 1_000)) {
                 intelligence.open([reference], play: { playback.play($0) })

@@ -361,9 +361,7 @@ struct OnboardingMicCheckCard: View {
         }
         .padding(VeloraSpacing.l)
         .frame(width: Self.width)
-        .background(
-            VeloraPanel.groupFill,
-            in: RoundedRectangle(cornerRadius: VeloraRadius.card, style: .continuous))
+        .veloraCard()
         .onAppear {
             chosenUID = AppConfig.shared.inputDeviceUID
             refresh()

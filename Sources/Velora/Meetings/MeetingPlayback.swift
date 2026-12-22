@@ -261,7 +261,7 @@ struct MeetingPlaybackControls: View {
                     Text(error).font(.caption).foregroundStyle(VeloraStatus.warningText)
                 }
             }
-            .padding(14)
+            .cardBodyInsets()
         }
     }
 }

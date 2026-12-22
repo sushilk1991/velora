@@ -8,23 +8,29 @@ import SwiftUI
 
 enum ModesMetrics {
     /// Leading and trailing inset of a row inside a `GroupCard` (`GroupRow`'s).
-    static let rowInset: CGFloat = 14
-    /// The instructions well. Fixed: it never changes with Cleanup.
-    static let instructionsHeight: CGFloat = 140
-    static let sampleHeight: CGFloat = 76
-    static let railWidth: CGFloat = 232
+    static let rowInset: CGFloat = VeloraSpacing.cardInset
+    /// The instructions editor. Fixed: it never changes with Cleanup.
+    static let instructionsHeight: CGFloat = 172
+    static let sampleHeight: CGFloat = 84
+    static let railWidth: CGFloat = 220
+    static let railGap: CGFloat = 28
+    /// A rail row: its side inset, height, tile, and the gap after the tile.
+    static let railInset: CGFloat = 10
+    static let railRowHeight: CGFloat = 48
+    static let tileSide: CGFloat = 28
+    static let tileGap: CGFloat = 10
     /// Editor width from which Style and Shortcut sit side by side.
     static let twoColumnWidth: CGFloat = 620
     /// Gap between cards, and between the two columns of the top row.
-    static let cardGap: CGFloat = 12
+    static let cardGap: CGFloat = VeloraSpacing.xl
 }
 
-/// The raised well a text editor sits in on a card: 12 pt of room around the
-/// text, radius 10, a hairline that turns accent while the editor has focus.
+/// Where a text editor sits on a card: 12 pt of room around the text, radius
+/// 10, an accent edge while the editor has focus. `quiet` leaves out the
+/// well until then: a card that is all editor needs no box inside it.
 private struct EditorWell: ViewModifier {
     let height: CGFloat
-    /// Space between the well and whatever holds it.
-    let outer: EdgeInsets
+    let quiet: Bool
     @FocusState private var focused: Bool
 
     private static var shape: RoundedRectangle {
@@ -34,7 +40,7 @@ private struct EditorWell: ViewModifier {
     func body(content: Content) -> some View {
         content
             .font(.body)
-            .lineSpacing(3)
+            .lineSpacing(5)
             .scrollContentBackground(.hidden)
             .focused($focused)
             // The editor keeps about 5 pt of its own inset; this adds the rest.
@@ -42,12 +48,11 @@ private struct EditorWell: ViewModifier {
             .frame(height: height)
             // An overlay scroller: no empty gutter beside text that fits.
             .background(EditorScrollerStyle())
-            .background(Self.shape.fill(VeloraPanel.raised))
+            .background(Self.shape.fill(quiet && !focused ? Color.clear : VeloraPanel.raised))
             .overlay(
                 Self.shape.strokeBorder(
-                    focused ? VeloraBrand.accent : VeloraPanel.hairline,
-                    lineWidth: focused ? 1.5 : 1))
-            .padding(outer)
+                    focused ? VeloraBrand.accent : quiet ? Color.clear : VeloraPanel.hairline,
+                    lineWidth: focused ? 1.5 : 0.5))
     }
 }
 
@@ -93,15 +98,16 @@ private struct EditorScrollerStyle: NSViewRepresentable {
 }
 
 private extension View {
-    func editorWell(height: CGFloat, outer: EdgeInsets = EdgeInsets()) -> some View {
-        modifier(EditorWell(height: height, outer: outer))
+    func editorWell(height: CGFloat, quiet: Bool = false) -> some View {
+        modifier(EditorWell(height: height, quiet: quiet))
     }
 }
 
 // MARK: - The top row
 
 /// Style, Shortcut and Context. From `twoColumnWidth` up they sit in two
-/// top-aligned columns, each card at its own height, split whichever way
+/// columns, the last card of the shorter one stretched so both end level,
+/// split whichever way
 /// leaves the columns closest in height: Style over Shortcut-and-Context when
 /// Style is tall (Code, Agent), Style-and-Shortcut over Context when it is
 /// short. Below `twoColumnWidth` the three stack, full width.
@@ -147,9 +153,10 @@ struct ModeTopRow: Layout {
         for (index, subview) in subviews.enumerated() {
             if !stacked, index == cut { y = bounds.minY }
             let x = stacked || index < cut ? bounds.minX : bounds.minX + column + gap
+            let last = !stacked && (index == cut - 1 || index == subviews.count - 1)
             subview.place(
                 at: CGPoint(x: x, y: y),
-                proposal: ProposedViewSize(width: column, height: h[index]))
+                proposal: ProposedViewSize(width: column, height: last ? bounds.maxY - y : h[index]))
             y += h[index] + gap
         }
     }
@@ -183,31 +190,30 @@ struct ModeStyleCard: View {
                 ? L10n.format("%@ options", L10n.text(vm.draft.tagLabel))
                 : L10n.text("How much Velora changes")
         ) {
-            // Cleanup: its name and one line on what the level does, the
-            // control on the trailing edge. The line has a fixed two-line
-            // slot, so the card keeps one height across the three levels.
-            HStack(alignment: .center, spacing: VeloraSpacing.m) {
-                VStack(alignment: .leading, spacing: 2) {
-                    Text(L10n.text("Cleanup")).font(.system(size: 13))
-                    Text(L10n.text(Self.cleanupLevels.first { $0.value == vm.draft.formatting }?.line
-                                   ?? Self.cleanupLevels[1].line))
-                        .font(.system(size: 12))
-                        .foregroundStyle(VeloraPanel.ink2)
-                        .lineLimit(2)
-                        .frame(maxWidth: .infinity, minHeight: 30, maxHeight: 30, alignment: .topLeading)
+            // Cleanup: its name and the control on one line, what the level
+            // does under both. One line for every level, so the card keeps
+            // one height across the three.
+            VStack(alignment: .leading, spacing: VeloraSpacing.s) {
+                HStack(spacing: VeloraSpacing.m) {
+                    Text(L10n.text("Cleanup")).font(.system(size: 13, weight: .medium))
+                    Spacer(minLength: 0)
+                    VeloraSegmented(
+                        L10n.text("Cleanup"), selection: $vm.draft.formatting,
+                        options: Self.cleanupLevels.map { ($0.value, L10n.text($0.title)) })
                 }
-                VeloraSegmented(
-                    L10n.text("Cleanup"), selection: $vm.draft.formatting,
-                    options: Self.cleanupLevels.map { ($0.value, L10n.text($0.title)) })
+                Text(L10n.text(Self.cleanupLevels.first { $0.value == vm.draft.formatting }?.line
+                               ?? Self.cleanupLevels[1].line))
+                    .font(.system(size: 12))
+                    .foregroundStyle(VeloraPanel.ink2)
+                    .lineLimit(1)
             }
-            .padding(.horizontal, ModesMetrics.rowInset)
-            .padding(.vertical, VeloraSpacing.s + 2)
+            .groupRowInsets()
 
             GroupDivider()
             // The control dims itself when disabled; the label follows it.
             HStack(spacing: VeloraSpacing.m) {
                 Text(L10n.text("Tone"))
-                    .font(.system(size: 13))
+                    .font(.system(size: 13, weight: .medium))
                     .opacity(off ? 0.5 : 1)
                 Spacer(minLength: 0)
                 VeloraSegmented(
@@ -215,9 +221,7 @@ struct ModeStyleCard: View {
                     options: Mode.tones.map { ($0, L10n.text($0.capitalized)) })
                 .disabled(off)
             }
-            .padding(.horizontal, ModesMetrics.rowInset)
-            .padding(.vertical, VeloraSpacing.s)
-            .frame(minHeight: 44)
+            .groupRowInsets()
 
             if Self.showsOptions(vm.draft.kind) {
                 ForEach(Mode.optionKeys, id: \.self) { key in
@@ -233,6 +237,7 @@ struct ModeStyleCard: View {
                         disabled: off)
                 }
             }
+            Spacer(minLength: 0)
         }
     }
 }
@@ -247,9 +252,9 @@ struct ModeShortcutCard: View {
         let name = vm.draft.name.isEmpty ? vm.selectedName ?? "" : vm.draft.name
         GroupCard(header: L10n.text("Shortcut"), footer: vm.shortcutNote) {
             HStack(alignment: .center, spacing: VeloraSpacing.s) {
-                // The recorder is a compact 130 pt well; a long mode name truncates in the middle.
+                // The recorder is a compact well; a long mode name truncates in the middle.
                 Text(L10n.format("Start recording in %@", name))
-                    .font(.system(size: 13))
+                    .font(.system(size: 13, weight: .medium))
                     .lineLimit(1)
                     .truncationMode(.middle)
                     .frame(maxWidth: .infinity, alignment: .leading)
@@ -269,21 +274,20 @@ struct ModeShortcutCard: View {
                         .accessibilityLabel(L10n.text("Remove shortcut"))
                     }
                     // Set caps take their own width, so the clear sits beside them;
-                    // the "Not set" well keeps its 130 pt.
+                    // the "Not set" well keeps a fixed width.
                     ModeShortcutField(
                         hotkey: vm.draft.shortcut.flatMap(Hotkey.init(modeShortcut:)),
                         feature: L10n.format("%@ mode", name),
                         pick: { vm.setShortcut($0) })
-                        .frame(width: vm.draft.shortcut == nil ? 130 : nil)
+                        .frame(width: vm.draft.shortcut == nil ? ModeShortcutField.unsetWidth : nil)
                 }
                 .fixedSize()
             }
-            .padding(.horizontal, ModesMetrics.rowInset)
-            .padding(.vertical, VeloraSpacing.s)
-            .frame(minHeight: 44)
+            .groupRowInsets()
 
             GroupDivider()
             SettingsToggleRow(title: "Send after insert (↵)", isOn: $vm.draft.autoSend)
+            Spacer(minLength: 0)
         }
     }
 }
@@ -295,6 +299,8 @@ struct ModeShortcutField: View {
     let hotkey: Hotkey?
     let feature: String
     let pick: (Hotkey) -> Bool
+    /// The "Not set" well: room for its words and a click, no more.
+    static let unsetWidth: CGFloat = 84
 
     @State private var capturing = false
 
@@ -311,7 +317,7 @@ struct ModeShortcutField: View {
                     Text(L10n.text("Not set"))
                         .font(.system(size: 12, weight: .medium, design: .rounded))
                         .foregroundStyle(VeloraPanel.ink3)
-                        .frame(width: 130)
+                        .frame(width: Self.unsetWidth)
                         .padding(.vertical, 6)
                         .veloraWell()
                         .allowsHitTesting(false)
@@ -341,9 +347,10 @@ struct ModeInstructionsCard: View {
                 count.formatted())
         ) {
             TextEditor(text: $vm.draft.prompt)
-                .editorWell(
-                    height: ModesMetrics.instructionsHeight,
-                    outer: EdgeInsets(top: 12, leading: 14, bottom: 14, trailing: 14))
+                .editorWell(height: ModesMetrics.instructionsHeight, quiet: true)
+                // With the editor's own 12 pt, its text sits on the card's
+                // text edge and the focus mark runs concentric with the card.
+                .padding([.horizontal, .bottom], ModesMetrics.rowInset - 12)
                 .disabled(off)
                 .opacity(off ? 0.45 : 1)
                 .accessibilityLabel(L10n.text("Instructions"))
@@ -373,7 +380,7 @@ struct ModeExamplesCard: View {
                 ForEach($vm.draft.examples) { $example in
                     if example.id != vm.draft.examples.first?.id { GroupDivider().padding(.horizontal, -ModesMetrics.rowInset) }
                     pair($example)
-                        .padding(.vertical, VeloraSpacing.s)
+                        .padding(.vertical, VeloraSpacing.m)
                 }
                 Button { vm.draft.examples.append(Mode.Example(input: "", output: "")) } label: {
                     Label(L10n.text("Add example"), systemImage: "plus")
@@ -529,66 +536,19 @@ struct ModeContextCard: View {
             header: L10n.text("Context"),
             headerCaption: L10n.text("What the model also sees")
         ) {
-            VStack(spacing: 6) {
-                row("Active app", symbol: "macwindow", detail: "App, window title, field you are in",
-                    isOn: $vm.draft.contextActiveApp)
-                row("Selection", symbol: "text.cursor", detail: "Text you had selected",
-                    isOn: $vm.draft.contextSelection)
-                row("Clipboard", symbol: "doc.on.clipboard", detail: "Only if copied in the last 3 s",
-                    isOn: $vm.draft.contextClipboard)
-            }
-            .padding(.horizontal, ModesMetrics.rowInset)
-            .padding(.top, 10)
-            .padding(.bottom, ModesMetrics.rowInset)
-            .disabled(off)
-            .opacity(off ? 0.5 : 1)
+            SettingsToggleRow(
+                title: "Active app", subtitle: "App, window title, field you are in",
+                isOn: $vm.draft.contextActiveApp, disabled: off)
+            GroupDivider()
+            SettingsToggleRow(
+                title: "Selection", subtitle: "Text you had selected",
+                isOn: $vm.draft.contextSelection, disabled: off)
+            GroupDivider()
+            SettingsToggleRow(
+                title: "Clipboard", subtitle: "Only if copied in the last 3 s",
+                isOn: $vm.draft.contextClipboard, disabled: off)
+            Spacer(minLength: 0)
         }
-    }
-
-    /// One switch drawn as a compact row: accent border, soft fill and a lit
-    /// dot when on.
-    private func row(_ title: String, symbol: String, detail: String, isOn: Binding<Bool>) -> some View {
-        let on = isOn.wrappedValue
-        return Button { isOn.wrappedValue.toggle() } label: {
-            HStack(spacing: 10) {
-                Image(systemName: symbol)
-                    .font(.system(size: 13))
-                    .foregroundStyle(on ? VeloraBrand.accent : VeloraPanel.ink2)
-                    .frame(width: 18)
-                VStack(alignment: .leading, spacing: 1) {
-                    Text(L10n.text(title))
-                        .font(.system(size: 13, weight: .semibold))
-                        .lineLimit(1)
-                    Text(L10n.text(detail))
-                        .font(.system(size: 11.5))
-                        .foregroundStyle(VeloraPanel.ink2)
-                        .lineLimit(1)
-                }
-                Spacer(minLength: 0)
-                // The lamp: lit and haloed when on, a small unlit dot when off.
-                Circle()
-                    .fill(on ? VeloraBrand.accent : VeloraPanel.hairlineStrong)
-                    .frame(width: 8, height: 8)
-                    .scaleEffect(on ? 1 : 0.75)
-                    .shadow(color: VeloraBrand.accent.opacity(on ? 0.55 : 0), radius: 3)
-            }
-            .padding(.horizontal, 10)
-            .frame(height: 44)
-            .frame(maxWidth: .infinity)
-            .background(
-                RoundedRectangle(cornerRadius: 10, style: .continuous)
-                    .fill(on ? VeloraPanel.accentSoft : VeloraPanel.card))
-            .overlay(
-                RoundedRectangle(cornerRadius: 10, style: .continuous)
-                    .strokeBorder(on ? VeloraBrand.accent : VeloraPanel.hairlineStrong, lineWidth: 1))
-            .contentShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
-            .animation(VeloraMotion.quick, value: on)
-        }
-        .buttonStyle(.pressable)
-        .accessibilityLabel(L10n.text(title))
-        .accessibilityValue(L10n.text(on ? "On" : "Off"))
-        .accessibilityHint(L10n.text(detail))
-        .accessibilityAddTraits(.isToggle)
     }
 }
 

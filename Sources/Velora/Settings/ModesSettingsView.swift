@@ -36,13 +36,8 @@ struct ModesSettingsView: View {
             HStack(alignment: .top, spacing: 0) {
                 ModeRail(vm: vm)
                     .frame(width: ModesMetrics.railWidth)
-                Rectangle()
-                    .fill(VeloraPanel.hairline)
-                    .frame(width: 1)
-                    .frame(maxHeight: .infinity)
-                    .accessibilityHidden(true)
                 ModeCanvas(vm: vm)
-                    .padding(.leading, 22)
+                    .padding(.leading, ModesMetrics.railGap)
             }
             .frame(maxHeight: .infinity, alignment: .top)
         }
@@ -112,13 +107,12 @@ private struct ModeRail: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
-            PaneTitle(title: MainPane.modes.title, size: 22)
+            PaneTitle(title: MainPane.modes.title)
                 .frame(height: WindowShellMetrics.titleHeight, alignment: .leading)
-                .padding(.horizontal, 8)
-                .padding(.bottom, VeloraSpacing.xs)
+                .padding(.bottom, WindowShellMetrics.headerGap)
                 .accessibilityAddTraits(.isHeader)
-            ScrollView {
-                VStack(spacing: 2) {
+            PaneScroll(trailing: 0) {
+                VStack(spacing: VeloraSpacing.xs) {
                     ForEach(vm.modes) { mode in
                         ModeRailRow(
                             mode: shown(mode), selected: mode.id == vm.selectedID,
@@ -129,36 +123,34 @@ private struct ModeRail: View {
                     }
                     .animation(selectionAnimation, value: vm.selectedID)
                     newModeRow
-                        .padding(.top, VeloraSpacing.s)
                 }
-                .padding(.bottom, VeloraSpacing.s)
-                .background(OverlayScrollStyle())
             }
             .accessibilityElement(children: .contain)
             .accessibilityLabel(L10n.text("Modes"))
         }
-        .padding(.trailing, 10)
     }
 
-    /// The dashed row that opens the template list. The whole row is the
-    /// target: it fills under the pointer, and stays filled while the list
-    /// is open.
+    /// The row that opens the template list, set like the modes above it
+    /// with a plus where their tile is. The whole row is the target: it
+    /// fills under the pointer, and stays filled while the list is open.
     private var newModeRow: some View {
         let shape = RoundedRectangle(cornerRadius: VeloraRadius.row, style: .continuous)
         let lit = hoveringNewMode || showsTemplates
         return Button { showsTemplates = true } label: {
-            HStack(spacing: 6) {
-                Image(systemName: "plus").font(.system(size: 11, weight: .semibold))
-                Text(L10n.text("New mode")).font(.system(size: 13))
+            HStack(spacing: ModesMetrics.tileGap) {
+                Image(systemName: "plus")
+                    .font(.system(size: 12, weight: .semibold))
+                    .frame(width: ModesMetrics.tileSide, height: ModesMetrics.tileSide)
+                    .background(
+                        RoundedRectangle(cornerRadius: VeloraRadius.tile, style: .continuous)
+                            .fill(VeloraPanel.selection))
+                Text(L10n.text("New mode")).font(.system(size: 13.5, weight: .medium))
+                Spacer(minLength: 0)
             }
             .foregroundStyle(lit ? AnyShapeStyle(Color(nsColor: .labelColor)) : AnyShapeStyle(VeloraPanel.ink2))
-            .frame(maxWidth: .infinity)
-            .frame(height: 36)
+            .padding(.horizontal, ModesMetrics.railInset)
+            .frame(height: ModesMetrics.railRowHeight)
             .background(shape.fill(lit ? VeloraPanel.selection : Color.clear))
-            .overlay(
-                shape.strokeBorder(
-                    lit ? VeloraPanel.hairlineStrong : VeloraPanel.hairline,
-                    style: StrokeStyle(lineWidth: 1, dash: [4, 3])))
             .contentShape(shape)
             .animation(VeloraMotion.quick, value: lit)
         }
@@ -227,9 +219,9 @@ private struct ModeRailRow: View {
 
     var body: some View {
         Button(action: open) {
-            HStack(spacing: 9) {
-                IconTile(symbol: mode.symbol, color: mode.tileColor, side: 26)
-                VStack(alignment: .leading, spacing: 0) {
+            HStack(spacing: ModesMetrics.tileGap) {
+                IconTile(symbol: mode.symbol, color: mode.tileColor, side: ModesMetrics.tileSide)
+                VStack(alignment: .leading, spacing: 1) {
                     HStack(spacing: 6) {
                         Text(mode.name)
                             .font(.system(size: 13.5, weight: .semibold))
@@ -254,8 +246,8 @@ private struct ModeRailRow: View {
                     Kbd(label, style: .ghost)
                 }
             }
-            .padding(.horizontal, 8)
-            .frame(height: 42)
+            .padding(.horizontal, ModesMetrics.railInset)
+            .frame(height: ModesMetrics.railRowHeight)
             .background {
                 if selected {
                     Self.shape
@@ -351,11 +343,7 @@ struct ModeCanvas: View {
                             .padding(.bottom, VeloraSpacing.s)
                             .accessibilityLabel(L10n.format("Not saved: %@", error))
                     }
-                    ScrollView {
-                        ModeCards(vm: vm)
-                            .padding(.bottom, VeloraSpacing.xl)
-                            .background(OverlayScrollStyle())
-                    }
+                    PaneScroll { ModeCards(vm: vm) }
                 }
             } else {
                 Text(L10n.text("No modes yet. Choose New mode to make one."))
@@ -510,7 +498,7 @@ private struct ModeHeader: View {
             }
         }
         .frame(height: WindowShellMetrics.titleHeight)
-        .padding(.bottom, VeloraSpacing.m)
+        .padding(.bottom, WindowShellMetrics.headerGap)
     }
 }
 

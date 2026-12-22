@@ -118,12 +118,10 @@ struct SettingsPage: View {
 
     var body: some View {
         ScrollViewReader { proxy in
-            ScrollView(.vertical) {
+            PaneScroll {
                 SettingsPageContent(
                     model: model, advancedExpanded: $advancedExpanded,
                     openSetupAssistant: openSetupAssistant)
-                    .padding(.bottom, VeloraSpacing.xl)
-                    .background(OverlayScrollStyle())
             }
             .onAppear { scroll(to: scrollTarget, proxy) }
             .onChange(of: scrollTarget) { _, target in scroll(to: target, proxy) }
@@ -151,7 +149,7 @@ struct SettingsPageContent: View {
     let openSetupAssistant: () -> Void
     var sections: [SettingsSection] = SettingsSection.allCases
 
-    static let sectionGap: CGFloat = 16
+    static let sectionGap: CGFloat = VeloraSpacing.section
 
     var body: some View {
         VStack(alignment: .leading, spacing: Self.sectionGap) {
@@ -317,9 +315,7 @@ struct ShortcutsSettingsSection: View {
                 }
                 HotkeyRecorderView(hotkey: $model.hotkey, showsQuickPicks: false, feature: "Dictation")
             }
-            .padding(.horizontal, 14)
-            .padding(.vertical, VeloraSpacing.s)
-            .frame(minHeight: 44)
+            .groupRowInsets()
             if let error = model.dictationShortcutRestoreError { conflictLine(error) }
         }
     }
@@ -329,8 +325,8 @@ private func conflictLine(_ text: String) -> some View {
     Label(L10n.text(text), systemImage: "exclamationmark.triangle.fill")
         .font(.caption)
         .foregroundStyle(VeloraStatus.warningText)
-        .padding(.horizontal, 14)
-        .padding(.bottom, 10)
+        .padding(.horizontal, VeloraSpacing.cardInset)
+        .padding(.bottom, VeloraSpacing.m)
 }
 
 /// A shortcut row whose recorder is also the feature's switch.
@@ -371,9 +367,7 @@ private struct ShortcutRow: View {
                     allowsBareTypingKey: allowsBareTypingKey,
                     isSet: isOn, onClear: { isOn = false })
             }
-            .padding(.horizontal, 14)
-            .padding(.vertical, VeloraSpacing.s)
-            .frame(minHeight: 44)
+            .groupRowInsets()
             if let conflict { conflictLine(conflict) }
         }
         .accessibilityElement(children: .contain)
@@ -582,8 +576,8 @@ struct MicrophoneSettingsSection: View {
                     }
                     .buttonStyle(.capsule)
                 }
-                .padding(.horizontal, 14)
-                .padding(.bottom, VeloraSpacing.s)
+                .padding(.horizontal, VeloraSpacing.cardInset)
+                .padding(.bottom, VeloraSpacing.m)
             }
         }
     }

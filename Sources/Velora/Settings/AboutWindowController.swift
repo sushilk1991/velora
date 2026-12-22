@@ -10,14 +10,13 @@ final class AboutWindowController: NSWindowController, NSWindowDelegate {
     private var holdsActivation = false
 
     init(model: SettingsModel) {
-        // Same paint as the shells (canvas + glow + transparent titlebar)
+        // Same paint as the shells (glass backdrop, transparent titlebar)
         // so About is not a third design; strip resize after chrome apply
         // because this panel stays small and fixed.
         let root = AboutSettingsView(model: model)
             .padding(.top, WindowShellMetrics.trafficLightClearance)
             .frame(maxWidth: .infinity, maxHeight: .infinity)
-            .background(WindowGlow())
-            .background(VeloraPanel.canvas)
+            .background(WindowBackdrop(glow: 1))
             .ignoresSafeArea()
         let window = NSWindow(contentViewController: NSHostingController(rootView: root))
         MainWindowController.applyShellChrome(to: window, title: "About Velora")

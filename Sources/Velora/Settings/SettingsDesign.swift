@@ -1,23 +1,25 @@
 import AppKit
 import SwiftUI
 
-// Shared visual language for the settings window. Everything renders with
-// solid colors — the offscreen snapshot renderer composites materials as
-// blank surfaces — and every pane sits on the one canvas/card pair below
-// (grouped Forms hide their own scroll background to reveal it), so the
-// whole window reads as a single surface in both themes.
+// Shared visual language for the app's windows: calibrated translucent tints
+// over live glass (VeloraGlass.swift). Depth comes from fill, rim and
+// shadow; lines are the last resort.
 
-/// The settings window's canonical surfaces. Canvas is the window and pane
-/// ground, card the elevated surface on top of it, raised one step further
-/// (a sunk well on light). Defined as explicit sRGB values because no
-/// public semantic NSColor gives one consistent answer across Forms,
-/// ScrollViews, and the titlebar. Brand v2: warm ink on dark, warm paper
-/// on light.
+/// The canonical surfaces. Canvas is the window ground, a card a sheet of
+/// glass on top of it, raised a shallow well inside a card, key a raised
+/// control inside a well. Everything above the canvas is translucent, so one
+/// value works on any ground. Brand v2: warm ink on dark, warm paper on
+/// light.
 enum VeloraPanel {
-    /// Picks `dark` under `.darkAqua`, `light` otherwise.
-    private static func dynamic(dark: NSColor, light: NSColor) -> NSColor {
+    /// Picks `dark` under `.darkAqua`, `light` otherwise, and a stronger
+    /// `contrast` alpha under Increase Contrast when one is given.
+    private static func dynamic(dark: NSColor, light: NSColor, contrast: CGFloat? = nil) -> NSColor {
         NSColor(name: nil) { appearance in
-            appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua ? dark : light
+            let color = appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua ? dark : light
+            guard let contrast, NSWorkspace.shared.accessibilityDisplayShouldIncreaseContrast else {
+                return color
+            }
+            return color.withAlphaComponent(contrast)
         }
     }
 
@@ -25,55 +27,65 @@ enum VeloraPanel {
         NSColor(srgbRed: CGFloat(r) / 255, green: CGFloat(g) / 255, blue: CGFloat(b) / 255, alpha: alpha)
     }
 
-    /// Ink (#161311 window) / paper (#faf8f5 window).
-    static let canvasColor = dynamic(dark: srgb(22, 19, 17), light: srgb(250, 248, 245))
-    /// Ink card (#201d1b) / paper card (#ffffff).
+    /// Ink (#161311) / paper (#f4f1ed): a window with no glass behind it.
+    static let canvasColor = dynamic(dark: srgb(22, 19, 17), light: srgb(244, 241, 237))
+    /// The canvas over a material: see-through enough to take the wallpaper's
+    /// colour, opaque enough that body text clears 9:1 and `ink2` 4.5:1 even
+    /// if the material passed pure black or white, which it never does.
+    static let canvasTintColor = dynamic(
+        dark: srgb(20, 17, 16, alpha: 0.86), light: srgb(244, 241, 237, alpha: 0.84))
+    /// An opaque elevated plate (#201d1b / #ffffff), for a surface that
+    /// floats over other content: a chart callout, a transcript sheet.
     static let cardColor = dynamic(dark: srgb(32, 29, 27), light: .white)
-    /// Ink raised (#2c2927) / paper sunk (#f3f1ee): wells, code, inset fields.
-    static let raisedColor = dynamic(dark: srgb(44, 41, 39), light: srgb(243, 241, 238))
+    /// A card's glass, lit from the top.
+    static let glassTopColor = dynamic(
+        dark: NSColor.white.withAlphaComponent(0.075), light: NSColor.white.withAlphaComponent(0.90))
+    static let glassFootColor = dynamic(
+        dark: NSColor.white.withAlphaComponent(0.045), light: NSColor.white.withAlphaComponent(0.72))
+    /// The light on a pane's edge (`GlassRim`), at its brightest.
+    static let rimColor = dynamic(
+        dark: NSColor.white.withAlphaComponent(0.22), light: NSColor.white.withAlphaComponent(0.95))
+    /// Wells: fields, editors, segmented tracks. White 6 % / ink 4.5 %.
+    static let raisedColor = dynamic(
+        dark: NSColor.white.withAlphaComponent(0.06), light: srgb(29, 26, 24, alpha: 0.045))
+    /// A key standing proud of a well: the selected segment, a keycap.
+    static let keyColor = dynamic(dark: NSColor.white.withAlphaComponent(0.16), light: .white)
 
-    /// Sidebar fill: opaque obsidian (#1b1816) on dark, darker than a card
-    /// and a step up from the canvas; white 62 % glass on light. Always drawn
-    /// under the material so the sidebar survives the snapshot pipeline.
+    /// The rail's tint over its own material: thinner than the canvas's, so
+    /// the rail is the most see-through surface in the window. Its titles
+    /// still clear 5:1 at the same pure black or white extreme.
     static let sidebarColor = dynamic(
-        dark: srgb(27, 24, 22),
-        light: NSColor.white.withAlphaComponent(0.62))
-    /// Sidebar border, white 9 % / white 90 %.
-    static let sidebarLineColor = dynamic(
-        dark: NSColor.white.withAlphaComponent(0.09),
-        light: NSColor.white.withAlphaComponent(0.90))
-    /// Sidebar inner top highlight, white 7 % / white 90 %.
-    static let sidebarHighlightColor = dynamic(
-        dark: NSColor.white.withAlphaComponent(0.07),
-        light: NSColor.white.withAlphaComponent(0.90))
-    /// Selected sidebar row, hover and quiet button fill: white 12 % on dark /
-    /// ink 8.5 % on light.
+        dark: srgb(28, 25, 23, alpha: 0.76),
+        light: srgb(255, 254, 252, alpha: 0.72))
+    /// The rail's ambient shadow.
+    static let railShadowColor = dynamic(
+        dark: NSColor.black.withAlphaComponent(0.26), light: srgb(29, 26, 24, alpha: 0.10))
+    /// Selected sidebar row, hover and quiet button fill: white 11 % on dark /
+    /// ink 7.5 % on light.
     static let sidebarSelectionColor = dynamic(
-        dark: NSColor.white.withAlphaComponent(0.12),
-        light: srgb(29, 26, 24, alpha: 0.085))
+        dark: NSColor.white.withAlphaComponent(0.11),
+        light: srgb(29, 26, 24, alpha: 0.075))
     /// A sidebar row under the pointer, white 5 % on dark / ink 4 % on
     /// light: half the selection's weight, so hover never reads as selected.
     static let sidebarHoverColor = dynamic(
         dark: NSColor.white.withAlphaComponent(0.05),
         light: srgb(29, 26, 24, alpha: 0.04))
-    /// Hairline for card borders and dividers, white 9 % / ink 11 %.
+    /// Hairline for card edges and dividers, white 7 % / ink 6 %. Increase
+    /// Contrast takes it to 35 %.
     static let hairlineColor = dynamic(
-        dark: NSColor.white.withAlphaComponent(0.09),
-        light: srgb(29, 26, 24, alpha: 0.11))
-    /// A card's paper shadow: ink 4.5 % on light, none on dark.
+        dark: NSColor.white.withAlphaComponent(0.07),
+        light: srgb(29, 26, 24, alpha: 0.06), contrast: 0.35)
+    /// A card's ambient shadow: ink 5 % on light. None on dark, where a
+    /// shadow would show through the glass and grey it.
     static let cardShadowColor = dynamic(
-        dark: .clear, light: srgb(29, 26, 24, alpha: 0.045))
-    /// The card's contact shadow, the crisp edge where paper meets the
-    /// desk: ink 5 % on light, none on dark.
+        dark: .clear, light: srgb(29, 26, 24, alpha: 0.05))
+    /// The card's contact shadow, the crisp edge where it meets the ground.
     static let cardContactShadowColor = dynamic(
         dark: .clear, light: srgb(29, 26, 24, alpha: 0.05))
-    /// A card's top inner sheen: white 5 % on dark, none on light.
-    static let cardSheenColor = dynamic(
-        dark: NSColor.white.withAlphaComponent(0.05), light: .clear)
-    /// The stronger hairline: field borders, dashed "add" outlines. 18 %.
+    /// The stronger hairline, 16 %: a callout's edge, an unlit mark.
     static let hairlineStrongColor = dynamic(
-        dark: NSColor.white.withAlphaComponent(0.18),
-        light: srgb(29, 26, 24, alpha: 0.18))
+        dark: NSColor.white.withAlphaComponent(0.16),
+        light: srgb(29, 26, 24, alpha: 0.16), contrast: 0.5)
     /// Secondary ink (#c2bbb5 / #56514d): card headers, sub-captions.
     static let ink2Color = dynamic(dark: srgb(194, 187, 181), light: srgb(86, 81, 77))
     /// Muted ink (#9c958f / #716b66): hints, placeholders.
@@ -91,19 +103,13 @@ enum VeloraPanel {
     /// Text on an accent-filled control: ink on dark (sky is light), white
     /// on light (sky-deep is dark).
     static let onAccentColor = dynamic(dark: srgb(22, 19, 17), light: .white)
-    /// Grouped section fill, black 2.5 % on light / white 4 % on dark: the
-    /// fill a grouped `Form` draws under its sections (measured on paper and
-    /// ink), so `GroupCard` outside a Form looks like the Form's cards.
-    static let groupFillColor = dynamic(
-        dark: NSColor.white.withAlphaComponent(0.04),
-        light: NSColor.black.withAlphaComponent(0.025))
 
     static let canvas = Color(nsColor: canvasColor)
+    static let canvasTint = Color(nsColor: canvasTintColor)
     static let card = Color(nsColor: cardColor)
     static let raised = Color(nsColor: raisedColor)
+    static let key = Color(nsColor: keyColor)
     static let sidebar = Color(nsColor: sidebarColor)
-    static let sidebarLine = Color(nsColor: sidebarLineColor)
-    static let sidebarHighlight = Color(nsColor: sidebarHighlightColor)
     static let sidebarSelection = Color(nsColor: sidebarSelectionColor)
     static let sidebarHover = Color(nsColor: sidebarHoverColor)
     static let hairline = Color(nsColor: hairlineColor)
@@ -116,16 +122,15 @@ enum VeloraPanel {
     static let warmInk = Color(nsColor: warmInkColor)
     static let warmSoft = Color(nsColor: warmSoftColor)
     static let onAccent = Color(nsColor: onAccentColor)
-    static let groupFill = Color(nsColor: groupFillColor)
 }
 
 /// Corner radii. Nested surfaces stay concentric (outer = inner + padding).
 enum VeloraRadius {
     static let control: CGFloat = 6   // keycaps, chips, small buttons
     static let tile: CGFloat = 8      // icon tiles, thumbnails, rows
-    static let row: CGFloat = 9       // sidebar rows
-    static let card: CGFloat = 12     // cards and sheets
-    static let sidebar: CGFloat = 14  // the floating glass sidebar
+    static let row: CGFloat = 10      // sidebar rows
+    static let card: CGFloat = 16     // cards and sheets
+    static let sidebar: CGFloat = 18  // the floating glass sidebar
     static let capsule: CGFloat = 14  // 28 pt capsule buttons
     static let window: CGFloat = 18   // cosmetic only; AppKit owns the corners
 }
@@ -343,8 +348,8 @@ struct VeloraTag: View {
     }
 }
 
-/// The app's segmented control: a raised track with a hairline border, the
-/// selected segment a `card` pill with a soft shadow. Use it wherever a
+/// The app's segmented control: a shallow track, the selected segment a
+/// `key` pill standing proud of it with a soft shadow. Use it wherever a
 /// segmented `Picker` was (a native one cannot take the track and greys its
 /// selection in an inactive window).
 ///
@@ -403,13 +408,13 @@ struct VeloraSegmented<Value: Hashable>: View {
         .accessibilityLabel(label)
     }
 
-    /// The selected segment's raised pill: the card fill, a soft drop
+    /// The selected segment's raised pill: the key fill, a soft drop
     /// shadow and a hairline rim, so it reads as a key sitting proud of the
     /// well. One instance, matched across segments, so a new selection
     /// slides there instead of blinking.
     private var pill: some View {
         Self.segmentShape
-            .fill(VeloraPanel.card)
+            .fill(VeloraPanel.key)
             .shadow(color: .black.opacity(0.10), radius: 1.5, y: 1)
             .overlay(Self.segmentShape.strokeBorder(VeloraPanel.hairline, lineWidth: 0.5))
             .matchedGeometryEffect(id: "segment-pill", in: pillSpace)
@@ -460,15 +465,16 @@ struct VeloraSegmented<Value: Hashable>: View {
 }
 
 extension View {
-    /// The raised well a field, an editor, a chip or a preview box sits in on
-    /// a card: `raised` fill with a hairline border.
+    /// The shallow well a field, an editor, a chip or a preview box sits in
+    /// on a card: the `raised` fill and a hairline half as strong as a
+    /// card's, so a well never reads as a box in a box.
     func veloraWell(radius: CGFloat = VeloraRadius.tile, focused: Bool = false) -> some View {
         background(
             RoundedRectangle(cornerRadius: radius, style: .continuous)
                 .fill(VeloraPanel.raised))
         .overlay(
             RoundedRectangle(cornerRadius: radius, style: .continuous)
-                .strokeBorder(VeloraPanel.hairline, lineWidth: 1))
+                .strokeBorder(VeloraPanel.hairline, lineWidth: 0.5))
         .veloraFocusRing(focused, radius: radius)
     }
 
@@ -485,28 +491,24 @@ extension View {
                 .allowsHitTesting(false))
     }
 
-    /// The card surface, radius 12: `card` fill and a hairline border, with
-    /// paper elevation on light (a tight contact shadow under a soft
-    /// ambient one, as a sheet resting on a desk casts) and a faint top
-    /// sheen on dark.
+    /// The card surface, radius 16: a sheet of glass over the window's
+    /// backdrop. A translucent fill lit from the top, a whisper hairline, a
+    /// specular rim, and on light a contact shadow under a soft ambient one.
+    /// Drawn, not a material: the content layer scrolls, and Apple keeps
+    /// Liquid Glass for the controls floating above it.
     func veloraCard(radius: CGFloat = VeloraRadius.card) -> some View {
         background(
             RoundedRectangle(cornerRadius: radius, style: .continuous)
-                .fill(VeloraPanel.card)
-                .shadow(color: Color(nsColor: VeloraPanel.cardContactShadowColor), radius: 0.5, x: 0, y: 0.5)
-                .shadow(color: Color(nsColor: VeloraPanel.cardShadowColor), radius: 6, x: 0, y: 2))
+                .fill(LinearGradient(
+                    colors: [Color(nsColor: VeloraPanel.glassTopColor), Color(nsColor: VeloraPanel.glassFootColor)],
+                    startPoint: .top, endPoint: .bottom))
+                .shadow(color: Color(nsColor: VeloraPanel.cardContactShadowColor), radius: 1, x: 0, y: 0.5)
+                .shadow(color: Color(nsColor: VeloraPanel.cardShadowColor), radius: 14, x: 0, y: 6))
         .overlay(
             RoundedRectangle(cornerRadius: radius, style: .continuous)
-                .strokeBorder(VeloraPanel.hairline, lineWidth: 1))
-        .overlay(
-            RoundedRectangle(cornerRadius: max(radius - 1, 0), style: .continuous)
-                .strokeBorder(
-                    LinearGradient(
-                        colors: [Color(nsColor: VeloraPanel.cardSheenColor), .clear],
-                        startPoint: .top, endPoint: UnitPoint(x: 0.5, y: 0.35)),
-                    lineWidth: 0.5)
-                .padding(1)
+                .strokeBorder(VeloraPanel.hairline, lineWidth: 1)
                 .allowsHitTesting(false))
+        .overlay(GlassRim(radius: radius))
     }
 }
 
@@ -545,7 +547,8 @@ struct KeycapsLabel: View {
                     .frame(minWidth: 24, minHeight: 24)
                     .background(
                         RoundedRectangle(cornerRadius: VeloraRadius.control, style: .continuous)
-                            .fill(VeloraPanel.card))
+                            .fill(VeloraPanel.key)
+                            .shadow(color: .black.opacity(0.10), radius: 1, y: 0.5))
                     .overlay(
                         RoundedRectangle(cornerRadius: VeloraRadius.control, style: .continuous)
                             .strokeBorder(VeloraPanel.hairline, lineWidth: 1))
@@ -577,28 +580,35 @@ struct CardDivider: View {
 /// wrap their detail column in `WindowShell` so those numbers live once.
 enum WindowShellMetrics {
     /// Sidebar width including its rail inset on each side.
-    static let sidebarWidth: CGFloat = 200
+    static let sidebarWidth: CGFloat = 212
     /// Room left at the top of the glass sidebar for the traffic lights,
     /// which sit inside it under `.fullSizeContentView`.
     static let trafficLightClearance: CGFloat = 52
     /// Gap between the sidebar's outer edge and the detail column.
     static let sidebarGap: CGFloat = 16
-    /// Puts the `PaneHeader` centre (8 + 36 / 2 = 26) level with the
-    /// traffic lights under the shell's unified toolbar.
-    static let detailTop: CGFloat = 8
-    static let detailTrailing: CGFloat = 24
-    static let detailBottom: CGFloat = 22
-    static let detailLeading: CGFloat = 20
+    /// Drops the `PaneHeader` centre to 38 pt, clear of the window's edge.
+    /// The traffic lights live in the rail's own glass, so the title keeps
+    /// its own line instead of theirs; header controls still end inside the
+    /// 52 pt title band.
+    static let detailTop: CGFloat = 20
+    static let detailTrailing: CGFloat = 36
+    static let detailLeading: CGFloat = 24
+    /// Room under the last card when a pane is scrolled to its end. The
+    /// detail column itself has no bottom margin: `PaneScroll` runs to the
+    /// window's edge.
+    static let scrollFoot: CGFloat = 36
+    /// Between a pane's header and its content.
+    static let headerGap: CGFloat = 20
     /// Finder/Notes-style rail row (MainSidebar and SettingsSidebar).
-    static let rowHeight: CGFloat = 32
+    static let rowHeight: CGFloat = 36
     /// Gap between rail rows.
-    static let rowSpacing: CGFloat = 2
+    static let rowSpacing: CGFloat = 4
     /// 22 pt well for the monochrome symbol and the coloured IconTile.
     static let symbolWell: CGFloat = 22
     /// SF Symbol point size inside the monochrome well.
     static let symbolSize: CGFloat = 16
     /// Inset inside and around the glass rail.
-    static let railInset: CGFloat = VeloraSpacing.s
+    static let railInset: CGFloat = 10
     /// `PaneHeader` height — both shells place this under `detailTop`.
     static let titleHeight: CGFloat = 36
     /// Room above the first rail row: clearance minus the outer and inner
@@ -620,7 +630,7 @@ enum WindowShellMetrics {
 }
 
 /// The one chrome both shell windows compose: glass sidebar on the left,
-/// padded detail column on the right, on the plain canvas. Callers put a
+/// padded detail column on the right, over the glass backdrop. Callers put a
 /// `PaneHeader` at the top of `detail` so the title baseline is identical
 /// by construction, not by copying padding numbers.
 struct WindowShell<Sidebar: View, Detail: View>: View {
@@ -643,10 +653,9 @@ struct WindowShell<Sidebar: View, Detail: View>: View {
                 .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
                 .padding(.top, WindowShellMetrics.detailTop)
                 .padding(.trailing, WindowShellMetrics.detailTrailing)
-                .padding(.bottom, WindowShellMetrics.detailBottom)
                 .padding(.leading, WindowShellMetrics.detailColumnLeading)
         }
-        .background(VeloraPanel.canvas)
+        .background(WindowBackdrop())
         .tint(VeloraBrand.accent)
         .ignoresSafeArea()
     }
@@ -698,6 +707,7 @@ struct SidebarRowFrame<Content: View>: View {
     private var pill: some View {
         Self.shape
             .fill(SidebarRowChrome.fill(selected: true, hovering: hovering))
+            .overlay(GlassRim(radius: VeloraRadius.row + 1).opacity(0.5).padding(-1))
             .overlay {
                 // The focus ring: thin and translucent, so it marks the row
                 // without competing with the tile's colour.
@@ -799,24 +809,18 @@ struct WindowGlow: View {
     }
 }
 
-/// The floating glass sidebar: inset 8 pt on every side, radius 14, a
-/// translucent fill under the material (materials render blank offscreen,
-/// see docs/DESIGN.md §3), hairline border, inner top highlight and a soft
-/// shadow. The caller fills it with `SidebarRow`s.
+/// The floating glass sidebar: inset 10 pt on every side, radius 18
+/// (`SidebarSurface`). The caller fills it with `SidebarRow`s.
 ///
 ///     ┌ window ──────────────────────┐
-///     │ ┌ 8 pt ┐                     │
-///     │ │ ▒▒▒▒ │  ← glass, radius 14 │
+///     │ ┌ 10 pt ┐                    │
+///     │ │ ▒▒▒▒ │  ← glass, radius 18 │
 ///     │ │ ▒row▒ │                    │
 ///     │ │ ▒▒▒▒ │                     │
 ///     │ └──────┘                     │
 ///     └──────────────────────────────┘
 struct FloatingSidebar<Content: View>: View {
     private let content: Content
-
-    private static var shape: RoundedRectangle {
-        RoundedRectangle(cornerRadius: VeloraRadius.sidebar, style: .continuous)
-    }
 
     init(@ViewBuilder content: () -> Content) {
         self.content = content()
@@ -828,41 +832,16 @@ struct FloatingSidebar<Content: View>: View {
         }
         .padding(WindowShellMetrics.railInset)
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
-        .background(Self.shape.fill(VeloraPanel.sidebar))
-        .modifier(SidebarGlass())
-        .overlay(Self.shape.strokeBorder(VeloraPanel.sidebarLine, lineWidth: 1))
-        .overlay(
-            // Inner top highlight: a 1 pt stroke that fades out by mid-height.
-            Self.shape.strokeBorder(
-                LinearGradient(
-                    colors: [VeloraPanel.sidebarHighlight, .clear],
-                    startPoint: .top, endPoint: .center),
-                lineWidth: 1)
-            .padding(1))
-        .shadow(color: .black.opacity(0.12), radius: 10, y: 3)
+        .modifier(SidebarSurface())
         .padding(WindowShellMetrics.railInset)
     }
 }
 
-/// Liquid glass behind the sidebar on macOS 26; a no-op on earlier systems,
-/// where the translucent fill alone carries the look.
-private struct SidebarGlass: ViewModifier {
-    func body(content: Content) -> some View {
-        if #available(macOS 26.0, *) {
-            content.glassEffect(
-                .regular,
-                in: RoundedRectangle(cornerRadius: VeloraRadius.sidebar, style: .continuous))
-        } else {
-            content
-        }
-    }
-}
-
 /// One sidebar entry: a 22 pt coloured `IconTile` when `tint` is set (a
-/// monochrome SF Symbol otherwise) and a 13 pt title on a 32 pt row.
+/// monochrome SF Symbol otherwise) and a 13 pt title on a 36 pt row.
 /// `trailing` is for a hint such as the "⌘1" `Kbd`.
 ///
-///     ┌──────────────────────────┐ 32 pt, radius 9
+///     ┌──────────────────────────┐ 36 pt, radius 10
 ///     │ ▣  Modes            ⌘1   │
 ///     └──────────────────────────┘
 struct SidebarRow<Trailing: View>: View {
@@ -881,7 +860,7 @@ struct SidebarRow<Trailing: View>: View {
 
     var body: some View {
         SidebarRowFrame(selected: selected, focus: focus, pillSpace: pillSpace) {
-            HStack(spacing: VeloraSpacing.s) {
+            HStack(spacing: 10) {
                 if let tint {
                     IconTile(symbol: symbol, color: tint, side: WindowShellMetrics.symbolWell)
                 } else {
@@ -952,16 +931,15 @@ extension EnvironmentValues {
     }
 }
 
-/// A pane's title: 24 pt regular serif (New York) with tightened tracking.
-/// `size` is 22 for the Modes rail.
+/// A pane's title: 26 pt regular serif (New York) with tightened tracking.
 struct PaneTitle: View {
     let title: String
-    var size: CGFloat = 24
+    var size: CGFloat = 26
 
     var body: some View {
         Text(title)
             .font(VeloraFont.serif(size))
-            .tracking(-0.25)
+            .tracking(-0.3)
             .lineLimit(1)
     }
 }
@@ -1029,13 +1007,13 @@ struct SerifHeadline: View {
     }
 }
 
-/// The app's card: `card` fill with a 1 pt hairline border, radius 12. The
-/// optional header sits inside the card's top edge in small capitals, with
-/// an optional link or hint on its trailing edge; rows are `GroupRow`s
-/// separated by `GroupDivider`s; an optional footer sits below the card.
+/// The app's card: `veloraCard` glass, radius 16. The optional header sits
+/// inside the card's top edge in small capitals, with an optional link or
+/// hint on its trailing edge; rows are `GroupRow`s separated by
+/// `GroupDivider`s; an optional footer sits below the card.
 ///
 ///     ┌───────────────────────────┐
-///     │ SECTION              hint │  11.5 pt semibold caps · 12 pt hint
+///     │ SECTION              hint │  11 pt semibold caps · 12 pt hint
 ///     │ Label            [toggle] │  GroupRow
 ///     │───────────────────────────│  GroupDivider
 ///     │ Label            [popup]  │
@@ -1055,8 +1033,6 @@ struct GroupCard<Content: View>: View {
     private let headerCaption: String?
     private let footer: String?
     private let content: Content
-
-    private static var labelInset: CGFloat { 14 }
 
     init(
         header: String? = nil, headerLink: HeaderLink? = nil,
@@ -1091,21 +1067,23 @@ struct GroupCard<Content: View>: View {
                 }
                 content
             }
+            // The header's room above has its answer below the last row.
+            .padding(.bottom, header == nil ? 0 : VeloraSpacing.xs)
             .frame(maxWidth: .infinity, alignment: .leading)
             .veloraCard()
             if let footer {
                 SettingsFooter(footer)
                     .fixedSize(horizontal: false, vertical: true)
-                    .padding(.horizontal, Self.labelInset)
+                    .padding(.horizontal, VeloraSpacing.cardInset)
             }
         }
     }
 }
 
-/// A card's header zone: the capital label, an optional trailing hint or
-/// control, then a hairline. 13 pt above, 9 pt below, 14 pt at the sides.
-/// `GroupCard` draws it; a card built by hand uses it so every header in the
-/// app keeps one rhythm.
+/// A card's header zone: the capital label and an optional trailing hint or
+/// control. 18 pt above, 6 pt below, no rule: space separates the label
+/// from its rows. `GroupCard` draws it; a card built by hand uses it so
+/// every header in the app keeps one rhythm.
 ///
 ///     CardHeaderBar("Instructions", caption: "466 characters")
 struct CardHeaderBar<Trailing: View>: View {
@@ -1118,19 +1096,14 @@ struct CardHeaderBar<Trailing: View>: View {
     }
 
     var body: some View {
-        VStack(spacing: 0) {
-            HStack(alignment: .firstTextBaseline, spacing: VeloraSpacing.s) {
-                CardHeaderLabel(title)
-                Spacer(minLength: VeloraSpacing.s)
-                trailing
-            }
-            .padding(.top, 13)
-            .padding(.horizontal, 14)
-            .padding(.bottom, 9)
-            Rectangle()
-                .fill(VeloraPanel.hairline)
-                .frame(height: 0.5)
+        HStack(alignment: .firstTextBaseline, spacing: VeloraSpacing.s) {
+            CardHeaderLabel(title)
+            Spacer(minLength: VeloraSpacing.s)
+            trailing
         }
+        .padding(.top, 18)
+        .padding(.horizontal, VeloraSpacing.cardInset)
+        .padding(.bottom, 6)
     }
 }
 
@@ -1163,7 +1136,7 @@ struct CardHeaderCaption: View {
     }
 }
 
-/// A card's header label: 11.5 pt semibold capitals in secondary ink. The
+/// A card's header label: 11 pt semibold capitals in the quietest ink. The
 /// string stays in its own case for VoiceOver and search.
 struct CardHeaderLabel: View {
     let title: String
@@ -1174,10 +1147,10 @@ struct CardHeaderLabel: View {
 
     var body: some View {
         Text(title)
-            .font(.system(size: 11.5, weight: .semibold))
-            .tracking(0.4)
+            .font(.system(size: 11, weight: .semibold))
+            .tracking(0.6)
             .textCase(.uppercase)
-            .foregroundStyle(VeloraPanel.ink2)
+            .foregroundStyle(VeloraPanel.ink3)
             .lineLimit(1)
             .accessibilityAddTraits(.isHeader)
     }
@@ -1199,26 +1172,25 @@ private struct HeaderLinkAccessibility: ViewModifier {
     }
 }
 
-/// Hairline between two `GroupRow`s, across the card's full width.
+/// Hairline between two `GroupRow`s, from the rows' own text edge to edge:
+/// it separates them without tying the card's sides together.
 struct GroupDivider: View {
     var body: some View {
         CardDivider()
+            .padding(.horizontal, VeloraSpacing.cardInset)
     }
 }
 
 /// One row of a `GroupCard`: 13 pt medium label with an optional 12 pt
-/// secondary sub-caption, and a trailing control. At least 44 pt tall.
+/// secondary sub-caption, and a trailing control. At least 50 pt tall.
 struct GroupRow<Trailing: View>: View {
     let label: String
     var sub: String?
     @ViewBuilder var trailing: Trailing
 
-    private static var minHeight: CGFloat { 44 }
-    private static var inset: CGFloat { 14 }
-
     var body: some View {
-        HStack(alignment: .center, spacing: VeloraSpacing.m) {
-            VStack(alignment: .leading, spacing: 2) {
+        HStack(alignment: .center, spacing: VeloraSpacing.l) {
+            VStack(alignment: .leading, spacing: 3) {
                 Text(label)
                     .font(.system(size: 13, weight: .medium))
                 if let sub {
@@ -1231,9 +1203,26 @@ struct GroupRow<Trailing: View>: View {
             Spacer(minLength: 0)
             trailing
         }
-        .padding(.horizontal, Self.inset)
-        .padding(.vertical, VeloraSpacing.s)
-        .frame(maxWidth: .infinity, minHeight: Self.minHeight, alignment: .leading)
+        .groupRowInsets()
+    }
+}
+
+extension View {
+    /// The room every row of a card takes, for a row built by hand.
+    func groupRowInsets() -> some View {
+        padding(.horizontal, VeloraSpacing.cardInset)
+            .padding(.vertical, VeloraSpacing.rowInset)
+            .frame(maxWidth: .infinity, minHeight: VeloraSpacing.rowMinHeight, alignment: .leading)
+    }
+}
+
+extension View {
+    /// Free-form content under a card's header: the card's text edge at the
+    /// sides, less room above, where the header already leaves some.
+    func cardBodyInsets() -> some View {
+        padding(.horizontal, VeloraSpacing.cardInset)
+            .padding(.top, VeloraSpacing.s)
+            .padding(.bottom, VeloraSpacing.l)
     }
 }
 

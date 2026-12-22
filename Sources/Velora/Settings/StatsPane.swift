@@ -26,7 +26,7 @@ struct StatsStrip: View {
                 figure(Self.leading(figures.pace, fallbackUnit: "wpm"))
                 figure(Self.trailing(figures.saved))
                 Spacer(minLength: VeloraSpacing.m)
-                HStack(spacing: 3) {
+                HStack(alignment: .firstTextBaseline, spacing: 3) {
                     Text("Stats")
                     Image(systemName: "chevron.right")
                         .font(.system(size: 9, weight: .bold))
@@ -36,8 +36,8 @@ struct StatsStrip: View {
                 .font(.system(size: 12.5))
                 .foregroundStyle(VeloraBrand.accent)
             }
-            .padding(.horizontal, 14)
-            .frame(height: 44)
+            .padding(.horizontal, VeloraSpacing.cardInset)
+            .frame(height: 52)
             .frame(maxWidth: .infinity, alignment: .leading)
             .background(hovering ? VeloraPanel.selection.opacity(0.4) : Color.clear)
             .clipShape(RoundedRectangle(cornerRadius: VeloraRadius.card, style: .continuous))
@@ -150,7 +150,7 @@ struct StatsPane: View {
     @State private var exportError: String?
     @Environment(\.colorScheme) private var colorScheme
 
-    private static let sectionSpacing: CGFloat = VeloraSpacing.m
+    private static let sectionSpacing: CGFloat = VeloraSpacing.xl
     /// Widths of the narrow card beside a flexible one.
     private static let appsWidth: CGFloat = 300
     private static let modesWidth: CGFloat = 300
@@ -179,7 +179,7 @@ struct StatsPane: View {
     private var theme: StatsShareTheme { StatsShareTheme(colorScheme) }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: VeloraSpacing.m) {
+        VStack(alignment: .leading, spacing: WindowShellMetrics.headerGap) {
             PaneHeader(title: MainPane.stats.title) {
                 StatsHeaderControls(viewModel: vm, theme: theme)
             }
@@ -207,15 +207,13 @@ struct StatsPane: View {
 
     private var dashboard: some View {
         let bars = StatsSeries.bars(range: vm.range, insights: vm.insights, detail: vm.detail)
-        return ScrollView {
+        return PaneScroll {
             VStack(alignment: .leading, spacing: Self.sectionSpacing) {
                 SerifHeadline(headline)
-                    .padding(.top, VeloraSpacing.xs)
-                    .padding(.bottom, VeloraSpacing.xs)
                 tiles(bars: bars)
                 wordsCard(bars: bars)
                 // Cards in a row stretch to the tallest one.
-                HStack(alignment: .top, spacing: VeloraSpacing.m) {
+                HStack(alignment: .top, spacing: Self.sectionSpacing) {
                     if vm.range != .today {
                         whenCard
                         appsCard.frame(width: Self.appsWidth)
@@ -224,23 +222,19 @@ struct StatsPane: View {
                     }
                 }
                 .fixedSize(horizontal: false, vertical: true)
-                HStack(alignment: .top, spacing: VeloraSpacing.m) {
+                HStack(alignment: .top, spacing: Self.sectionSpacing) {
                     speedCard
                     modesCard.frame(width: Self.modesWidth)
                 }
                 .fixedSize(horizontal: false, vertical: true)
-                HStack(alignment: .top, spacing: VeloraSpacing.m) {
+                HStack(alignment: .top, spacing: Self.sectionSpacing) {
                     calendarCard
                     learningCard
                 }
                 .fixedSize(horizontal: false, vertical: true)
                 shareCard
             }
-            // Room for the cards' paper shadow inside the scroll view's clip.
-            .padding(.horizontal, 2)
-            .padding(.bottom, VeloraSpacing.xl)
         }
-        .padding(.horizontal, -2)
     }
 
     /// The pace sentence when there's enough speech to quote one, else
@@ -266,14 +260,14 @@ struct StatsPane: View {
     ///     └───────┘└───────┘└───────┘└──────┘  or  ┌ Dict. ─┐┌ Days ──┐
     private func tiles(bars: [StatsBar]) -> some View {
         ViewThatFits(in: .horizontal) {
-            StatsTileRow(spacing: VeloraSpacing.m) {
+            StatsTileRow(spacing: VeloraSpacing.l) {
                 wordsTile(bars: bars)
                 savedTile(bars: bars)
                 dictationsTile(bars: bars)
                 activityTile
             }
             .fixedSize(horizontal: false, vertical: true)
-            Grid(horizontalSpacing: VeloraSpacing.m, verticalSpacing: VeloraSpacing.m) {
+            Grid(horizontalSpacing: VeloraSpacing.l, verticalSpacing: VeloraSpacing.l) {
                 GridRow {
                     wordsTile(bars: bars)
                     savedTile(bars: bars)
@@ -542,8 +536,8 @@ struct StatsPane: View {
                     learningFigure(learning.learned, "learned from your edits")
                     learningFigure(learning.automatic, "found in your dictations")
                 }
-                .padding(.horizontal, 14)
-                .padding(.vertical, VeloraSpacing.m)
+                .padding(.horizontal, VeloraSpacing.cardInset)
+                .padding(.vertical, VeloraSpacing.l)
                 GroupDivider()
                 VStack(alignment: .leading, spacing: 7) {
                     if notes.isEmpty {
@@ -553,8 +547,8 @@ struct StatsPane: View {
                         learningNote(note)
                     }
                 }
-                .padding(.horizontal, 14)
-                .padding(.vertical, VeloraSpacing.m)
+                .padding(.horizontal, VeloraSpacing.cardInset)
+                .padding(.vertical, VeloraSpacing.l)
                 Spacer(minLength: 0)
             }
         }
@@ -592,7 +586,9 @@ struct StatsPane: View {
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
             }
-            .padding(VeloraSpacing.l)
+            .padding(.horizontal, VeloraSpacing.cardInset)
+            .padding(.top, VeloraSpacing.s)
+            .padding(.bottom, VeloraSpacing.xl)
         }
     }
 

@@ -337,9 +337,8 @@ struct OnboardingView: View {
             footer
         }
         .frame(width: 640, height: 520)
-        // Same canvas and corner glow as the main window (WindowShell).
-        .background(WindowGlow().ignoresSafeArea())
-        .background(VeloraPanel.canvas.ignoresSafeArea())
+        // The main window's glass (WindowShell), with the full corner glow.
+        .background(WindowBackdrop(glow: 1))
     }
 
     /// True when the press is an autorepeat of a held key: a held Return
@@ -416,9 +415,7 @@ struct OnboardingView: View {
             }
             .padding(VeloraSpacing.l)
             .frame(width: OnboardingLayout.contentWidth)
-            .background(
-                VeloraPanel.groupFill,
-                in: RoundedRectangle(cornerRadius: VeloraRadius.card, style: .continuous))
+            .veloraCard()
             .accessibilityElement(children: .combine)
         } button: {
             Button(L10n.text("Get Started")) { model.pressContinue(isRepeat: Self.pressIsRepeat) }
@@ -682,8 +679,7 @@ struct OnboardingView: View {
                 }
                 .padding(VeloraSpacing.l)
                 .frame(width: 480)
-                .background(VeloraPanel.groupFill,
-                            in: RoundedRectangle(cornerRadius: VeloraRadius.card))
+                .veloraCard()
             }
         } button: {
             // No Return here: in the try-it box Return is a newline, and
@@ -772,9 +768,7 @@ private struct SetupChoiceCard: View {
             .padding(.horizontal, VeloraSpacing.l)
             .padding(.vertical, 10)
             .frame(width: OnboardingLayout.contentWidth)
-            .background(
-                VeloraPanel.groupFill,
-                in: RoundedRectangle(cornerRadius: VeloraRadius.card, style: .continuous))
+            .veloraCard()
             .overlay(
                 RoundedRectangle(cornerRadius: VeloraRadius.card, style: .continuous)
                     .strokeBorder(
@@ -847,10 +841,7 @@ struct PermissionCard: View {
         }
         .padding(VeloraSpacing.l)
         .frame(width: 480)
-        // The one card style (GroupCard): grouped-Form fill, no border.
-        .background(
-            VeloraPanel.groupFill,
-            in: RoundedRectangle(cornerRadius: VeloraRadius.card, style: .continuous))
+        .veloraCard()
     }
 }
 
@@ -865,9 +856,6 @@ private struct TryItEditor: View {
             .font(.body)
             .scrollContentBackground(.hidden)
             .padding(VeloraSpacing.s)
-            .background(VeloraPanel.card, in: RoundedRectangle(cornerRadius: VeloraRadius.tile))
-            .overlay(
-                RoundedRectangle(cornerRadius: VeloraRadius.tile)
-                    .strokeBorder(Color(nsColor: .separatorColor).opacity(0.8), lineWidth: 1))
+            .veloraWell()
     }
 }

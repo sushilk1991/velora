@@ -260,7 +260,7 @@ struct MoreRulesChip: View {
     }
 }
 
-/// The dashed "+ Add app or site" chip that opens the picker.
+/// The "+ Add app or site" chip that opens the picker.
 struct AddRuleChip: View {
     var body: some View {
         HStack(spacing: 5) {
@@ -270,9 +270,9 @@ struct AddRuleChip: View {
         .foregroundStyle(VeloraBrand.accent)
         .padding(.horizontal, 10)
         .frame(height: 28)
-        .overlay(
+        .background(
             RoundedRectangle(cornerRadius: VeloraRadius.tile, style: .continuous)
-                .strokeBorder(VeloraBrand.accent.opacity(0.7), style: StrokeStyle(lineWidth: 1, dash: [3, 3])))
+                .fill(VeloraPanel.accentSoft))
         .contentShape(RoundedRectangle(cornerRadius: VeloraRadius.tile, style: .continuous))
     }
 }

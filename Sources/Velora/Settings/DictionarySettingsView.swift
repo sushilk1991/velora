@@ -602,6 +602,7 @@ struct DictionarySettingsView: View {
             // sync state, search, Add and the menu on the right.
             HStack(alignment: .center, spacing: VeloraSpacing.m) {
                 PaneTitle(title: MainPane.dictionary.title)
+                    .padding(.trailing, VeloraSpacing.xs)
                 VeloraSegmented(
                     "Dictionary section", selection: $section,
                     options: Page.allCases.map { ($0, $0.rawValue) })
@@ -611,6 +612,8 @@ struct DictionarySettingsView: View {
                         prompt: "Search", query: $query,
                         accessibilityLabel: "Search Dictionary")
                         .frame(width: Self.searchWidth)
+                } else {
+                    syncIndicator
                 }
                 Button {
                     switch section {
@@ -626,21 +629,21 @@ struct DictionarySettingsView: View {
                 dictionaryMenu
             }
             .frame(height: WindowShellMetrics.titleHeight)
-            .padding(.bottom, VeloraSpacing.s)
+            .padding(.bottom, WindowShellMetrics.headerGap)
 
             if section == .words {
                 scopeBar
-                    .padding(.bottom, VeloraSpacing.s)
+                    .padding(.bottom, WindowShellMetrics.headerGap)
             }
 
             // A failed add, a forget, an import: one banner, in view however
             // far the list is scrolled.
             if let banner = operationError ?? model.dictionaryTransferResult {
                 statusBanner(banner, isError: operationError != nil)
-                    .padding(.bottom, VeloraSpacing.s)
+                    .padding(.bottom, WindowShellMetrics.headerGap)
             }
 
-            ScrollView {
+            PaneScroll {
                 VStack(alignment: .leading, spacing: DictionaryMetrics.sectionSpacing) {
                     switch section {
                     case .words:
@@ -651,15 +654,7 @@ struct DictionarySettingsView: View {
                         SnippetSettingsCard(newRequests: newSnippetRequests)
                     }
                 }
-                .padding(.bottom, VeloraSpacing.xl)
-                // Inside the content, where it can find the enclosing
-                // scroll view: no scroll-bar track at idle, and "Always show
-                // scroll bars" must not narrow the cards.
-                .background(OverlayScrollStyle())
             }
-
-            syncIndicator
-                .padding(.top, VeloraSpacing.s)
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .onAppear(perform: reloadModes)
@@ -704,7 +699,8 @@ struct DictionarySettingsView: View {
 
     // MARK: Header
 
-    /// Sync as one word in the header; the sentence, Retry and Review live in
+    /// Sync as one word at the end of the scope row (in the header for
+    /// Snippets, which has no scopes); the sentence, Retry and Review live in
     /// its popover.
     private var syncIndicator: some View {
         let presentation = DictionarySyncPresentation(model.dictionarySyncStatus)
@@ -792,7 +788,8 @@ struct DictionarySettingsView: View {
                     selected: nil
                 ) { filter = $0 }
             }
-            Spacer(minLength: 0)
+            Spacer(minLength: VeloraSpacing.s)
+            syncIndicator
         }
         .accessibilityElement(children: .contain)
         .accessibilityLabel("Show entries for")
@@ -854,7 +851,7 @@ struct DictionarySettingsView: View {
             }
             .padding(.horizontal, DictionaryMetrics.rowInset)
             .padding(.top, VeloraSpacing.xs)
-            .padding(.bottom, VeloraSpacing.m)
+            .padding(.bottom, VeloraSpacing.cardInset)
             testerResult
         }
     }
@@ -1202,7 +1199,7 @@ private struct ReviewRow: View {
                 Button("Forget", action: onForget)
                     .buttonStyle(.plain)
                     .font(.system(size: 12, weight: .medium))
-                    .foregroundStyle(VeloraBrand.accent)
+                    .foregroundStyle(VeloraPanel.ink2)
                     .accessibilityLabel("Forget \(row.writeAs)")
             }
         }
@@ -1210,7 +1207,7 @@ private struct ReviewRow: View {
 }
 
 /// The row the Dictionary and Snippets lists share: the word in 13.5 pt semibold over a 12 pt ink2
-/// caption on the left, a trailing control, 9 pt above and below.
+/// caption on the left, a trailing control, 11 pt above and below.
 struct DictionaryRowLayout<Trailing: View>: View {
     let title: String
     let caption: String?
@@ -1218,7 +1215,7 @@ struct DictionaryRowLayout<Trailing: View>: View {
 
     var body: some View {
         HStack(alignment: .center, spacing: VeloraSpacing.m) {
-            VStack(alignment: .leading, spacing: 2) {
+            VStack(alignment: .leading, spacing: 3) {
                 Text(title)
                     .font(.system(size: 13.5, weight: .semibold))
                     .lineLimit(1)
@@ -1293,10 +1290,10 @@ struct DictionaryDeleteConfirmation: ViewModifier {
 /// Card geometry, matched to Home's and Modes' rows.
 enum DictionaryMetrics {
     /// Body spacing between cards, as on Home and Stats.
-    static let sectionSpacing: CGFloat = 18
+    static let sectionSpacing: CGFloat = VeloraSpacing.section
     /// Leading and trailing inset of a row inside a `GroupCard` (`GroupRow`'s),
     /// which is also where the card's footer text starts.
-    static let rowInset: CGFloat = 14
+    static let rowInset: CGFloat = VeloraSpacing.cardInset
     /// A focused row's accent tint, inset from the card's edges like a
     /// selected row in an inset list.
     static let focusTint: Double = 0.14
@@ -1311,10 +1308,10 @@ enum DictionaryMetrics {
     static let actionsSymbolSize: CGFloat = 13
     /// A scope chip and a row's scope tag.
     static let chipHeight: CGFloat = 28
-    static let rowPadding: CGFloat = 9
+    static let rowPadding: CGFloat = VeloraSpacing.rowInset
     /// The Add / Edit sheet's height; its width is 440.
     static let sheetHeight: CGFloat = 320
-    static let rowHeight: CGFloat = 54
+    static let rowHeight: CGFloat = 60
     /// Gap between a small symbol and its word (4 pt, `VeloraSpacing.xs`).
     static let syncGap: CGFloat = 4
     static let testerFieldHeight: CGFloat = 32

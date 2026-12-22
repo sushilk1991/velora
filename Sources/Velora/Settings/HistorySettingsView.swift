@@ -768,9 +768,8 @@ struct HistorySettingsView: View {
 
     /// Generous reading width that fills normal windows cleanly (matching
     /// Dictionary and Modes) while staying comfortable on ultra-wide displays.
-    private static let columnWidth: CGFloat = 1040
-    private static let daySpacing: CGFloat = 24
-    private static let entrySpacing: CGFloat = 8
+    private static let daySpacing: CGFloat = 28
+    private static let entrySpacing: CGFloat = 12
 
     /// Shell entry point: the window owns one view model shared with
     /// `HistoryHeaderControls`.
@@ -802,7 +801,7 @@ struct HistorySettingsView: View {
         if vm.isEmpty || (vm.appFilter != nil && vm.visibleRecords.isEmpty && !vm.hasMore) {
             emptyState
         } else {
-            ScrollView {
+            PaneScroll {
                 LazyVStack(alignment: .leading, spacing: Self.daySpacing) {
                     ForEach(days, id: \.key) { day in
                         daySection(day)
@@ -814,10 +813,7 @@ struct HistorySettingsView: View {
                     }
                     footer
                 }
-                .frame(maxWidth: Self.columnWidth, alignment: .leading)
                 .frame(maxWidth: .infinity, alignment: .leading)
-                .padding(.bottom, VeloraSpacing.xl)
-                .background(OverlayScrollStyle())
             }
         }
     }
@@ -867,8 +863,8 @@ struct HistorySettingsView: View {
                     .foregroundStyle(VeloraPanel.ink2)
                     .monospacedDigit()
             }
-            .padding(.horizontal, 2)
-            // One card per day; rows divide on hairlines, edge to edge.
+            .padding(.horizontal, VeloraSpacing.xs)
+            // One card per day; rows divide on hairlines.
             VStack(alignment: .leading, spacing: 0) {
                 ForEach(Array(day.records.enumerated()), id: \.element.id) { index, record in
                     if index > 0 {
@@ -949,8 +945,7 @@ struct HistorySettingsView: View {
                 .foregroundStyle(.secondary)
             Spacer()
         }
-        .frame(maxWidth: Self.columnWidth, alignment: .leading)
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
     }
 }
 
@@ -1051,6 +1046,7 @@ private struct JournalEntry: View {
 
     private static let iconSide: CGFloat = 20
     private static let textSize: CGFloat = 14
+    private static let readingWidth: CGFloat = 1000
     private static let expandedTextSize: CGFloat = 14.5
     private static let codeTextSize: CGFloat = 12.5
     /// Extra leading that lifts the system font's ~1.2 line height to the
@@ -1106,7 +1102,7 @@ private struct JournalEntry: View {
     }
 
     private var collapsedRow: some View {
-        VStack(alignment: .leading, spacing: 5) {
+        VStack(alignment: .leading, spacing: 7) {
             entryHeader
             transcript(record.final, size: Self.textSize, lineLimit: Self.collapsedLines, selectable: false)
             if let gap = HistoryJournal.gapNote(record) {
@@ -1115,8 +1111,8 @@ private struct JournalEntry: View {
                     .foregroundStyle(VeloraStatus.warningText)
             }
         }
-        .padding(.horizontal, 14)
-        .padding(.vertical, 12)
+        .padding(.horizontal, VeloraSpacing.cardInset)
+        .padding(.vertical, 15)
         .frame(maxWidth: .infinity, alignment: .leading)
         .background(hovering ? VeloraPanel.selection.opacity(Self.hoverOpacity) : Color.clear)
         .animation(VeloraMotion.quick, value: hovering)
@@ -1166,8 +1162,8 @@ private struct JournalEntry: View {
             actionBar
                 .padding(.top, 2)
         }
-        .padding(.horizontal, 14)
-        .padding(.vertical, 12)
+        .padding(.horizontal, VeloraSpacing.cardInset)
+        .padding(.vertical, 15)
         .frame(maxWidth: .infinity, alignment: .leading)
     }
 
@@ -1251,7 +1247,9 @@ private struct JournalEntry: View {
         let pointSize = isCode ? Self.codeTextSize : size
         let shown = Text(hasTranscript ? text : "No transcript. Re-transcribe the saved audio.")
             .font(.system(size: pointSize, design: isCode ? .monospaced : .default))
-            .lineSpacing(2.5)
+            .lineSpacing(4)
+            // The card fills a wide window; the text keeps a readable line.
+            .frame(maxWidth: Self.readingWidth, alignment: .leading)
             .foregroundStyle(hasTranscript ? .primary : .secondary)
             .italic(!hasTranscript)
             .lineLimit(lineLimit)

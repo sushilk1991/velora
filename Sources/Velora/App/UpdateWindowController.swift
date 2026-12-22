@@ -414,8 +414,7 @@ struct UpdateWindowView: View {
 
     var body: some View {
         ZStack {
-            VeloraPanel.canvas
-            WindowGlow()
+            WindowBackdrop(glow: 1)
             if let release = model.release {
                 content(for: release)
             } else {
@@ -475,14 +474,10 @@ struct UpdateWindowView: View {
 
             ScrollView {
                 ReleaseNotesContentView(notes: release.notes)
-                    .padding(VeloraSpacing.l)
+                    .padding(VeloraSpacing.cardInset)
             }
-            .background(
-                RoundedRectangle(cornerRadius: VeloraRadius.card, style: .continuous)
-                    .fill(VeloraPanel.card))
-            .overlay(
-                RoundedRectangle(cornerRadius: VeloraRadius.card, style: .continuous)
-                    .strokeBorder(VeloraPanel.hairline, lineWidth: 1))
+            .clipShape(RoundedRectangle(cornerRadius: VeloraRadius.card, style: .continuous))
+            .veloraCard()
         }
         .frame(maxHeight: .infinity)
     }

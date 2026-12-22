@@ -145,8 +145,8 @@ struct MeetingNotesWindowView: View {
             if let record = model.record {
                 VStack(alignment: .leading, spacing: 0) {
                     header(record)
-                        .padding(.bottom, VeloraSpacing.m)
-                    ScrollView {
+                        .padding(.bottom, WindowShellMetrics.headerGap)
+                    PaneScroll(trailing: WindowShellMetrics.detailLeading) {
                         VStack(alignment: .leading, spacing: MeetingNotesCards.sectionSpacing) {
                             status(record)
                             MeetingPlaybackControls(playback: model.playback)
@@ -161,10 +161,9 @@ struct MeetingNotesWindowView: View {
                                 MeetingPlayableTranscriptCard(loader: model.transcript, playback: model.playback)
                             }
                         }
-                        .padding(.bottom, VeloraSpacing.xl)
                     }
                 }
-                .padding(.horizontal, VeloraSpacing.xl)
+                .padding(.horizontal, WindowShellMetrics.detailLeading)
             } else if model.loading {
                 ProgressView("Opening meeting notes…")
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -177,8 +176,7 @@ struct MeetingNotesWindowView: View {
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
         .padding(.top, WindowShellMetrics.trafficLightClearance)
-        .background(WindowGlow())
-        .background(VeloraPanel.canvas)
+        .background(WindowBackdrop())
         .ignoresSafeArea()
         .onReceive(NotificationCenter.default.publisher(for: .veloraMeetingsChanged)) { _ in
             model.reload()
@@ -297,10 +295,10 @@ struct MeetingNotesCards: View {
     @State private var pending: [String: (id: UUID, value: Bool, saved: Bool)] = [:]
 
     /// Space between cards, as on Home and Modes.
-    static let sectionSpacing: CGFloat = 18
+    static let sectionSpacing: CGFloat = VeloraSpacing.section
     /// A `GroupRow`'s leading and trailing inset, for card text drawn
     /// without one.
-    static let rowInset: CGFloat = 14
+    static let rowInset: CGFloat = VeloraSpacing.cardInset
 
     var body: some View {
         if !notes.summary.isEmpty {
@@ -319,7 +317,7 @@ struct MeetingNotesCards: View {
                 if let onToggleAction {
                     VStack(alignment: .leading, spacing: VeloraSpacing.s) {
                         ForEach(Array(notes.actionItems.enumerated()), id: \.offset) { _, item in
-                            VStack(alignment: .leading, spacing: VeloraSpacing.xs) {
+                            VStack(alignment: .leading, spacing: VeloraSpacing.s) {
                             Toggle(item, isOn: Binding(
                                 get: { pending[item]?.value ?? notes.completedActionItems.contains(item) },
                                 set: { value in
