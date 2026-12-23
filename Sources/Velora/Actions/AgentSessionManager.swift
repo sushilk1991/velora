@@ -12,11 +12,13 @@ protocol AgentActionCoordinating: AnyObject {
         transcript: String,
         context: ActionContextSnapshot,
         execute: Bool,
-        allowSend: Bool,
+        sends: ActionSendPolicy,
         progress: ((ActionProgress) -> Void)?,
         completion: @escaping (ActionResult) -> Void
     )
     func cancel()
+    var pendingHold: ActionHold? { get }
+    @discardableResult func answerHold(_ yes: Bool) -> Bool
     func handle(_ event: EngineEvent)
 }
 
@@ -37,7 +39,7 @@ final class AgentSessionManager {
     convenience init(
         client: EngineClient,
         host: ActionHost,
-        store: AgentTaskStore = AgentTaskStore()
+        store: AgentTaskStore = .shared
     ) {
         self.init(core: ActionCoordinator(client: client, host: host), store: store)
     }
@@ -56,7 +58,7 @@ final class AgentSessionManager {
         transcript: String,
         context: ActionContextSnapshot,
         execute: Bool = true,
-        allowSend: Bool = true,
+        sends: ActionSendPolicy = .ask,
         progress: ((ActionProgress) -> Void)? = nil,
         completion: @escaping (ActionResult) -> Void
     ) {
@@ -69,7 +71,7 @@ final class AgentSessionManager {
             command: transcript,
             context: context,
             execute: execute,
-            allowSend: allowSend)
+            allowSend: sends != .refuse)
         guard case .success(let taskID) = started else {
             completion(.failed(
                 reason: "the private local agent ledger is unavailable",
@@ -83,7 +85,7 @@ final class AgentSessionManager {
             transcript: transcript,
             context: context,
             execute: execute,
-            allowSend: allowSend,
+            sends: sends,
             progress: progress
         ) { [weak self] result in
             guard let self else {
@@ -123,18 +125,15 @@ final class AgentSessionManager {
         core.cancel()
     }
 
+    /// The question on screen, while an action waits for one.
+    var pendingHold: ActionHold? { core.pendingHold }
+    @discardableResult
+    func answerHold(_ yes: Bool) -> Bool { core.answerHold(yes) }
+
     func handle(_ event: EngineEvent) {
-        if let activeTaskID, let activeActionID = core.activeActionID,
-           case .actionTurn(let eventID, let turn, let sends, let goal,
-                            let steps, _, let durationMs, _) = event,
-           eventID == activeActionID {
-            store.recordTurn(
-                taskID: activeTaskID,
-                turn: turn,
-                sends: sends,
-                goal: goal,
-                stepCount: steps.count,
-                durationMs: durationMs)
+        if let activeTaskID, case .actionTurn(let id, let report) = event,
+           id == core.activeActionID {
+            store.recordTurn(taskID: activeTaskID, report: report)
         }
         core.handle(event)
     }
@@ -142,14 +141,11 @@ final class AgentSessionManager {
     private static func receiptFailure(after result: ActionResult) -> ActionResult {
         let trace: [String]
         switch result {
-        case .planned(let plan), .needsSendApproval(let plan):
-            trace = plan.describedSteps
-        case .completed(_, let lines, _), .ready(_, let lines, _),
-             .performedUnverified(_, let lines, _),
+        case .planned(let steps): trace = steps.map(\.receipt)
+        case .completed(_, let lines, _), .performedUnverified(_, let lines, _),
              .failed(_, let lines):
             trace = lines
-        case .cancelled:
-            trace = []
+        case .needsApproval, .cancelled: trace = []
         }
         return .failed(
             reason: "the action ended, but Velora could not save its local receipt",

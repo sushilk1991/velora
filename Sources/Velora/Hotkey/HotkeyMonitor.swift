@@ -64,6 +64,10 @@ protocol HotkeyMonitorDelegate: AnyObject {
     func secondaryHotkeyDown(_ role: SecondaryHotkeyRole)
     func secondaryHotkeyUp(_ role: SecondaryHotkeyRole)
     func escapePressed()
+    /// An action step waits for a yes or no. Return and Esc then belong to the
+    /// question, not to the app in front.
+    var actionHoldPending: Bool { get }
+    func actionHoldAnswered(_ yes: Bool)
     /// Pressed during an active ordinary dictation to stop, paste, and send.
     func inRecordingSendPressed()
     /// A real user keystroke or click happened between dictations. Callers use
@@ -78,6 +82,8 @@ extension HotkeyMonitorDelegate {
     func modeShortcutDown(_ mode: String) {}
     func modeShortcutUp(_ mode: String) {}
     var modeSwitchArmed: Bool { false }
+    var actionHoldPending: Bool { false }
+    func actionHoldAnswered(_ yes: Bool) {}
     func modeSwitchKey(_ key: HUDKey) {}
     func nonHotkeyKeyDown() {}
 }
@@ -480,6 +486,8 @@ final class HotkeyMonitor {
     private(set) var usingEventTap = false
 
     private static let escKeyCode: Int64 = 53
+    /// Return and the keypad's Enter.
+    private static let returnKeyCodes: Set<Int64> = [36, 76]
 
     // MARK: - Lifecycle
 
@@ -1200,12 +1208,13 @@ final class HotkeyMonitor {
         return nil
     }
 
-    /// Moves the mode strip before the app in front can see the key.
+    /// Takes the keys the HUD answers before the app in front can see them.
     ///
+    ///   action step waits for an answer ─────▶ Return says yes, Esc says no
     ///   dictation key held, take can switch ─▶ Tab / ⇧Tab / 1–9 move the mode
     ///   anything else ───────────────────────▶ the app's, untouched
     ///
-    /// Tab and the digits are consumed ONLY in the first case: hands-free
+    /// Tab and the digits are consumed ONLY while the key is held: hands-free
     /// (locked) recording leaves them alone, and so does every moment after a
     /// dictation. Returns true when the key was consumed.
     private func interceptHUDKey(keyCode: Int64, flags: UInt64, isRepeat: Bool) -> Bool {
@@ -1213,6 +1222,12 @@ final class HotkeyMonitor {
         if isRepeat { return hudKeysLatched.contains(keyCode) }
         // A fresh press of a key still latched: its key-up was missed.
         hudKeysLatched.remove(keyCode)
+        if delegate.actionHoldPending, flags & Hotkey.strictModifierMask == 0,
+           keyCode == Self.escKeyCode || Self.returnKeyCodes.contains(keyCode) {
+            hudKeysLatched.insert(keyCode)
+            emit { $0.actionHoldAnswered(keyCode != Self.escKeyCode) }
+            return true
+        }
         let shift = CGEventFlags.maskShift.rawValue
         let held = heldDictationKeyModifiers
         // Modifiers beyond the ones the dictation key itself is made of.

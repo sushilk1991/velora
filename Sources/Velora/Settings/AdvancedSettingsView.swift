@@ -72,37 +72,16 @@ struct AdvancedSettingsView: View {
                 }
                 SettingsToggleRow(
                     title: "Shell & coding agent access",
-                    subtitle: "Run safe /bin/zsh commands and control local coding agents.",
+                    subtitle: "Run shell commands and coding agents. Velora asks before anything that changes files.",
                     isOn: $model.actionShellAccess)
                 GroupDivider()
-                GroupRow(
-                    label: L10n.text("Action planner"),
-                    sub: L10n.text("On-device by default. A CLI planner uses your installed tool.")
-                ) {
-                    CapsuleOptionMenu(
-                        L10n.text("Action planner"),
-                        value: Self.actionBrainTitle(for: model.actionBrainBackend),
-                        selection: $model.actionBrainBackend,
-                        items: [
-                            CapsuleMenuItem("local", title: L10n.text("On-device MLX (Default)")),
-                            CapsuleMenuItem("claude", title: "Claude CLI"),
-                            CapsuleMenuItem("codex", title: "Codex CLI"),
-                            CapsuleMenuItem("pi", title: "Pi CLI"),
-                        ])
-                }
+                ActionBrainRows(brain: $model.actionBrain)
+                GroupDivider()
+                ActionTraceRows(load: { ActionTrace.recent(in: .shared) })
                 musicPermissionRow
             }
             .disabled(!model.actionsEnabled)
             .opacity(model.actionsEnabled ? 1 : 0.5)
-        }
-    }
-
-    private static func actionBrainTitle(for backend: String) -> String {
-        switch backend.lowercased() {
-        case "claude": return "Claude CLI"
-        case "codex": return "Codex CLI"
-        case "pi": return "Pi CLI"
-        default: return L10n.text("On-device MLX (Default)")
         }
     }
 

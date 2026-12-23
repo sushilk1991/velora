@@ -59,13 +59,11 @@ adjusts — then stops rather than guess when the window it expects isn't there.
   Modes includes examples, a playground, and recipe import/export.
 - **Carries out spoken actions.** Hold ⌃⇧A and say what you want done — "search
   YouTube for the match highlights", "message Priya on Slack that I'm running
-  late" — and Velora opens the app and does it, working like an agent: it acts
-  a few steps at a time, reads what the screen actually says, and adjusts —
-  pressing the right person's chat when a shortcut didn't land, correcting a
-  misheard name to the spelling it can see. Say "draft" instead and it stops
-  with the message written but unsent. All of it happens on your Mac, like
-  everything else, and Velora stops rather than guess whenever the window it
-  expects is not the one in front.
+  late" — and Velora opens the app and does it, looking again and adjusting when
+  a step misses. Before it sends, deletes or buys anything it shows you exactly
+  what, and waits for Return. Say "draft" and it stops with the message written
+  but unsent. Planning happens on your Mac unless you pick Ollama, Claude, Codex
+  or Pi in Settings.
 - **Remembers meetings—with permission.** After you confirm, Velora records
   microphone and computer audio, then creates a local transcript and notes.
   Import an existing recording, seek from transcript/search results, check off

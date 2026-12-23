@@ -127,28 +127,33 @@ enum SnapshotRenderer {
             ("hud-action-planning", .notice(
                 symbol: "wand.and.stars",
                 message: ActionProgress.planning(turn: 2).hudMessage)),
-            ("hud-action-verifying", .notice(
-                symbol: "wand.and.stars",
-                message: ActionProgress.verifyingTarget.hudMessage)),
             ("hud-action-executing", .notice(
                 symbol: "wand.and.stars",
                 message: ActionProgress.executing(
-                    step: 2, total: 4, description: "Opening Shivangi Gupta").hudMessage)),
+                    step: 2, total: 4, description: "Press “Shivangi Gupta”").hudMessage)),
             ("hud-action-retrying", .notice(
                 symbol: "wand.and.stars",
-                message: ActionProgress.retrying("stale screen").hudMessage)),
+                message: ActionProgress.retrying("the control moved").hudMessage)),
             ("hud-action-result-verified", .actionResult(
                 id: "action-verified",
                 status: .verified,
                 symbol: "checkmark.circle.fill",
                 message: "Done · Send Hi to Gaurav Singh Bissain",
                 appName: "Slack")),
-            ("hud-action-result-ready", .actionResult(
-                id: "action-ready",
-                status: .ready,
-                symbol: "arrow.up.forward.app.fill",
-                message: "Slack is ready",
-                appName: "Slack")),
+            ("hud-action-confirm", .actionConfirm(
+                title: "Send this in Slack?",
+                detail: "“I'm 5 min late” · Priya Sharma (DM)")),
+            ("hud-action-confirm-message", .actionConfirm(
+                title: "Send this in Slack?",
+                detail: "“Hi Priya, the build is green and the release notes are ready. Could you look "
+                    + "over the pricing section before 4? I'll send it to the team after.” · Priya Sharma (DM)")),
+            ("hud-action-confirm-longest", .actionConfirm(
+                title: "Hand this to claude?",
+                detail: ActionHold.whole(String(repeating: "Fix the failing login test, then run the suite again. ", count: 9)
+                    + "Do not touch the release notes. · in ~/Code/app") ?? "too long")),
+            ("hud-action-confirm-long", .actionConfirm(
+                title: "Run this command?",
+                detail: "git push --force-with-lease origin agent/a-branch-with-a-long-name && gh pr create --fill")),
             ("hud-action-result-unverified", .actionResult(
                 id: "action-unverified",
                 status: .unverified,

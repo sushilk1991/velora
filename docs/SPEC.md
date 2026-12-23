@@ -100,7 +100,8 @@ Velora is an open-source, local-first dictation app for macOS. Hold a hotkey, sp
 ## Non-goals
 - No cloud inference by default. No accounts, telemetry, or analytics.
 - Opt-in writing backends (0.44): Settings can route cleanup to a local Ollama model, an Ollama Cloud model, or an installed agent CLI (`claude`, `codex`, `pi`, `gemini`). Speech-to-text always stays on-device and audio is never sent. An Ollama Cloud model or a CLI receives the transcript text and the mode's prompt; Settings says so beside the choice. The default is On Mac, nothing is detected or contacted until the user opens that setting, and any backend failure falls back to on-device cleanup.
-- No cloud screen understanding or vision model. Dictation screen context uses bounded Accessibility text and local Apple Vision OCR for spelling only; screenshots and extracted context are never saved. Only the Screen Recording grant behind the OCR fallback is optional.
+- Opt-in action planners: Action Mode plans on-device by default. Settings can route planning to an Ollama server (including Ollama Cloud models) or an installed agent CLI (`claude`, `codex`, `pi`). Those receive the command and the text on screen, never audio or pictures, and Settings says so next to the choice. Sends, deletions and purchases wait for the user's Return whichever planner is used.
+- No cloud screen understanding or vision model by default. Dictation screen context uses bounded Accessibility text and local Apple Vision OCR for spelling only; screenshots and extracted context are never saved. Only the Screen Recording grant behind the OCR fallback is optional.
 - No silent or autonomous meeting recording. Detection never implies consent.
 - No claimed individual-speaker diarization from the remote/system track; `Me` and `Them` are audio-channel labels only.
 - No remotely reachable agent API and no direct third-party access to the privileged engine socket.

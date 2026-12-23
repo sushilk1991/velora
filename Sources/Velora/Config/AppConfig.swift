@@ -1081,13 +1081,10 @@ final class AppConfig {
         set { updateSettings { $0.shortcuts.actionShellAccess = newValue } }
     }
 
-    var actionBrainBackend: String {
-        get { readSetting(\.shortcuts.actionBrainBackend) }
-        set {
-            let clean = newValue.lowercased()
-            let valid = ["local", "claude", "codex", "pi"].contains(clean) ? clean : "local"
-            updateSettings { $0.shortcuts.actionBrainBackend = valid }
-        }
+    /// The model that plans actions.
+    var actionBrain: ActionBrain {
+        get { readSetting(\.shortcuts.actionBrain) }
+        set { updateSettings { $0.shortcuts.actionBrain = newValue } }
     }
 
     var activeActionHotkey: Hotkey? { actionsEnabled ? actionHotkey : nil }

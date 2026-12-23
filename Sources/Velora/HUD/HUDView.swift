@@ -121,6 +121,8 @@ struct HUDView: View {
                     width: HUDGeometry.diffWidth,
                     height: HUDGeometry.diffHeight(lines: HUDGeometry.diffLines(text))),
                 true)
+        case .actionConfirm(let title, let detail):
+            return (HUDActionConfirmView.size(title: title, detail: detail), true)
         case .ruleOffer(let mode, let appName, _):
             return (
                 CGSize(
@@ -320,6 +322,7 @@ struct HUDView: View {
             actionResultContent
                 .opacity(isActionResult ? 1 : 0)
                 .allowsHitTesting(isActionResult)
+            actionConfirmContent
             ruleOfferContent
                 .opacity(isRuleOffer ? 1 : 0)
                 .allowsHitTesting(isRuleOffer)
@@ -1319,8 +1322,6 @@ struct HUDView: View {
         switch status {
         case .verified:
             return VeloraStatus.success
-        case .ready:
-            return Color(nsColor: .systemBlue)
         case .unverified:
             return VeloraStatus.warning
         }
@@ -1328,6 +1329,14 @@ struct HUDView: View {
 
     private var actionResultWidth: CGFloat {
         Self.capsuleMetrics(for: model.state, context: nil).size.width
+    }
+
+    @ViewBuilder private var actionConfirmContent: some View {
+        if case .actionConfirm(let title, let detail) = model.state {
+            HUDActionConfirmView(
+                title: title, detail: detail,
+                onAnswer: { model.onActionConfirm?($0) })
+        }
     }
 
     // MARK: - Rule offer
@@ -1377,7 +1386,7 @@ struct HUDView: View {
     static func containsAccessibility(for state: HUDState) -> Bool {
         switch state {
         case .meetingSuggestion, .meeting, .meetingEnd, .meetingFailure, .actionResult,
-             .error, .ruleOffer:
+             .actionConfirm, .error, .ruleOffer:
             return true
         default:
             return false
@@ -1419,8 +1428,6 @@ struct HUDView: View {
             switch status {
             case .verified:
                 verification = "Verified"
-            case .ready:
-                verification = "Ready"
             case .unverified:
                 verification = "Not verified"
             }
@@ -1430,6 +1437,8 @@ struct HUDView: View {
             return "\(verification), \(message)"
         case .notice(_, let message):
             return message
+        case .actionConfirm(let title, let detail):
+            return detail.isEmpty ? title : "\(title) \(detail)"
         case .ruleOffer(let mode, let appName, _):
             return HUDRuleOfferView.question(mode: mode, appName: appName)
         case .diff(_, let message, let segments):
@@ -1697,15 +1706,15 @@ struct HUDView: View {
                 }
             }
 
-        case .ruleOffer:
+        case .ruleOffer, .actionConfirm:
             let target = liveMetrics(for: new).size
             if old == .standby {
                 withAnimation(VeloraMotion.spring) {
                     width = target.width
-                    height = HUDGeometry.height
+                    height = target.height
                 }
             } else {
-                resetInstant(width: target.width, height: HUDGeometry.height)
+                resetInstant(width: target.width, height: target.height)
                 withAnimation(VeloraMotion.spring) {
                     opacity = 1
                     scale = 1

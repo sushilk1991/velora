@@ -32,19 +32,18 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from enum import Enum
 from pathlib import Path
-from typing import Any, Callable, TypeVar
+from typing import Any, Awaitable, Callable, TypeVar
 
 import numpy as np
 
 from . import (
-    __version__, action_brain, action_skills, actions,
+    __version__, action_brain, actions,
     batch_priority, diarization, editing, formatting, models, protocol,
     text_formatting,
 )
 from .audio_store import ActiveAudioSpool, AudioStore
 from .cleanup import (
     BASE_WORDS,
-    CleanupResult,
     MS_PER_WORD,
     TIMEOUT_CEILING_MS,
     TIMEOUT_MS,
@@ -98,18 +97,10 @@ T = TypeVar("T")
 log = logging.getLogger("velora.server")
 
 
-class _ActionModelUnavailable(Exception):
-    """A chained Action model call failed before returning a verdict."""
-
-
-class _ActionContextTooLarge(Exception):
-    """The bounded screen still exceeds Action Mode's local prefill ceiling."""
-
-
 # Controller results refused before any worker ran them: the model was
 # loading, being replaced, unhealthy, or the queue wait ran out, or the
 # worker's pipe was already gone (CleanupProcess raises before writing).
-# Such a call warmed no prefix and rejected no reply.
+# Such a call warmed no prefix, so the next one still needs the cold budget.
 _NOT_RUN_REASONS = frozenset((
     "llm_recovering", "llm_not_loaded", "llm_unhealthy", "timeout_queue",
     "error:cleanup worker is not connected"))
@@ -809,6 +800,7 @@ class Engine:
         # — the user is waiting on it, and a dictation hotkey outranks it.
         self._planning = False
         self._action_cancel = threading.Event()
+        self._action_task: asyncio.Task | None = None
         # The one live observe→decide→act session (None between actions). One
         # at a time by design: it holds budgets the app must not be able to
         # reset by opening a second loop.
@@ -5705,21 +5697,12 @@ class Engine:
         except Exception:  # noqa: BLE001 — memory hygiene cannot fail the action
             log.debug("writing model hibernation skipped", exc_info=True)
 
-    async def _action_busy_reason(
-        self, session: actions.ActionSession | None = None, *, check_cleanup: bool = True,
-    ) -> tuple[str, str] | None:
+    def _action_busy_reason(self) -> tuple[str, str] | None:
         if self.session is not None or self._starting or self._finalizing:
             return ("action: busy (dictation in progress)", "busy")
         if (self._reprocessing or self._transcribing
                 or self._meeting_notes_running or self._editing or self._planning):
             return ("action: busy (another job in progress)", "busy")
-        if check_cleanup and self.cleanup is None and not (session is not None and (
-            session.context.brain_backend != "local"
-            or actions.needs_app_presentation(session)
-            or actions.turn_is_observed_toggle_done({"done": True}, session)
-            or action_skills.reply_for(session) is not None
-        )):
-            return ("action: writing model unavailable", "cleanup_unavailable")
         return None
 
     async def _wait_for_action_model_recovery(self) -> bool:
@@ -5758,411 +5741,231 @@ class Engine:
         loaded (see CleanupProcess.recovery_deadline); 0 when none is delayed."""
         return getattr(cleanup, "recovery_deadline", None) or 0.0
 
+    async def _action_failed(self, action_id: Any, error: str, code: str = "failed",
+                             **extra: Any) -> None:
+        await self._send({"event": "action_failed", "id": action_id,
+                          "code": code, "error": error, **extra})
+
     async def _cmd_action_start(self, msg: dict[str, Any]) -> None:
-        """Action Mode, turn 1: open an observe→decide→act session.
+        """Action Mode, turn 1: plan one spoken command.
 
-        The transcript arrives RAW — cleanup would rewrite the very words that
-        identify a person or an app. Safety lives in `actions.ActionSession`
-        (budgets that span turns, the locked `sends` bit) plus the same
-        `validate_plan` gate per batch, all re-checked independently by the
-        app before anything touches the machine.
+        The transcript arrives raw: cleanup would rewrite the very words that
+        identify a person or an app.
         """
-        async def fail(error: str, code: str = "failed") -> None:
-            await self._send({
-                "event": "action_failed", "id": msg.get("id"),
-                "code": code, "error": error,
-            })
-
+        action_id = msg.get("id")
         transcript = msg.get("transcript")
         if not isinstance(transcript, str) or not transcript.strip():
-            await fail("action: missing 'transcript'", "invalid_arguments")
+            await self._action_failed(
+                action_id, "action: missing 'transcript'", "invalid_arguments")
             return
         if len(transcript) > actions.MAX_TRANSCRIPT_CHARS:
-            await fail(
+            await self._action_failed(
+                action_id,
                 f"action: command over {actions.MAX_TRANSCRIPT_CHARS} characters",
                 "too_large")
             return
-        context = actions.ActionContext.from_dict(msg.get("context"))
-        context.transcript = transcript
         session = actions.ActionSession(
-            transcript, context, require_target_verifier=True)
-        busy = await self._action_busy_reason(session)
+            transcript, actions.ActionContext.from_dict(msg.get("context")))
+        busy = self._action_busy_reason()
+        if busy is None and session.brain == "local" and self.cleanup is None:
+            busy = ("action: writing model unavailable", "cleanup_unavailable")
         if busy is not None:
-            await fail(*busy)
+            await self._action_failed(action_id, *busy)
             return
-        self._cancel_action_cleanup()
-        # A new action unconditionally replaces any live session: the only way
-        # a session is still here is that the app abandoned it (crash, kill
-        # mid-loop), and wedging Action Mode until an engine restart would be
-        # a worse failure than dropping a loop nobody is driving.
+        # A new action replaces any live session: one is only still here when
+        # the app abandoned it (crash, kill mid-task).
         if self._action_session is not None:
             log.info("action_start: replacing an abandoned session %s", self._action_id)
             self._drop_action_session(self._action_id)
             await self._release_action_memory()
         self._action_session = session
-        self._action_id = msg.get("id")
+        self._action_id = action_id
         self._action_terminal = False
-        if self._miner_task is not None:
-            self._miner_task.cancel()
-        self._mine_cancel.set()
-        self._planning = True
-        self._action_cancel.clear()
-        asyncio.create_task(self._run_action_turn(dict(msg), session,
-                                                  session.first_message()))
+        self._begin_action_turn(session, action_id)
 
     async def _cmd_action_observe(self, msg: dict[str, Any]) -> None:
-        """Action Mode, turns 2+: the app reports what actually happened and
-        what the screen says now; the session decides the next steps."""
-        async def fail(error: str, code: str = "failed") -> None:
-            await self._send({
-                "event": "action_failed", "id": msg.get("id"),
-                "code": code, "error": error,
-            })
+        """Action Mode, later turns: what ran, what failed, the screen now.
 
+        It may arrive while the last plan is still streaming, because a step in
+        the middle of it failed. The rest of that plan is void: stop it, then
+        plan again from the new screen.
+        """
+        action_id = msg.get("id")
         session = self._action_session
-        if session is None or msg.get("id") != self._action_id:
-            await fail("action: no session with that id", "no_session")
+        if session is None or action_id != self._action_id or self._action_terminal:
+            await self._action_failed(
+                action_id, "action: no session with that id", "no_session")
             return
-        busy = await self._action_busy_reason(session, check_cleanup=False)
-        if busy is not None:
-            await fail(*busy)
-            return
-        if self._action_terminal or session.finished:
-            await fail("action: session already finished", "no_session")
-            return
-        if session.turns_used >= actions.MAX_TURNS:
-            self._mark_action_terminal(self._action_id)
-            await fail(f"action: ran out of turns (max {actions.MAX_TURNS})",
-                       "turn_limit")
-            return
-        self._cancel_action_cleanup()
         observation = msg.get("observation")
         if not isinstance(observation, dict):
-            await fail("action: missing 'observation'", "invalid_arguments")
+            await self._action_failed(
+                action_id, "action: missing 'observation'", "invalid_arguments")
             return
-        message = session.observation_message(observation)
-        busy = await self._action_busy_reason(session)
+        if self._planning and self._action_task is not None:
+            self._action_cancel.set()
+            await asyncio.wait({self._action_task}, timeout=2.0)
+            if self._action_session is not session:
+                return  # cancelled while the old plan was stopping
+        busy = self._action_busy_reason()
         if busy is not None:
-            await fail(*busy)
+            await self._action_failed(action_id, *busy)
             return
-        # The app may spend tens of seconds carrying out a batch. Prevent the
-        # idle miner from owning the one cleanup worker when the next
-        # interactive planning turn arrives.
+        if session.turns >= actions.MAX_TURNS:
+            self._mark_action_terminal(action_id)
+            await self._action_failed(
+                action_id, f"action: ran out of turns (max {actions.MAX_TURNS})",
+                "turn_limit")
+            return
+        session.observe(observation)
+        self._begin_action_turn(session, action_id)
+
+    def _begin_action_turn(self, session: actions.ActionSession, action_id: Any) -> None:
+        self._cancel_action_cleanup()
+        # The idle miner must not own the one cleanup worker while the user
+        # waits for a plan.
         if self._miner_task is not None:
             self._miner_task.cancel()
         self._mine_cancel.set()
+        session.turns += 1
         self._planning = True
         self._action_cancel.clear()
-        asyncio.create_task(self._run_action_turn(
-            dict(msg), session, message))
+        self._action_task = asyncio.create_task(
+            self._run_action_turn(session, action_id, session.turns))
 
-    async def _run_action_turn(self, msg: dict[str, Any],
-                               session: actions.ActionSession,
-                               message: str) -> None:
-        """One model call → one validated turn. Shared by start and observe;
-        `message` is the user-role text (command or observation)."""
-        planning_released = False
-        recovery_wait_attempted = False
+    async def _run_action_turn(self, session: actions.ActionSession,
+                               action_id: Any, turn: int) -> None:
+        """Stream one plan: an `action_step` per step, then one `action_turn`
+        (or `action_failed`). `turn` lets the app drop events of a plan it has
+        already replaced."""
+        started = time.perf_counter()
+        plan = actions.StepStream()
+        first_step_ms: int | None = None
+        sent = 0
+        notice = ""
 
-        async def send_after_planning(payload: dict[str, Any]) -> None:
-            """Publish only after a next turn is allowed through the busy gate.
+        def elapsed() -> int:
+            return int((time.perf_counter() - started) * 1000)
 
-            The socket write can yield. Marking planning idle first prevents a
-            fast action_observe from being rejected, while the local flag keeps
-            this turn's finally block from clearing a successor's planning bit.
-            """
-            nonlocal planning_released
+        async def emit(text: str) -> None:
+            nonlocal first_step_ms, sent
+            for step in plan.feed(text):
+                if first_step_ms is None:
+                    first_step_ms = elapsed()
+                sent += 1
+                await self._send({"event": "action_step", "id": action_id,
+                                  "turn": turn, "index": sent, "step": step})
+
+        async def finish(event: str, **fields: Any) -> None:
+            # Idle before the write, which can yield: the app may answer this
+            # event with an action_observe at once.
             self._planning = False
-            planning_released = True
-            await self._send(payload)
-
-        async def wait_for_model_recovery_once() -> bool:
-            nonlocal recovery_wait_attempted
-            if recovery_wait_attempted:
-                return False
-            recovery_wait_attempted = True
-            return await self._wait_for_action_model_recovery()
+            await self._send({"event": event, "id": action_id, "turn": turn,
+                              "ms": elapsed(), **fields})
 
         try:
-            t0 = time.perf_counter()
-            turn: dict[str, Any] | None = None
-            last_error = ""
-            model_unavailable_error = ""
-            had_plan_error = False
-            if (not self._action_cancel.is_set()
-                    and actions.needs_app_presentation(session)):
-                parsed = {"sends": False, "steps": [], "done": True}
-                turn = session.accept_reply(json.dumps(
-                    parsed, ensure_ascii=False, separators=(",", ":")))
+            if session.brain != "local":
+                try:
+                    async with contextlib.aclosing(
+                            action_brain.stream(session, self._action_cancel)) as chunks:
+                        async for chunk in chunks:
+                            await emit(chunk)
+                            if plan.closed or self._action_cancel.is_set():
+                                break
+                except action_brain.BrainError as exc:
+                    log.info("action brain %s failed: %s", session.brain, exc)
+                    notice = str(exc)
+                    if self.cleanup is None and not plan.steps:
+                        self._mark_action_terminal(action_id)
+                        await finish("action_failed", code="planner_unavailable",
+                                     error=notice)
+                        return
+                    # The rest of this task stays on the Mac: a brain that
+                    # just failed would cost its timeout again every turn.
+                    session.brain = "local"
+                else:
+                    session.record_reply(plan.text)
+            if session.brain == "local" and not plan.steps \
+                    and not plan.closed and not self._action_cancel.is_set():
+                error = await self._plan_locally(session, emit)
+                if error is not None and not self._action_cancel.is_set():
+                    self._mark_action_terminal(action_id)
+                    code, reason = error
+                    await finish("action_failed", code=code,
+                                 error=f"{notice}. {reason}" if notice else reason)
+                    return
             if self._action_cancel.is_set():
-                self._drop_action_session(msg.get("id"))
-                self._schedule_action_cleanup()
-                await send_after_planning({
-                    "event": "action_failed", "id": msg.get("id"),
-                    "code": "cancelled", "error": "action: cancelled",
-                })
-                return
-            # The switch the command names already shows the asked-for state
-            # on this fresh observation: ends without a model call.
-            if (turn is None
-                    and actions.turn_is_observed_toggle_done(
-                        {"done": True}, session)):
-                log.info("action named switch already shows the requested "
-                         "state; done without a model call")
-                turn = session.accept_reply(
-                    '{"sends":false,"steps":[],"done":true}')
-
-            if turn is None:
-                try:
-                    skill = action_skills.reply_for(session)
-                    if skill is not None:
-                        turn = session.accept_reply(json.dumps(skill, ensure_ascii=False))
-                except Exception:  # A refused skill leaves the controller its turn.
-                    log.exception("action skill failed; controller runs")
-            controller_attempts = [0, 1] if turn is None else []
-            for attempt in controller_attempts:
-                authoritative_ui_refusal = False
-                # The repair carries the actual rejection: "not valid JSON"
-                # teaches nothing when the JSON was fine and a rule was broken.
-                prompt = session.system_prompt()
-                attempt_message = message
-                if attempt != 0 and last_error:
-                    attempt_message += "\n" + actions.turn_repair_note(last_error)
-                cold_prefix = session.controller_calls == 0
-                turn_timeout_ms = (actions.FIRST_TURN_TIMEOUT_MS
-                                   if cold_prefix
-                                   else actions.PLAN_TIMEOUT_MS)
-                brain = session.context.brain_backend
-                result = None
-                if brain != "local":
-                    cli_result = await action_brain.plan_with_cli_brain(
-                        brain, attempt_message, prompt,
-                        timeout_ms=turn_timeout_ms,
-                        cancel_event=self._action_cancel,
-                    )
-                    if cli_result.applied or self._action_cancel.is_set():
-                        result = cli_result
-                    else:
-                        log.info(
-                            "action brain %s unavailable (%s); falling back to local MLX",
-                            brain, cli_result.reason)
-                if result is None and (self.cleanup is None or (
-                    getattr(self.cleanup, "hibernated", False)
-                    and not await self._ensure_cleanup_loaded(self._action_cancel)
-                )):
-                    result = CleanupResult(message, False, 0, "not_loaded")
-                if result is None:
-                    result = await self.cleanup.cleanup(
-                        attempt_message, prompt,
-                        # The cold-start budget covers the session's FIRST
-                        # controller call only; the repair uses the warm prefix.
-                        # Without this the worst case (2×35s) outran the app's
-                        # backstop and a healthy engine got cancelled
-                        # mid-answer (review finding).
-                        timeout_ms=turn_timeout_ms,
-                        check_ratio=False,
-                        cancel_event=self._action_cancel,
-                        max_tokens=actions.PLAN_MAX_TOKENS,
-                        # Every turn of a session shares the same system prompt;
-                        # two synthetic user messages make their common token
-                        # prefix exactly that prompt, so turn 2+ skips its ~2k
-                        # tokens of prefill (~1.5s per turn on a 4B).
-                        prefix_candidates=[(prompt, "a"), (prompt, "b")],
-                        cache_scope="action",
-                        max_input_tokens=actions.ACTION_MAX_INPUT_TOKENS,
-                    )
-                # Count only calls a worker ran. A plain `timeout` still
-                # counts: its worker prefilled the prompt, and a second
-                # cold budget would bring back the 2 x 35 s worst case.
-                if result.reason not in _NOT_RUN_REASONS:
-                    session.controller_calls += 1
-                if self._action_cancel.is_set():
-                    self._drop_action_session(msg.get("id"))
-                    # action_cancel/action_end may have arrived while the
-                    # cleanup process lock was held. It is free after the await
-                    # above, so this is the authoritative retry.
+                if self._action_session is None:
+                    # action_cancel came while the worker was busy with this
+                    # plan, so its memory release could not run until now.
                     self._schedule_action_cleanup()
-                    await send_after_planning({
-                        "event": "action_failed", "id": msg.get("id"),
-                        "code": "cancelled", "error": "action: cancelled",
-                    })
-                    return
-                if not result.applied:
-                    if result.reason == "context_limit":
-                        raise _ActionContextTooLarge(self._action_context_limit_message(result))
-                    model_unavailable_error = (
-                        f"model unavailable ({result.reason or 'no output'})")
-                    # A call no worker ran rejected no reply: the next attempt
-                    # gets the plain prompt, not a repair note about nothing.
-                    if result.reason not in _NOT_RUN_REASONS:
-                        last_error = model_unavailable_error
-                    if attempt == 0:
-                        await wait_for_model_recovery_once()
-                    continue
-                try:
-                    reply_text = result.text
-                    parsed = actions.parse_turn(reply_text)
-                    settled = actions.settle_named_toggle(parsed, session)
-                    if settled is not parsed:
-                        log.info("action turn on the named switch resolved "
-                                 "to %s", json.dumps(settled.get("steps"),
-                                                     ensure_ascii=False))
-                        parsed = settled
-                        reply_text = json.dumps(
-                            parsed, ensure_ascii=False, separators=(",", ":"))
-                    bounded = actions.bound_observation_turn(parsed)
-                    if bounded is not parsed:
-                        parsed = bounded
-                        reply_text = json.dumps(
-                            parsed, ensure_ascii=False, separators=(",", ":"))
-                    # Fast single-pass controller for ordinary UI navigation,
-                    # clicks, toggles, menus, and non-send completion: skip the
-                    # uncached UI-Action Reviewer and Goal Verifier LLM calls
-                    # (saving 2-3 uncached prefills per turn). Retain the
-                    # independent Target Verifier strictly for external sends
-                    # and recipient-addressed content.
-                    if actions.turn_requires_target_verifier(parsed, session):
-                        authoritative_ui_refusal = True
-                        verifier_prompt = actions.build_target_verifier_prompt()
-                        verifier_message = actions.target_verifier_message(
-                            session.transcript,
-                            str(parsed.get("goal") or session.goal),
-                            parsed.get("steps") or [], session.current_ui_snapshot)
-                        if self.cleanup is None or (
-                            getattr(self.cleanup, "hibernated", False)
-                            and not await self._ensure_cleanup_loaded(self._action_cancel)
-                        ):
-                            raise _ActionModelUnavailable("target verifier unavailable (not_loaded)")
-                        verdict = await self.cleanup.cleanup(
-                            verifier_message, verifier_prompt,
-                            timeout_ms=actions.VERIFIER_TIMEOUT_MS,
-                            check_ratio=False,
-                            cancel_event=self._action_cancel,
-                            max_tokens=180,
-                            cache_scope=None,
-                            max_input_tokens=actions.ACTION_MAX_INPUT_TOKENS,
-                        )
-                        if self._action_cancel.is_set():
-                            self._drop_action_session(msg.get("id"))
-                            self._schedule_action_cleanup()
-                            await send_after_planning({
-                                "event": "action_failed", "id": msg.get("id"),
-                                "code": "cancelled", "error": "action: cancelled",
-                            })
-                            return
-                        if not verdict.applied:
-                            if verdict.reason == "context_limit":
-                                raise _ActionContextTooLarge(self._action_context_limit_message(verdict))
-                            raise _ActionModelUnavailable(
-                                "target verifier unavailable ("
-                                + str(verdict.reason or "no output") + ")")
-                        evidence = actions.parse_target_verdict(
-                            verdict.text, session.current_ui_snapshot,
-                            session.transcript)
-                        token = uuid.uuid4().hex
-                        session.state.allowed_ui_attestation = token
-                        parsed = actions.attach_target_attestation(
-                            parsed, evidence, token)
-                        reply_text = json.dumps(
-                            parsed, ensure_ascii=False, separators=(",", ":"))
-                    turn = session.accept_reply(reply_text)
-                    break
-                except _ActionModelUnavailable as exc:
-                    session.state.allowed_ui_attestation = None
-                    last_error = str(exc)
-                    model_unavailable_error = last_error
-                    if attempt == 0:
-                        await wait_for_model_recovery_once()
-                except actions.PlanError as exc:
-                    session.state.allowed_ui_attestation = None
-                    had_plan_error = True
-                    last_error = str(exc)
-                    repeats = session.note_rejected_reply(result.text)
-                    if repeats >= 2:
-                        last_error = (
-                            f"{exc}; model repeated an unchanged rejected plan; "
-                            "inspect the fresh UI and choose a different action")
-                    # The reply excerpt is the difference between diagnosing a
-                    # systematic model spelling and guessing at it. Local log,
-                    # same sensitivity as the goal lines already logged.
-                    log.warning("action turn attempt %d rejected: %s — reply: %s",
-                                attempt + 1, exc,
-                                " ".join(result.text.split())[:220])
-                    if authoritative_ui_refusal or repeats >= 2:
-                        break
-
-            ms = int((time.perf_counter() - t0) * 1000)
-            if turn is None:
-                if model_unavailable_error and not had_plan_error:
-                    self._mark_action_terminal(msg.get("id"))
-                    await send_after_planning({
-                        "event": "action_failed", "id": msg.get("id"),
-                        "code": "planner_unavailable",
-                        "error": "the local action model did not recover: "
-                                 + model_unavailable_error,
-                        "ms": ms,
-                    })
-                    return
-                # The session survives a rejected turn: no turn was consumed
-                # (accept_reply raises before counting), and the app may ask
-                # again with a fresh observation — which beats the inline
-                # repair when the model is stuck on a shape. Bounded by its
-                # own cap so a stuck model cannot be asked forever.
-                session.rejections += 1
-                if session.rejections >= 2:
-                    self._mark_action_terminal(msg.get("id"))
-                await send_after_planning({
-                    "event": "action_failed", "id": msg.get("id"),
-                    "code": "plan_invalid",
-                    "error": f"could not plan that action: {last_error}",
-                    "ms": ms,
-                })
+                await finish("action_failed", code="cancelled", error="action: cancelled")
                 return
-            if "fail" in turn:
-                self._mark_action_terminal(msg.get("id"))
-                await send_after_planning({
-                    "event": "action_failed", "id": msg.get("id"),
-                    "code": "unsupported", "error": turn["fail"], "ms": ms,
-                })
+            if plan.failure:
+                self._mark_action_terminal(action_id)
+                await finish("action_failed", code="unsupported", error=plan.failure)
                 return
-            evt: dict[str, Any] = {
-                "event": "action_turn", "turn": session.turns_used,
-                "sends": bool(session.sends), "goal": session.goal,
-                "steps": turn["steps"], "done": turn["done"], "ms": ms,
-            }
-            # A no-step done the named switch's state backs: the app re-reads
-            # that exact element live before it reports anything.
-            if turn["done"] and not turn["steps"]:
-                observed = actions.observed_toggle(session)
-                if observed is not None:
-                    evt["observed"] = observed
-            if msg.get("id") is not None:
-                evt["id"] = msg.get("id")
-            self._restart_if_cleanup_unhealthy()
-            log.info("action turn %d: %d steps sends=%s done=%s ms=%d",
-                     session.turns_used, len(turn["steps"]), session.sends,
-                     turn["done"], ms)
-            await send_after_planning(evt)
-        except _ActionContextTooLarge as exc:
-            self._mark_action_terminal(msg.get("id"))
-            self._schedule_action_cleanup()
-            if not planning_released:
-                await send_after_planning({
-                    "event": "action_failed", "id": msg.get("id"),
-                    "code": "context_limit", "error": str(exc),
-                })
+            if not plan.steps and not plan.done:
+                log.warning("action turn %d had no steps: %s", turn,
+                            " ".join(plan.text.split())[:220])
+                await finish("action_failed", code="plan_invalid",
+                             error="the planner answered without a step")
+                return
+            log.info("action turn %d: %s %d steps done=%s first=%s ms=%d", turn,
+                     session.brain, plan.steps, plan.done, first_step_ms, elapsed())
+            await finish("action_turn", step_count=plan.steps, done=plan.done,
+                         summary=plan.summary, brain=session.brain, notice=notice,
+                         first_step_ms=first_step_ms)
         except Exception as exc:  # noqa: BLE001 — the app is waiting on an answer
             log.exception("action turn failed")
-            self._mark_action_terminal(msg.get("id"))
-            if not planning_released:
-                await send_after_planning({
-                    "event": "action_failed", "id": msg.get("id"),
-                    "code": "failed", "error": f"action planning failed: {exc}",
-                })
+            self._mark_action_terminal(action_id)
+            if self._planning:
+                await finish("action_failed", code="failed",
+                             error=f"action planning failed: {exc}")
         finally:
-            if not planning_released:
+            if self._action_task is asyncio.current_task():
                 self._planning = False
+            self._restart_if_cleanup_unhealthy()
             self._schedule_mining()
+
+    async def _plan_locally(
+        self, session: actions.ActionSession, emit: Callable[[str], Awaitable[None]],
+    ) -> tuple[str, str] | None:
+        """One plan from the on-device model; returns (code, reason) on failure."""
+        prompt = session.system_prompt
+        message = session.flat_message(actions.LOCAL_BUDGET)
+        reason = "not_loaded"
+        for attempt in range(2):
+            if attempt and not await self._wait_for_action_model_recovery():
+                break
+            if self.cleanup is None or (
+                getattr(self.cleanup, "hibernated", False)
+                and not await self._ensure_cleanup_loaded(self._action_cancel)
+            ):
+                continue
+            result = await self.cleanup.cleanup(
+                message, prompt,
+                timeout_ms=(actions.PLAN_TIMEOUT_MS if session.local_calls
+                            else actions.FIRST_TURN_TIMEOUT_MS),
+                check_ratio=False,
+                cancel_event=self._action_cancel,
+                max_tokens=actions.PLAN_MAX_TOKENS,
+                # Two synthetic user messages make the common token prefix
+                # exactly the system prompt, so later turns skip its prefill.
+                prefix_candidates=[(prompt, "a"), (prompt, "b")],
+                cache_scope="action",
+                max_input_tokens=actions.ACTION_MAX_INPUT_TOKENS,
+            )
+            if result.reason not in _NOT_RUN_REASONS:
+                session.local_calls += 1
+            if self._action_cancel.is_set():
+                return None
+            if result.applied:
+                await emit(result.text)
+                return None
+            if result.reason == "context_limit":
+                return "context_limit", self._action_context_limit_message(result)
+            reason = result.reason or "no output"
+        return "planner_unavailable", f"the on-device model is unavailable ({reason})"
 
     def _action_context_limit_message(self, result) -> str:
         active_ctx = getattr(self.cleanup, "max_context_tokens", None)
@@ -6171,8 +5974,6 @@ class Engine:
         if result.input_tokens > 0:
             return f"screen context needs {result.input_tokens} tokens; the safe local limit is {limit}"
         return f"screen context exceeds the safe local limit ({limit} tokens)"
-
-
 
     async def _cmd_reprocess(self, msg: dict[str, Any]) -> None:
         msg = dict(msg)

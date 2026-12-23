@@ -468,8 +468,6 @@ final class DictationController: NSObject {
         case action
     }
 
-    private static let actionMayAskForBrowserAutomation = false
-
     enum Phase: Equatable {
         case idle
         case starting(locked: Bool)
@@ -647,8 +645,9 @@ final class DictationController: NSObject {
     private var deferredStreamFinal: DeferredStreamFinal?
     /// Identity of the CLI request that owns the running action, if any.
     private var actionRequestID: UUID?
-    /// Names harvested off the screen while the command was being spoken.
-    private var actionScreenNames: [String] = []
+    /// When the question on the HUD appeared. A Return already on its way when
+    /// it did was meant for the app, not for the question.
+    private var actionHoldShownAt: Date?
     /// The app that was frontmost when the command was spoken. Captured at
     /// session start because Velora's own HUD may take focus afterwards, and
     /// "this window" in a command means the user's window, not ours.
@@ -1054,12 +1053,9 @@ final class DictationController: NSObject {
         let frontmost = contextTracker.frontmost ?? NSWorkspace.shared.frontmostApplication
         let context = ActionContextSnapshot.capture(
             frontmost: frontmost,
-            windowTitle: ScreenContext.windowTitle(of: frontmost),
             selection: ScreenContext.selectedText(of: frontmost)?.text ?? "",
-            screenNames: ScreenContext.visibleNames(of: frontmost),
-            pageURL: actionPageURL(of: frontmost),
             shellAccessEnabled: config.actionShellAccess,
-            brainBackend: config.actionBrainBackend)
+            brain: config.actionBrain)
 
         actionRequestID = requestID
         let progressHandler: ((ActionProgress) -> Void)? = execute
@@ -1068,25 +1064,20 @@ final class DictationController: NSObject {
         if execute { showActionProgress(.readingScreen) }
         actions.perform(
             transcript: command, context: context, execute: execute,
-            allowSend: allowSend, progress: progressHandler
+            sends: allowSend ? .approve : .refuse, progress: progressHandler
         ) { [weak self] result in
             self?.actionRequestID = nil
             if execute { self?.showControlActionResult(result) }
             switch result {
-            case .planned(let plan):
-                // The harvested names are reported so a wrong-name plan can be
-                // diagnosed: an empty list means the target app's window was
-                // never read, which is a different bug from the model ignoring
-                // the names it was given.
-                var payload = plan.payload
-                payload["screen_names"] = context.screenNames
-                completion(.success(["ok": true, "executed": false, "plan": payload]))
-            case .needsSendApproval(let plan):
+            case .planned(let steps):
+                completion(.success([
+                    "ok": true, "executed": false, "steps": steps.map(\.title),
+                ]))
+            case .needsApproval(let hold):
                 completion(.failure(ControlFailure(
                     code: "send_not_allowed",
-                    message: "This plan sends a message. Re-run with --allow-send if "
-                        + "that is what you want: " + plan.describedSteps.joined(separator: " → "))))
-            case .completed, .ready, .performedUnverified:
+                    message: "\(hold.title) \(hold.detail) Re-run with --allow-send if that is what you want.")))
+            case .completed, .performedUnverified:
                 guard let payload = result.controlSuccessPayload(execute: execute) else {
                     completion(.failure(ControlFailure(
                         code: "action_failed", message: "Action result was unavailable")))
@@ -1103,32 +1094,6 @@ final class DictationController: NSObject {
                         : "\(reason) [\(trace.joined(separator: " → "))]")))
             }
         }
-    }
-
-    /// Page URL for the action planner's first-turn context — browsers only,
-    /// same policy as the per-turn observation.
-    static func actionPageURL(
-        bundleID: String?,
-        axURL: () -> URL?,
-        chromiumURL: (_ askUserIfNeeded: Bool) -> URL?
-    ) -> String {
-        guard ActionRuntimePolicy.isBrowserBundle(bundleID) else { return "" }
-        if BrowserPage.usesAppleScript(bundleID) {
-            return chromiumURL(
-                actionMayAskForBrowserAutomation)?.absoluteString ?? ""
-        }
-        return axURL()?.absoluteString ?? ""
-    }
-
-    private func actionPageURL(of app: NSRunningApplication?) -> String {
-        Self.actionPageURL(
-            bundleID: app?.bundleIdentifier,
-            axURL: { ScreenContext.pageURL(of: app, deep: true) },
-            chromiumURL: { askUserIfNeeded in
-                guard !askUserIfNeeded else { return nil }
-                return BrowserPage.cachedInfo(
-                    bundleID: app?.bundleIdentifier)?.url
-            })
     }
 
     static func recordingEntities(
@@ -1151,6 +1116,12 @@ final class DictationController: NSObject {
     /// least as visible and cancellable as a command spoken through the
     /// Action hotkey; dry-run planning remains silent.
     private func showActionProgress(_ progress: ActionProgress) {
+        if case .confirming(let hold) = progress {
+            actionHoldShownAt = Date()
+            hud.transition(to: .actionConfirm(title: hold.title, detail: hold.detail))
+            return
+        }
+        actionHoldShownAt = nil
         hud.transition(to: .notice(
             symbol: "wand.and.stars", message: progress.hudMessage))
     }
@@ -1163,13 +1134,13 @@ final class DictationController: NSObject {
         switch result {
         case .planned:
             showNotice(symbol: "checkmark.circle", message: "Planned")
-        case .needsSendApproval:
+        case .needsApproval:
             showNotice(symbol: "hand.raised", message: "Send approval needed")
         case .cancelled:
             showNotice(symbol: "xmark.circle", message: "Action cancelled")
         case .failed(let reason, _):
             showError(String(reason.prefix(80)))
-        case .completed, .ready, .performedUnverified:
+        case .completed, .performedUnverified:
             break
         }
     }
@@ -1198,23 +1169,18 @@ final class DictationController: NSObject {
             return
         }
         playback.restoreBeforeAction()
-        let names = actionScreenNames
-        actionScreenNames = []
         let context = ActionContextSnapshot.capture(
             frontmost: origin,
-            windowTitle: ScreenContext.windowTitle(of: origin),
             selection: ScreenContext.selectedText(of: origin)?.text ?? "",
-            screenNames: names,
-            pageURL: actionPageURL(of: origin),
             shellAccessEnabled: config.actionShellAccess,
-            brainBackend: config.actionBrainBackend)
+            brain: config.actionBrain)
         showActionProgress(.readingScreen)
-        NSLog("Velora: voice action — %@", command)
-        // allowSend: holding the Action hotkey and speaking the command is the
-        // consent. Esc aborts while it runs.
+        NSLog("Velora: voice action (%ld characters)", command.count)
+        // Speaking the command is consent to everything but the step that
+        // cannot be taken back; that one is asked about on the HUD.
         actions.perform(
             transcript: command, context: context,
-            execute: true, allowSend: true,
+            execute: true, sends: .ask,
             progress: { [weak self] progress in
                 self?.showActionProgress(progress)
             }
@@ -1225,7 +1191,7 @@ final class DictationController: NSObject {
                 return
             }
             switch result {
-            case .planned, .needsSendApproval:
+            case .planned, .needsApproval:
                 self.showNotice(symbol: "checkmark.circle", message: "Planned")
             case .cancelled:
                 self.showNotice(symbol: "xmark.circle", message: "Action cancelled")
@@ -1236,10 +1202,9 @@ final class DictationController: NSObject {
                     guard let self else { return }
                     let app = NSWorkspace.shared.frontmostApplication
                     self.actionOriginApp = app
-                    self.actionScreenNames = ScreenContext.visibleNames(of: app)
                     self.runVoiceAction(command)
                 }
-            case .completed, .ready, .performedUnverified:
+            case .completed, .performedUnverified:
                 break
             }
         }
@@ -3153,7 +3118,7 @@ final class DictationController: NSObject {
         // Action Mode replies are addressed by their own request id and never
         // belong to a dictation session.
         switch event {
-        case .actionTurn, .actionFailed:
+        case .actionStep, .actionTurn, .actionFailed:
             actionsStorage?.handle(event)
             return
         default:
@@ -4457,9 +4422,7 @@ final class DictationController: NSObject {
         actionResultTarget = notice.target.map { (id: id, target: $0) }
         hud.transition(to: .actionResult(
             id: id,
-            status: notice.ready
-                ? .ready
-                : (notice.verified ? .verified : .unverified),
+            status: notice.verified ? .verified : .unverified,
             symbol: notice.symbol,
             message: notice.message,
             appName: notice.target?.appName))
@@ -5452,23 +5415,11 @@ extension DictationController: HotkeyMonitorDelegate {
         }
         actionSession = sessionID
         actionOriginApp = origin
-        actionScreenNames = []
         // The origin app's menu bar (≤0.5 s, off-main) is walked while the
         // user speaks, so the first planner turn reads it from the cache.
         if let origin, let bundleID = origin.bundleIdentifier {
             ActionMenuBarCache.shared.prewarm(
                 pid: Int(origin.processIdentifier), bundleID: bundleID)
-        }
-        // Harvested while the user is still speaking: the walk is bounded but
-        // not instant, and the hotkey path must not wait on Electron's AX tree.
-        let harvestSession = sessionID
-        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-            let names = ScreenContext.visibleNames(of: origin)
-            DispatchQueue.main.async {
-                guard let self, self.actionSession == harvestSession else { return }
-                self.actionScreenNames = names
-                NSLog("Velora: action screen names — %ld found", names.count)
-            }
         }
         NSLog("Velora: action session started (from %@)",
               origin?.localizedName ?? "unknown")
@@ -5550,6 +5501,22 @@ extension DictationController: HotkeyMonitorDelegate {
         }
     }
 
+    var actionHoldPending: Bool { actionsStorage?.pendingHold != nil }
+
+    func actionHoldAnswered(_ yes: Bool) {
+        guard !yes || Date().timeIntervalSince(actionHoldShownAt ?? .now) >= Self.actionHoldArms
+        else { return }
+        answerActionHold(yes)
+    }
+
+    private static let actionHoldArms: TimeInterval = 0.5
+
+    fileprivate func answerActionHold(_ yes: Bool) {
+        actionHoldShownAt = nil
+        if actionsStorage?.answerHold(yes) != true { return }
+        NSLog("Velora: held action step %@", yes ? "approved" : "declined")
+    }
+
     func escapePressed() {
         // Esc is the universal abort. A running plan is driving other apps'
         // windows, so it is the thing the user most urgently wants stopped —
@@ -5610,6 +5577,8 @@ extension DictationController {
         hud.model.onChipTap = { [weak self] in self?.chipTapped() }
         hud.model.onStripPick = { [weak self] id in self?.stripPicked(id) }
         hud.model.onStripHover = { [weak self] over in self?.modeSwitch.stripHovered = over }
+        hud.model.onActionConfirm = { [weak self] yes in self?.answerActionHold(yes) }
+        hud.isAsking = { [weak self] in self?.actionHoldPending == true }
         hud.model.onRuleOffer = { [weak self] accepted in self?.answerRuleOffer(accepted) }
         hud.model.onPointerOverStandby = { [weak self] over in self?.pointerOverStandbyChanged(over) }
         // An app switch moves the chip by the app's rule. The page behind a

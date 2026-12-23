@@ -264,13 +264,16 @@ enum NativeSystemHands {
             }
             return (true, "copied \(text.count) chars to clipboard")
         case "read":
-            let content: String = onMain {
-                NSPasteboard.general.string(forType: .string) ?? ""
+            let (content, secret): (String, Bool) = onMain {
+                let pb = NSPasteboard.general
+                let types = Set((pb.types ?? []).map(\.rawValue))
+                return (pb.string(forType: .string) ?? "",
+                        !types.isDisjoint(with: ["org.nspasteboard.ConcealedType", "com.agilebits.onepassword"]))
             }
+            // A password manager marks what it copies.
+            if secret { return (false, "the clipboard holds a password") }
             let trimmed = content.trimmingCharacters(in: .whitespacesAndNewlines)
-            if trimmed.isEmpty { return (true, "Clipboard is empty") }
-            let preview = trimmed.count > 220 ? String(trimmed.prefix(220)) + "…" : trimmed
-            return (true, preview)
+            return (true, trimmed.isEmpty ? "Clipboard is empty" : trimmed)
         default:
             return (false, "unsupported clipboard action '\(action)'")
         }
@@ -300,8 +303,6 @@ enum NativeSystemHands {
             return "Volume unavailable"
         case "now_playing":
             return nowPlayingSummary()
-        case "clipboard":
-            return clipboard(action: "read", text: nil).detail
         case "cpu":
             return cpuSummary()
         case "network":
@@ -354,7 +355,7 @@ enum NativeSystemHands {
                 } ?? "tell application \(appleScriptLiteral(appName)) to tell front window to make new tab"
                 if runAppleScript(script) { return (true, "opened new \(appName) tab", nil) }
             }
-            return (sendShortcut("t", flags: .maskCommand), "opened new tab", nil)
+            return browserShortcut("t", .maskCommand, in: appName, "opened new tab")
 
         case "close_tab":
             if isSafari {
@@ -366,13 +367,21 @@ enum NativeSystemHands {
                     return (true, "closed \(appName) tab", nil)
                 }
             }
-            return (sendShortcut("w", flags: .maskCommand), "closed tab", nil)
+            return browserShortcut("w", .maskCommand, in: appName, "closed tab")
 
         case "next_tab":
-            return (sendShortcut("tab", flags: .maskControl), "next tab", nil)
+            return browserShortcut("tab", .maskControl, in: appName, "next tab")
 
         case "previous_tab":
-            return (sendShortcut("tab", flags: [.maskControl, .maskShift]), "previous tab", nil)
+            return browserShortcut("tab", [.maskControl, .maskShift], in: appName, "previous tab")
+
+        case "back", "forward":
+            let back = action.lowercased() == "back"
+            if !isSafari, runAppleScript("tell application \(appleScriptLiteral(appName)) to go \(back ? "back" : "forward") active tab of front window") {
+                return (true, back ? "went back" : "went forward", nil)
+            }
+            return browserShortcut(back ? "left_bracket" : "right_bracket", .maskCommand, in: appName,
+                                   back ? "went back" : "went forward")
 
         case "reload":
             if isSafari {
@@ -384,7 +393,7 @@ enum NativeSystemHands {
                     return (true, "reloaded \(appName) tab", nil)
                 }
             }
-            return (sendShortcut("r", flags: .maskCommand), "reloaded tab", nil)
+            return browserShortcut("r", .maskCommand, in: appName, "reloaded tab")
 
         case "list_tabs":
             guard !appName.isEmpty else { return (false, "no supported browser running", nil) }
@@ -395,7 +404,7 @@ enum NativeSystemHands {
                     set out to ""
                     repeat with w in windows
                         repeat with t in tabs of w
-                            set out to out & (name of t) & linefeed
+                            set out to out & (name of t) & " (" & (URL of t) & ")" & linefeed
                         end repeat
                     end repeat
                     return out
@@ -407,7 +416,7 @@ enum NativeSystemHands {
                     set out to ""
                     repeat with w in windows
                         repeat with t in tabs of w
-                            set out to out & (title of t) & linefeed
+                            set out to out & (title of t) & " (" & (URL of t) & ")" & linefeed
                         end repeat
                     end repeat
                     return out
@@ -421,9 +430,7 @@ enum NativeSystemHands {
                 .map { $0.trimmingCharacters(in: .whitespaces) }
                 .filter { !$0.isEmpty }
             if titles.isEmpty { return (true, "no open tabs", "No open tabs in \(appName)") }
-            let preview = titles.prefix(8).joined(separator: " · ")
-            let summary = "\(titles.count) tabs in \(appName): \(preview)"
-            return (true, "listed \(titles.count) tabs", String(summary.prefix(240)))
+            return (true, "listed \(titles.count) tabs", titles.prefix(80).joined(separator: "\n"))
 
         case "switch_tab":
             guard let query = target?.trimmingCharacters(in: .whitespacesAndNewlines),
@@ -532,42 +539,32 @@ enum NativeSystemHands {
         if lines.isEmpty {
             return (true, "no files matched", "No files found matching \"\(trimmed)\"")
         }
-        let home = NSHomeDirectory()
-        let formatted = lines.prefix(6).map { path -> String in
-            if path.hasPrefix(home + "/") {
-                return "~/" + path.dropFirst(home.count + 1)
-            }
-            return path
-        }
-        let summary = "Found \(lines.count): " + formatted.joined(separator: " · ")
-        return (true, "found \(lines.count) files", String(summary.prefix(240)))
+        let shown = lines.prefix(20).map { ($0 as NSString).abbreviatingWithTildeInPath }
+        return (true, "found \(lines.count) files", shown.joined(separator: "\n"))
     }
 
-    // MARK: - Safe /bin/zsh Shell Execution (Opt-In)
+    // MARK: - Shell (Opt-In)
 
     static func runShellCommand(
-        command: String, cwd: String?, timeoutSeconds: Int = 15
+        command: String, cwd: String?, isCancelled: @escaping () -> Bool = { false }
     ) -> (ok: Bool, detail: String, answer: String?) {
-        let trimmed = command.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return (false, "empty shell command", nil) }
-        let clampedTimeout = max(1, min(30, timeoutSeconds))
-        let expandedCwd = cwd.map { ($0 as NSString).expandingTildeInPath }
-        let res = runSubprocess(
-            executable: "/bin/zsh",
-            arguments: ["-lc", trimmed],
-            cwd: expandedCwd,
-            timeoutSeconds: clampedTimeout)
-        let cleanOut = res.output.trimmingCharacters(in: .whitespacesAndNewlines)
-        if res.timedOut {
-            return (false, "command timed out after \(clampedTimeout)s", nil)
+        let folder = cwd.map { ($0 as NSString).expandingTildeInPath } ?? NSHomeDirectory()
+        guard FileManager.default.fileExists(atPath: folder) else {
+            return (false, "there is no folder \(folder)", nil)
         }
-        if res.exitCode != 0 {
-            let errPreview = cleanOut.isEmpty ? "exit code \(res.exitCode)" : String(cleanOut.prefix(220))
-            return (false, errPreview, nil)
-        }
-        let preview = cleanOut.isEmpty ? "Command succeeded (no output)" : String(cleanOut.prefix(240))
-        return (true, preview, preview)
+        let run = runSubprocess(
+            executable: "/bin/zsh", arguments: ["-lc", command], cwd: folder,
+            timeoutSeconds: shellTimeoutSeconds, isCancelled: isCancelled)
+        let output = run.output.trimmingCharacters(in: .whitespacesAndNewlines)
+        if run.timedOut { return (false, "it was still running after \(shellTimeoutSeconds) seconds", nil) }
+        // A failing test run is an answer, not a broken step.
+        let status = run.exitCode == 0 ? "" : "exit code \(run.exitCode)\n"
+        return (true, status.isEmpty ? "ran" : "exit code \(run.exitCode)",
+                status + (output.isEmpty ? "(no output)" : output))
     }
+
+    /// A test suite needs longer than a lookup; Esc stops it at any time.
+    private static let shellTimeoutSeconds = 120
 
     // MARK: - Coding Agent Orchestration (Opt-In)
 
@@ -605,7 +602,7 @@ enum NativeSystemHands {
                 }
             }
             let summary = parts.joined(separator: " · ")
-            return (true, summary, String(summary.prefix(240)))
+            return (true, summary, summary)
 
         case "read":
             guard let tmuxPath = SystemProfile.findExecutable("tmux") else {
@@ -619,20 +616,18 @@ enum NativeSystemHands {
                 executable: tmuxPath,
                 arguments: ["capture-pane", "-pt", targetSession, "-S", "-30"],
                 cwd: nil, timeoutSeconds: 5)
-            let lines = cap.output
-                .components(separatedBy: .newlines)
-                .map { $0.trimmingCharacters(in: .whitespaces) }
-                .filter { !$0.isEmpty }
-            let tail = lines.suffix(6).joined(separator: " | ")
-            let summary = tail.isEmpty ? "Session \(targetSession) has no output" : "\(targetSession): \(tail)"
-            return (true, "read \(targetSession)", String(summary.prefix(240)))
+            let lines = cap.output.components(separatedBy: .newlines)
+                .filter { !$0.trimmingCharacters(in: .whitespaces).isEmpty }
+            return (true, "read \(targetSession)", lines.isEmpty
+                ? "\(targetSession) has no output" : "\(targetSession):\n" + lines.joined(separator: "\n"))
 
         case "prompt":
             guard let msg = prompt?.trimmingCharacters(in: .whitespacesAndNewlines), !msg.isEmpty else {
                 return (false, "missing prompt for coding agent", nil)
             }
             if let tmuxPath = SystemProfile.findExecutable("tmux"),
-               let targetSession = resolveTmuxTarget(tmuxPath: tmuxPath, hint: agent ?? path) {
+               let targetSession = resolveTmuxTarget(tmuxPath: tmuxPath, hint: agent ?? path ?? chosenAgent),
+               runsAgent(tmuxPath: tmuxPath, session: targetSession) {
                 let sent = runSubprocess(
                     executable: tmuxPath,
                     arguments: ["send-keys", "-t", targetSession, "-l", msg],
@@ -992,29 +987,38 @@ enum NativeSystemHands {
         appName: String, isSafari: Bool
     ) -> (ok: Bool, detail: String, answer: String?) {
         guard !appName.isEmpty else { return (false, "no supported browser running", nil) }
-        let js = "(document.title + ' | ' + location.href + ' — ' + (document.body ? document.body.innerText.replace(/\\s+/g,' ').slice(0,180) : ''))"
-        let jsScript: String
-        if isSafari {
-            jsScript = "tell application \"Safari\" to do JavaScript \(appleScriptLiteral(js)) in current tab of front window"
-        } else {
-            jsScript = "tell application \(appleScriptLiteral(appName)) to execute active tab of front window javascript \(appleScriptLiteral(js))"
+        // Title, address, then the text a reader sees. Waits for nothing: the
+        // caller asks again while a page is still loading.
+        let js = "document.title + '\\n' + location.href + '\\n' + (document.readyState === 'loading' || !document.body ? '' : (document.querySelector('article, main') || document.body).innerText.slice(0,\(pageCharacters)))"
+        let tab = isSafari ? "current tab" : "active tab"
+        let script = isSafari
+            ? "tell application \"Safari\" to do JavaScript \(appleScriptLiteral(js)) in current tab of front window"
+            : "tell application \(appleScriptLiteral(appName)) to execute active tab of front window javascript \(appleScriptLiteral(js))"
+        if let text = runAppleScriptOutput(script), !text.isEmpty {
+            return (true, "read page from \(appName)", text)
         }
-        if let text = runAppleScriptOutput(jsScript), !text.isEmpty {
-            let clipped = String(text.prefix(240))
-            return (true, "read page from \(appName)", clipped)
+        // "Allow JavaScript from Apple Events" is off in most browsers. The
+        // executor then reads the page's text through Accessibility.
+        let name = isSafari ? "name" : "title"
+        let meta = runAppleScriptOutput(
+            "tell application \(appleScriptLiteral(appName)) to return (\(name) of \(tab) of front window) & linefeed & (URL of \(tab) of front window)")
+        return (false, meta.map { "only the title could be read: \($0)" }
+            ?? "could not read the page in \(appName)", nil)
+    }
+
+    private static let pageCharacters = 20_000
+
+    /// A tab shortcut, only when it lands in the browser it is meant for.
+    /// ⌘W anywhere else closes someone's window.
+    private static func browserShortcut(
+        _ key: String, _ flags: CGEventFlags, in appName: String, _ done: String
+    ) -> (ok: Bool, detail: String, answer: String?) {
+        let front = onMain { NSWorkspace.shared.frontmostApplication }
+        guard let front, ActionBrowsers.contains(front.bundleIdentifier),
+              AppMatcher.namesSameApp(front.localizedName ?? "", appName) else {
+            return (false, "\(appName) is not in front", nil)
         }
-        // Fallback when "Allow JavaScript from Apple Events" is disabled: read title + URL.
-        let metaScript: String
-        if isSafari {
-            metaScript = "tell application \"Safari\" to return (name of current tab of front window) & \" — \" & (URL of current tab of front window)"
-        } else {
-            metaScript = "tell application \(appleScriptLiteral(appName)) to return (title of active tab of front window) & \" — \" & (URL of active tab of front window)"
-        }
-        if let meta = runAppleScriptOutput(metaScript), !meta.isEmpty {
-            let clipped = String(meta.prefix(240))
-            return (true, "read tab title/URL from \(appName)", clipped)
-        }
-        return (false, "could not read active page from \(appName)", nil)
+        return (sendShortcut(key, flags: flags), done, nil)
     }
 
     private static func searchBrowserBookmarks(query: String?) -> (ok: Bool, detail: String, answer: String?) {
@@ -1051,8 +1055,7 @@ enum NativeSystemHands {
         if matches.isEmpty {
             return (true, "no bookmarks matched", needle.isEmpty ? "No Chromium bookmarks found" : "No bookmarks matching \"\(needle)\"")
         }
-        let summary = "Bookmarks: " + matches.prefix(5).joined(separator: " · ")
-        return (true, "found \(matches.count) bookmarks", String(summary.prefix(240)))
+        return (true, "found \(matches.count) bookmarks", matches.joined(separator: "\n"))
     }
 
     private static func recentDownloadsSummary(filter: String?) -> (ok: Bool, detail: String, answer: String?) {
@@ -1075,9 +1078,8 @@ enum NativeSystemHands {
         if sorted.isEmpty {
             return (true, "no downloads found", "No recent downloads found")
         }
-        let names = sorted.prefix(6).map(\.lastPathComponent)
-        let summary = "Downloads: " + names.joined(separator: " · ")
-        return (true, "listed \(names.count) downloads", String(summary.prefix(240)))
+        let paths = sorted.prefix(12).map { ($0.path as NSString).abbreviatingWithTildeInPath }
+        return (true, "listed \(paths.count) downloads", paths.joined(separator: "\n"))
     }
 
     private static func resolveTmuxTarget(tmuxPath: String, hint: String?) -> String? {
@@ -1092,65 +1094,92 @@ enum NativeSystemHands {
         guard !sessions.isEmpty else { return nil }
         if let hint = hint?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(), !hint.isEmpty {
             if let exact = sessions.first(where: { $0.lowercased() == hint }) { return exact }
-            if let partial = sessions.first(where: { $0.lowercased().contains(hint) }) { return partial }
+            return sessions.first { $0.lowercased().contains(hint) }
         }
         return sessions.first
     }
 
-    private static func runSubprocess(
+    /// False at a shell prompt, where the text would run as a command.
+    private static func runsAgent(tmuxPath: String, session: String) -> Bool {
+        let program = runSubprocess(
+            executable: tmuxPath, arguments: ["display-message", "-p", "-t", session, "#{pane_current_command}"],
+            cwd: nil, timeoutSeconds: 4).output.trimmingCharacters(in: .whitespacesAndNewlines)
+        return !program.isEmpty && !["sh", "bash", "zsh", "fish", "dash", "ksh", "tcsh", "csh", "nu", "ssh"]
+            .contains(program.replacingOccurrences(of: "-", with: ""))
+    }
+
+    static func runSubprocess(
         executable: String,
         arguments: [String],
         cwd: String?,
-        timeoutSeconds: Int
+        timeoutSeconds: Int,
+        isCancelled: () -> Bool = { false }
     ) -> (exitCode: Int32, output: String, timedOut: Bool) {
-        let proc = Process()
-        proc.executableURL = URL(fileURLWithPath: executable)
-        proc.arguments = arguments
-        if let cwd, FileManager.default.fileExists(atPath: cwd) {
-            proc.currentDirectoryURL = URL(fileURLWithPath: cwd)
-        }
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: executable)
+        process.arguments = arguments
+        if let cwd { process.currentDirectoryURL = URL(fileURLWithPath: cwd) }
         let pipe = Pipe()
-        proc.standardOutput = pipe
-        proc.standardError = pipe
-        proc.standardInput = FileHandle.nullDevice
+        process.standardOutput = pipe
+        process.standardError = pipe
+        process.standardInput = FileHandle.nullDevice
 
-        var outputData = Data()
-        let dataLock = NSLock()
-        let maxBytes = 8192
+        // The end of a long log is where the result is.
+        let kept = 24_000
+        let lock = NSLock()
+        var output = Data()
+        let closed = DispatchSemaphore(value: 0)
         pipe.fileHandleForReading.readabilityHandler = { handle in
             let chunk = handle.availableData
-            guard !chunk.isEmpty else { return }
-            dataLock.lock()
-            if outputData.count < maxBytes {
-                outputData.append(chunk.prefix(maxBytes - outputData.count))
+            if chunk.isEmpty {
+                handle.readabilityHandler = nil
+                closed.signal()
+                return
             }
-            dataLock.unlock()
+            lock.lock()
+            output.append(chunk)
+            if output.count > kept * 2 { output = Data(output.suffix(kept)) }
+            lock.unlock()
         }
+        defer { pipe.fileHandleForReading.readabilityHandler = nil }
 
         let done = DispatchSemaphore(value: 0)
-        proc.terminationHandler = { _ in done.signal() }
-        do {
-            try proc.run()
-        } catch {
-            pipe.fileHandleForReading.readabilityHandler = nil
-            return (-1, error.localizedDescription, false)
-        }
+        process.terminationHandler = { _ in done.signal() }
+        do { try process.run() } catch { return (-1, error.localizedDescription, false) }
 
-        let timedOut = done.wait(timeout: .now() + .seconds(timeoutSeconds)) == .timedOut
-        if timedOut {
-            proc.terminate()
-            _ = done.wait(timeout: .now() + .milliseconds(500))
-            if proc.isRunning { kill(proc.processIdentifier, SIGKILL) }
+        let deadline = Date().addingTimeInterval(TimeInterval(timeoutSeconds))
+        var stopped = false
+        while done.wait(timeout: .now() + .milliseconds(50)) == .timedOut {
+            if Date() < deadline, !isCancelled() { continue }
+            stopped = true
+            // Its children too: ending the shell alone leaves the tests running.
+            let tree = descendants(of: process.processIdentifier)
+            for pid in tree { kill(pid, SIGTERM) }
+            if done.wait(timeout: .now() + .milliseconds(500)) == .timedOut {
+                for pid in tree { kill(pid, SIGKILL) }
+                _ = done.wait(timeout: .now() + .milliseconds(500))
+            }
+            break
         }
-        pipe.fileHandleForReading.readabilityHandler = nil
-        let remainder = pipe.fileHandleForReading.readDataToEndOfFile()
-        dataLock.lock()
-        if outputData.count < maxBytes, !remainder.isEmpty {
-            outputData.append(remainder.prefix(maxBytes - outputData.count))
+        // A server left running keeps the pipe open, so do not wait for it.
+        _ = closed.wait(timeout: .now() + .milliseconds(200))
+        lock.lock()
+        let text = String(decoding: output.suffix(kept), as: UTF8.self)
+        lock.unlock()
+        return (stopped ? -1 : process.terminationStatus, text, stopped)
+    }
+
+    private static func descendants(of root: pid_t) -> [pid_t] {
+        var found = [root]
+        var next = 0
+        while next < found.count {
+            var children = [pid_t](repeating: 0, count: 256)
+            let count = proc_listchildpids(
+                found[next], &children, Int32(children.count * MemoryLayout<pid_t>.size))
+            next += 1
+            found += children.prefix(max(0, Int(count))).filter { $0 > 0 && !found.contains($0) }
         }
-        let text = String(data: outputData, encoding: .utf8) ?? ""
-        dataLock.unlock()
-        return (timedOut ? -1 : proc.terminationStatus, text, timedOut)
+        return found
     }
 
     private static func resolveRunningApp(named query: String) -> NSRunningApplication? {

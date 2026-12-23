@@ -548,26 +548,18 @@ async def test_cancelled_hibernate_finishes_reap_before_reload(workers) -> None:
 
 
 def test_cleanup_ipc_worst_case_ax_prompt_is_bounded_without_prefix_duplication() -> None:
-    snapshot = actions.normalize_ui_snapshot({
-        "id": "worst-case",
-        "complete": True,
-        "elements": [
-            {
-                "index": index,
-                "role": "😀" * 40,
-                "label": "😀" * 180,
-                "actions": ["😀" * 40] * 12,
-            }
-            for index in range(500)
-        ],
-    })
-    prompt = actions.build_target_verifier_prompt(snapshot)
+    # The planner's own prompt, behind the largest screen one turn can carry.
+    session = actions.ActionSession("press it", actions.ActionContext.from_dict({
+        "shell_access_enabled": True,
+        "screen": {"tree": "\n".join(["😀" * 200] * 500)},
+    }))
+    prompt = session.system_prompt
     candidates = [(prompt, "a"), (prompt, "b")]
     wire_candidates, shared_prefixes = pack_prefix_candidates(prompt, candidates)
     encoded = encode_cleanup_ipc_message({
         "id": "probe",
         "op": "cleanup",
-        "raw": "verify the target of one proposed UI press",
+        "raw": session.flat_message(actions.LOCAL_BUDGET),
         "system_prompt": prompt,
         "prefix_candidates": wire_candidates,
         "shared_prompt_prefixes": shared_prefixes,

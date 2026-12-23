@@ -319,9 +319,13 @@ extension SettingsDocument {
         /// Opt-in: allow Action Mode to execute safe `/bin/zsh` commands and
         /// orchestrate local coding agents (`claude`, `codex`, `pi`, `opencode`).
         var actionShellAccess: Bool = false
-        /// Action Mode planner backend: `"local"` (100% on-device MLX, default)
-        /// or opt-in local CLI brain (`"claude"`, `"codex"`, `"pi"`).
+        /// Which model plans actions (`ActionBrain.Backend`). `"local"` keeps
+        /// screen text on this Mac; every other choice is opt-in.
         var actionBrainBackend: String = "local"
+        /// Used while the backend is `"ollama"`. A `-cloud` model runs on
+        /// Ollama's servers.
+        var actionOllamaHost = ActionBrain.defaultOllamaHost
+        var actionOllamaModel = ActionBrain.defaultOllamaModel
 
         static let defaults = Shortcuts(
             dictation: .rightOption,
@@ -388,10 +392,12 @@ extension SettingsDocument {
                 Bool.self, forKey: .backgroundActions) ?? true
             actionShellAccess = try container.decodeIfPresent(
                 Bool.self, forKey: .actionShellAccess) ?? false
-            let decodedBrain = (try container.decodeIfPresent(
-                String.self, forKey: .actionBrainBackend) ?? "local").lowercased()
-            actionBrainBackend = ["local", "claude", "codex", "pi"].contains(decodedBrain)
-                ? decodedBrain : "local"
+            actionBrainBackend = ActionBrain.Backend(rawValue: (try container.decodeIfPresent(
+                String.self, forKey: .actionBrainBackend) ?? "").lowercased())?.rawValue ?? "local"
+            actionOllamaHost = ActionBrain.cleanHost(try container.decodeIfPresent(
+                String.self, forKey: .actionOllamaHost) ?? "") ?? ActionBrain.defaultOllamaHost
+            actionOllamaModel = ActionBrain.cleanModel(try container.decodeIfPresent(
+                String.self, forKey: .actionOllamaModel) ?? "") ?? ActionBrain.defaultOllamaModel
             streamTyping = try container.decodeIfPresent(
                 Hotkey.self, forKey: .streamTyping)
                 ?? Shortcuts.defaultStreamHotkey(
@@ -418,6 +424,19 @@ extension SettingsDocument {
         }
 
         static let defaultActionHotkey = Hotkey.controlShiftA
+
+        var actionBrain: ActionBrain {
+            get {
+                ActionBrain(
+                    backend: ActionBrain.Backend(rawValue: actionBrainBackend) ?? .local,
+                    ollamaHost: actionOllamaHost, ollamaModel: actionOllamaModel)
+            }
+            set {
+                actionBrainBackend = newValue.backend.rawValue
+                actionOllamaHost = newValue.ollamaHost
+                actionOllamaModel = newValue.ollamaModel
+            }
+        }
 
         /// Restore only dictation preferences. A reserved default must not
         /// silently displace another feature or leave a partially reset UI.

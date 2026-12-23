@@ -28,22 +28,13 @@ enum NativeMediaPermission: Equatable {
     case unavailable
 }
 
-/// Registry for exact app-native media adapters. Planner-visible tokens reveal
-/// no provider mechanics and are consumed against their original PID binding.
+/// Registry for exact app-native media adapters.
 final class NativeMediaAutomation {
     static let shared = NativeMediaAutomation(
         providers: [MusicAppleEventMediaProvider()])
 
     private static let pollMs = 200
     private static let pollAttempts = 15
-    private static let maximumBindings = 64
-
-    private struct Binding {
-        let target: ActionProcessIdentity
-        let process: CuaProcessIdentity
-        let state: ActionMediaState
-        let provider: any NativeMediaProvider
-    }
 
     private let providers: [any NativeMediaProvider]
     private let bundleForPID: (Int) -> String?
@@ -51,8 +42,6 @@ final class NativeMediaAutomation {
     private let read: () -> MediaPlaybackCoordinator.Snapshot
     private let sleep: (Int) -> Void
     private let musicPermission: (Bool) -> [OSStatus]
-    private let lock = NSLock()
-    private var bindings: [String: Binding] = [:]
 
     init(
         providers: [any NativeMediaProvider],
@@ -116,83 +105,49 @@ final class NativeMediaAutomation {
         return supported && exactTarget(target, process: process)
     }
 
-    func capabilities(
-        for target: ActionProcessIdentity
-    ) -> [ActionNativeCapability] {
-        guard let process = processIdentity(target.pid),
-              let provider = provider(for: target) else { return [] }
-        let states = provider.states.filter {
-            provider.permission(
-                $0, target: target, askUserIfNeeded: false) == noErr
-        }
-        guard !states.isEmpty,
-              exactTarget(target, process: process) else { return [] }
-
-        lock.lock()
-        defer { lock.unlock() }
-        if bindings.count >= Self.maximumBindings {
-            bindings.removeAll(keepingCapacity: true)
-        }
-        return states.map { state in
-            let id = UUID().uuidString
-            bindings[id] = Binding(
-                target: target, process: process,
-                state: state, provider: provider)
-            return ActionNativeCapability(
-                id: id, verb: .mediaControl, state: state)
-        }
-    }
-
+    /// Puts `target`'s own playback into `state`, and proves it.
     func perform(
-        _ control: ActionMediaControl,
+        _ state: ActionMediaState,
         target: ActionProcessIdentity,
         maySend: () -> Bool
     ) -> ActionMediaControlResult {
-        guard case .appNative(_, let id) = control.capability else {
-            return .unavailable
-        }
-        lock.lock()
-        let binding = bindings.removeValue(forKey: id)
-        lock.unlock()
-        guard let binding,
-              binding.target == target,
-              binding.state == control.state,
-              exactTarget(target, process: binding.process),
-              binding.provider.permission(
-                control.state, target: target,
-                askUserIfNeeded: false) == noErr,
-              exactTarget(target, process: binding.process)
+        guard let process = processIdentity(target.pid),
+              let provider = provider(for: target),
+              provider.states.contains(state),
+              provider.permission(
+                state, target: target, askUserIfNeeded: false) == noErr,
+              exactTarget(target, process: process)
         else { return .unavailable }
 
         let before = read()
-        guard exactTarget(target, process: binding.process) else {
+        guard exactTarget(target, process: process) else {
             return .unavailable
         }
         let prior = mediaMatches(
-            control.state, target: target, snapshot: before)
+            state, target: target, snapshot: before)
         if prior == true { return .verified }
-        if control.state == .pause, prior == nil { return .unavailable }
-        guard maySend(), exactTarget(target, process: binding.process),
-              binding.provider.send(
-                control.state, target: target, maySend: {
+        if state == .pause, prior == nil { return .unavailable }
+        guard maySend(), exactTarget(target, process: process),
+              provider.send(
+                state, target: target, maySend: {
                     maySend()
                         && self.exactTarget(
-                            target, process: binding.process)
+                            target, process: process)
                 }),
-              exactTarget(target, process: binding.process)
+              exactTarget(target, process: process)
         else { return .unavailable }
 
         for _ in 0..<Self.pollAttempts {
             sleep(Self.pollMs)
-            guard exactTarget(target, process: binding.process) else {
+            guard exactTarget(target, process: process) else {
                 return .misdirected
             }
             let after = read()
-            guard exactTarget(target, process: binding.process) else {
+            guard exactTarget(target, process: process) else {
                 return .misdirected
             }
             if mediaMatches(
-                control.state, target: target, snapshot: after) == true {
+                state, target: target, snapshot: after) == true {
                 return .verified
             }
         }

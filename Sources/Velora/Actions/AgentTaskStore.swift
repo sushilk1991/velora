@@ -6,6 +6,7 @@ enum AgentTaskStatus: String, Equatable {
     case planned
     case needsApproval = "needs_approval"
     case completed
+    /// Written by versions up to 0.46; read as completed.
     case ready
     case unverified
     case failed
@@ -47,10 +48,15 @@ enum AgentTaskStoreError: Error, Equatable {
 /// appended here as compact receipts and reloaded only when a future resume or
 /// history surface asks for it. No screenshots or AX trees are stored.
 final class AgentTaskStore {
+    /// The app's one ledger. Opening a second would mark a running action as
+    /// interrupted.
+    static let shared = AgentTaskStore()
+
     static let defaultRetentionDays = 14
     static let defaultMaximumTasks = 200
     static let maximumEventsPerTask = 64
     static let maximumPayloadCharacters = 4_096
+    private static let maxReceipts = 40
 
     private let databaseURL: URL
     private let retentionDays: Int
@@ -157,10 +163,7 @@ final class AgentTaskStore {
             guard insertEventOnQueue(
                 taskID: id,
                 kind: "started",
-                payload: [
-                    "frontmost_app": Self.bounded(context.frontmostApp, 80),
-                    "frontmost_window": Self.bounded(context.frontmostWindow, 160),
-                ]) else { return .failure(.unavailable) }
+                payload: ["brain": context.brain.backend.rawValue]) else { return .failure(.unavailable) }
             guard sqlite3_exec(db, "COMMIT;", nil, nil, nil) == SQLITE_OK else {
                 logFailure("begin commit")
                 return .failure(.unavailable)
@@ -174,15 +177,11 @@ final class AgentTaskStore {
 
     func recordTurn(
         taskID: String,
-        turn: Int,
-        sends: Bool,
-        goal: String,
-        stepCount: Int,
-        durationMs: Int
+        report: ActionTurnReport
     ) {
         queue.async { [self] in
             guard db != nil else { return }
-            let boundedGoal = Self.bounded(goal, 200)
+            let boundedGoal = Self.bounded(report.summary, 200)
             var stmt: OpaquePointer?
             if sqlite3_prepare_v2(
                 db,
@@ -197,12 +196,13 @@ final class AgentTaskStore {
             insertEventOnQueue(
                 taskID: taskID,
                 kind: "planner_turn",
-                turn: turn,
-                durationMs: max(0, durationMs),
+                turn: report.turn,
+                durationMs: max(0, report.ms),
                 payload: [
-                    "sends": sends,
-                    "step_count": max(0, stepCount),
-                    "goal": boundedGoal,
+                    "step_count": max(0, report.stepCount),
+                    "first_step_ms": max(0, report.firstStepMs ?? 0),
+                    "brain": Self.bounded(report.brain, 80),
+                    "notice": Self.bounded(report.notice, 300),
                 ])
         }
     }
@@ -224,14 +224,12 @@ final class AgentTaskStore {
             trace: [String], target: ActionCompletionTarget?
         )
         switch result {
-        case .planned(let plan):
-            outcome = (.planned, plan.goal, "", plan.describedSteps, nil)
-        case .needsSendApproval(let plan):
-            outcome = (.needsApproval, plan.goal, "", plan.describedSteps, nil)
+        case .planned(let steps):
+            outcome = (.planned, "", "", steps.map(\.receipt), nil)
+        case .needsApproval(let hold):
+            outcome = (.needsApproval, hold.title, "", [], nil)
         case .completed(let goal, let trace, let target):
             outcome = (.completed, goal, "", trace, target)
-        case .ready(let goal, let trace, let target):
-            outcome = (.ready, goal, "", trace, target)
         case .performedUnverified(let goal, let trace, let target):
             outcome = (.unverified, goal, "", trace, target)
         case .failed(let reason, let trace):
@@ -323,7 +321,7 @@ final class AgentTaskStore {
             kind: "finished",
             durationMs: max(0, durationMs),
             payload: finishedPayload) else { return false }
-        for line in outcome.trace.suffix(ActionPlan.Limits.maxSteps) {
+        for line in outcome.trace.suffix(Self.maxReceipts) {
             guard insertEventOnQueue(
                 taskID: taskID,
                 kind: "receipt",
@@ -340,7 +338,7 @@ final class AgentTaskStore {
         return true
     }
 
-    /// Test/debug read. Production execution does not retain this array.
+    /// Newest first.
     func recent(limit: Int = 20) -> [AgentTaskRecord] {
         queue.sync { [self] in
             guard db != nil else { return [] }
@@ -373,7 +371,7 @@ final class AgentTaskStore {
         }
     }
 
-    /// Test/debug read. Payloads are already bounded before insertion.
+    /// Oldest first. Payloads were bounded before insertion.
     func events(taskID: String) -> [AgentTaskEventRecord] {
         queue.sync { [self] in
             guard db != nil else { return [] }

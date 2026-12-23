@@ -2,100 +2,6 @@ import Foundation
 
 /// Current state of a native two/three-state control (AXCheckBox, including
 /// subrole AXSwitch) whose AXValue is numeric 0/1/2 and which exposes AXPress.
-/// The engine's claim that a done needs no step: the one switch an explicit
-/// on/off command names already shows that state in the snapshot it planned
-/// from. The app trusts none of it until `ActionHost.observedToggle` re-reads
-/// that exact element live.
-struct ActionObservedToggle: Equatable {
-    let snapshotID: String
-    let index: Int
-    let label: String
-    let state: ActionToggleState
-
-    init(snapshotID: String, index: Int, label: String,
-         state: ActionToggleState) {
-        self.snapshotID = snapshotID
-        self.index = index
-        self.label = label
-        self.state = state
-    }
-
-    init?(payload: Any?) {
-        guard let object = payload as? [String: Any],
-              let snapshotID = object["snapshot"] as? String,
-              !snapshotID.isEmpty,
-              let index = object["index"] as? Int,
-              let label = object["label"] as? String, !label.isEmpty,
-              let raw = object["state"] as? String,
-              let state = ActionToggleState(rawValue: raw),
-              state != .mixed
-        else { return nil }
-        self.init(snapshotID: snapshotID, index: index, label: label,
-                  state: state)
-    }
-
-    /// The app's own check that this is exactly what the command asks: the
-    /// state it explicitly requests, for a switch whose whole label is its
-    /// target. A done for anything else is not this proof.
-    func answers(_ transcript: String) -> Bool {
-        let target = ActionToggleCommand.target(transcript)
-        return !target.isEmpty
-            && ActionToggleCommand.requestedState(transcript) == state
-            && AppMatcher.normalize(label) == target
-    }
-}
-
-/// The app's copy of the engine's explicit on/off command reading
-/// (`command_requests_toggle` and `_toggle_target` in actions.py).
-enum ActionToggleCommand {
-    static let verbWords: Set<String> = ["turn", "switch", "toggle", "set", "put"]
-    static let intentWords: [ActionToggleState: Set<String>] = [
-        .on: ["enable", "activate"],
-        .off: ["disable", "deactivate", "uncheck"],
-    ]
-
-    private static func words(_ command: String) -> [String] {
-        AppMatcher.words(
-            command.folding(options: .diacriticInsensitive, locale: nil))
-    }
-
-    /// The one state the command asks for: "turn on X", "switch X off",
-    /// "enable X". Both or neither is not explicit.
-    static func requestedState(_ command: String) -> ActionToggleState? {
-        let said = Set(words(command))
-        let asked = [ActionToggleState.on, .off].filter { state in
-            !said.isDisjoint(with: intentWords[state] ?? [])
-                || (!said.isDisjoint(with: verbWords)
-                    && said.contains(state.rawValue))
-        }
-        return asked.count == 1 ? asked[0] : nil
-    }
-
-    /// What it toggles, normalized: only the toggle phrase is removed, every
-    /// other word kept ("turn on Find My" → "findmy"); "" otherwise.
-    static func target(_ command: String) -> String {
-        var said = words(command)
-        while said.first == "please" { said.removeFirst() }
-        while said.last == "please" { said.removeLast() }
-        guard said.count >= 2 else { return "" }
-        let intent = intentWords.values.reduce(Set<String>()) { $0.union($1) }
-        let states: Set<String> = ["on", "off"]
-        var rest: ArraySlice<String>
-        if intent.contains(said[0]) {
-            rest = said[1...]
-        } else if verbWords.contains(said[0]), states.contains(said[1]) {
-            rest = said[2...]
-        } else if verbWords.contains(said[0]), let last = said.last,
-                  states.contains(last) {
-            rest = said[1..<(said.count - 1)]
-        } else {
-            return ""
-        }
-        if rest.first == "the" { rest = rest.dropFirst() }
-        return rest.joined()
-    }
-}
-
 enum ActionToggleState: String, Equatable {
     case on
     case off
@@ -111,9 +17,7 @@ enum ActionToggleState: String, Equatable {
     }
 }
 
-/// A declarative target state `set_ui` may put one exact element into. The
-/// element's `set` list names only states reachable NOW (never its current
-/// one); the engine trusts nothing outside this closed enum.
+/// A state `set` may put one control into.
 enum ActionUISetState: String, Equatable, CaseIterable {
     case on
     case off
@@ -121,9 +25,19 @@ enum ActionUISetState: String, Equatable, CaseIterable {
     case expanded
     case collapsed
 
-    /// on/off name a setting, not a commit, so they use the press denylist
-    /// minus the toggle-exempt words. Navigation states keep the full list.
+    /// on/off change a setting; the rest only move around.
     var isToggle: Bool { self == .on || self == .off }
+
+    /// Whether the control already shows this state.
+    func holds(for element: ActionUIElement) -> Bool {
+        switch self {
+        case .on: return element.toggle == .on
+        case .off: return element.toggle == .off
+        case .selected: return element.selected
+        case .expanded: return element.expanded == true
+        case .collapsed: return element.expanded == false
+        }
+    }
 
     /// Canonical wire order, so payloads are stable across walks.
     static func ordered(_ states: Set<ActionUISetState>) -> [ActionUISetState] {
@@ -234,13 +148,9 @@ struct ActionUIScope: Equatable {
     }
 
     var isFind: Bool { kind == Self.findKind }
-
-    var payload: [String: Any] {
-        ["kind": kind, "query": query, "matches": matches]
-    }
 }
 
-/// Pure rules for the bounded `find_ui` walk.
+/// Pure rules for the bounded `find` walk.
 enum ActionFindPolicy {
     static let minQueryCharacters = 3
     static let maxQueryCharacters = 60
@@ -249,10 +159,9 @@ enum ActionFindPolicy {
     /// Cycle/pathology guard only; the deadline is the real bound.
     static let maxDepth = 128
 
-    /// The planner's query after the same sanitize and whitespace collapse
-    /// the engine applies; nil when outside 3–60 characters.
+    /// The planner's query, cleaned; nil when outside 3–60 characters.
     static func cleanedQuery(_ raw: String) -> String? {
-        let cleaned = ActionPlan.sanitize(raw)
+        let cleaned = ActionStep.sanitize(raw)
             .split(whereSeparator: \.isWhitespace).joined(separator: " ")
         guard cleaned.count >= minQueryCharacters,
               cleaned.count <= maxQueryCharacters else { return nil }
@@ -268,19 +177,11 @@ enum ActionFindPolicy {
 
 /// The bounded projection of the target app's menu bar sent with a native
 /// snapshot. Paths are exact captured titles; matching is component-wise
-/// normalized, mirroring the engine's `normalized_term`.
+/// normalized.
 struct ActionMenuBar: Equatable {
     let complete: Bool
     let top: [String]
     let items: [[String]]
-
-    var payload: [String: Any] {
-        [
-            "complete": complete,
-            "top": top,
-            "items": items.map { ["path": $0] },
-        ]
-    }
 
     static func normalizedPath(_ path: [String]) -> [String] {
         path.map { AppMatcher.normalize($0) }
@@ -294,7 +195,7 @@ struct ActionMenuBar: Equatable {
         return found.count == 1 ? found[0] : nil
     }
 
-    /// For the repair note, mirroring the engine's `_menu_children_hint`:
+    /// What to say about a path that does not exist:
     /// the deepest prefix of `path` that exists in `items` AND has a child
     /// below it, and that prefix's distinct next components (bounded).
     func deepestPrefix(
@@ -327,73 +228,25 @@ struct ActionMenuBar: Equatable {
     }
 }
 
-/// Menu policy, applied at capture AND at execution. Pure functions only.
+/// What the menu walk keeps. Pure functions only.
 enum ActionMenuPolicy {
     /// Bounded by `walkDeadline`, not an item count: a 600-leaf cap left a
-    /// big app's later menus unreachable. Only matching paths reach the
-    /// planner prompt (engine MAX_PROMPT_MENU_ITEMS).
+    /// big app's later menus unreachable.
     static let maxPathComponents = 5
     static let maxComponentCharacters = 80
     static let walkDeadline: TimeInterval = 0.5
-    /// AXMenuItemCmdModifiers bit: set = the shortcut has no ⌘.
-    static let noCommandModifierBit = 8
-
-    /// ⌘Q quits the app. Reversible menu shortcuts (Save, Close, Undo, Paste,
-    /// Cut, Hide) are allowed so Action Mode can use real macOS menus.
-    static let deniedCommandCharacters: Set<String> = ["q"]
-    /// Virtual key code for Q (12).
-    static let deniedVirtualKeys: Set<Int> = [12]
-    /// Menu glyphs: none blocked beyond ⌘Q.
-    static let deniedGlyphs: Set<Int> = []
-
-    static func usesCommand(modifiers: Int?) -> Bool {
-        (modifiers ?? 0) & noCommandModifierBit == 0
-    }
-
-    static func hasShortcut(
-        cmdChar: String?, virtualKey: Int?, glyph: Int?
-    ) -> Bool {
-        !(cmdChar ?? "").isEmpty || virtualKey != nil || (glyph ?? 0) != 0
-    }
-
-    /// True when the item's ⌘ shortcut (any extra modifiers) is one of the
-    /// denied keys. Any denied signal wins: the conservative direction.
-    static func shortcutIsDenied(
-        cmdChar: String?, virtualKey: Int?, glyph: Int?, modifiers: Int?
-    ) -> Bool {
-        guard hasShortcut(cmdChar: cmdChar, virtualKey: virtualKey, glyph: glyph),
-              usesCommand(modifiers: modifiers) else { return false }
-        if let cmdChar, deniedCommandCharacters.contains(cmdChar.lowercased()) {
-            return true
-        }
-        if let virtualKey, deniedVirtualKeys.contains(virtualKey) { return true }
-        if let glyph, deniedGlyphs.contains(glyph) { return true }
-        return false
-    }
-
     /// The app menu contributes only the item whose shortcut is exactly ⌘,.
     static func isSettingsShortcut(cmdChar: String?, modifiers: Int?) -> Bool {
         cmdChar == "," && (modifiers ?? 0) == 0
     }
 
-    /// Committing (press denylist) or containing a menu-deny word.
-    static func componentIsDenied(_ component: String) -> Bool {
-        if ActionPlan.pressLabelIsCommitting(component) { return true }
-        return ActionPlan.labelWords(component).contains {
-            ActionPlan.Limits.menuDenyWords.contains($0)
-        }
-    }
-
-    /// Capture-time title cleanup: sanitized, trimmed, bounded, allowed.
+    /// Capture-time title cleanup: sanitized, trimmed, bounded.
     static func capturedComponent(_ raw: String?) -> String? {
         guard let raw else { return nil }
-        // Same form as the engine's `_menu_component`: sanitized, whitespace
-        // runs collapsed to one space.
-        let title = ActionPlan.sanitize(raw)
+        let title = ActionStep.sanitize(raw)
             .split(whereSeparator: \.isWhitespace).joined(separator: " ")
         guard !title.isEmpty, !AppMatcher.normalize(title).isEmpty,
-              title.count <= maxComponentCharacters,
-              !componentIsDenied(title) else { return nil }
+              title.count <= maxComponentCharacters else { return nil }
         return title
     }
 }

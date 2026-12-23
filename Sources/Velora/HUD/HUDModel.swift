@@ -15,7 +15,6 @@ enum HUDState: Equatable {
 
     enum ActionResultStatus: Equatable {
         case verified
-        case ready
         case unverified
     }
 
@@ -61,8 +60,11 @@ enum HUDState: Equatable {
         symbol: String,
         message: String,
         appName: String?)
-    /// "Always use <Mode> in <App>?" after the same override twice. ↵ says
-    /// yes, Esc no; the controller consumes both keys only while this shows.
+    /// An action is about to send, delete or pay, and waits. The hotkey
+    /// monitor takes Return and Esc while this shows.
+    case actionConfirm(title: String, detail: String)
+    /// "Always use <Mode> in <App>?" after the same override twice. Answered
+    /// by its two buttons.
     case ruleOffer(mode: String, appName: String, bundleID: String)
 
     var isHidden: Bool {
@@ -82,7 +84,7 @@ enum HUDState: Equatable {
     var usesNativeMouseControls: Bool {
         switch self {
         case .error, .meetingSuggestion, .meeting, .meetingEnd, .meetingFailure,
-             .actionResult, .ruleOffer:
+             .actionResult, .actionConfirm, .ruleOffer:
             return true
         default: return false
         }
@@ -331,6 +333,8 @@ final class HUDModel: ObservableObject {
     var onStripPick: ((String) -> Void)?
     /// The pointer entered or left the strip, so it can stay open while read.
     var onStripHover: ((Bool) -> Void)?
+    /// The answer to a held action step.
+    var onActionConfirm: ((Bool) -> Void)?
     /// The rule offer's two answers.
     var onRuleOffer: ((Bool) -> Void)?
     /// Invoked by the error-state action button.

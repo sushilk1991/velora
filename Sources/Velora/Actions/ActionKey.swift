@@ -8,14 +8,6 @@ import Foundation
 /// the K the user's layout actually produces (positional ANSI codes land on the
 /// wrong key on AZERTY/QWERTZ). Named keys are positional by definition and use
 /// fixed codes.
-///
-/// The name list below is one half of a cross-language contract: the engine's
-/// `actions.KEY_NAMES` is the other, and `test_key_names_match_the_swift_mirror`
-/// fails if they drift. A name the planner may emit but the executor cannot map
-/// is a plan that dies halfway through, which for a send-a-message plan means a
-/// half-typed message in someone's chat.
-///
-// keys: return enter tab escape space delete forward_delete up down left right home end page_up page_down a b c d e f g h i j k l m n o p q r s t u v w x y z 0 1 2 3 4 5 6 7 8 9 comma period slash minus equal semicolon quote left_bracket right_bracket backslash grave f1 f2 f3 f4 f5 f6 f7 f8 f9 f10 f11 f12
 enum ActionKey {
     /// Named keys whose position is fixed regardless of layout.
     static let namedKeyCodes: [String: CGKeyCode] = [
@@ -55,6 +47,18 @@ enum ActionKey {
             .union(ansiFallback.keys.map(String.init))
     }
 
+    static func isKnown(_ name: String) -> Bool { allNames.contains(name) }
+
+    /// "⇧⌘K", "Return", "⌘Page Up": a chord as a person reads it.
+    static func symbols(name: String, mods: [String]) -> String {
+        let glyphs = [("control", "⌃"), ("option", "⌥"), ("shift", "⇧"), ("cmd", "⌘"), ("fn", "fn ")]
+        let prefix = glyphs.filter { mods.contains($0.0) }.map(\.1).joined()
+        let key = punctuation[name].map(String.init)
+            ?? name.split(separator: "_").map { $0.prefix(1).uppercased() + $0.dropFirst() }
+                .joined(separator: " ")
+        return prefix + key
+    }
+
     /// The virtual key code for a plan's key name, or nil if it is not in the
     /// vocabulary.
     static func keyCode(for name: String) -> CGKeyCode? {
@@ -86,6 +90,8 @@ enum ActionModifier: String, CaseIterable {
         case .fn: return .maskSecondaryFn
         }
     }
+
+    static func isKnown(_ name: String) -> Bool { ActionModifier(rawValue: name) != nil }
 
     static func flags(for names: [String]) -> CGEventFlags {
         names.reduce(into: CGEventFlags()) { result, name in
