@@ -55,24 +55,25 @@ noise and one compiler warning that was there before are left out:
 
 ```
 $ swift build            (incremental)
-Build complete! (10.97 secs)                       exit 0
+Build complete! (5.08 secs)                        exit 0
 
-$ make test
-selftest OK — 7283 checks
-1642 passed, 24 skipped, 2 warnings in 141.96s (0:02:21)
+$ make -j6 test          (the same suites, side by side)
+selftest OK — 7369 checks
+1642 passed, 24 skipped, 2 warnings in 143.78s (0:02:23)
 site checks OK — 33 local references, 16 subpages
+Ran 38 tests in 0.524s
+OK
 signing config tests OK
 publish-release checks OK
 engine bootstrap checks OK
-Ran 14 tests in 2.845s
-OK
-real 195.64                                        exit 0
+Ran 14 tests in 2.780s
+OK                                                 exit 0
 ```
 
-Before the change, `make test` also exited 0, in 222 seconds. The shipping build,
+Before the change, `make test` also exited 0. The shipping build,
 which leaves the tests out (`-DVELORA_DISTRIBUTION`), compiles too.
 
-New Swift tests: 45 multi-step scenarios on a simulated Mac
+New Swift tests: 48 multi-step scenarios on a simulated Mac
 (`ActionScenarioSelftest.swift`) and tables for the decoder, gate, shell policy
 and refs (`ActionContractSelftest.swift`). None opens an app or uses the network.
 
@@ -85,7 +86,7 @@ and refs (`ActionContractSelftest.swift`). None opens an app or uses the network
 | Gate on Send, Delete, `rm` with no model call | 1, 2, 3, 10, 14, 17, 27, 28, 29 |
 | Instant Esc | 34, 35, 36, 45 |
 | Follow-up memory | 38 |
-| Ways around the gate | 31, 39 to 44 |
+| Ways around the gate | 31, 39 to 44, 46 to 48 |
 | Everyday tasks | reply 1, Slack message 4, draft 5, Linear 7, PDF to note 12, rename 13, calendar 15, repo tests 16 |
 
 The scenarios found bugs in the new code, all fixed. Among them: "Copy link"
@@ -122,8 +123,27 @@ fixes (the accented quote, ⌥A and "Run Selected Text") were not reviewed again
 | ⌥A in zsh, or "Run Selected Text" in an editor, ran typed text | Both ask, and so does anything that says Run or Execute |
 | "Git: Push" typed into a command palette ran unasked (found while fixing the others) | Judged by its words, like a button |
 
-The link rule stays a heuristic: one short word, or cleverly encoded text, can
-still leave in a link the planner opens.
+### Second review (Codex)
+
+A review by another vendor's model found four more ways around the gate. The tests
+for them were written first and failed on the old code (36 checks), then passed.
+
+| Found | Now | Test |
+|---|---|---|
+| A control that went stale was found again by name and pressed without a second look, so "Archive" could become "Delete" | The gate judges whatever is found, for presses, switches and fields. A yes carries over only if the question is the same. | 46 |
+| Return in a browser's address bar was always allowed, so a typed link skipped the link rule | The text in the bar is judged as a link. That includes text typed in pieces or pasted, and a bar that cannot be read asks. | 47 |
+| One word under 20 letters could leave in a link (`?q=ProjectNightingale`) | Any word of six letters or more from the screen asks, unless the user said it or it is common in links. Split, percent-encoded and host-name spellings count. | link table |
+| Return pressed twice was judged once, so the second could answer a dialog the first opened | Each press is looked at, judged and asked about by itself. Only arrows, Tab and paging repeat freely. | 48 |
+
+What is left:
+
+- The link rule stays a heuristic. A word under six letters, or cleverly encoded
+  text, can still leave in a link.
+- Words typed into a page's own search box still go to that page unasked.
+- Asking is now more common. A link with one uncommon word that is on screen, and
+  that the user did not say, asks first.
+- A dialog that takes longer to open than the look between two presses can still
+  get the second one, as with two separate Return steps.
 
 ## 4. Latency
 

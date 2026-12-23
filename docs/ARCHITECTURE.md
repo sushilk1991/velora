@@ -364,8 +364,9 @@ line, no screenshot and no Screen Recording permission (`ActionUIRefs`).
 ```
 
 A ref belongs to a control's identity (role, name, container), not to its place
-in one snapshot. A stale ref is looked up again once in a fresh tree; if the
-control is really gone, the planner gets the diff. A label that fits several
+in one snapshot. A stale ref is looked up again once in a fresh tree, and the gate
+judges what was found before it is touched; if the control is really gone, the
+planner gets the diff. A label that fits several
 controls is a miss, not a guess.
 
 **The gate** (`ActionSafetyGate`, `ActionShellPolicy`) is the only thing between
@@ -396,8 +397,16 @@ editor's run keys (F5, ⌘R). A shortcut the user bound themselves is not known.
 With a window behind the user's, keys bring it forward first and are judged on
 the field they will land in.
 
-The link rule is a heuristic. It catches copied numbers, addresses and phrases,
-and long blocks of code; it cannot catch one short word or a cleverly encoded one.
+A key pressed several times is looked at and judged before every press, since one
+Return can open the dialog the next would answer. Arrows, Tab and paging only move,
+so they repeat freely.
+
+The link rule covers a link that is opened and one typed or pasted into a
+browser's address bar. It is a heuristic. It catches copied numbers, addresses and
+phrases, long blocks of code, and any single word of six letters or more that is
+not common in links (`siteWords`), unless the user said it. It cannot catch a
+shorter word, a cleverly encoded one, or words typed into a page's own search box.
+Plain words in the address bar go to the search engine and do not ask.
 
 **After each step** the app checks locally: the app came to the front, the text
 is in the field, the switch reads back its new state, the window or clipboard

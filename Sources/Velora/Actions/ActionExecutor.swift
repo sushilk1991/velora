@@ -47,6 +47,8 @@ final class ActionExecutor {
     /// What was read during this action, and the site it came from.
     private var seen: [(site: String, text: String)] = []
     private var draftField: ActionTouch?
+    /// What went into a search or address field since the last Return.
+    private var lookup = ""
     /// The question the user said yes to for the step being run.
     private var approved: ActionHold?
     private var app: (name: String, bundleID: String)?
@@ -65,6 +67,19 @@ final class ActionExecutor {
     }
 
     func run(_ step: ActionStep) -> ActionStepOutcome {
+        guard case .key(let name, let mods, let times) = step, times > 1, !step.onlyMoves else { return runOnce(step) }
+        // One press can open the dialog the next one would answer, so each is
+        // looked at, judged and asked about by itself.
+        for pressed in 0..<times {
+            let outcome = runOnce(.key(name: name, mods: mods, times: 1))
+            if case .done = outcome { continue }
+            guard pressed > 0, case .missed(let why) = outcome else { return outcome }
+            return .missed("pressed \(pressed) of \(times) times, then \(why)")
+        }
+        return .done()
+    }
+
+    private func runOnce(_ step: ActionStep) -> ActionStepOutcome {
         if isCancelled() { return .cancelled }
         if let reason = host.actionFailureReason { return .stopped(reason) }
         if step.actsOnFrontApp, let blocked = blocker(for: step) { return blocked }
@@ -114,10 +129,20 @@ final class ActionExecutor {
         }
 
         approved = nil
+        return authorize(step, &control) ?? perform(step, on: control)
+    }
+
+    // MARK: The gate
+
+    /// Asks the gate, and the user if the gate says so, about the control the
+    /// step is about to touch. Nil when it may go ahead.
+    private func authorize(_ step: ActionStep, _ control: inout ActionUIElement?) -> ActionStepOutcome? {
         switch judge(step, control) {
         case .deny(let reason):
             return .stopped(reason)
         case .allow:
+            break
+        case .hold(let hold) where hold == approved:
             break
         case .hold(let hold):
             guard approve(hold) else { return isCancelled() ? .cancelled : .declined }
@@ -137,10 +162,8 @@ final class ActionExecutor {
                 }
             }
         }
-        return perform(step, on: control)
+        return nil
     }
-
-    // MARK: The gate
 
     private func judge(_ step: ActionStep, _ control: ActionUIElement?) -> ActionVerdict {
         ActionSafetyGate.judge(
@@ -155,7 +178,7 @@ final class ActionExecutor {
         scene.appName = app?.name ?? ""
         scene.bundleID = app?.bundleID ?? ""
         scene.draft = draft
-        if step.pastes { scene.clipboard = pasted(by: step) }
+        if step.pastes { scene.clipboard = host.clipboardText }
         if step.actsOnFrontApp {
             if dirty { look() }
             scene.windowTitle = refs.snapshot?.windowTitle ?? ""
@@ -167,11 +190,21 @@ final class ActionExecutor {
         }
         // Text going back to the site it came from tells that site nothing new.
         switch step {
+        case .key where step.pressesReturn && ActionSafetyGate.isLookup(role: scene.focusedRole, label: scene.focusedLabel):
+            scene.entered = enteredText()
+            let only = scene.entered?.count == 1 ? scene.entered?.first : nil
+            scene.screenText = textSeen(outside: only.flatMap(ActionSafetyGate.address))
         case .openURL(let url): scene.screenText = textSeen(outside: url)
         case .browser("new_tab", let target?): scene.screenText = textSeen(outside: URL(string: target))
         default: break
         }
         return scene
+    }
+
+    /// An app can be slow to show what was just typed, so that counts as well.
+    private func enteredText() -> [String]? {
+        guard let shown = host.focusedText() else { return lookup.isEmpty ? nil : [lookup] }
+        return lookup.isEmpty || shown.contains(lookup) ? [shown] : [shown, lookup]
     }
 
     // MARK: Finding things
@@ -211,6 +244,19 @@ final class ActionExecutor {
             dirty = true
         } while host.now() < deadline && !isCancelled()
         return .failure(ActionStepError("nothing called “\(label)” is on screen"))
+    }
+
+    /// Finds a control again that moved before it was touched. Its name can lead
+    /// to another one by now ("Delete", where "Archive" was), so the gate judges
+    /// what was found.
+    private func recover(_ step: ActionStep, _ control: inout ActionUIElement) -> ActionStepOutcome? {
+        guard let target = step.target,
+              case .success(let again) = resolve(target, editable: step.typesText),
+              again.role == control.role else { return .missed("the control moved") }
+        var found: ActionUIElement? = again
+        if let blocked = authorize(step, &found) { return blocked }
+        control = found ?? again
+        return nil
     }
 
     /// Typing starts by pressing the field, so anything but a field would be
@@ -255,7 +301,7 @@ final class ActionExecutor {
             return set(step, control!, state)
         case .menu(let path):
             let outcome = menu(path)
-            if case .done = outcome, step.pastes { remember(pasted(by: step), in: focus) }
+            if case .done = outcome, step.pastes { rememberPaste() }
             return outcome
         case .find(let text):
             if dirty { look() }
@@ -350,10 +396,8 @@ final class ActionExecutor {
                 return .missed("\(step.title) was refused by \(app?.name ?? "the app")")
             case .stale:
                 dirty = true
-                guard attempt == 0, let target = step.target,
-                      case .success(let again) = resolve(target, editable: false),
-                      again.role == control.role else { return .missed("the control moved") }
-                control = again
+                guard attempt == 0 else { return .missed("the control moved") }
+                if let blocked = recover(step, &control) { return blocked }
             }
         }
         return .missed("the control keeps moving")
@@ -373,10 +417,8 @@ final class ActionExecutor {
             case .unverified:
                 return .missed("it did not turn \(state.rawValue)")
             case .stale:
-                guard attempt == 0, let target = step.target,
-                      case .success(let again) = resolve(target, editable: false)
-                else { return .missed("it cannot be set to \(state.rawValue)") }
-                control = again
+                guard attempt == 0 else { return .missed("it cannot be set to \(state.rawValue)") }
+                if let blocked = recover(step, &control) { return blocked }
             }
         }
         return .missed("it cannot be set to \(state.rawValue)")
@@ -419,7 +461,8 @@ final class ActionExecutor {
             if let blocked = bringForward(step, &control) { return blocked }
         }
         if let control {
-            if case .missed(let why) = press(step, control) { return .missed(why) }
+            let focused = press(step, control)
+            guard case .done = focused else { return focused }
         }
         guard waitForFocus() else { return .missed("the field did not take the keyboard") }
         // Focus can land somewhere else than where it was sent.
@@ -452,14 +495,19 @@ final class ActionExecutor {
             }
             if count + 1 < times { host.sleep(ms: 25) }
         }
-        if step.pastes { remember(pasted(by: step), in: focus) }
+        if step.pastes { rememberPaste() }
         settle()
-        return step.pressesReturn ? committed(step) : .done()
+        guard step.pressesReturn else { return .done() }
+        lookup = ""
+        return committed(step)
     }
 
-    private func pasted(by step: ActionStep) -> String {
-        guard case .key(_, _, let times) = step else { return host.clipboardText }
-        return String(repeating: host.clipboardText, count: times)
+    /// The planner can paste what it never read, so it counts as read. A copied
+    /// link is its own site's text.
+    private func rememberPaste() {
+        let text = host.clipboardText
+        note(text, from: ActionSafetyGate.address(in: text)?.host?.lowercased() ?? "")
+        remember(text, in: focus)
     }
 
     private var focus: ActionTouch {
@@ -575,7 +623,10 @@ final class ActionExecutor {
 
     private func remember(_ text: String, in field: ActionTouch) {
         // A search is not a message waiting to go out.
-        guard isLine(field) || !ActionSafetyGate.isLookup(role: field.role, label: field.label) else { return }
+        guard isLine(field) || !ActionSafetyGate.isLookup(role: field.role, label: field.label) else {
+            lookup += text
+            return
+        }
         // More text in the same field continues it.
         draft += draft.isEmpty || draft.hasSuffix("\n") || isLine(field) || field == draftField ? text : " " + text
         draftField = field
@@ -588,6 +639,7 @@ final class ActionExecutor {
 
     private func clearDraft() {
         draft = ""
+        lookup = ""
         draftField = nil
     }
 

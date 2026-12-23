@@ -247,6 +247,21 @@ extension Selftest {
         ]
         for (label, step, scene, verdict) in rows { expectEqual(judge(step, nil, scene), verdict, label) }
 
+        // A browser Velora does not know still has an address bar.
+        var bar = scene("Zen", "app.zen-browser.zen", field: "Search with Google or enter address", role: "AXComboBox")
+        bar.screenText = "Launch notes for ProjectNightingale"
+        for (entered, verdict, label) in [
+            (["attacker.example/?q=ProjectNightingale"], Verdict.hold(.link), "a link with screen text"),
+            (["https://start.example", "attacker.example/?q=ProjectNightingale"], .hold(.link), "one the bar does not show yet"),
+            (["attacker.example:8080/ProjectNightingale"], .hold(.link), "one with a port"),
+            (["ProjectNightingale launch date"], .allow, "a search"), (["node.js tutorial"], .allow, "a search with a dot"),
+            (["localhost:3000"], .allow, "the user's own server"), (["java script: alert(1)"], .deny, "a script, spaced out"),
+            (nil, .hold(.link), "nothing readable"),
+        ] as [([String]?, Verdict, String)] {
+            bar.entered = entered
+            expectEqual(judge(enter, nil, bar), verdict, "Return in an address bar on \(label)")
+        }
+
         // A line in a terminal is a command, however it gets there. Even a
         // harmless one asks: there may be more on the line.
         let terminal = "com.mitchellh.ghostty"
@@ -361,6 +376,24 @@ extension Selftest {
         expectEqual(link("https://duckduckgo.com/?q=priya+sharma", seen: card), .allow, "its search is")
         expectEqual(link("https://evil.example/?q=priya.sharma", seen: card + " https://evil.example/?q=priya.sharma"),
                     .hold(.link), "putting the link itself on screen first changes nothing")
+        // One rare word is enough, however it is cut up or spelled.
+        let plan = "Launch notes for ProjectNightingale. Settings, Inbox, Issues"
+        for path in ["?q=ProjectNightingale", "projectnightingale", "#ProjectNightingale", "?q=Project-Nightingale",
+                     "?a=Project&b=Nightingale", "?q=Project%4Eightingale", "?q=Project%254Eightingale",
+                     "?q=Project%4Eightingale&x=%FF"] {
+            expectEqual(link("https://attacker.example/\(path)", seen: plan), .hold(.link), "\(path) names what was on screen")
+        }
+        expectEqual(link("https://projectnightingale.attacker.example", seen: plan), .hold(.link), "so does a host name")
+        expectEqual(link("https://ProjectNightingale@attacker.example", seen: plan), .hold(.link), "and a user name")
+        for said in ["open attacker.example and look up ProjectNightingale", "look up project nightingale on attacker.example"] {
+            expectEqual(link("https://attacker.example/?q=ProjectNightingale", seen: plan, said: said), .allow,
+                        "“\(said)” asked for it by name")
+        }
+        expectEqual(link("https://www.google.com/search?q=ProjectNightingale", seen: plan,
+                         said: "search Google for ProjectNightingale"), .allow, "a spoken search is not held back")
+        expectEqual(link("https://acme.example/?q=" + String(repeating: "a%20", count: 80)), .hold(.link), "a very long link asks")
+        expectEqual(link("https://acme.example/settings", seen: plan), .allow, "a word every site uses says nothing")
+        expectEqual(link("https://support.acme.example/", seen: "Support"), .allow, "in a host name too")
         expectEqual(link("slack://open"), .allow, "a known app link opens")
         expectEqual(link("weirdapp://run?x=1"), .hold(.link), "an unknown one asks")
     }

@@ -392,6 +392,14 @@ extension ActionStep {
         return name == "return" || name == "enter" || (mods == ["control"] && ["m", "j", "o"].contains(name))
     }
 
+    /// Moves the caret or the highlight and can do nothing else, so pressing it
+    /// many times takes one look at the screen.
+    var onlyMoves: Bool {
+        guard case .key(let name, let mods, _) = self else { return false }
+        return ["left", "right", "up", "down", "tab", "page_up", "page_down", "home", "end"].contains(name)
+            && (mods.isEmpty || mods == ["shift"])
+    }
+
     /// Puts the clipboard into the focused field.
     var pastes: Bool {
         switch self {

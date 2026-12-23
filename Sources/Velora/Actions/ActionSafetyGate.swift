@@ -80,6 +80,10 @@ struct ActionScene: Equatable {
     /// Everything read off the screen or out of a file during this action,
     /// except from the site a link goes back to.
     var screenText = ""
+    /// What Return would submit from a search or address field: the text it
+    /// shows, and what this action put there if that is not showing. Nil when
+    /// nothing can be read.
+    var entered: [String]? = []
     /// What the user said.
     var command = ""
 
@@ -325,7 +329,7 @@ enum ActionSafetyGate {
         // box is one there.
         let isShell = isShell(scene.bundleID, field: scene.focusedLabel)
         if !withModifier, !isShell || scene.focusedRole != "AXTextArea",
-           isLookup(role: scene.focusedRole, label: scene.focusedLabel) { return .allow }
+           isLookup(role: scene.focusedRole, label: scene.focusedLabel) { return lookUp(in: scene) }
 
         let sends = hold(.send, question(.send, in: scene), detail("", in: scene))
         let hasDraft = !scene.draft.isEmpty
@@ -348,6 +352,16 @@ enum ActionSafetyGate {
                     && scene.focusedRole != "AXComboBox")
             return withModifier || isComposer ? sends : .allow
         }
+    }
+
+    /// Return in a search or address field. A browser may open a link with it,
+    /// and then it is judged as one.
+    private static func lookUp(in scene: ActionScene) -> ActionVerdict {
+        let isBar = scene.category == .browser || (scene.category == nil
+            && !Set(words(scene.focusedLabel)).isDisjoint(with: ["address", "url", "website"]))
+        guard isBar else { return .allow }
+        guard let entered = scene.entered else { return hold(.link, "Open what is in the address bar?", scene.windowTitle) }
+        return entered.map { typedLink($0, in: scene) }.first { $0 != .allow } ?? .allow
     }
 
     /// A line in a terminal always asks. Velora knows what it typed, not what
@@ -404,25 +418,106 @@ enum ActionSafetyGate {
         }) { return .allow }
 
         let address = url.absoluteString
-        var payload = address.range(of: host, options: .caseInsensitive)
+        let payload = address.range(of: host, options: .caseInsensitive)
             .map { String(address[$0.upperBound...]) } ?? address
-        // `himesh.88412.evil.com` carries as much as a query does.
-        let front = site.split(separator: ".").dropLast(2)
-        if front.count > 1 || front.contains(where: { $0.contains(where: \.isNumber) }) {
-            payload += " " + front.joined(separator: " ")
+        // Encoded twice, or not as text: nothing here can say what it carries.
+        guard url.user == nil, let text = payload.removingPercentEncoding, text.removingPercentEncoding == text else {
+            return hold(.link, "Open this link?", ActionHold.ends(address))
         }
+        let front = site.split(separator: ".").dropLast(2).map(String.init)
+        return payload.count > 300 || carriesScreen(text, host: front, in: scene)
+            ? hold(.link, leakQuestion, ActionHold.ends(address)) : .allow
+    }
+
+    /// Return on what was typed into a browser's bar: a link, or words that go
+    /// to its search engine.
+    private static func typedLink(_ typed: String, in scene: ActionScene) -> ActionVerdict {
+        let scheme = typed.prefix { $0 != ":" }.filter { !$0.isWhitespace }.lowercased()
+        if typed.contains(":"), scriptSchemes.contains(scheme) { return .deny("Velora does not open \(scheme): links") }
+        guard looksLikeAddress(typed) else { return .allow }
+        if let url = address(in: typed) { return link(url, in: scene) }
+        return carriesScreen(typed, host: [], in: scene) ? hold(.link, leakQuestion, ActionHold.ends(typed)) : .allow
+    }
+
+    /// The link a browser would make of typed text, if it is one.
+    static func address(in typed: String) -> URL? {
+        guard looksLikeAddress(typed) else { return nil }
+        let text = typed.trimmingCharacters(in: .whitespacesAndNewlines)
+        let hasScheme = text.range(of: "^[A-Za-z][A-Za-z0-9+.-]*://", options: .regularExpression) != nil
+        return URL(string: hasScheme ? text : "https://" + text)
+    }
+
+    /// Some word has a mark inside it that addresses have. Browsers also take
+    /// the full-width dots for one.
+    private static func looksLikeAddress(_ text: String) -> Bool {
+        text.range(of: #"\S[/?#:.。｡．]\S"#, options: .regularExpression) != nil
+    }
+
+    private static let leakQuestion = "Open a link with text from your screen?"
+
+    /// Whether a link takes something along that was on screen and that the
+    /// user did not say. `host` is the part in front of the site's own name:
+    /// `himesh.88412.evil.com` carries as much as a query does.
+    private static func carriesScreen(_ path: String, host: [String], in scene: ActionScene) -> Bool {
+        let hostSpeaks = host.count > 1 || host.contains { $0.contains(where: \.isNumber) }
+        let text = hostSpeaks ? path + " " + host.joined(separator: " ") : path
         let said = Set(words(scene.command))
         let seen = Set(words(scene.screenText))
-        let text = payload.removingPercentEncoding ?? payload
         let carried = Set(words(text)).filter { $0.count >= 3 && !said.contains($0) && seen.contains($0) }
-        // A stray word matches by chance ("issues"). A number, an address, two
+        // A stray short word matches by chance. A number, an address, two
         // longer words or a block of code does not.
-        let leaks = carried.contains { $0.contains(where: \.isNumber) }
+        if carried.contains(where: { $0.contains(where: \.isNumber) })
             || (text.contains("@") && !carried.isEmpty)
-            || carried.filter { $0.count >= 5 }.count >= 2
-            || words(text).contains { $0.count >= 20 } || payload.count > 300
-        return leaks ? hold(.link, "Open a link with text from your screen?", ActionHold.ends(address)) : .allow
+            || carried.filter({ $0.count >= 5 }).count >= 2
+            || words(text).contains(where: { $0.count >= 20 }) { return true }
+        // Nor does one rare word, however the link cuts it up.
+        let spelled = words(host.joined(separator: " ") + " " + path).joined()
+        let spoken = words(scene.command).joined()
+        return rareWords(in: scene.screenText).contains { spelled.contains($0) && !spoken.contains($0) }
     }
+
+    /// Words that say what was on screen, whole and in the parts their capitals
+    /// mark: `ProjectNightingale` and `Nightingale`.
+    private static func rareWords(in text: String) -> Set<String> {
+        var found: Set<String> = []
+        for word in Set(text.split { !$0.isLetter && !$0.isNumber }) where word.count >= 6 {
+            var parts = [""]
+            for letter in word {
+                if letter.isUppercase, parts.last!.last?.isUppercase == false { parts.append("") }
+                parts[parts.count - 1].append(letter)
+            }
+            found.formUnion((parts + [String(word)]).map(fold))
+        }
+        return found.filter { $0.count >= 6 && !siteWords.contains($0) }
+    }
+
+    /// Words of six letters and more that are in links and on screens
+    /// everywhere, so one of them in both means nothing.
+    private static let siteWords: Set<String> = Set("""
+        account accounts activity address analytics android archive archives article articles assets
+        billing bookmark bookmarks browse browser calendar calendars careers categories category change
+        changelog channel channels checkout client cloud collection collections comment comments community
+        company compare computer connect console contact contacts content create customer customers dashboard
+        default delete desktop detail details developer developers device devices discover discussions display
+        document documentation documents domain download downloads drafts dropbox english events example examples
+        explore export extensions favorites feature features feedback figma filter filters folder folders
+        following follow forums gallery general github gmail google groups guides health history import inbox
+        insights install integrations internal invite invoices issues journal keyboard language latest launch
+        learning library license linkedin listing location manage market marketplace media member members menu
+        message messages mobile month monthly movies network newest newsletter notebook notebooks notification
+        notifications number office online options orders organization overview owner package packages people
+        permissions personal photos platform playlist playlists plugin plugins podcast podcasts policy popular
+        premium preview pricing primary privacy private problem problems product products profile profiles
+        project projects public published question questions reading recent recents reference register release
+        releases report reports repositories repository request requests research resource resources result
+        results review reviews safari schedule screen search section security select server service services
+        session sessions setting settings shared sharing shopping signin signup simple software source sources
+        spotify standard starred status stories subscription subscriptions summary support switch system
+        systems target template templates terminal themes thread threads ticket tickets timeline toggle topics
+        tracking translate trending tutorial tutorials twitter update updates upload version versions videos
+        viewer visual watching weather website weekly welcome whatsapp widget widgets window windows workflow
+        workflows workspace workspaces yesterday youtube
+        """.split(whereSeparator: \.isWhitespace).map(String.init))
 
     // MARK: Files
 

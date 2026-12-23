@@ -89,6 +89,8 @@ final class FakeActionHost: ActionHost {
     private(set) var openedURLs: [URL] = []
     /// The next presses find that the control moved.
     var stalePresses = 0
+    /// What the screen does at that moment.
+    var onStale: (() -> Void)?
     /// Runs before each step touches the machine, and on each wait.
     var onAct: ((String) -> Void)?
     var onSleep: (() -> Void)?
@@ -193,7 +195,9 @@ final class FakeActionHost: ActionHost {
     func focusedElementLabel() -> String? { focusedControl?.label }
     /// Behind the user's window nothing says which field has the keyboard.
     func focusedElementRole() -> String? { background ? nil : focusedControl?.role }
-    func focusedText() -> String? { focusedControl?.text }
+    /// False for a field that keeps its text to itself.
+    var showsFieldText = true
+    func focusedText() -> String? { showsFieldText ? focusedControl?.text : nil }
     var clipboardGeneration = 0
     var clipboardText = ""
 
@@ -202,6 +206,7 @@ final class FakeActionHost: ActionHost {
         if stalePresses > 0 {
             stalePresses -= 1
             log.append("stale \(element.label ?? "")")
+            onStale?()
             return .stale
         }
         let control = front.controls[element.index - 1]
@@ -217,6 +222,11 @@ final class FakeActionHost: ActionHost {
 
     func setElement(_ element: ActionUIElement, snapshotID: String, state: ActionUISetState) -> ActionUISetResult {
         guard snapshotID == lastSnapshotID, let front else { return .stale }
+        if stalePresses > 0 {
+            stalePresses -= 1
+            onStale?()
+            return .stale
+        }
         did("set \(element.label ?? "") \(state.rawValue)")
         front.controls[element.index - 1].toggle = state == .on ? .on : .off
         return .verified
