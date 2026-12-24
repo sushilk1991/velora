@@ -678,15 +678,31 @@ load, so the startup download job fetches it like a first run.
 
 **Qwen3-ASR decode.** The 1.7B 4-bit model generates its tokens on a native
 Metal decoder (`native/metal_qwen3`, loaded by `qwen3_metal.py` from the app's
-`Resources/native`). MLX still encodes the audio, on an FP16 tower converted
-in place at load, and prefills the prompt; the native decoder reads that KV
-and holds its own copy of the decoder weights (about 0.95 GB more process
-memory than MLX decoding, measured). The hotword part of the prompt
-is kept as KV between decodes and cut back to the prefix when a session ends.
+`Resources/native`), up to 16 per GPU command buffer without waiting for the
+host. MLX encodes the audio, on an FP16 tower converted in place at load. The
+native decoder holds its own copy of the decoder weights (about 0.95 GB more
+process memory than MLX decoding, measured).
+
+The prompt is prefilled natively on an M4, where that is 2 to 5 times faster
+than MLX, and by MLX on every other GPU: an M5 Pro runs MLX's matrices on its
+neural accelerators in half the native time, and M1 to M3 are unmeasured
+(`native_prefill_is_faster`). Native prefill holds back the prompt's last token
+and decodes it as the first step; stock `generate()` runs it alone too, and one
+pass over all of them can round a near-tied token the other way. The MLX
+prefill hands its KV to the native decoder and keeps the hotword part of the
+prompt between decodes, cut back to the prefix when a session ends.
+
 The other Qwen3-ASR models, a bundle without the library, and a native failure
-at run time all decode on MLX; a failure moves that backend to MLX until it is
-reloaded. Clips longer than 150 s take mlx-audio's `generate()`.
+at run time all prefill and decode on MLX; a failure moves that backend to MLX
+until it is reloaded. Clips longer than 150 s take mlx-audio's token stream.
 `VELORA_QWEN3_METAL=0` restores stock decoding for A/B runs.
+
+Every path stops on a sustained token cycle: a period of 1 to 16 tokens, at
+least eight copies and 24 tokens (`repetition.py`, and `repeating` in
+`decoder.mm`). A looping window of 4 s or more is split once at the quietest
+point near its middle and both halves are decoded afresh; what still loops
+keeps two copies. Cleanup output that introduces eight or more consecutive
+copies of a phrase the speaker did not dictate is rejected.
 
 "Add smart writing" during setup is optional (off by default below 12 GB).
 Settings › Dictation › Fast dictation uses the existing `cleanup_enabled`

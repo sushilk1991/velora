@@ -31,13 +31,13 @@ extension Selftest {
     /// `root` in a 1180 × 760 window with the production shell chrome,
     /// ordered in at alpha 0 so nothing shows.
     private static func clickWindow<Root: View>(_ root: Root) -> NSWindow {
-        let hosting = NSHostingController(rootView: root)
-        hosting.sizingOptions = []
-        let window = KeyShellWindow(contentViewController: hosting)
+        let window = KeyShellWindow(contentViewController: MainWindowController.shellHosting(root))
         MainWindowController.applyShellChrome(to: window, title: "Selftest")
         window.setContentSize(NSSize(width: 1180, height: 760))
         window.alphaValue = 0
         window.orderFrontRegardless()
+        // macOS 26 drops every click sent before the run loop first turns.
+        RunLoop.current.run(until: Date().addingTimeInterval(0.05))
         return window
     }
 
@@ -95,9 +95,8 @@ extension Selftest {
             expect(false, "\(name) is in a window")
             return 0
         }
-        if trigger.visibleRect.height < trigger.bounds.height {
-            trigger.scrollToVisible(trigger.bounds)
-        }
+        // Clear of the scroll view's foot too: macOS 26 takes no clicks there.
+        trigger.scrollToVisible(trigger.bounds.insetBy(dx: 0, dy: -WindowShellMetrics.scrollFoot))
         var point = NSPoint.zero
         var hit: NSView?
         waitUntil(timeout: 1) {
