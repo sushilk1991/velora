@@ -1363,9 +1363,12 @@ def test_real_prefix_survives_other_lengths_and_shrinks_at_session_end(real, mon
     grown = cache[0].keys.shape[2]
     assert grown > real._prefix[1]
 
+    # A command buffer still running holds its arrays, so wait at each reading.
+    mx.synchronize()
     mx.clear_cache()
     before = mx.get_active_memory()
     real._release_decode_cache()
+    mx.synchronize()
     released = before - mx.get_active_memory()
     split = real._prefix[1]
     assert cache[0].keys.shape[2] == split
