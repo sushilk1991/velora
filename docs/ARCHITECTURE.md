@@ -676,17 +676,28 @@ silently allocate full-precision weights. A saved choice the picker no longer
 offers (`models.REMOVED_STT_MODELS`) moves to the recommendation on config
 load, so the startup download job fetches it like a first run.
 
-**Qwen3-ASR decode.** The 1.7B 4-bit model generates its tokens on a native
-Metal decoder (`native/metal_qwen3`, loaded by `qwen3_metal.py` from the app's
-`Resources/native`). MLX still encodes the audio, on an FP16 tower converted
-in place at load, and prefills the prompt; the native decoder reads that KV
-and holds its own copy of the decoder weights (about 0.95 GB more process
-memory than MLX decoding, measured). The hotword part of the prompt
-is kept as KV between decodes and cut back to the prefix when a session ends.
+**Qwen3-ASR decode.** The 1.7B 4-bit model prefills its prompt and generates
+its tokens on a native Metal decoder (`native/metal_qwen3`, loaded by
+`qwen3_metal.py` from the app's `Resources/native`). MLX encodes the audio, on
+an FP16 tower converted in place at load, and embeds the prompt; the native
+decoder holds its own copy of the decoder weights (about 0.95 GB more process
+memory than MLX decoding, measured). The prompt's last token is decoded as the
+first step, not prefilled with the rest: stock `generate()` runs it alone too,
+and one pass over all of them can round a near-tied token the other way. The
+GPU advances up to 16 tokens per command buffer without waiting for the host.
 The other Qwen3-ASR models, a bundle without the library, and a native failure
-at run time all decode on MLX; a failure moves that backend to MLX until it is
-reloaded. Clips longer than 150 s take mlx-audio's `generate()`.
-`VELORA_QWEN3_METAL=0` restores stock decoding for A/B runs.
+at run time all prefill and decode on MLX, which keeps the hotword part of the
+prompt as KV between decodes and cuts it back to the prefix when a session
+ends; a failure moves that backend to MLX until it is reloaded. Clips longer
+than 150 s take mlx-audio's token stream. `VELORA_QWEN3_METAL=0` restores stock
+decoding for A/B runs.
+
+Every path stops on a sustained token cycle: a period of 1 to 16 tokens, at
+least eight copies and 24 tokens (`repetition.py`, and `repeating` in
+`decoder.mm`). A looping window of 4 s or more is split once at the quietest
+point near its middle and both halves are decoded afresh; what still loops
+keeps two copies. Cleanup output that introduces eight or more consecutive
+copies of a phrase the speaker did not dictate is rejected.
 
 "Add smart writing" during setup is optional (off by default below 12 GB).
 Settings › Dictation › Fast dictation uses the existing `cleanup_enabled`

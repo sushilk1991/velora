@@ -5,20 +5,24 @@
 #include <array>
 #include <stdexcept>
 #include <string>
+#include <vector>
 
 namespace {
 using Buffer = id<MTLBuffer>;
 using Pipeline = id<MTLComputePipelineState>;
-using Encoder = id<MTLComputeCommandEncoder>;
 using std::string;
 thread_local string error;
 constexpr int layers = 28, vocab = 151936, maxTokens = 8192;
 constexpr int headDim = 128, kvHeads = 8, kvPlanes = 2 * kvHeads;
-// top1 writes one validity flag per step after the token IDs (FLAG_BASE in decoder.metal).
-constexpr int flagBase = maxTokens + 1;
-// KV positions kept between decodes. A longer one-off decode frees its cache on return.
-constexpr uint32_t idleCapacity = 2048;
 constexpr size_t bytesPerPlane = headDim * sizeof(uint16_t);
+// Scratch kept between calls. A longer one-off clip frees its buffers on return.
+constexpr uint32_t idleCapacity = 2048, idleRows = 1024;
+// Steps per GPU command buffer. 8 to 64 decode equally fast on an M4 Max, and
+// a short buffer keeps a slower GPU free to draw between them.
+constexpr int batchSteps = 16;
+// Prompt rows times layers per prefill command buffer, for the same reason: a
+// 150 s clip in one buffer could hold a base M1 past the GPU's time limit.
+constexpr uint32_t rowsPerBuffer = 2048;
 void require(bool ok, const string &message) {
     if (!ok)
         throw std::runtime_error(message);
@@ -109,15 +113,27 @@ struct Snapshot {
     }
 };
 
+// Shared with decoder.metal. The execution range is read directly by Metal.
+struct Step {
+    uint32_t position, capacity, slot, full;
+    uint32_t eosCount, invalid;
+    MTLIndirectCommandBufferExecutionRange range;
+};
+
 struct Decoder {
+    static constexpr uint32_t commandCount = 4 + 7 * layers;
+    id<MTLIndirectCommandBuffer> commands;
+    std::vector<id<MTLResource>> resources;
     id<MTLDevice> device = MTLCreateSystemDefaultDevice();
     id<MTLCommandQueue> queue = [device newCommandQueue];
-    Pipeline embed, project, down, norm, rotate, attention, swiglu, top1;
+    Pipeline embed, project, down, norm, attention, gateUp, projectHead, top1;
+    Pipeline preProject, preDown, preRope, preAttention, preSwiGLU, join;
     Linear head;
     std::array<Layer, layers> blocks;
-    Buffer final_norm, x, normalized, qkv, query, attn, delta, gate, activation, logits, result;
-    Buffer cache;
-    uint32_t capacity = 0;
+    Buffer final_norm, x, normalized, qkv, attn, delta, activation;
+    Buffer cache, logits, winners, result, state, stops;
+    Buffer partials;
+    uint32_t capacity = 0, maxRows = 0, resident = 0;
 
     Buffer allocate(size_t elements) {
         Buffer buf = [device newBufferWithLength:elements * 2 options:MTLResourceStorageModeShared];
@@ -142,23 +158,40 @@ struct Decoder {
         auto lib = [device newLibraryWithSource:source options:options error:&err];
         if (!lib)
             throw std::runtime_error(describe(err));
-        auto compile = [&](NSString *name) {
+        // Ask for the threadgroup size used below, and refuse a GPU that cannot
+        // run it: an oversized dispatch is undefined. The caller falls back to MLX.
+        auto compile = [&](NSString *name, NSUInteger threads) {
             NSError *reason = nil;
             auto fn = [lib newFunctionWithName:name];
             require(fn != nil, "Missing Metal kernel");
-            auto p = [device newComputePipelineStateWithFunction:fn error:&reason];
+            auto desc = [MTLComputePipelineDescriptor new];
+            desc.computeFunction = fn;
+            desc.supportIndirectCommandBuffers = YES;
+            desc.maxTotalThreadsPerThreadgroup = threads;
+            auto p = [device newComputePipelineStateWithDescriptor:desc
+                                                           options:MTLPipelineOptionNone
+                                                        reflection:nil
+                                                             error:&reason];
             if (!p)
                 throw std::runtime_error(describe(reason));
+            require(p.maxTotalThreadsPerThreadgroup >= threads && p.threadExecutionWidth == 32,
+                    "Metal kernel does not fit this GPU");
             return p;
         };
-        embed = compile(@"embed");
-        project = compile(@"project");
-        down = compile(@"down");
-        norm = compile(@"norm");
-        rotate = compile(@"rotate_kv");
-        attention = compile(@"attend");
-        swiglu = compile(@"swiglu");
-        top1 = compile(@"top1");
+        preProject = compile(@"prefill_project", 128);
+        preDown = compile(@"prefill_down", 128);
+        preRope = compile(@"prefill_rope", 128);
+        preAttention = compile(@"prefill_attend", 128);
+        preSwiGLU = compile(@"prefill_swiglu", 256);
+        join = compile(@"join_segments", 256);
+        embed = compile(@"embed", 256);
+        project = compile(@"project", 64);
+        down = compile(@"down", 64);
+        norm = compile(@"norm", 512);
+        attention = compile(@"attend", 1024);
+        gateUp = compile(@"gate_up", 32);
+        projectHead = compile(@"project_head", 256);
+        top1 = compile(@"top1", 1024);
         Snapshot weights(device, path);
         head = weights.matrix("model.", {{"embed_tokens", vocab}});
         final_norm = weights.tensor("model.", {{"norm", 2048}}, "weight");
@@ -174,140 +207,308 @@ struct Decoder {
             l.gate_up = weights.matrix(p + "mlp.", {{"gate_proj", 6144}, {"up_proj", 6144}});
             l.down = weights.matrix(p + "mlp.", {{"down_proj", 2048}}, 6144);
         }
-        x = allocate(2048);
-        normalized = allocate(2048);
-        qkv = allocate(4096);
-        query = allocate(2048);
-        attn = allocate(2048);
-        delta = allocate(2048);
-        gate = allocate(12288);
-        activation = allocate(6144);
+        // QKV has at most 512 rows across K partitions, including tile padding.
+        partials = allocate(2 * 4096 * 512);
         logits = allocate(vocab);
-        // One int32 per input and the final prediction, then one flag per step.
-        result = allocate(2 * (flagBase + maxTokens));
+        winners = allocate(2 * (vocab / 16));
+        state = allocate(sizeof(Step) / sizeof(uint16_t));
+        stops = allocate(2 * vocab);
+        result = allocate(2 * (maxTokens + 1)); // one int32 per input and the final prediction
     }
 
-    // Encode and commit one step. Only committed buffers leave this function,
-    // so every buffer a caller holds can be waited on.
-    id<MTLCommandBuffer> submit(uint32_t position, int slot) {
+    // Re-record one serial step only when a bound buffer needs to grow.
+    void reserve(uint32_t needed, uint32_t rows = 1) {
+        if (needed <= capacity && rows <= maxRows)
+            return;
+        uint32_t size = std::max(capacity, (needed + 255) & ~255u);
+        bool grow = size > capacity;
+        capacity = 0;
+        if (rows > maxRows) {
+            x = allocate(rows * 2048);
+            normalized = allocate(rows * 2048);
+            qkv = allocate(rows * 12288);
+            attn = allocate(rows * 2048);
+            delta = allocate(rows * 2048);
+            activation = allocate(rows * 6144);
+            maxRows = rows;
+        }
+        if (grow)
+            cache = allocate(size_t(layers) * kvPlanes * headDim * size);
+
+        auto desc = [MTLIndirectCommandBufferDescriptor new];
+        desc.commandTypes = MTLIndirectCommandTypeConcurrentDispatch;
+        desc.inheritPipelineState = NO;
+        desc.inheritBuffers = NO;
+        desc.maxKernelBufferBindCount = 7;
+        auto icb = [device newIndirectCommandBufferWithDescriptor:desc
+                                                  maxCommandCount:commandCount
+                                                          options:MTLResourceStorageModeShared];
+        require(icb != nil, "Indirect command buffer unavailable");
+        uint32_t index = 0;
+        resources.clear();
+        auto dispatch = [&](Pipeline p, std::initializer_list<Buffer> buffers, int groups,
+                            int threads, size_t cacheOffset = 0) {
+            auto cmd = [icb indirectComputeCommandAtIndex:index++];
+            [cmd setComputePipelineState:p];
+            int binding = 0;
+            for (Buffer buf : buffers) {
+                resources.push_back(buf);
+                [cmd setKernelBuffer:buf offset:buf == cache ? cacheOffset : 0 atIndex:binding++];
+            }
+            [cmd setBarrier];
+            [cmd concurrentDispatchThreadgroups:MTLSizeMake(groups, 1, 1)
+                          threadsPerThreadgroup:MTLSizeMake(threads, 1, 1)];
+        };
+        dispatch(embed, {head.weight, head.scales, head.biases, x, delta, result, state}, 8, 256);
+        for (int i = 0; i < layers; ++i) {
+            auto &l = blocks[i];
+            size_t offset = size_t(i) * size * kvPlanes * bytesPerPlane;
+            dispatch(norm, {x, delta, l.input, normalized}, 1, 512);
+            dispatch(project, {l.qkv.weight, l.qkv.scales, l.qkv.biases, normalized, qkv}, 4096 / 4,
+                     64);
+            dispatch(attention, {qkv, l.qk, cache, attn, state}, 16, 1024, offset);
+            dispatch(project, {l.out.weight, l.out.scales, l.out.biases, attn, delta}, 2048 / 4,
+                     64);
+            dispatch(norm, {x, delta, l.post, normalized}, 1, 512);
+            auto &g = l.gate_up;
+            dispatch(gateUp, {g.weight, g.scales, g.biases, normalized, activation}, 6144, 32);
+            dispatch(down, {l.down.weight, l.down.scales, l.down.biases, activation, delta},
+                     2048 / 4, 64);
+        }
+        dispatch(norm, {x, delta, final_norm, normalized}, 1, 512);
+        dispatch(projectHead,
+                 {head.weight, head.scales, head.biases, normalized, winners, logits, state},
+                 vocab / 16, 256);
+        dispatch(top1, {winners, result, state, stops}, 1, 1024);
+        require(index == commandCount, "Unexpected decode command count");
+        commands = icb;
+        capacity = size;
+    }
+
+    // Release oversized scratch on any exit from a call, thrown or not. Every
+    // command buffer has completed by then: both callers wait for theirs.
+    struct Shrink {
+        Decoder &d;
+        ~Shrink() {
+            if (d.capacity <= idleCapacity && d.maxRows <= idleRows)
+                return;
+            d.commands = nil;
+            d.resources.clear();
+            d.cache = d.x = d.normalized = d.qkv = d.attn = d.delta = d.activation = nil;
+            d.capacity = d.maxRows = d.resident = 0;
+        }
+    };
+
+    // Command buffers committed in order on the one queue, so the last finishes
+    // last. Waits on any exit: Metal never uses a buffer after a call returns.
+    struct Submitted {
+        std::vector<id<MTLCommandBuffer>> buffers;
+        ~Submitted() {
+            if (!buffers.empty())
+                [buffers.back() waitUntilCompleted];
+        }
+        void finish() {
+            [buffers.back() waitUntilCompleted];
+            for (id<MTLCommandBuffer> cb : buffers)
+                if (cb.error)
+                    throw std::runtime_error(describe(cb.error));
+        }
+    };
+
+    void execute(int count) {
         @autoreleasepool {
             auto cb = [queue commandBuffer];
-            Encoder enc = [cb computeCommandEncoder];
+            auto enc = [cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
             require(cb != nil && enc != nil, "Command encoder unavailable");
-            auto dispatch = [&](Pipeline p, std::initializer_list<Buffer> buffers, int threads,
-                                int group, const void *arg = nullptr, size_t bytes = 4,
-                                size_t cache_offset = 0) {
-                [enc setComputePipelineState:p];
-                int binding = 0;
-                for (Buffer buf : buffers) {
-                    [enc setBuffer:buf offset:(buf == cache ? cache_offset : 0) atIndex:binding++];
-                }
-                if (arg)
-                    [enc setBytes:arg length:bytes atIndex:binding];
-                [enc dispatchThreadgroups:MTLSizeMake(threads / group, 1, 1)
-                    threadsPerThreadgroup:MTLSizeMake(group, 1, 1)];
-            };
-            auto linear = [&](const Linear &m, Buffer in, Buffer out, int rows, bool wide = false) {
-                dispatch(wide ? down : project, {m.weight, m.scales, m.biases, in, out}, rows * 8,
-                         64);
-            };
-            uint32_t pos[] = {position, capacity};
-            dispatch(embed, {head.weight, head.scales, head.biases, x, result}, 2048, 256, &slot);
-            for (int i = 0; i < layers; ++i) {
-                auto &l = blocks[i];
-                uint32_t add = i != 0;
-                size_t offset = size_t(i) * capacity * kvPlanes * bytesPerPlane;
-                dispatch(norm, {x, delta, l.input, normalized}, 512, 512, &add);
-                linear(l.qkv, normalized, qkv, 4096);
-                dispatch(rotate, {qkv, l.qk, query, cache}, 768, 128, pos, 8, offset);
-                dispatch(attention, {query, cache, attn}, 16 * 1024, 1024, pos, 8, offset);
-                linear(l.out, attn, delta, 2048);
-                add = 1;
-                dispatch(norm, {x, delta, l.post, normalized}, 512, 512, &add);
-                linear(l.gate_up, normalized, gate, 12288);
-                dispatch(swiglu, {gate, activation}, 6144, 256);
-                linear(l.down, activation, delta, 2048, true);
+            [enc useResources:resources.data()
+                        count:resources.size()
+                        usage:MTLResourceUsageRead | MTLResourceUsageWrite];
+            for (int i = 0; i < count; ++i) {
+                if (i)
+                    [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+                [enc executeCommandsInBuffer:commands
+                              indirectBuffer:state
+                        indirectBufferOffset:offsetof(Step, range)];
             }
-            uint32_t add = 1;
-            dispatch(norm, {x, delta, final_norm, normalized}, 512, 512, &add);
-            linear(head, normalized, logits, vocab);
-            dispatch(top1, {logits, result}, 1024, 1024, &slot);
             [enc endEncoding];
             [cb commit];
-            return cb;
+            [cb waitUntilCompleted];
+            if (cb.error)
+                throw std::runtime_error(describe(cb.error));
         }
     }
-    // Waits for every committed step on any exit from run(), thrown or not,
-    // so Metal never touches these buffers after the call returns.
-    struct InFlight {
-        id<MTLCommandBuffer> current = nil, next = nil;
-        ~InFlight() {
-            [current waitUntilCompleted];
-            [next waitUntilCompleted];
+
+    // Pack narrow projections into enough K partitions to fill the GPU.
+    // Each partition spans whole 64-column quantization groups. Matching
+    // MLX's float reduction order matters even when the first token agrees.
+    static uint32_t partitions(uint32_t rows, uint32_t cols, uint32_t width) {
+        uint32_t count = std::max(1u, 512 / ((rows / 32) * (cols / 32)));
+        while (width % (count * 64))
+            --count;
+        return count;
+    }
+
+    void copyCache(int length, const uint16_t *input, uint16_t *output) {
+        auto base = (uint16_t *)cache.contents;
+        for (int i = 0; i < layers * kvPlanes; ++i) {
+            auto plane = base + size_t(i) * capacity * headDim;
+            size_t offset = size_t(i) * length * headDim;
+            if (input)
+                memcpy(plane, input + offset, length * bytesPerPlane);
+            else
+                memcpy(output + offset, plane, length * bytesPerPlane);
         }
-    };
-    // Declared before InFlight in run(): it runs after the GPU is idle.
-    struct ShrinkCache {
-        Decoder &decoder;
-        ~ShrinkCache() {
-            if (decoder.capacity > idleCapacity) {
-                decoder.cache = nil;
-                decoder.capacity = 0;
+    }
+
+    int prefill(const uint16_t *input, int length, int limit, uint16_t *saved, uint16_t *scores) {
+        resident = 0;
+        // MLX uses different Q4 reductions for 16 or fewer positions. Even
+        // a subsecond recording produces 28 positions in a complete prompt.
+        require(length >= 17 && length <= 32768, "Expected 17 to 32768 prefill positions");
+        require(input && limit > 0 && limit <= maxTokens, "Invalid prefill arguments");
+        uint32_t n = length, rows = (n + 31) & ~31u;
+        reserve(n + limit, rows);
+        memcpy(x.contents, input, n * 4096);
+        memset(delta.contents, 0, n * 4096);
+        // Matrix tiles include the last partial row block, attention masks it.
+        memset((char *)normalized.contents + n * 4096, 0, (rows - n) * 4096);
+        *(Step *)state.contents = {n, capacity, 0, scores != nullptr, 0, 0, {0, 0}};
+
+        Submitted submitted;
+        id<MTLCommandBuffer> cb = nil;
+        id<MTLComputeCommandEncoder> enc = nil;
+        auto begin = [&] {
+            cb = [queue commandBuffer];
+            enc = [cb computeCommandEncoder];
+            require(cb != nil && enc != nil, "Command encoder unavailable");
+        };
+        auto submit = [&] {
+            [enc endEncoding];
+            [cb commit];
+            submitted.buffers.push_back(cb);
+        };
+        begin();
+        size_t offset = 0;
+        uint32_t skip = 0, encoded = 0;
+        auto dispatch = [&](Pipeline p, std::initializer_list<Buffer> buffers, int groups,
+                            int threads, int height = 1, int depth = 1,
+                            const uint32_t *shape = nullptr) {
+            [enc setComputePipelineState:p];
+            int binding = 0;
+            for (Buffer buf : buffers) {
+                size_t start = buf == cache ? offset : 0;
+                if (buf == attn || buf == x || buf == normalized || buf == delta)
+                    start = skip * 4096;
+                if (p == projectHead && buf == normalized)
+                    start = (n - 1) * 4096;
+                [enc setBuffer:buf offset:start atIndex:binding++];
             }
+            if (shape)
+                [enc setBytes:shape length:4 * sizeof(uint32_t) atIndex:binding];
+            [enc dispatchThreadgroups:MTLSizeMake(groups, height, depth)
+                threadsPerThreadgroup:MTLSizeMake(threads, 1, 1)];
+        };
+        auto linear = [&](const Linear &l, Buffer in, Buffer out, uint32_t cols,
+                          bool wide = false) {
+            uint32_t width = wide ? 6144 : 2048;
+            uint32_t parts = partitions(rows, cols == 12288 ? 6144 : 2048, width);
+            uint32_t depth = cols == 4096 ? partitions(rows, 1024, width) : parts;
+            uint32_t count = rows - skip;
+            uint32_t shape[] = {cols, count, parts, depth};
+            Buffer dest = depth == 1 ? out : partials;
+            dispatch(wide ? preDown : preProject, {l.weight, l.scales, l.biases, in, dest},
+                     cols / 32, 128, count / 32, depth, shape);
+            if (depth > 1)
+                dispatch(join, {partials, out}, cols * count / 1024, 256, 1, 1, shape);
+        };
+        for (int i = 0; i < layers; ++i, encoded += rows) {
+            if (encoded >= rowsPerBuffer) {
+                submit();
+                begin();
+                encoded = 0;
+            }
+            auto &l = blocks[i];
+            offset = size_t(i) * capacity * kvPlanes * bytesPerPlane;
+            dispatch(norm, {x, delta, l.input, normalized}, n, 512);
+            linear(l.qkv, normalized, qkv, 4096);
+            // The MLP scratch holds Q until attention consumes it. QKV is
+            // then free for the wider gate and up projections.
+            dispatch(preRope, {qkv, l.qk, activation, cache, state}, rows * 6, 128);
+            dispatch(preAttention, {activation, cache, attn, state}, 16, 128, rows / 32);
+            // After the last KV append only the final tile feeds the head.
+            // Keep the original K partitions so rounding stays identical.
+            if (i + 1 == layers)
+                skip = rows - 32;
+            linear(l.out, attn, delta, 2048);
+            dispatch(norm, {x, delta, l.post, normalized}, n - skip, 512);
+            linear(l.gate_up, normalized, qkv, 12288);
+            dispatch(preSwiGLU, {qkv, activation}, (rows - skip) * 24, 256);
+            linear(l.down, activation, delta, 2048, true);
         }
-    };
+        dispatch(norm, {x, delta, final_norm, normalized}, n - skip, 512);
+        dispatch(projectHead,
+                 {head.weight, head.scales, head.biases, normalized, winners, logits, state},
+                 vocab / 16, 256);
+        dispatch(top1, {winners, result, state, stops}, 1, 1024);
+        submit();
+        submitted.finish();
+        require(!((Step *)state.contents)->invalid, "Invalid predicted token ID");
+        if (saved)
+            copyCache(length, nullptr, saved);
+        if (scores)
+            memcpy(scores, logits.contents, vocab * sizeof(uint16_t));
+        resident = n;
+        return ((int *)result.contents)[1];
+    }
+
     int run(const uint16_t *kv, int length, int token, const int *eos, int count, int *tokens,
             int limit, uint16_t *scores) {
-        require(kv && tokens && eos && count > 0 && count <= vocab && token >= 0 && token < vocab &&
+        Shrink shrink{*this};
+        if (!kv) {
+            require(length == 0 && resident && limit > 0 && uint32_t(limit) <= capacity - resident,
+                    "No matching resident prefix");
+            length = int(resident);
+        }
+        require(tokens && eos && count > 0 && count <= vocab && token >= 0 && token < vocab &&
                     length > 0 && length <= 32768 && limit > 0 && limit <= maxTokens,
                 "Invalid decode arguments");
         auto stop = [&](int id) { return std::find(eos, eos + count, id) != eos + count; };
         if (stop(token))
             return 0;
-        ShrinkCache shrink{*this};
-        if (capacity < uint32_t(length + limit)) {
-            uint32_t size = (length + limit + 255) & ~255;
-            cache = allocate(size_t(layers) * kvPlanes * headDim * size);
-            capacity = size;
+        if (kv) {
+            resident = 0;
+            reserve(length + limit);
+            copyCache(length, kv, nullptr);
         }
-        for (int i = 0; i < layers * kvPlanes; ++i)
-            memcpy((uint16_t *)cache.contents + size_t(i) * capacity * headDim,
-                   kv + size_t(i) * length * headDim, length * bytesPerPlane);
-        // Commands share a serial queue. Enqueue the next token before reading EOS.
-        // A caller requesting logits needs the last committed step, so don't look ahead.
-        int n = 0;
+
         auto ids = (int *)result.contents;
-        auto flags = ids + flagBase;
         ids[0] = token;
-        InFlight steps;
-        steps.current = submit(length, 0);
-        while (true) {
-            @autoreleasepool {
-                tokens[n++] = token;
-                if (n < limit && !scores)
-                    steps.next = submit(length + n, n);
-                [steps.current waitUntilCompleted];
-                if (steps.current.error)
-                    throw std::runtime_error(describe(steps.current.error));
-                token = ids[n];
-                // The queued step already embedded this slot on the GPU (clamped
-                // there). Stop here so a bad ID never reaches the host or another step.
-                if (flags[n - 1] || token < 0 || token >= vocab)
-                    throw std::runtime_error("Invalid predicted token ID");
-                if (n == limit || stop(token) || (!scores && repeating(tokens, n))) {
-                    [steps.next waitUntilCompleted];
-                    if (steps.next.error)
-                        throw std::runtime_error(describe(steps.next.error));
+        memcpy(stops.contents, eos, count * sizeof(int));
+        auto step = (Step *)state.contents;
+        *step = {uint32_t(length), capacity, 0, scores != nullptr, uint32_t(count), 0,
+                 {0, commandCount}};
+        // The GPU advances once per non-EOS input. After EOS it skips the rest
+        // of this batch, preserving the last step's logits even for short calls.
+        int n = 0;
+        while (n < limit && step->range.length) {
+            execute(std::min(batchSteps, limit - n));
+            require(!step->invalid, "Invalid predicted token ID");
+            require(step->slot > uint32_t(n) && step->slot <= uint32_t(limit),
+                    "Invalid decode length");
+            // Check every new prefix, including cycles crossing batch boundaries.
+            // The given first ID is exempt: it may be the prompt's last token.
+            // No per-token GPU synchronization. At most one batch is speculative.
+            while (n < int(step->slot)) {
+                ++n;
+                if (stop(ids[n]) || (!scores && repeating(ids + 1, n - 1))) {
+                    step->range.length = 0;
                     break;
                 }
-                steps.current = steps.next;
-                steps.next = nil;
-                if (!steps.current)
-                    steps.current = submit(length + n, n);
             }
         }
-        if (scores && n)
-            memcpy(scores, logits.contents, vocab * 2);
+        memcpy(tokens, ids, n * sizeof(int));
+        if (scores)
+            memcpy(scores, logits.contents, vocab * sizeof(uint16_t));
         return n;
     }
 };
@@ -336,11 +537,17 @@ void *qasr_create(const char *path, const char *shader) {
 }
 void qasr_destroy(void *ptr) {
     @autoreleasepool {
-        if (ptr)
-            delete static_cast<Decoder *>(ptr);
+        delete static_cast<Decoder *>(ptr);
     }
 }
 const char *qasr_error() { return error.c_str(); }
+int qasr_prefill(void *ptr, const uint16_t *input, int length, int limit, uint16_t *kv,
+                 uint16_t *logits) {
+    return guarded<int>(-1, [&] {
+        require(ptr, "Missing decoder");
+        return static_cast<Decoder *>(ptr)->prefill(input, length, limit, kv, logits);
+    });
+}
 int qasr_decode(void *ptr, const uint16_t *kv, int length, int token, const int *eos, int count,
                 int *tokens, int limit, uint16_t *logits) {
     return guarded<int>(-1, [&] {

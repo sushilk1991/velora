@@ -1,4 +1,4 @@
-"""Qwen3-ASR fast path: native Metal decoder, packed FP16 tower, prefix KV.
+"""Qwen3-ASR fast path: native Metal prefill and decode, packed FP16 tower, prefix KV.
 
 The default run downloads nothing: it compiles the native library from
 source, and decodes with a tiny random model. The tests under "Real weights"
@@ -452,6 +452,8 @@ def test_decoder_accepts_the_whole_token_budget(library):
     decoder = qwen3_metal.MetalDecoder("/snapshot", [EOS_TOKEN], "/lib.dylib", "/decoder.metal")
     assert decoder.decode(prefilled(), 9, stt._QWEN_MAX_TOKENS) == [9]
     decoder.close()
+    # The longest clip on the fast path, plus the prompt token decode() starts from.
+    assert stt._QWEN_FAST_MAX_AUDIO_S * 32 + 1 <= stt._QWEN_MAX_TOKENS
 
 
 def test_clips_past_the_fast_path_bound_take_stock_stream(monkeypatch):
@@ -478,7 +480,7 @@ class FailingDecoder:
         self.calls = 0
         self.closed = 0
 
-    def decode(self, cache, first, limit):
+    def generate(self, prompt, last, limit):
         self.calls += 1
         raise self.error
 
@@ -488,7 +490,7 @@ class FailingDecoder:
 
 @pytest.mark.parametrize("error", [
     RuntimeError("Invalid predicted token ID"),
-    ValueError("Expected 28 layers of BF16 Qwen3-ASR KV"),
+    ValueError("Expected BF16 prompt embeddings [1, length, 2048]"),
     RuntimeError("Metal decoder is closed"),
 ])
 def test_metal_failure_at_run_time_falls_back_to_mlx_for_good(monkeypatch, caplog, error):
@@ -506,6 +508,73 @@ def test_metal_failure_at_run_time_falls_back_to_mlx_for_good(monkeypatch, caplo
     assert backend._prefix is not None  # rebuilt by the retry, not the failed call's
     assert decode(backend, voice(1.0, 3)) == decode(expected_backend, voice(1.0, 3))
     assert decoder.calls == 1
+
+
+class ScriptedDecoder(FailingDecoder):
+    """Returns one scripted token list per generate() call."""
+
+    def __init__(self, *outputs):
+        super().__init__(None)
+        self.outputs = list(outputs)
+        self.prompts = []
+
+    def generate(self, prompt, last, limit):
+        self.prompts.append((prompt, last, limit))
+        return self.outputs.pop(0)
+
+
+@pytest.mark.parametrize("language,suffix", [("auto", [3]), ("en", [3, 7])])
+@pytest.mark.parametrize("hotwords", [[], ["Velora", "Hemesh"]])
+def test_native_prompt_is_the_mlx_prompt_with_its_last_token_held_back(
+        monkeypatch, language, suffix, hotwords):
+    import mlx.core as mx
+
+    decoder = ScriptedDecoder([11, 12])
+    backend = tiny_backend(monkeypatch, decoder=decoder)
+    backend.language = language
+    backend.set_vocabulary(hotwords)
+    audio = voice(2.0)
+    assert decode(backend, audio) == "11 12"
+    (prompt, last, limit), = decoder.prompts
+    assert last == suffix[-1] and limit == 64
+    assert backend._prefix is None  # no MLX KV is kept beside the native one
+
+    m = backend._model
+    ids, split = backend._prompt_ids({"auto": None, "en": "English"}[language])
+    mel, mask, _ = m._preprocess_audio(audio)
+    features = backend._encode(mel, mask)
+    ids = ids.tolist()[0]
+    assert ids[split + 1:] == suffix
+    whole = mx.concatenate([
+        m.model.embed_tokens(mx.array([ids[:split]])),
+        features.astype(prompt.dtype)[None],
+        m.model.embed_tokens(mx.array([suffix]))], axis=1)
+    assert mx.array_equal(prompt, whole[:, :-1]).item()
+
+
+def test_native_loop_is_split_once_and_keeps_the_ending(monkeypatch):
+    """The "10x, 10x, ..." failure on the native path: the decoder returns the
+    IDs up to the cycle it stopped on, and each half is decoded afresh."""
+    cycle = [20, 21, 22]
+    start, ending = [5, 6], [30, 31]
+    decoder = ScriptedDecoder(start + cycle * 8, start + cycle * 2, ending)
+    backend = tiny_backend(monkeypatch, decoder=decoder)
+    audio = voice(12.0)
+    audio[5 * stt.SAMPLE_RATE:6 * stt.SAMPLE_RATE] = 0
+    assert decode(backend, audio) == "5 6 20 21 22 20 21 22 30 31"
+    assert len(decoder.prompts) == 3 and decoder.closed == 0
+    assert backend._metal_decoder is decoder  # a loop is not a native failure
+    whole, left, right = (prompt.shape[1] for prompt, *_ in decoder.prompts)
+    assert left < whole and right < whole
+
+    # Still looping after the split: two copies, and no third attempt.
+    decoder = backend._metal_decoder = ScriptedDecoder(*[start + cycle * 100] * 3)
+    assert decode(backend, audio) == "5 6 20 21 22 20 21 22"
+    assert len(decoder.prompts) == 3
+    # Too short to split: stop at two copies at once.
+    decoder = backend._metal_decoder = ScriptedDecoder(start + cycle * 100)
+    assert decode(backend, voice(3.0)) == "5 6 20 21 22 20 21 22"
+    assert len(decoder.prompts) == 1
 
 
 def test_mlx_failure_is_not_blamed_on_metal(monkeypatch):
@@ -596,7 +665,7 @@ def test_load_survives_a_missing_library_and_a_failed_tower_conversion(
 
 @pytest.fixture
 def library(monkeypatch):
-    state = SimpleNamespace(active=0, peak=0, decodes=0, created=[], destroyed=[],
+    state = SimpleNamespace(active=0, peak=0, decodes=0, created=[], destroyed=[], calls=[],
                             used_after_free=0, error="", handle=4242)
     guard = threading.Lock()
 
@@ -621,11 +690,21 @@ def library(monkeypatch):
             state.active -= 1
         if state.error:
             return -1
+        state.calls.append(("decode", threading.get_ident(), kv is None, length, limit))
         ct.cast(out, ct.POINTER(ct.c_int))[0] = first
         return 1
 
+    def qasr_prefill(handle, embeddings, length, limit, kv, logits):
+        state.used_after_free += handle in state.destroyed
+        if state.error:
+            return -1
+        state.calls.append(("prefill", threading.get_ident(), embeddings is None, length, limit))
+        time.sleep(0.001)
+        return 7
+
     lib = SimpleNamespace(qasr_create=qasr_create, qasr_destroy=qasr_destroy,
-                          qasr_error=qasr_error, qasr_decode=qasr_decode)
+                          qasr_error=qasr_error, qasr_decode=qasr_decode,
+                          qasr_prefill=qasr_prefill)
     monkeypatch.setattr(qwen3_metal.ct, "CDLL", lambda path: lib)
     return state
 
@@ -693,6 +772,42 @@ def test_decode_and_close_are_serialized_across_threads(library):
     # and exactly one destroy.
     assert library.peak == 1 and library.used_after_free == 0
     assert library.destroyed == [4242]
+
+
+def test_generate_prefills_then_decodes_without_another_thread_between(library):
+    import mlx.core as mx
+
+    decoder = qwen3_metal.MetalDecoder("/snapshot", [EOS_TOKEN], "/lib.dylib", "/decoder.metal")
+    outputs = []
+
+    def work():
+        prompt = mx.zeros((1, 20, 2048), dtype=mx.bfloat16)
+        outputs.extend(decoder.generate(prompt, 9, 64) for _ in range(5))
+
+    threads = [threading.Thread(target=work) for _ in range(4)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(timeout=30)
+    # The held-back prompt token is the first decode step, never output.
+    assert outputs == [[]] * 20
+    assert len(library.calls) == 40
+    for prefill_call, decode_call in zip(library.calls[::2], library.calls[1::2]):
+        assert prefill_call[0] == "prefill" and prefill_call[2:] == (False, 20, 65)
+        assert decode_call[0] == "decode" and decode_call[2:] == (True, 0, 65)
+        assert prefill_call[1] == decode_call[1]
+
+    for shape, dtype in [((1, 20, 1024), mx.bfloat16), ((2, 20, 2048), mx.bfloat16),
+                         ((20, 2048), mx.bfloat16), ((1, 20, 2048), mx.float16)]:
+        with pytest.raises(ValueError, match="BF16 prompt embeddings"):
+            decoder.generate(mx.zeros(shape, dtype=dtype), 9, 64)
+    library.error = "Invalid predicted token ID"
+    with pytest.raises(RuntimeError, match="Invalid predicted token ID"):
+        decoder.generate(mx.zeros((1, 20, 2048), dtype=mx.bfloat16), 9, 64)
+    decoder.close()
+    with pytest.raises(RuntimeError, match="closed"):
+        decoder.generate(mx.zeros((1, 20, 2048), dtype=mx.bfloat16), 9, 64)
+    assert len(library.calls) == 40 and library.used_after_free == 0
 
 
 def test_decoder_rejects_foreign_kv_and_reports_native_errors(library):
@@ -772,6 +887,9 @@ def native(native_dir):
     lib.qasr_decode.argtypes = [ct.c_void_p, ct.c_void_p, ct.c_int, ct.c_int, ct.c_void_p,
                                 ct.c_int, ct.c_void_p, ct.c_int, ct.c_void_p]
     lib.qasr_decode.restype = ct.c_int
+    lib.qasr_prefill.argtypes = [ct.c_void_p, ct.c_void_p, ct.c_int, ct.c_int,
+                                 ct.c_void_p, ct.c_void_p]
+    lib.qasr_prefill.restype = ct.c_int
     return lib
 
 
@@ -785,6 +903,9 @@ def test_native_library_fails_closed_without_crashing(native, native_dir, tmp_pa
     out = np.zeros(4, dtype=np.int32)
     assert native.qasr_decode(None, kv.ctypes.data, 1, 0, eos.ctypes.data, 1,
                               out.ctypes.data, 4, None) == -1
+    assert native.qasr_error() == b"Missing decoder"
+    prompt = np.zeros((17, 2048), dtype=np.uint16)
+    assert native.qasr_prefill(None, prompt.ctypes.data, 17, 4, None, None) == -1
     assert native.qasr_error() == b"Missing decoder"
 
     assert native.qasr_create(None, None) is None
@@ -883,11 +1004,17 @@ def prefill(backend, audio, hotwords=()):
     import mlx.core as mx
 
     m = backend._model
-    backend.hotwords = list(hotwords)
-    mel, mask, _ = m._preprocess_audio(audio)
-    inputs, cache = backend._prompt(backend._encode(mel, mask), None)
+    inputs, cache = prompt_inputs(backend, audio, hotwords)
     hidden = m.model(inputs_embeds=inputs, cache=cache)[:, -1, :]
     return mx.argmax(m.model.embed_tokens.as_linear(hidden), axis=-1), cache
+
+
+def prompt_inputs(backend, audio, hotwords=()):
+    m = backend._model
+    backend._prefix = None
+    backend.hotwords = list(hotwords)
+    mel, mask, _ = m._preprocess_audio(audio)
+    return backend._prompt(backend._encode(mel, mask), None)
 
 
 def test_real_load_uses_metal_and_the_packed_tower(real):
@@ -922,6 +1049,93 @@ def test_real_logits_match_mlx_step_by_step(real, name):
         assert mx.max(mx.abs(actual - expected)).item() < 1e-2
         token = mx.argmax(expected, keepdims=True)
         assert mx.argmax(actual).item() == token.item()
+
+
+@pytest.mark.parametrize("name", ["clean-902.flac", "clean-49.flac", "hi-4.wav"])
+def test_real_native_prefill_matches_mlx_exactly(real, name):
+    """The KV, the logits after it and the logits after the held-back last
+    prompt token, against MLX in stock generate()'s order."""
+    import mlx.core as mx
+
+    m, decoder = real._model, real._metal_decoder
+    inputs, cache = prompt_inputs(real, clip(name))
+    hidden = m.model(inputs_embeds=inputs[:, :-1], cache=cache)[:, -1, :]
+    expected = m.model.embed_tokens.as_linear(hidden).reshape(-1)
+    token, kv, logits = decoder.prefill(inputs[:, :-1], 8, return_state=True)
+    assert token == mx.argmax(expected).item()
+    assert mx.array_equal(logits, expected).item()
+    assert mx.array_equal(kv, mx.stack([a for layer in cache for a in layer.state])).item()
+
+    ids, _ = real._prompt_ids(None)
+    last = ids[0, -1].item()
+    after = decoder.decode(None, last, 1, return_logits=True)
+    hidden = m.model(inputs_embeds=inputs[:, -1:], cache=cache)[:, -1, :]
+    expected = m.model.embed_tokens.as_linear(hidden).reshape(-1)
+    assert mx.array_equal(after, expected).item()
+
+
+def test_real_batches_stop_exactly_at_the_limit_and_at_eos(real, monkeypatch):
+    """The GPU runs 16 steps per command buffer; neither edge may show."""
+    decoder = real._metal_decoder
+    inputs, _ = prompt_inputs(real, clip("clean-49.flac"))
+    last = real._prompt_ids(None)[0][0, -1].item()
+    prompt = inputs[:, :-1]
+    whole = decoder.generate(prompt, last, 400)
+    assert 33 < len(whole) < 400  # ended on EOS, past two batches
+    for limit in (1, 14, 15, 16, 17, 31, 32, 33):
+        assert decoder.generate(prompt, last, limit) == whole[:limit]
+    # EOS in every position around a batch edge, including the first step.
+    for position in (0, 1, 14, 15, 16, 17):
+        stop = whole[position]
+        monkeypatch.setattr(decoder, "_eos", np.array([-1, stop], dtype=np.int32))
+        assert decoder.generate(prompt, last, 400) == whole[:whole.index(stop)]
+
+
+def test_real_native_decode_stops_on_a_sustained_cycle(real):
+    """A prompt full of "10x," makes the model copy it. Decoding must stop
+    after eight copies, not at the token limit, and recovery keeps two."""
+    m, decoder = real._model, real._metal_decoder
+    tokenizer = m._tokenizer
+    import mlx.core as mx
+
+    cycle = tokenizer.encode(" 10x,", add_special_tokens=False)
+    ids = tokenizer.encode("We need this", add_special_tokens=False) + list(cycle) * 60
+    prompt = m.model.embed_tokens(mx.array([ids[:-1]]))
+    tokens = decoder.generate(prompt, ids[-1], 800)
+    assert len(tokens) == max(24, 8 * len(cycle))
+    kept = tokens[:stt.loop_cut(tokens)]
+    assert tokenizer.decode(kept).count("10x") <= 3
+    # The first ID is the prompt's own and never counts towards a cycle.
+    whole = decoder.prefill(prompt, 801) and decoder.decode(None, ids[-1], 801)
+    assert whole == [ids[-1]] + tokens
+
+
+def test_real_prefill_refuses_bad_prompts_and_a_replaced_prefix(real):
+    import mlx.core as mx
+
+    decoder = real._metal_decoder
+    inputs, _ = prompt_inputs(real, clip("clean-902.flac"))
+    last = real._prompt_ids(None)[0][0, -1].item()
+    prompt = inputs[:, :-1]
+    good = decoder.generate(prompt, last, 8)
+    with pytest.raises(RuntimeError, match="17 to 32768"):
+        decoder.generate(prompt[:, :16], last, 8)
+    with pytest.raises(RuntimeError, match="No matching resident prefix"):
+        decoder.decode(None, last, 8)  # the refused prefill dropped the old one
+    with pytest.raises(RuntimeError, match="Invalid prefill arguments"):
+        decoder.prefill(prompt, 8193)
+    with pytest.raises(RuntimeError, match="Invalid predicted token ID"):
+        decoder.generate(mx.full(prompt.shape, float("nan"), dtype=mx.bfloat16), last, 8)
+    token, cache = prefill(real, clip("clean-902.flac"))
+    decoder.prefill(prompt, 8)
+    decoder.decode(cache, token.item(), 1)
+    with pytest.raises(RuntimeError, match="No matching resident prefix"):
+        decoder.decode(None, last, 8)  # an imported KV replaced it
+    # A budget past the kept scratch: freed on return, then allocated again.
+    assert decoder.generate(prompt, last, 4000)[:8] == good
+    with pytest.raises(RuntimeError, match="No matching resident prefix"):
+        decoder.decode(None, last, 8)
+    assert decoder.generate(prompt, last, 8) == good
 
 
 def test_real_decoder_limits_eos_and_leaves_the_cache_alone(real):
@@ -997,13 +1211,10 @@ def test_real_stock_generate_still_runs_on_the_packed_tower(real, name, language
     assert fast and normalize(stock) == normalize(fast)
 
 
-def test_real_decoder_and_prefix_are_exact_against_stock_on_the_stock_tower(
+def test_real_native_text_is_exact_against_stock_on_the_stock_tower(
         real, native_dir, monkeypatch):
     """VELORA_QWEN3_METAL=0 against the native decoder with the tower left as
-    loaded: every character equal without hotwords. With hotwords the prompt
-    prefix is prefilled apart from the audio, which can round a near-tied
-    token the other way (2 of 13 hotword decodes when this was measured), so
-    those compare as words."""
+    loaded: every character equal, with and without hotwords."""
     monkeypatch.setenv("VELORA_QWEN3_METAL", "0")
     stock = stt.Qwen3ASRBackend(real.model_id)
     stock.load()
@@ -1016,15 +1227,11 @@ def test_real_decoder_and_prefix_are_exact_against_stock_on_the_stock_tower(
         assert not stock._fast and metal._metal_decoder is not None
         for name, language, hotwords in REAL_CLIPS:
             texts = []
-            for backend in (stock, metal, metal):  # the second run reuses the prefix KV
+            for backend in (stock, metal, metal):
                 backend.language = language
                 backend.set_vocabulary(hotwords)
                 texts.append(backend._decode(clip(name), had_speech=True))
-            assert texts[0] and texts[1] == texts[2], name
-            if hotwords:
-                assert normalize(texts[0]) == normalize(texts[1]), name
-            else:
-                assert texts[0] == texts[1], name
+            assert texts[0] and texts[0] == texts[1] == texts[2], name
     finally:
         stock.close()
         metal.close()
@@ -1037,10 +1244,10 @@ def test_real_clip_past_64_seconds_decodes_whole_on_metal(real, monkeypatch):
     audio = np.concatenate((pieces * 8))[:90 * stt.SAMPLE_RATE]
     assert len(audio) == 90 * stt.SAMPLE_RATE
     limits = []
-    decode_native = real._metal_decoder.decode
-    monkeypatch.setattr(real._metal_decoder, "decode",
-                        lambda cache, first, limit: limits.append(limit)
-                        or decode_native(cache, first, limit))
+    generate_native = real._metal_decoder.generate
+    monkeypatch.setattr(real._metal_decoder, "generate",
+                        lambda prompt, last, limit: limits.append(limit)
+                        or generate_native(prompt, last, limit))
     real.language = "en"
     real.set_vocabulary([])
     metal = real._decode(audio, had_speech=True)
@@ -1072,9 +1279,11 @@ def test_real_short_clips_and_repeats_are_stable(real):
     assert normalize(real._decode(noisy, had_speech=True))
 
 
-def test_real_prefix_survives_other_lengths_and_shrinks_at_session_end(real):
+def test_real_prefix_survives_other_lengths_and_shrinks_at_session_end(real, monkeypatch):
+    """The MLX fallback keeps the hotword prefix; the native decoder does not."""
     import mlx.core as mx
 
+    monkeypatch.setattr(real, "_metal_decoder", None)
     terms = ["Edison", "Myrtilus"]
     short, long = clip("clean-902.flac"), clip("clean-49.flac")
     real.language = "auto"
