@@ -363,6 +363,8 @@ class RemoteCleanup:
             return done(text, True)
         except asyncio.CancelledError:
             raise
+        except TimeoutError:  # the client's own socket limit beat the deadline above
+            return done(user, False, "timeout")
         except Exception as exc:  # noqa: BLE001 — every failure means "clean locally"
             log.warning("%s cleanup failed: %s", backend, exc)
             return done(user, False, f"error:{type(exc).__name__}")
