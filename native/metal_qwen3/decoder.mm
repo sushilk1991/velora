@@ -28,6 +28,20 @@ string describe(NSError *e) {
     const char *text = e.localizedDescription.UTF8String;
     return text ? text : "Metal command failed";
 }
+// Keep the triggering IDs so the caller can recover this audio span. Require
+// eight complete cycles and at least 24 IDs, matching Python's loop_cut.
+bool repeating(const int *ids, int n) {
+    if (n < 24)
+        return false;
+    for (int width = 1; width <= 16 && width * 8 <= n; ++width) {
+        if (ids[n - 1] != ids[n - 1 - width])
+            continue;
+        int start = n - width * std::max(8, (24 + width - 1) / width);
+        if (start >= 0 && std::equal(ids + start, ids + n - width, ids + start + width))
+            return true;
+    }
+    return false;
+}
 struct Linear {
     Buffer weight, scales, biases;
 };
@@ -280,7 +294,7 @@ struct Decoder {
                 // there). Stop here so a bad ID never reaches the host or another step.
                 if (flags[n - 1] || token < 0 || token >= vocab)
                     throw std::runtime_error("Invalid predicted token ID");
-                if (n == limit || stop(token)) {
+                if (n == limit || stop(token) || (!scores && repeating(tokens, n))) {
                     [steps.next waitUntilCompleted];
                     if (steps.next.error)
                         throw std::runtime_error(describe(steps.next.error));

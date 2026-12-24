@@ -35,6 +35,8 @@ from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
+from .repetition import introduced_repetition
+
 
 log = logging.getLogger("velora.cleanup")
 
@@ -282,6 +284,8 @@ def check_divergence(raw: str, output: str, allowed_terms: list[str] | None = No
     out = output.strip()
     if not out:
         return "empty_output"
+    if introduced_repetition(raw, out):
+        return "repetition"
     raw_len = max(1, len(raw.strip()))
     ratio = len(out) / raw_len
     lost_script = _lost_native_script(raw, out)

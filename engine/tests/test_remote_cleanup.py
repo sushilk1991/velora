@@ -494,3 +494,33 @@ async def test_benchmark_command_times_a_backend_without_changing_settings(engin
     assert (reply["ok"], reply["error"], reply["text"], reply["ms"]) == (False, "timeout", "", 12000)
     assert eng.config.cleanup_backend == "local"
     client.close()
+
+
+@pytest.mark.parametrize("phrase", ["10x", "check again", "हाँ", "检查"])
+def test_cleanup_rejects_new_loops_even_in_rewrite_mode(phrase):
+    from velora_engine.cleanup import check_divergence
+    from velora_engine.formatting import rewrite_guard
+
+    # The model reused an allowed word in place of the second half of a
+    # long take. Both the vocabulary and the total length still looked fine.
+    source = f"We want {phrase}. " + LONG
+    loop = f"We want {phrase}, " + ", ".join([phrase] * 9) + "."
+    for guard in (check_divergence, rewrite_guard):
+        assert guard(source, loop) == "repetition"
+        assert guard(loop, loop) is None
+        for genuine in ("very very good", "10x 10x", "100, 100", "go now, go now"):
+            assert guard(genuine, genuine) is None
+
+
+async def test_ollama_loop_retries_from_the_whole_source(engine):
+    eng, _ = engine
+    eng.config.data.update(cleanup_backend="ollama", cleanup_ollama_model="local-test")
+    prefix = "We want a 10x speedup and we should test the change with actual recordings. "
+    source = prefix + "Please preserve the rest of this take including the final instruction."
+    bad = prefix + ", ".join(["10x"] * 15) + "."
+    stub_remote(eng, RemoteResult(bad, True, 420))
+    eng.cleanup = LocalCleanup()
+    text, _, _, applied, reason = await eng._apply_formatting(source, None, None, "Agent")
+    assert reason != "ollama" and applied
+    assert eng.cleanup.calls == [source]
+    assert text.count("10x") == 1 and text.endswith("final instruction.")

@@ -36,6 +36,7 @@ from typing import Any, Protocol
 import numpy as np
 
 from . import qwen3_metal
+from .repetition import loop_cut
 from .media import quietest_cut
 from .preview_agreement import PreviewState, StreamingLocalAgreement, TimedLocalAgreement
 from .vad import NeuralSilenceTracker, VadFactory
@@ -2106,13 +2107,21 @@ def _speech_bounds(audio: np.ndarray, threshold: float) -> tuple[int, int] | Non
 
 
 # The fast path prefills a whole prompt in one step and copies its KV to the
-# native decoder. Past this length a clip takes mlx-audio's generate(), which
+# native decoder. Past this length a clip takes mlx-audio's token stream, which
 # prefills in 2048-token steps and splits at 20 minutes. Live windows, file
 # pieces and meeting chunks all stay under it.
 _QWEN_FAST_MAX_AUDIO_S = 150.0
 # Token budget of one decode: 32 a second of audio, at least 64, at most this.
 # It is also the most the native decoder accepts in one call (decoder.h).
 _QWEN_MAX_TOKENS = 8192
+
+
+class _QwenLoop(Exception):
+    """Never put transcript content in an exception message or engine.log."""
+
+    def __init__(self, prefix: str):
+        super().__init__("Qwen3-ASR repeated token cycle")
+        self.prefix = prefix
 
 
 class _MetalDecodeFailed(Exception):
@@ -2130,7 +2139,7 @@ class Qwen3ASRBackend(WhisperBackend):
     decodes, and greedy decoding on the native Metal decoder. Each part falls
     back alone: the stock tower when the layers cannot be packed, a pipelined
     MLX loop when the native decoder is missing, rejects the model or fails.
-    With the flag off, decoding is mlx-audio's generate() as before.
+    With the flag off, consume mlx-audio's stock token stream directly.
     """
 
     preview_interval_s = _QWEN_ASR_PREVIEW_INTERVAL_S
@@ -2231,18 +2240,72 @@ class Qwen3ASRBackend(WhisperBackend):
         if language is None:
             language = next((name for name in QWEN_ASR_LANGUAGES.values()
                              if name.lower() == hint), None)
-        seconds = len(audio) / SAMPLE_RATE
+        if len(audio) <= 1200 * SAMPLE_RATE:
+            return self._decode_window(audio, language)
+
+        # Preserve mlx-audio's long-file seams and per-window budgets.
+        from mlx_audio.stt.models.qwen3_asr.qwen3_asr import _join_chunk_texts, split_audio_into_chunks
+
+        parts = [self._decode_window(x, language) for x, _ in split_audio_into_chunks(audio, SAMPLE_RATE)]
+        return _join_chunk_texts(parts, [language] * len(parts))
+
+    def _decode_window(self, audio: np.ndarray, language: str | None) -> str:
+        try:
+            return self._decode_once(audio, language)
+        except _QwenLoop as loop:
+            prefix = loop.prefix
+
+        # A hard boundary can strand the decoder mid-speech. Retry each
+        # half once with a fresh prompt, preserving speech after the loop.
+        if len(audio) < 4 * SAMPLE_RATE:
+            return prefix
+        cut = quietest_cut(len(audio) // 2 + SAMPLE_RATE, lambda a, b: audio[a:b],
+                           2.0, SAMPLE_RATE)
+        parts = []
+        recovered = False
+        for piece in (audio[:cut], audio[cut:]):
+            try:
+                part = self._decode_once(piece, language)
+                recovered |= bool(part)
+            except _QwenLoop as loop:
+                part = loop.prefix
+            parts.append(part)
+        if not recovered:
+            return prefix
+        from mlx_audio.stt.models.qwen3_asr.qwen3_asr import _join_chunk_texts
+
+        return _join_chunk_texts(parts, [language, language])
+
+    def _decode_once(self, audio: np.ndarray, language: str | None) -> str:
+        limit = min(_QWEN_MAX_TOKENS, max(64, len(audio) // 500))
         audio = qwen3_metal.pad_to_minimum(audio)
-        # One budget for every path: a lower cap on the fast path would cut
-        # off the transcript of a clip longer than 64 s.
-        max_tokens = min(_QWEN_MAX_TOKENS, max(64, int(seconds * 32)))
-        if not self._fast or seconds > _QWEN_FAST_MAX_AUDIO_S:
-            result = self._model.generate(
-                audio, language=language, hotwords=list(self.hotwords),
-                max_tokens=max_tokens,
-            )
-            return (result.text or "").strip()
-        return self._fast_decode(audio, language, max_tokens)
+        if self._fast and len(audio) <= _QWEN_FAST_MAX_AUDIO_S * SAMPLE_RATE:
+            return self._fast_decode(audio, language, limit)
+
+        # generate() consumes the entire budget before returning any text.
+        # Its stock iterator handles the prompt, greedy sampling and EOS.
+        from mlx_audio.stt.utils import merge_hotwords
+
+        tokens = []
+        for token, _ in self._model.stream_generate(
+            audio, language=language, max_tokens=limit,
+            system_prompt=merge_hotwords(None, self.hotwords),
+        ):
+            tokens.append(int(token))
+            if loop_cut(tokens) is not None:
+                break
+        return self._decode_text(tokens, language)
+
+    def _decode_text(self, tokens: list[int], language: str | None) -> str:
+        cut = loop_cut(tokens)
+        if cut is not None:
+            tokens = tokens[:cut]
+        text = self._model._tokenizer.decode(tokens, skip_special_tokens=True)
+        if language is None:
+            _, text = self._model.extract_language(text)
+        if cut is not None:
+            raise _QwenLoop(text.rstrip(" ,，、�").strip())
+        return text.strip()
 
     def _fast_decode(self, audio: np.ndarray, language: str | None, limit: int) -> str:
         try:
@@ -2288,10 +2351,7 @@ class Qwen3ASRBackend(WhisperBackend):
                 tokens = decoder.decode(cache, first, limit)
             except Exception as exc:  # noqa: BLE001 — any native failure falls back
                 raise _MetalDecodeFailed() from exc
-        text = m._tokenizer.decode(tokens, skip_special_tokens=True)
-        if language is None:
-            _, text = m.extract_language(text)
-        return text.strip()
+        return self._decode_text(tokens, language)
 
     def _prompt(self, features: Any, language: str | None) -> tuple[Any, list[Any]]:
         """Embeddings still to prefill, and the KV cache to prefill them into."""

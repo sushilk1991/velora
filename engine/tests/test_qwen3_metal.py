@@ -438,13 +438,13 @@ def test_long_clips_keep_the_full_token_budget_on_the_fast_path(monkeypatch, sec
     monkeypatch.setattr(backend, "_infer",
                         lambda audio, language, limit: limits.append(limit) or "text")
     stock = []
-    monkeypatch.setattr(backend._model, "generate",
+    monkeypatch.setattr(backend._model, "stream_generate",
                         lambda audio, **kwargs: stock.append(kwargs["max_tokens"])
-                        or SimpleNamespace(text="text"))
+                        or [(7, None)])
     audio = voice(seconds)
     assert decode(backend, audio) == "text"
     backend._fast = False
-    assert decode(backend, audio) == "text"
+    assert decode(backend, audio) == "7"
     assert limits == stock == [expected]
 
 
@@ -454,18 +454,18 @@ def test_decoder_accepts_the_whole_token_budget(library):
     decoder.close()
 
 
-def test_clips_past_the_fast_path_bound_take_stock_generate(monkeypatch):
+def test_clips_past_the_fast_path_bound_take_stock_stream(monkeypatch):
     backend = tiny_backend(monkeypatch)
     calls = []
 
     def generate(audio, **kwargs):
         calls.append((len(audio), kwargs["max_tokens"]))
-        return SimpleNamespace(text=" long clip ")
+        return [(7, None), (8, None)]
 
-    monkeypatch.setattr(backend._model, "generate", generate)
+    monkeypatch.setattr(backend._model, "stream_generate", generate)
     monkeypatch.setattr(backend, "_infer", lambda *_: "fast")
     assert decode(backend, voice(150.0)) == "fast"
-    assert decode(backend, voice(151.0)) == "long clip"
+    assert decode(backend, voice(151.0)) == "7 8"
     assert calls == [(151 * stt.SAMPLE_RATE, 151 * 32)]
 
 
@@ -540,20 +540,20 @@ def load_tiny(monkeypatch, tmp_path, config=None):
     return backend, loads, root
 
 
-def test_load_with_the_flag_off_is_stock_generate_on_the_stock_tower(monkeypatch, tmp_path):
+def test_load_with_the_flag_off_is_stock_stream_on_the_stock_tower(monkeypatch, tmp_path):
     monkeypatch.setenv("VELORA_QWEN3_METAL", "0")
     backend, loads, _ = load_tiny(monkeypatch, tmp_path, SUPPORTED)
     assert backend._loaded and not backend._fast
     assert backend._metal_decoder is None and backend._encode is None
     assert not isinstance(backend._model.audio_tower.layers[0].self_attn,
                           qwen3_metal._PackedAttention)
-    generate = backend._model.generate
+    generate = backend._model.stream_generate
     calls = []
-    monkeypatch.setattr(backend._model, "generate",
+    monkeypatch.setattr(backend._model, "stream_generate",
                         lambda *args, **kwargs: calls.append(kwargs) or generate(*args, **kwargs))
     backend.set_vocabulary(["Velora"])
     assert decode(backend, voice(2.0)).split()
-    assert calls[0]["hotwords"] == ["Velora"] and calls[0]["max_tokens"] == 64
+    assert calls[0]["system_prompt"] == "Velora" and calls[0]["max_tokens"] == 64
     assert backend._prefix is None and len(loads) == 1
 
 

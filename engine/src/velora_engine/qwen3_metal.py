@@ -22,6 +22,8 @@ from weakref import finalize
 
 import numpy as np
 
+from .repetition import loop_cut
+
 ENV_FLAG = "VELORA_QWEN3_METAL"
 LIBRARY_NAME = "libmetal_qwen3.dylib"
 SHADER_NAME = "decoder.metal"
@@ -48,7 +50,7 @@ _ARCHITECTURE = (
 
 
 def enabled() -> bool:
-    """False only for VELORA_QWEN3_METAL=0: stock tower and stock generate()."""
+    """False only for VELORA_QWEN3_METAL=0: stock tower and mlx-audio token stream."""
     return os.environ.get(ENV_FLAG, "1").strip() != "0"
 
 
@@ -284,5 +286,7 @@ def mlx_tokens(model: Any, token: Any, cache: list[Any], limit: int,
         if value in eos:
             break
         tokens.append(value)
+        if loop_cut(tokens) is not None:
+            break
         token = following
     return tokens

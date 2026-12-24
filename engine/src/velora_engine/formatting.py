@@ -10,6 +10,7 @@ from typing import Any
 
 from .config import Config, Mode, normalize_site_slug
 from .prompts import CORE_SYSTEM_PREFIX, CompiledPrompt, compile_prompt
+from .repetition import introduced_repetition
 from .snippets import expansion as snippet_expansion
 
 # --- app category mapping (known bundle ids) -------------------------------
@@ -692,6 +693,8 @@ def rewrite_guard(source: str, output: str) -> str | None:
     out = output.strip()
     if not out:
         return "empty_output"
+    if introduced_repetition(source, out):
+        return "repetition"
     size = max(1, len(source.strip()))
     ratio = len(out) / size
     # A few words may double when made formal; forty characters of slack

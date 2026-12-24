@@ -20,6 +20,8 @@ void qasr_destroy(void *decoder);
 // Pass the token selected at prefill. Reserve limit int32s in tokens.
 // Returns the token count (including first, excluding EOS)
 // or -1 on error. Optional logits receive 151936 BF16s from the last step.
+// Normal generation also stops on a short exact cycle (>=8 copies, >=24 IDs).
+// The triggering IDs are included for recovery. Logit probes are unchanged.
 // A step whose logits are not finite, or whose token is outside the
 // vocabulary, fails with "Invalid predicted token ID" instead of continuing.
 // Every queued GPU command has finished when this returns, on success or
