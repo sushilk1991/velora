@@ -247,6 +247,27 @@ def test_bad_left_retry_does_not_discard_the_right_half(backend):
     assert stt.transcribe_clip(backend, speech(12)) == "Start 10x, 10x and finish."
 
 
+LOOP = " 10x," * 100
+
+
+@pytest.mark.parametrize("left,right,expected", [
+    # Both halves loop, but the second one first says something new.
+    ("Start" + LOOP, "Send the invoice" + LOOP,
+     "Start 10x, 10x Send the invoice 10x, 10x"),
+    # The first half comes back empty: keep what the whole window had.
+    ("", "by Friday.", "Start 10x, 10x by Friday."),
+    ("", "", "Start 10x, 10x"),
+    ("", "Send it" + LOOP, "Start 10x, 10x Send it 10x, 10x"),
+    # A sentence said in both halves, with no loop, was said twice.
+    ("Start again.", "Start again.", "Start again. Start again."),
+    ("Start and", "", "Start and"),
+])
+def test_retry_never_drops_words_either_half_heard(backend, left, right, expected):
+    backend._model.stream_generate.side_effect = [
+        _tokens("Start" + LOOP), _tokens(left), _tokens(right)]
+    assert stt.transcribe_clip(backend, speech(12)) == expected
+
+
 def test_pipelined_mlx_stops_on_an_exact_cycle():
     import mlx.core as mx
     from velora_engine.qwen3_metal import mlx_tokens

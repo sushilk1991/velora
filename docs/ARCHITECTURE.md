@@ -676,21 +676,26 @@ silently allocate full-precision weights. A saved choice the picker no longer
 offers (`models.REMOVED_STT_MODELS`) moves to the recommendation on config
 load, so the startup download job fetches it like a first run.
 
-**Qwen3-ASR decode.** The 1.7B 4-bit model prefills its prompt and generates
-its tokens on a native Metal decoder (`native/metal_qwen3`, loaded by
-`qwen3_metal.py` from the app's `Resources/native`). MLX encodes the audio, on
-an FP16 tower converted in place at load, and embeds the prompt; the native
-decoder holds its own copy of the decoder weights (about 0.95 GB more process
-memory than MLX decoding, measured). The prompt's last token is decoded as the
-first step, not prefilled with the rest: stock `generate()` runs it alone too,
-and one pass over all of them can round a near-tied token the other way. The
-GPU advances up to 16 tokens per command buffer without waiting for the host.
+**Qwen3-ASR decode.** The 1.7B 4-bit model generates its tokens on a native
+Metal decoder (`native/metal_qwen3`, loaded by `qwen3_metal.py` from the app's
+`Resources/native`), up to 16 per GPU command buffer without waiting for the
+host. MLX encodes the audio, on an FP16 tower converted in place at load. The
+native decoder holds its own copy of the decoder weights (about 0.95 GB more
+process memory than MLX decoding, measured).
+
+The prompt is prefilled natively on an M4, where that is 2 to 5 times faster
+than MLX, and by MLX on every other GPU: an M5 Pro runs MLX's matrices on its
+neural accelerators in half the native time, and M1 to M3 are unmeasured
+(`native_prefill_is_faster`). Native prefill holds back the prompt's last token
+and decodes it as the first step; stock `generate()` runs it alone too, and one
+pass over all of them can round a near-tied token the other way. The MLX
+prefill hands its KV to the native decoder and keeps the hotword part of the
+prompt between decodes, cut back to the prefix when a session ends.
+
 The other Qwen3-ASR models, a bundle without the library, and a native failure
-at run time all prefill and decode on MLX, which keeps the hotword part of the
-prompt as KV between decodes and cuts it back to the prefix when a session
-ends; a failure moves that backend to MLX until it is reloaded. Clips longer
-than 150 s take mlx-audio's token stream. `VELORA_QWEN3_METAL=0` restores stock
-decoding for A/B runs.
+at run time all prefill and decode on MLX; a failure moves that backend to MLX
+until it is reloaded. Clips longer than 150 s take mlx-audio's token stream.
+`VELORA_QWEN3_METAL=0` restores stock decoding for A/B runs.
 
 Every path stops on a sustained token cycle: a period of 1 to 16 tokens, at
 least eight copies and 24 tokens (`repetition.py`, and `repeating` in

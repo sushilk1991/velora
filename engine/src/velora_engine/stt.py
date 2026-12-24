@@ -2124,7 +2124,7 @@ class _QwenLoop(Exception):
 
 
 class _MetalDecodeFailed(Exception):
-    """The native decoder raised. MLX had encoded and embedded its prompt."""
+    """The native decoder raised. The MLX work before it had succeeded."""
 
 
 class Qwen3ASRBackend(WhisperBackend):
@@ -2134,10 +2134,11 @@ class Qwen3ASRBackend(WhisperBackend):
     text heuristics are deliberately bypassed for this model.
 
     load() turns on the fast path unless VELORA_QWEN3_METAL=0: an FP16 audio
-    tower with packed attention, then prefill and greedy decoding on the native
-    Metal decoder. Each part falls back alone: the stock tower when the layers
-    cannot be packed, a pipelined MLX loop that keeps the hotword prompt prefix
-    as KV when the native decoder is missing, rejects the model or fails.
+    tower with packed attention, prefill on the native Metal decoder or on MLX
+    (whichever is faster on this GPU; MLX keeps the hotword prompt prefix as KV
+    between decodes), and greedy decoding on the native decoder. Each part falls
+    back alone: the stock tower when the layers cannot be packed, a pipelined
+    MLX loop when the native decoder is missing, rejects the model or fails.
     With the flag off, consume mlx-audio's stock token stream directly.
     """
 
@@ -2208,7 +2209,8 @@ class Qwen3ASRBackend(WhisperBackend):
             log.warning("Qwen3-ASR decodes on MLX: the native Metal decoder did not start (%s)",
                         exc)
             return None
-        log.info("Qwen3-ASR decodes on the native Metal decoder (%s)", assets[0])
+        log.info("Qwen3-ASR decodes on the native Metal decoder (%s), prefilling on %s", assets[0],
+                 "Metal" if qwen3_metal.native_prefill_is_faster() else "MLX")
         return decoder
 
     def set_vocabulary(self, terms: list[str]) -> None:
@@ -2260,20 +2262,23 @@ class Qwen3ASRBackend(WhisperBackend):
             return prefix
         cut = quietest_cut(len(audio) // 2 + SAMPLE_RATE, lambda a, b: audio[a:b],
                            2.0, SAMPLE_RATE)
-        parts = []
-        recovered = False
+        parts, looped = [], False
         for piece in (audio[:cut], audio[cut:]):
             try:
-                part = self._decode_once(piece, language)
-                recovered |= bool(part)
+                parts.append(self._decode_once(piece, language))
+                looped = False
             except _QwenLoop as loop:
-                part = loop.prefix
-            parts.append(part)
-        if not recovered:
-            return prefix
+                parts.append(loop.prefix)
+                looped = True
+        left, right = parts
+        # The window opens with speech (_speech_only_audio), so an empty first
+        # half lost words that the whole window had.
+        left = left or prefix
+        if looped and right == left:  # both halves stuck in the same loop
+            return left
         from mlx_audio.stt.models.qwen3_asr.qwen3_asr import _join_chunk_texts
 
-        return _join_chunk_texts(parts, [language, language])
+        return _join_chunk_texts([left, right], [language, language])
 
     def _decode_once(self, audio: np.ndarray, language: str | None) -> str:
         limit = min(_QWEN_MAX_TOKENS, max(64, len(audio) // 500))
@@ -2332,7 +2337,7 @@ class Qwen3ASRBackend(WhisperBackend):
         mel, mask, _ = m._preprocess_audio(audio)
         features = self._encode(mel, mask)
         decoder = self._metal_decoder
-        if decoder is not None:
+        if decoder is not None and qwen3_metal.native_prefill_is_faster():
             ids, split = self._prompt_ids(language)
             embed = m.model.embed_tokens
             head = embed(ids[:, :split])
@@ -2356,8 +2361,15 @@ class Qwen3ASRBackend(WhisperBackend):
         hidden = m.model(inputs_embeds=inputs, cache=cache)[:, -1, :]
         project = m.lm_head if m.lm_head is not None else m.model.embed_tokens.as_linear
         token = mx.argmax(project(hidden), axis=-1)
-        return self._decode_text(
-            qwen3_metal.mlx_tokens(m, token, cache, limit, self._eos), language)
+        if decoder is None:
+            tokens = qwen3_metal.mlx_tokens(m, token, cache, limit, self._eos)
+        else:
+            first = token.item()
+            try:
+                tokens = decoder.decode(cache, first, limit)
+            except Exception as exc:  # noqa: BLE001 — any native failure falls back
+                raise _MetalDecodeFailed() from exc
+        return self._decode_text(tokens, language)
 
     def _prompt_ids(self, language: str | None) -> tuple[Any, int]:
         """Prompt token IDs with one audio placeholder, and its position."""

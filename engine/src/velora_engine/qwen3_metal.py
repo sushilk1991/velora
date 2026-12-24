@@ -1,9 +1,10 @@
 """Native Metal prefill and decode, and a packed FP16 audio tower, for Qwen3-ASR.
 
 MLX still loads the model, encodes the audio and embeds the prompt.
-native/metal_qwen3 (see decoder.h) then prefills that prompt and generates
-every token on Metal. The native decoder accepts only the 1.7B affine 4-bit
-group-64 checkpoint; every other model prefills and decodes on MLX.
+native/metal_qwen3 (see decoder.h) then prefills that prompt, on the GPUs
+where it beats MLX at that, and generates every token on Metal. The native
+decoder accepts only the 1.7B affine 4-bit group-64 checkpoint; every other
+model prefills and decodes on MLX.
 
 MLX is imported inside the functions that need it, so importing this module
 (and stt.py) loads no model code.
@@ -12,8 +13,10 @@ MLX is imported inside the functions that need it, so importing this module
 from __future__ import annotations
 
 import ctypes as ct
+import functools
 import json
 import os
+import re
 import threading
 from collections.abc import Callable, Iterable
 from pathlib import Path
@@ -32,6 +35,10 @@ MAX_HOTWORD_CHARS = 100
 # Mel extraction and the conv frontend need a full second of samples.
 MIN_SAMPLES = 16_000
 _VOCAB = 151_936
+# GPU generations where native prefill measured faster than MLX: M4 (g16), 2 to
+# 5 times. On an M5 Pro (g17) MLX uses the neural accelerators and is twice as
+# fast as native; M1 to M3 are unmeasured. Both keep the MLX prefill.
+_NATIVE_PREFILL_GPUS = frozenset({"16"})
 _QUANTIZATION = {"bits": 4, "group_size": 64, "mode": "affine"}
 # (section, key, value) the native kernels are written for.
 _ARCHITECTURE = (
@@ -52,6 +59,14 @@ _ARCHITECTURE = (
 def enabled() -> bool:
     """False only for VELORA_QWEN3_METAL=0: stock tower and mlx-audio token stream."""
     return os.environ.get(ENV_FLAG, "1").strip() != "0"
+
+
+@functools.cache
+def native_prefill_is_faster() -> bool:
+    import mlx.core as mx
+
+    gpu = re.match(r"applegpu_g(\d+)", str(mx.device_info().get("architecture", "")))
+    return gpu is not None and gpu[1] in _NATIVE_PREFILL_GPUS
 
 
 def sanitize_hotwords(terms: Iterable[Any]) -> list[str]:

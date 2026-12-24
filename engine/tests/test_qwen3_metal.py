@@ -15,6 +15,7 @@ import gc
 import json
 import os
 import platform
+import re
 import shutil
 import subprocess
 import threading
@@ -484,6 +485,8 @@ class FailingDecoder:
         self.calls += 1
         raise self.error
 
+    decode = generate
+
     def close(self):
         self.closed += 1
 
@@ -493,7 +496,10 @@ class FailingDecoder:
     ValueError("Expected BF16 prompt embeddings [1, length, 2048]"),
     RuntimeError("Metal decoder is closed"),
 ])
-def test_metal_failure_at_run_time_falls_back_to_mlx_for_good(monkeypatch, caplog, error):
+@pytest.mark.parametrize("native_prefill", [True, False])
+def test_metal_failure_at_run_time_falls_back_to_mlx_for_good(
+        monkeypatch, caplog, error, native_prefill):
+    monkeypatch.setattr(qwen3_metal, "native_prefill_is_faster", lambda: native_prefill)
     expected_backend = tiny_backend(monkeypatch)
     decoder = FailingDecoder(error)
     backend = tiny_backend(monkeypatch, decoder=decoder)
@@ -522,6 +528,34 @@ class ScriptedDecoder(FailingDecoder):
         self.prompts.append((prompt, last, limit))
         return self.outputs.pop(0)
 
+    def decode(self, cache, first, limit):
+        self.prompts.append((cache[0].keys[0, 0, :cache[0].offset], first, limit))
+        return self.outputs.pop(0)
+
+
+@pytest.mark.parametrize("architecture,native", [
+    ("applegpu_g16s", True), ("applegpu_g16g", True), ("applegpu_g17s", False),
+    ("applegpu_g13g", False), ("applegpu_g15d", False), ("", False), (None, False)])
+def test_native_prefill_runs_only_where_it_measured_faster(monkeypatch, architecture, native):
+    import mlx.core as mx
+
+    info = {} if architecture is None else {"architecture": architecture}
+    monkeypatch.setattr(mx, "device_info", lambda: info)
+    assert qwen3_metal.native_prefill_is_faster.__wrapped__() is native
+
+
+def test_mlx_prefill_hands_its_kv_to_the_native_decoder(monkeypatch):
+    monkeypatch.setattr(qwen3_metal, "native_prefill_is_faster", lambda: False)
+    decoder = ScriptedDecoder([11, 12], [13])
+    backend = tiny_backend(monkeypatch, decoder=decoder)
+    backend.set_vocabulary(["Velora"])
+    assert decode(backend, voice(2.0)) == "11 12" and decode(backend, voice(1.0)) == "13"
+    assert backend._prefix is not None and len(decoder.prompts) == 2
+    # The first token is the one MLX selects after the whole prompt.
+    decoder, backend._metal_decoder = backend._metal_decoder, None
+    expected = decode(backend, voice(2.0)).split()
+    assert decoder.prompts[0][1] == int(expected[0]) and decoder.prompts[0][2] == 64
+
 
 @pytest.mark.parametrize("language,suffix", [("auto", [3]), ("en", [3, 7])])
 @pytest.mark.parametrize("hotwords", [[], ["Velora", "Hemesh"]])
@@ -529,6 +563,7 @@ def test_native_prompt_is_the_mlx_prompt_with_its_last_token_held_back(
         monkeypatch, language, suffix, hotwords):
     import mlx.core as mx
 
+    monkeypatch.setattr(qwen3_metal, "native_prefill_is_faster", lambda: True)
     decoder = ScriptedDecoder([11, 12])
     backend = tiny_backend(monkeypatch, decoder=decoder)
     backend.language = language
@@ -552,9 +587,11 @@ def test_native_prompt_is_the_mlx_prompt_with_its_last_token_held_back(
     assert mx.array_equal(prompt, whole[:, :-1]).item()
 
 
-def test_native_loop_is_split_once_and_keeps_the_ending(monkeypatch):
+@pytest.mark.parametrize("native_prefill", [True, False])
+def test_native_loop_is_split_once_and_keeps_the_ending(monkeypatch, native_prefill):
     """The "10x, 10x, ..." failure on the native path: the decoder returns the
     IDs up to the cycle it stopped on, and each half is decoded afresh."""
+    monkeypatch.setattr(qwen3_metal, "native_prefill_is_faster", lambda: native_prefill)
     cycle = [20, 21, 22]
     start, ending = [5, 6], [30, 31]
     decoder = ScriptedDecoder(start + cycle * 8, start + cycle * 2, ending)
@@ -564,7 +601,7 @@ def test_native_loop_is_split_once_and_keeps_the_ending(monkeypatch):
     assert decode(backend, audio) == "5 6 20 21 22 20 21 22 30 31"
     assert len(decoder.prompts) == 3 and decoder.closed == 0
     assert backend._metal_decoder is decoder  # a loop is not a native failure
-    whole, left, right = (prompt.shape[1] for prompt, *_ in decoder.prompts)
+    whole, left, right = (prompt.shape[-2] for prompt, *_ in decoder.prompts)
     assert left < whole and right < whole
 
     # Still looping after the split: two copies, and no third attempt.
@@ -978,6 +1015,22 @@ def clip(name):
     return audio
 
 
+@pytest.fixture(params=["native prefill", "MLX prefill"])
+def either_prefill(request, monkeypatch):
+    """Both prefill paths on any GPU, whichever this one would use."""
+    native = request.param == "native prefill"
+    monkeypatch.setattr(qwen3_metal, "native_prefill_is_faster", lambda: native)
+    return native
+
+
+def same_kernels():
+    """MLX rounds prompt matrices differently on the M5's neural accelerators."""
+    import mlx.core as mx
+
+    generation = re.match(r"applegpu_g(\d+)", mx.device_info()["architecture"])
+    return int(generation[1]) < 17
+
+
 @pytest.fixture(scope="module")
 def real(native_dir):
     path = os.environ.get("VELORA_QWEN3_ASR_SNAPSHOT")
@@ -1028,14 +1081,20 @@ def test_real_load_uses_metal_and_the_packed_tower(real):
 
 
 @pytest.mark.parametrize("name,language,hotwords", REAL_CLIPS)
-def test_real_metal_tokens_match_the_mlx_loop(real, name, language, hotwords):
+def test_real_metal_tokens_match_the_mlx_loop(real, either_prefill, name, language, hotwords):
     metal = transcribe(real, name, language, hotwords)
     decoder, real._metal_decoder = real._metal_decoder, None
     try:
-        assert transcribe(real, name, language, hotwords) == metal
+        mlx = transcribe(real, name, language, hotwords)
     finally:
         real._metal_decoder = decoder
     assert metal
+    if either_prefill and (hotwords or not same_kernels()):
+        # MLX prefills the hotwords apart from the audio, which can round a
+        # near-tied token the other way.
+        assert normalize(metal) == normalize(mlx)
+    else:
+        assert metal == mlx
 
 
 @pytest.mark.parametrize("name", ["clean-902.flac", "hi-4.wav"])
@@ -1057,6 +1116,8 @@ def test_real_native_prefill_matches_mlx_exactly(real, name):
     prompt token, against MLX in stock generate()'s order."""
     import mlx.core as mx
 
+    if not same_kernels():
+        pytest.skip("MLX rounds differently on this GPU")
     m, decoder = real._model, real._metal_decoder
     inputs, cache = prompt_inputs(real, clip(name))
     hidden = m.model(inputs_embeds=inputs[:, :-1], cache=cache)[:, -1, :]
@@ -1182,7 +1243,7 @@ def test_real_decoder_refuses_bad_arguments_and_non_finite_logits(real):
     assert decoder.decode(cache, first, 8) == good
 
 
-def test_real_runtime_failure_falls_back_and_keeps_transcribing(real):
+def test_real_runtime_failure_falls_back_and_keeps_transcribing(real, either_prefill):
     name, language, hotwords = REAL_CLIPS[2]
     expected = transcribe(real, name, language, hotwords)
     hindi = transcribe(real, "hi-4.wav", "hi", [])
@@ -1212,9 +1273,11 @@ def test_real_stock_generate_still_runs_on_the_packed_tower(real, name, language
 
 
 def test_real_native_text_is_exact_against_stock_on_the_stock_tower(
-        real, native_dir, monkeypatch):
+        real, native_dir, monkeypatch, either_prefill):
     """VELORA_QWEN3_METAL=0 against the native decoder with the tower left as
-    loaded: every character equal, with and without hotwords."""
+    loaded: every character equal. The MLX prefill runs the hotwords apart from
+    the audio, which can round a near-tied token the other way (2 of 13 hotword
+    decodes when this was measured), so those compare as words."""
     monkeypatch.setenv("VELORA_QWEN3_METAL", "0")
     stock = stt.Qwen3ASRBackend(real.model_id)
     stock.load()
@@ -1231,7 +1294,10 @@ def test_real_native_text_is_exact_against_stock_on_the_stock_tower(
                 backend.language = language
                 backend.set_vocabulary(hotwords)
                 texts.append(backend._decode(clip(name), had_speech=True))
-            assert texts[0] and texts[0] == texts[1] == texts[2], name
+            assert texts[0] and texts[1] == texts[2], name
+            exact = same_kernels() if either_prefill else not hotwords
+            compare = str if exact else normalize
+            assert compare(texts[0]) == compare(texts[1]), name
     finally:
         stock.close()
         metal.close()
@@ -1243,6 +1309,7 @@ def test_real_clip_past_64_seconds_decodes_whole_on_metal(real, monkeypatch):
     pieces = [clip(name) for name in names]
     audio = np.concatenate((pieces * 8))[:90 * stt.SAMPLE_RATE]
     assert len(audio) == 90 * stt.SAMPLE_RATE
+    monkeypatch.setattr(qwen3_metal, "native_prefill_is_faster", lambda: True)
     limits = []
     generate_native = real._metal_decoder.generate
     monkeypatch.setattr(real._metal_decoder, "generate",
