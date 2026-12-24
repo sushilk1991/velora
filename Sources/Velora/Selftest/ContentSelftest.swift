@@ -746,6 +746,7 @@ extension Selftest {
                     }
                 }
             }
+            .padding(.top, WindowShellMetrics.trafficLightClearance)  // below the title band, as a pane's list is
             .modifier(DictionaryDeleteConfirmation(row: $probe.pending) { row in
                 probe.rows.removeAll { $0.id == row.id }
             })
@@ -865,17 +866,21 @@ extension Selftest {
 
     /// Scrolls the document so `y` points down from its top sit above the
     /// view, as a trackpad would, without touching focus or selection, then
-    /// waits for `built`: the rows the scroll brings in.
+    /// waits for `built`: the rows the scroll brings in. macOS 26 estimates
+    /// the height of rows it hasn't built, so a long jump can land short;
+    /// it scrolls on, against the height known by then.
     private static func dictionaryListScroll(
         _ scroller: NSScrollView, _ probe: DictionaryListProbe, to y: CGFloat, until built: () -> Bool
     ) {
         guard let document = scroller.documentView else { return }
         let clip = scroller.contentView
-        let bottom = document.frame.height - clip.bounds.height
-        let target = min(max(y, 0), bottom)
-        clip.scroll(to: NSPoint(x: 0, y: document.isFlipped ? target : bottom - target))
-        scroller.reflectScrolledClipView(clip)
-        dictionaryListSettle(probe, until: built)
+        for _ in 1...4 {
+            let bottom = document.frame.height - clip.bounds.height
+            let target = min(max(y, 0), bottom)
+            clip.scroll(to: NSPoint(x: 0, y: document.isFlipped ? target : bottom - target))
+            scroller.reflectScrolledClipView(clip)
+            if dictionaryListSettle(probe, until: built) { return }
+        }
     }
 
     /// Answers the confirmation the list opened with the button titled
@@ -961,7 +966,9 @@ extension Selftest {
 
         // Scroll the selection far out of the built range, as a trackpad
         // would; ↓ still moves on from it and brings the next row back.
-        dictionaryListScroll(scroller, probe, to: .greatestFiniteMagnitude) { probe.frames["row 1999"] != nil }
+        dictionaryListScroll(scroller, probe, to: .greatestFiniteMagnitude) {
+            probe.frames["row 1999"] != nil && probe.frames["row 29"] == nil
+        }
         expect(probe.frames["row 29"] == nil, "scrolling to the end drops the selected row from the lazy stack")
         press(dictionaryDown, selects: "row 30")
         expect(probe.selection == "row 30", "↓ after scrolling the selection away selects the next row (got \(selected()))")
@@ -1016,7 +1023,7 @@ extension Selftest {
         defer { dictionaryListClose(window) }
         guard let (scroller, visible, pitch) = dictionaryListLayout(window, probe) else { return }
         // Nothing selected, no focus: scroll row 60 into view.
-        dictionaryListScroll(scroller, probe, to: 58 * pitch) { probe.frames["row 60"].map(visible.contains) == true }
+        dictionaryListScroll(scroller, probe, to: 59 * pitch) { probe.frames["row 60"].map(visible.contains) == true }
         guard let target = probe.frames["row 60"], visible.contains(target) else {
             expect(false, "row 60 scrolls into view (\(probe.frames["row 60"] ?? .zero) in \(visible))")
             return
@@ -1104,7 +1111,7 @@ extension Selftest {
         // mid-scroll here and read row 60 a row off.
         probe.selection = "row 5"
         settle(0.2)
-        dictionaryListScroll(scroller, probe, to: 58 * pitch) { probe.frames["row 60"].map(visible.contains) == true }
+        dictionaryListScroll(scroller, probe, to: 59 * pitch) { probe.frames["row 60"].map(visible.contains) == true }
         settle(0.2)
         let shown = probe.frames["row 60"]
 
@@ -1177,7 +1184,7 @@ extension Selftest {
                    && dictionaryListDistance(resigned.fill, resigned.plain) > 0.02,
                "once the window resigns key, the selection is one grey fill (\(describe(resigned)))")
 
-        dictionaryListScroll(scroller, probe, to: 58 * pitch) { probe.frames["row 60"].map(visible.contains) == true }
+        dictionaryListScroll(scroller, probe, to: 59 * pitch) { probe.frames["row 60"].map(visible.contains) == true }
         let shown = probe.frames["row 60"]
         probe.rows.removeAll { $0.id == "row 0" }
         dictionaryListSettle(probe) { probe.selection == "row 1" }

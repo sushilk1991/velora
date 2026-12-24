@@ -254,6 +254,17 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
         window.title = title
     }
 
+    /// The host of a shell window's content, with no safe area: the content
+    /// places itself under the title band. With one, macOS 26 stretches every
+    /// `PaneScroll` up to the window's top edge, over the pane header, and
+    /// the header's menus and buttons stop taking clicks.
+    static func shellHosting<Root: View>(_ rootView: Root) -> NSHostingController<Root> {
+        let hosting = NSHostingController(rootView: rootView)
+        hosting.sizingOptions = []
+        hosting.safeAreaRegions = []
+        return hosting
+    }
+
     /// A shell window around SwiftUI content, centred at `size` and never
     /// smaller than `minimumSize`.
     static func makeShellWindow<Root: View>(
@@ -266,8 +277,7 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
         // could never shrink back. With sizing off the controller rewrites
         // contentMinSize from its view's constraints, so the minimum lives
         // there; the view spans the whole window (full-size content).
-        let hosting = NSHostingController(rootView: rootView)
-        hosting.sizingOptions = []
+        let hosting = shellHosting(rootView)
         let window = ShellWindow(contentViewController: hosting)
         NSLayoutConstraint.activate([
             hosting.view.widthAnchor.constraint(greaterThanOrEqualToConstant: minimumSize.width),
