@@ -387,6 +387,8 @@ struct Decoder {
             [cb commit];
             submitted.buffers.push_back(cb);
         };
+        // Growing after a commit could throw and leave that buffer unwaited.
+        submitted.buffers.reserve(layers + 1);
         begin();
         size_t offset = 0;
         uint32_t skip = 0, encoded = 0;

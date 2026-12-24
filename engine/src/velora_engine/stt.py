@@ -2123,6 +2123,17 @@ class _QwenLoop(Exception):
         self.prefix = prefix
 
 
+def _without_overlap(head: str, tail: str) -> str:
+    """`tail` without the opening words that already close `head`."""
+    words = tail.split()
+    ends, starts = ([word.casefold().strip(",.;:!?…、。，！？।") for word in text]
+                    for text in (head.split(), words))
+    for count in range(min(len(ends), len(starts)), 0, -1):
+        if ends[-count:] == starts[:count]:
+            return " ".join(words[count:])
+    return tail
+
+
 class _MetalDecodeFailed(Exception):
     """The native decoder raised. The MLX work before it had succeeded."""
 
@@ -2262,19 +2273,20 @@ class Qwen3ASRBackend(WhisperBackend):
             return prefix
         cut = quietest_cut(len(audio) // 2 + SAMPLE_RATE, lambda a, b: audio[a:b],
                            2.0, SAMPLE_RATE)
-        parts, looped = [], False
+        parts, loops = [], 0
         for piece in (audio[:cut], audio[cut:]):
             try:
                 parts.append(self._decode_once(piece, language))
-                looped = False
             except _QwenLoop as loop:
                 parts.append(loop.prefix)
-                looped = True
+                loops += 1
         left, right = parts
-        # The window opens with speech (_speech_only_audio), so an empty first
-        # half lost words that the whole window had.
-        left = left or prefix
-        if looped and right == left:  # both halves stuck in the same loop
+        if not left:
+            # The window opens with speech (_speech_only_audio), so an empty
+            # first half lost words the whole window had. That text may already
+            # reach into the second half.
+            left, right = prefix, _without_overlap(prefix, right)
+        elif loops == 2 and right == left:  # both halves stuck in one loop
             return left
         from mlx_audio.stt.models.qwen3_asr.qwen3_asr import _join_chunk_texts
 

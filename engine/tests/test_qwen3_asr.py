@@ -258,14 +258,27 @@ LOOP = " 10x," * 100
     ("", "by Friday.", "Start 10x, 10x by Friday."),
     ("", "", "Start 10x, 10x"),
     ("", "Send it" + LOOP, "Start 10x, 10x Send it 10x, 10x"),
+    # That text may already hold the start of the second half. Say it once.
+    ("", "start 10x, by Friday.", "Start 10x, 10x start 10x, by Friday."),
+    ("", "10x 10x by Friday.", "Start 10x, 10x by Friday."),
+    ("", "Start" + LOOP, "Start 10x, 10x"),
+    # Said in the first half without a loop, then again before one.
+    ("Go 10x, 10x", "Go" + LOOP, "Go 10x, 10x Go 10x, 10x"),
     # A sentence said in both halves, with no loop, was said twice.
     ("Start again.", "Start again.", "Start again. Start again."),
     ("Start and", "", "Start and"),
 ])
-def test_retry_never_drops_words_either_half_heard(backend, left, right, expected):
+def test_retry_never_drops_or_doubles_words_either_half_heard(backend, left, right, expected):
     backend._model.stream_generate.side_effect = [
         _tokens("Start" + LOOP), _tokens(left), _tokens(right)]
     assert stt.transcribe_clip(backend, speech(12)) == expected
+
+
+def test_overlap_compares_whole_words_with_their_vowel_signs():
+    assert stt._without_overlap("यह काम उसकी", "उसका घर") == "उसका घर"
+    assert stt._without_overlap("यह काम उसका।", "उसका घर") == "घर"
+    assert stt._without_overlap("Start a", "apple") == "apple"
+    assert stt._without_overlap("Start", "") == ""
 
 
 def test_pipelined_mlx_stops_on_an_exact_cycle():
