@@ -91,13 +91,14 @@ enum EngineEvent {
     case edited(id: String?, text: String, applied: Bool, ms: Int, reason: String?)
     case editFailed(id: String?, error: String, code: String)
 
-    /// Action Mode: one turn of the observe→decide→act loop. Steps arrive as
-    /// raw JSON so `ActionPlan.decode` — the app's own copy of the safety
-    /// gate — is the only thing that turns them into executable steps.
-    case actionTurn(id: String?, turn: Int, sends: Bool, goal: String,
-                    steps: [Any], done: Bool, ms: Int,
-                    observed: ActionObservedToggle? = nil)
-    case actionFailed(id: String?, error: String, code: String)
+    /// Action Mode: one planned step, the moment the model finished writing
+    /// it. Raw JSON, so `ActionStep.decode` is the only thing that gives it
+    /// meaning.
+    case actionStep(id: String?, turn: Int, step: Any)
+    /// Action Mode: the plan for this turn is complete.
+    case actionTurn(id: String?, report: ActionTurnReport)
+    /// `turn` is nil when no turn was opened.
+    case actionFailed(id: String?, turn: Int?, error: String, code: String)
 
     /// File-transcription command reached the engine (sent before decoding —
     /// distinguishes "working" from "command dropped while disconnected").
@@ -302,20 +303,26 @@ enum EngineEvent {
                 id: object["id"] as? String,
                 error: object["error"] as? String ?? "edit failed",
                 code: object["code"] as? String ?? "failed")
+        case "action_step":
+            guard let step = object["step"] else { return .unknown(object) }
+            return .actionStep(
+                id: object["id"] as? String, turn: object["turn"] as? Int ?? 0, step: step)
         case "action_turn":
             return .actionTurn(
                 id: object["id"] as? String,
-                turn: object["turn"] as? Int ?? 0,
-                // Fail safe, matching the engine: an unmarked turn sends.
-                sends: object["sends"] as? Bool ?? true,
-                goal: object["goal"] as? String ?? "",
-                steps: object["steps"] as? [Any] ?? [],
-                done: object["done"] as? Bool ?? false,
-                ms: object["ms"] as? Int ?? 0,
-                observed: ActionObservedToggle(payload: object["observed"]))
+                report: ActionTurnReport(
+                    turn: object["turn"] as? Int ?? 0,
+                    done: object["done"] as? Bool ?? false,
+                    summary: object["summary"] as? String ?? "",
+                    stepCount: object["step_count"] as? Int ?? 0,
+                    ms: object["ms"] as? Int ?? 0,
+                    firstStepMs: object["first_step_ms"] as? Int,
+                    brain: object["brain"] as? String ?? "",
+                    notice: object["notice"] as? String ?? ""))
         case "action_failed":
             return .actionFailed(
                 id: object["id"] as? String,
+                turn: object["turn"] as? Int,
                 error: object["error"] as? String ?? "action failed",
                 code: object["code"] as? String ?? "failed")
         case "transcribe_accepted":

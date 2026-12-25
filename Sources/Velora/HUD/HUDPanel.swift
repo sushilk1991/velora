@@ -50,6 +50,8 @@ final class HUDPanel: NSObject {
     private var pillEnabled: Bool {
         visibility()
     }
+    /// Whether the question on the pill still waits for Return or Esc.
+    var isAsking: () -> Bool = { false }
     /// Selftest hook: whether the panel is ordered on screen right now.
     var isOnScreen: Bool { panel.isVisible }
     /// Selftest hook: the panel's window level.
@@ -594,6 +596,11 @@ final class HUDPanel: NSObject {
     /// Never repositions while a session is visible. When the standby pill is
     /// enabled, "hidden" resolves to the pill instead of ordering out.
     func transition(to newState: HUDState) {
+        // A question stays up until it is answered. If a meeting pill took its
+        // place, Return would approve something nobody can see.
+        if case .actionConfirm = model.state, isAsking() {
+            guard case .actionConfirm = newState else { return }
+        }
         let target: HUDState = (newState.isHidden && AppConfig.shared.hudAlwaysVisible)
             ? .standby
             : newState
@@ -607,7 +614,9 @@ final class HUDPanel: NSObject {
         //
         //     state → transition ─┬─ hudVisible ── position + orderFront
         //                         └─ closed ───── orderOut, no mouse sync
-        let pillClosed = !pillEnabled
+        // A question shows even with the pill off: it needs an answer.
+        let pillClosed: Bool
+        if case .actionConfirm = target { pillClosed = false } else { pillClosed = !pillEnabled }
         if !target.isHidden, !pillClosed, ordersWindow {
             let promptShouldFollowMainDisplay: Bool = {
                 guard AppConfig.shared.hudPosition != .custom,

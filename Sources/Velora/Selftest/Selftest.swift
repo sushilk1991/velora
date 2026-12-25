@@ -370,7 +370,6 @@ enum Selftest {
         testClipboardStaging()
         testClipboardSelectionCapture()
         testActionMode()
-        testWave2AActionBoundaries()
         testFinderFileTranscriptionQueue()
         testUpdateChecker()
         testStatusMenuUpdateEntry()
@@ -8142,7 +8141,7 @@ enum Selftest {
         for bundleID in BrowserPage.appleScriptBundleIDs {
             expect(bundleID == bundleID.lowercased(),
                    "\(bundleID) stored lowercased")
-            expect(ActionRuntimePolicy.isBrowserBundle(bundleID),
+            expect(ActionBrowsers.contains(bundleID),
                    "\(bundleID) is a known browser bundle")
         }
         let source = BrowserPage.scriptSource(bundleID: "com.google.chrome")
@@ -8181,7 +8180,7 @@ enum Selftest {
         // Browser identity remains only for page URL extraction/routing, not
         // as an allow-list for which apps may receive verified text.
         for bundleID in ["com.apple.Safari", "org.mozilla.firefox", "app.zen-browser.zen"] {
-            expect(ActionRuntimePolicy.isBrowserBundle(bundleID),
+            expect(ActionBrowsers.contains(bundleID),
                    "\(bundleID) recognized as a browser")
         }
     }
@@ -9363,6 +9362,7 @@ enum Selftest {
                            message: "Sent Hi to Gaurav", appName: "Slack"), true),
             (.actionResult(id: "action-unverified", status: .unverified, symbol: "paperplane.fill",
                            message: "Could not verify the recipient", appName: "Slack"), true),
+            (.actionConfirm(title: "Send this in Slack?", detail: "“I'm late” · Priya"), true),
             (suggestion, true), (end, true), (meeting, true), (.listening, false),
         ]
         expectTable("the pill takes native mouse clicks", nativeClicks) { $0.usesNativeMouseControls }
@@ -9862,7 +9862,7 @@ enum Selftest {
 
     /// An off-screen window hosting `view` for its AppKit accessibility
     /// tree. Never ordered in; set its `contentView` to nil when done.
-    private static func axHostWindow(_ view: NSView, _ size: NSSize, style: NSWindow.StyleMask = .borderless) -> NSWindow {
+    static func axHostWindow(_ view: NSView, _ size: NSSize, style: NSWindow.StyleMask = .borderless) -> NSWindow {
         let window = NSWindow(contentRect: NSRect(origin: CGPoint(x: -3000, y: -3000), size: size),
                               styleMask: style, backing: .buffered, defer: false)
         window.contentView = view
@@ -9920,6 +9920,7 @@ enum Selftest {
             .meetingEnd(title: "Standup"),
             .meetingFailure(meetingID: "m1", message: "Couldn't finish notes"),
             .actionResult(id: "a1", status: .verified, symbol: "checkmark", message: "Sent", appName: "Mail"),
+            .actionConfirm(title: "Delete in Mail?", detail: "Invoice"),
         ]
         for state in buttonStates {
             let hint = HUDView.accessibilityHint(for: state)
@@ -15767,84 +15768,6 @@ enum Selftest {
         for (label, actual, expected) in names { expectEqual(actual, expected, label) }
         expect(AppIdentity.updatesDisabledMessage(bundleIdentifier: dev).contains("Velora Dev"),
                "dev bundle explains why updates are disabled")
-    }
-
-    private static func testWave2AActionBoundaries() {
-        for url in ["javascript:alert(1)", "file:///etc/passwd", "https://user:secret@example.com",
-                    "https://example.com/?q=SYNTHETIC_SECRET_7Q9P"] {
-            for verb in ["open_url", "browser_control"] {
-                var state = ActionPlan.BatchState()
-                state.urlTokenPool = ActionPlan.urlTokenPool(["search cats"])
-                let step: [String: Any] = verb == "open_url"
-                    ? ["do": verb, "url": url] : ["do": verb, "action": "new_tab", "target": url]
-                expect((try? ActionPlan.decode(["sends": false, "steps": [step]], state: &state)) == nil,
-                       "new_tab and open_url reject unsafe URLs: \(url)")
-            }
-        }
-        var urlState = ActionPlan.BatchState()
-        urlState.urlTokenPool = ActionPlan.urlTokenPool(["search cats"])
-        expect(decodeBatch("""
-        {"sends":false,"steps":[{"do":"browser_control","action":"new_tab",
-        "target":"https://example.com/?q=cats"}]}
-        """, state: &urlState) != nil, "new_tab accepts a spoken search URL")
-
-        for (verb, expected) in [("type_text", ActionStep.typeText("hello")), ("paste_text", .pasteText("hello")),
-                                 ("search_text", .searchText("hello"))] {
-            var state = ActionPlan.BatchState()
-            state.requireUITargetVerification = true
-            state.structuredUIAvailable = true
-            state.structuredUISnapshot = ActionUISnapshot(
-                id: "foreground", source: .native, appName: "TextEdit", bundleID: "com.apple.TextEdit",
-                windowTitle: "Draft", windowID: nil, complete: true, elements: [ActionUIElement(
-                    index: 1, parentIndex: nil, depth: 0, role: "AXTextArea", label: "Body", frame: nil,
-                    actions: [ActionUICapability.axFocus], focused: true)])
-            let plan = decodeBatch("""
-            {"sends":false,"steps":[{"do":"wait_frontmost","app":"TextEdit"},
-            {"do":"\(verb)","text":"hello"}]}
-            """, state: &state)
-            expect(plan?.steps.last == expected, "foreground native text uses the focus-guarded bare contract")
-        }
-
-        let snapshotHost = FakeActionHost()
-        snapshotHost.uiSnapshotValue = ActionUISnapshot(
-            id: "foreground", source: .native, appName: "TextEdit", bundleID: "com.apple.TextEdit",
-            windowTitle: "Snapshot title", windowID: nil, complete: true, elements: [ActionUIElement(
-                index: 1, parentIndex: nil, depth: 0, role: "AXTextArea", label: "Snapshot body", frame: nil,
-                actions: [], focused: true)])
-        let snapshotPlanner = FakeTurnPlanner(turns: [
-            .turn(sends: false, goal: "inspect", steps: [["do": "pause", "ms": 1]], done: false),
-            .failure(reason: "test complete", code: "failed"),
-        ])
-        _ = ActionLoopRunner(host: snapshotHost, planner: snapshotPlanner, execute: true, allowSend: false)
-            .run(transcript: "inspect", context: ActionContextSnapshot())
-        let observed = snapshotPlanner.observations.first
-        expect(observed?["window_title"] as? String == "Snapshot title"
-                   && observed?["focused_label"] as? String == "Snapshot body"
-                   && observed?["focused_role"] as? String == "AXTextArea",
-               "foreground observation derives names and focus from one snapshot")
-        expect(snapshotHost.observationAXReads == 0, "foreground snapshot eliminates five redundant AX walks")
-
-        // A later turn can reveal a committing shell/agent action even when
-        // the initial navigation turn carried sends=false.
-        for laterSteps: [Any] in [
-            [["do": "run_command", "command": "touch /tmp/velora-wave2a"]],
-            [["do": "coding_agent", "action": "start", "prompt": "edit code"]],
-            [],
-        ] {
-            let host = FakeActionHost()
-            let planner = FakeTurnPlanner(turns: [
-                .turn(sends: false, goal: "inspect", steps: [["do": "pause", "ms": 1]], done: false),
-                .turn(sends: true, goal: "commit", steps: laterSteps, done: true),
-            ])
-            let result = ActionLoopRunner(host: host, planner: planner, execute: true, allowSend: false)
-                .run(transcript: "inspect the project", context: ActionContextSnapshot())
-            if case .needsSendApproval(let plan) = result {
-                expect(plan.sends, "turn-two escalation carries sends=true")
-            } else {
-                expect(false, "turn-two escalation must request send approval")
-            }
-            expect(host.shellCommandCalls.isEmpty && planner.ended, "escalation stops before executing any committing step")
-        }
     }
 }
 

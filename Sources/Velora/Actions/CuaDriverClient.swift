@@ -46,7 +46,7 @@ struct CuaPeerTrustCache {
 /// (protocol verified live against driver 0.21.0, 2026-08-23).
 ///
 /// Everything here is transport. What Action Mode may DO with the transport
-/// is decided by the same `ActionPlan` validator and `ActionRuntimePolicy`
+/// is decided by the same `ActionStep` decoder and `ActionSafetyGate`
 /// that govern the foreground path — the driver is an actuator, never an
 /// authority.
 enum CuaDriver {

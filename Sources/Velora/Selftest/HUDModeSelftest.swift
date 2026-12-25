@@ -28,6 +28,7 @@ extension Selftest {
         testClipboardFreshnessIgnoresOwnWrites()
         testCapsuleEdgesAreClean()
         testHUDTakesNoKeysAfterADictation()
+        testActionQuestionStaysVisible()
         testRetryIsHoverAndClickOnly()
         testStaleLatchesNeverEatKeys()
         testReleaseCueOrder()
@@ -221,6 +222,7 @@ extension Selftest {
         let others: [HUDState] = [
             .inserted, .error("x"), .notice(symbol: "x", message: String(repeating: "word ", count: 40)),
             .meeting(title: "t", systemAudio: true),
+            .actionConfirm(title: "Send this in Slack?", detail: String(repeating: "word ", count: 40)),
         ]
         for state in [offer] + others {
             expect(HUDView.capsuleMetrics(for: state, context: nil).size.width <= panelInner + 0.01, "\(state) fits the panel")
@@ -940,6 +942,60 @@ extension Selftest {
                "Return, Enter and Escape are not HUD keys at all")
         hud.setStrip(nil)
         hud.transition(to: .hidden(.success))
+    }
+
+    /// A question can always be seen while Return answers it: nothing takes its
+    /// place, it shows with the pill off, and a long one gets its height.
+    static func testActionQuestionStaysVisible() {
+        let question = HUDState.actionConfirm(title: "Send this in Slack?", detail: String(repeating: "word ", count: 60))
+        let meeting = HUDState.meetingSuggestion(title: "Standup", source: "Zoom")
+        let hud = HUDPanel(pillEnabled: { true }, ordersWindow: false)
+        var asking = true
+        hud.isAsking = { asking }
+        hud.transition(to: question)
+        hud.transition(to: meeting)
+        expect(hud.model.state == question, "a meeting does not cover the question")
+        asking = false
+        hud.transition(to: meeting)
+        expect(hud.model.state == meeting, "once answered, it may")
+        hud.transition(to: .hidden(.cancel))
+
+        let closed = HUDPanel(pillEnabled: { false })
+        closed.transition(to: .notice(symbol: "x", message: "Working"))
+        expect(!closed.isOnScreen, "fixture: the pill is off")
+        closed.transition(to: question)
+        expect(closed.isOnScreen, "a question shows even with the pill off")
+        closed.transition(to: .notice(symbol: "x", message: "Working"))
+        expect(!closed.isOnScreen, "and only the question does")
+
+        for before in [HUDState.standby, .notice(symbol: "x", message: "Working")] {
+            let model = HUDModel()
+            model.state = before
+            let hosting = NSHostingView(rootView: HUDView(model: model))
+            let window = axHostWindow(hosting, HUDPanel.panelSize)
+            defer { window.contentView = nil }
+            _ = waitUntil(timeout: 0.1) { false }
+            model.state = question
+            let wanted = HUDView.capsuleMetrics(for: question, context: nil).size.height
+            var drawn: CGFloat = 0
+            _ = waitUntil(timeout: 2) {
+                drawn = drawnHeight(hosting)
+                return abs(drawn - wanted) <= 24
+            }
+            expect(wanted > HUDGeometry.height * 1.5 && abs(drawn - wanted) <= 24,
+                   "from \(before) a long question is drawn whole: \(drawn) of \(wanted) pt")
+        }
+    }
+
+    /// Height of what a view draws, in points.
+    private static func drawnHeight(_ view: NSView) -> CGFloat {
+        guard let image = view.bitmapImageRepForCachingDisplay(in: view.bounds) else { return 0 }
+        view.cacheDisplay(in: view.bounds, to: image)
+        let rows = (0..<image.pixelsHigh).filter { y in
+            stride(from: 0, to: image.pixelsWide, by: 3).contains { (image.colorAt(x: $0, y: y)?.alphaComponent ?? 0) > 0.3 }
+        }
+        guard let first = rows.first, let last = rows.last else { return 0 }
+        return CGFloat(last - first + 1) * view.bounds.height / CGFloat(image.pixelsHigh)
     }
 
     /// After an insert, hovering the pill opens "Retry in…" and a chip click

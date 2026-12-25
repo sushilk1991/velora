@@ -129,6 +129,22 @@ enum SettingsSnapshots {
         capture(ModelSettingsView(model: model, backend: rich.model, speechExpanded: true),
                 name: "settings-backend-onmac", dir: dir, settle: 1.0)
 
+        // The Action Mode planner on Ollama, with its models listed.
+        let planner = ActionBrain(backend: .ollama)
+        capture(VStack(spacing: 0) { ActionBrainRows(brain: .constant(planner), query: rich.query) },
+                name: "settings-action-planner", dir: dir) {
+            rich.reply(to: "detect_cleanup_backends", WritingBackendFixture.richDetection)
+        }
+        let ran = ActionTrace(
+            id: "1", command: "reply saying I'm 5 min late", status: .completed, reason: "",
+            steps: ["Type 14 characters into “Message Priya” · 210 ms", "Press ⏎ · 95 ms"], totalMs: 2_900,
+            planning: "1 plan by ollama:deepseek-v4.1-flash:1214-cloud, first step after 1.6 s")
+        let missed = ActionTrace(
+            id: "2", command: "export the plan as a PDF", status: .failed, reason: "no menu item File > Export as PDF",
+            steps: [], totalMs: 6_100, planning: "")
+        capture(ActionTraceRows(load: { [ran, missed] }, expanded: true, open: "1"),
+                name: "settings-action-traces", dir: dir)
+
         // A pick only changes the card, and the card's own appear resets it,
         // so unconfirmed states are set once the card is on screen.
         let cloud = "deepseek-v4.1-flash:1214-cloud"

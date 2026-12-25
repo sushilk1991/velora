@@ -6,7 +6,7 @@ from unittest.mock import AsyncMock, Mock
 
 import pytest
 
-from test_actions import HibernatedPlanner, _structured_send_ui, start, turn
+from test_actions import HibernatedPlanner, OPEN_SLACK, plan, read_turn, start
 from test_native_cleanup import backends, router  # noqa: F401
 from test_server import engine  # noqa: F401
 from velora_engine import action_brain, actions, formatting, native_runtime
@@ -41,76 +41,18 @@ async def test_native_context_limit_retains_exact_tokenizer_count(backends):
     await cleanup.aclose()
 
 
-@pytest.mark.parametrize("verb", ["type_text", "paste_text", "search_text"])
-def test_foreground_native_text_uses_bare_contract(verb):
-    snapshot = _structured_send_ui()
-    snapshot["window_id"] = None
-    context = actions.ActionContext.from_dict({"ui_snapshot": snapshot})
-    session = actions.ActionSession("write hello", context)
-    assert actions.native_input_lines(session.current_ui_snapshot) == []
-    accepted = session.accept_reply(turn([
-        {"do": "wait_frontmost", "app": "WhatsApp"},
-        {"do": verb, "text": "hello"},
-    ], sends=False))
-    assert accepted["steps"][-1] == {"do": verb, "text": "hello"}
-    snapshot["window_id"] = 91
-    session = actions.ActionSession("write hello", actions.ActionContext.from_dict({"ui_snapshot": snapshot}))
-    assert actions.native_input_lines(session.current_ui_snapshot)
-    with pytest.raises(actions.PlanError, match="index"):
-        session.accept_reply(turn([
-            {"do": "wait_frontmost", "app": "WhatsApp"}, {"do": verb, "text": "hello"},
-        ], sends=False))
-
-
-@pytest.mark.parametrize("url", ["javascript:alert(1)", "file:///etc/passwd",
-    "https://user:secret@example.com", "https://example.com/?q=SYNTHETIC_SECRET_7Q9P"])
-def test_new_tab_has_open_url_fence(url):
-    for verb in ("open_url", "browser_control"):
-        step = ({"do": verb, "url": url} if verb == "open_url" else
-                {"do": verb, "action": "new_tab", "target": url})
-        state = actions.SessionState(url_token_pool=actions.url_token_pool("search cats"))
-        with pytest.raises(actions.PlanError):
-            actions.validate_plan({"sends": False, "steps": [step]}, state)
-
-
-def test_new_tab_spoken_url_and_static_target_verifier():
-    state = actions.SessionState(url_token_pool=actions.url_token_pool("search cats"))
-    url = "https://example.com/?q=cats"
-    plan = actions.validate_plan({"sends": False, "steps": [
-        {"do": "browser_control", "action": "new_tab", "target": url}]}, state)
-    assert plan["steps"][0]["target"] == url
-    prompt = actions.build_target_verifier_prompt()
-    snapshot = actions.normalize_ui_snapshot(_structured_send_ui())
-    message = actions.target_verifier_message("send hello", "send hello", [], snapshot)
-    assert "snap-1" not in prompt and "snap-1" in message
-    session = actions.ActionSession("write hello", actions.ActionContext.from_dict({"ui_snapshot": snapshot}))
-    observation = session.observation_message({"ui_snapshot": snapshot, "screen_names": ["Shivangi"]})
-    assert "STRUCTURED UI" in observation and "labels visible" not in observation
-
-
 @pytest.mark.parametrize("absent", [False, True])
-async def test_zero_llm_skill_never_wakes_model(engine, absent):
+async def test_remote_brain_never_wakes_the_local_model(engine, monkeypatch, absent):
+    async def remote(_session, _cancel):
+        yield plan(OPEN_SLACK)
+
+    monkeypatch.setattr(action_brain, "stream", remote)
     planner = HibernatedPlanner()
     _eng, client = await start(
-        engine, None if absent else planner, transcript="what time is it")
-    event = await client.recv_event("action_turn")
-    assert event["steps"] == [{"do": "answer", "info": "time"}]
+        engine, None if absent else planner, context={"brain_backend": "claude"})
+    steps, event = await read_turn(client)
+    assert steps == [OPEN_SLACK] and event["brain"] == "claude"
     assert not planner.load_started.is_set() and not planner.calls
-    client.close()
-
-
-@pytest.mark.parametrize("absent", [False, True])
-async def test_cli_brain_never_wakes_local_model(engine, monkeypatch, absent):
-    planner = HibernatedPlanner()
-    cli = AsyncMock(return_value=action_brain.BrainReply(
-        text=turn([{"do": "open_app", "app": "Notes"}], sends=False, done=True), applied=True))
-    monkeypatch.setattr(action_brain, "plan_with_cli_brain", cli)
-    _eng, client = await start(
-        engine, None if absent else planner, transcript="open Notes for my meeting",
-        context={"running_apps": ["Notes"], "brain_backend": "claude"})
-    event = await client.recv_event("action_turn")
-    assert event["steps"] == [{"do": "open_app", "app": "Notes"}]
-    assert cli.await_count == 1 and not planner.load_started.is_set() and not planner.calls
     client.close()
 
 

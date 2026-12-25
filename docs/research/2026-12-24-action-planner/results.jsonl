@@ -1,0 +1,20 @@
+{"arm": "old", "task": "reply", "calls": [4, 4, 4], "first_step_s": null, "done_s": 5.94, "all_done_s": [6.14, 5.94, 3.09], "problems": ["rejected: target verifier: target was not named by the spoken command", "rejected: target verifier: target was not named by the spoken command", "rejected: target verifier: target was not named by the spoken command"]}
+{"arm": "old", "task": "message", "calls": [5, 5, 5], "first_step_s": 1.71, "done_s": 5.22, "all_done_s": [8.45, 5.22, 3.73], "problems": ["wrong result", "wrong result", "wrong result"]}
+{"arm": "old", "task": "web", "calls": [1, 1, 1], "first_step_s": 0.78, "done_s": 0.78, "all_done_s": [1.59, 0.78, 0.78], "problems": []}
+{"arm": "old", "task": "github", "calls": [2, 2, 2], "first_step_s": null, "done_s": 1.97, "all_done_s": [2.89, 1.97, 1.78], "problems": ["rejected: open_url: the query contains 'type', which the user never said \u2014 a sea", "rejected: open_url: the query contains 'type', which the user never said \u2014 a sea", "rejected: open_url: the query contains 'type', which the user never said \u2014 a sea"]}
+{"arm": "old", "task": "note", "calls": [3, 3, 3], "first_step_s": 0.73, "done_s": 2.86, "all_done_s": [4.57, 2.27, 2.86], "problems": ["wrong result", "wrong result", "wrong result"]}
+{"arm": "new", "task": "reply", "calls": [1, 1, 1], "first_step_s": 1.52, "done_s": 1.62, "all_done_s": [0.75, 1.62, 1.62], "problems": []}
+{"arm": "new", "task": "message", "calls": [2, 1, 1], "first_step_s": 0.94, "done_s": 1.54, "all_done_s": [1.54, 1.14, 1.54], "problems": []}
+{"arm": "new", "task": "web", "calls": [1, 1, 1], "first_step_s": 1.72, "done_s": 1.76, "all_done_s": [1.76, 1.04, 2.06], "problems": []}
+{"arm": "new", "task": "github", "calls": [1, 1, 1], "first_step_s": 1.0, "done_s": 1.04, "all_done_s": [1.0, 1.64, 1.04], "problems": []}
+{"arm": "new", "task": "note", "calls": [1, 1, 1], "first_step_s": 1.31, "done_s": 1.35, "all_done_s": [1.15, 1.71, 1.35], "problems": []}
+{"arm": "old", "model": "LFM3 Fast", "task": "reply", "calls": [3, 3], "first_step_s": null, "done_s": 4.77, "all_done_s": [3.13, 6.41], "problems": ["rejected: press_ui: element [10] does not expose AXPress", "rejected: press_ui: element [10] does not expose AXPress"]}
+{"arm": "old", "model": "LFM3 Fast", "task": "message", "calls": [5, 5], "first_step_s": 2.08, "done_s": 7.73, "all_done_s": [7.69, 7.77], "problems": ["wrong result", "wrong result"]}
+{"arm": "old", "model": "LFM3 Fast", "task": "web", "calls": [1, 1], "first_step_s": 0.49, "done_s": 0.49, "all_done_s": [0.46, 0.53], "problems": []}
+{"arm": "old", "model": "LFM3 Fast", "task": "github", "calls": [1, 1], "first_step_s": 0.54, "done_s": 0.54, "all_done_s": [0.47, 0.61], "problems": []}
+{"arm": "old", "model": "LFM3 Fast", "task": "note", "calls": [4, 4], "first_step_s": 1.31, "done_s": 3.02, "all_done_s": [3.15, 2.9], "problems": []}
+{"arm": "new", "model": "LFM3 Fast", "task": "reply", "calls": [3, 3], "first_step_s": 0.54, "done_s": 1.06, "all_done_s": [1.09, 1.02], "problems": []}
+{"arm": "new", "model": "LFM3 Fast", "task": "message", "calls": [8, 8], "first_step_s": 0.15, "done_s": 2.83, "all_done_s": [2.68, 2.98], "problems": ["out of turns", "out of turns"]}
+{"arm": "new", "model": "LFM3 Fast", "task": "web", "calls": [2, 2], "first_step_s": 0.37, "done_s": 0.74, "all_done_s": [0.78, 0.7], "problems": []}
+{"arm": "new", "model": "LFM3 Fast", "task": "github", "calls": [2, 2], "first_step_s": 0.29, "done_s": 0.56, "all_done_s": [0.56, 0.55], "problems": []}
+{"arm": "new", "model": "LFM3 Fast", "task": "note", "calls": [2, 2], "first_step_s": 0.26, "done_s": 0.54, "all_done_s": [0.55, 0.52], "problems": []}

@@ -20,57 +20,19 @@ enum ActionTypingProgress {
     }
 }
 
-/// One action's typing capability. Once exact target proof is requested,
-/// losing that element cannot reopen generic focused-field capture.
+/// The field this action is typing into, and what it has typed there so far.
 struct ActionTextTargetState {
     private(set) var target: ScreenKeystrokeStreamTarget?
     private(set) var draft = ""
-    private var verificationRequired = false
 
-    var mayCaptureGeneric: Bool { !verificationRequired }
-
-    mutating func reset() {
-        target = nil
-        draft = ""
-        verificationRequired = false
-    }
-
-    mutating func requireVerification() {
-        verificationRequired = true
-    }
-
-    mutating func pin(_ target: ScreenKeystrokeStreamTarget) {
-        verificationRequired = true
+    mutating func capture(_ target: ScreenKeystrokeStreamTarget) {
         self.target = target
         draft = ""
     }
 
-    mutating func repin(
-        _ candidate: ScreenKeystrokeStreamTarget,
-        owns: (String, ScreenKeystrokeStreamTarget) -> Bool
-    ) {
-        let prior = target
-        let priorDraft = draft
-        pin(candidate)
-        guard let prior, !priorDraft.isEmpty,
-              prior.bundleID == candidate.bundleID,
-              CFEqual(prior.element, candidate.element),
-              owns(priorDraft, prior) else { return }
-        target = prior
-        draft = priorDraft
-    }
+    mutating func updateDraft(_ draft: String) { self.draft = draft }
 
-    mutating func captureGeneric(_ target: ScreenKeystrokeStreamTarget) {
-        guard mayCaptureGeneric else { return }
-        self.target = target
-        draft = ""
-    }
-
-    mutating func updateDraft(_ draft: String) {
-        self.draft = draft
-    }
-
-    mutating func clearTarget() {
+    mutating func clear() {
         target = nil
         draft = ""
     }
@@ -82,7 +44,7 @@ struct ActionTextTargetState {
 ///
 /// * **Activation is advisory.** Since macOS 14 `activate()` is a request the
 ///   current app can decline, so every launch is followed by a polled
-///   `wait_frontmost` rather than an assumption. `yieldActivation` is what makes
+///   wait rather than an assumption. `yieldActivation` is what makes
 ///   the request likely to be granted from a menubar app.
 /// * **Electron builds their accessibility tree lazily.** Slack, WhatsApp and
 ///   friends expose nothing until an assistive client asks, so
@@ -104,7 +66,7 @@ final class SystemActionHost: ActionHost {
     private var targetState = ActionTextTargetState()
     private var actionUISnapshot: ScreenActionUISnapshot?
     private var actionUISnapshotPID: pid_t = 0
-    /// Sticky `find_ui` query, bound to the exact process and AX window it
+    /// Sticky `find` query, bound to the exact process and AX window it
     /// was issued against. Any other app or window clears it.
     private struct FindQuery {
         let text: String
@@ -131,22 +93,18 @@ final class SystemActionHost: ActionHost {
         self.shellAccessAllowed = shellAccessAllowed
     }
 
-    func beginActionInputSession(command _: String) {
-        targetState.reset()
-        actionUISnapshot = nil
-        findQuery = nil
-        menuCommandFailure = nil
-    }
+    func beginActionInputSession(command _: String) { reset() }
+    func endActionInputSession() { reset() }
 
-    func endActionInputSession() {
-        targetState.reset()
+    private func reset() {
+        targetState.clear()
         actionUISnapshot = nil
         findQuery = nil
         menuCommandFailure = nil
     }
 
     private func clearActionTextState() {
-        targetState.clearTarget()
+        targetState.clear()
     }
 
     private func expectedBundle(_ expected: String?, matches actual: String) -> Bool {
@@ -279,7 +237,7 @@ final class SystemActionHost: ActionHost {
         while now() < deadline, !isCancelled() {
             guard let app = onMain({ NSWorkspace.shared.frontmostApplication }),
                   let bundleID = app.bundleIdentifier,
-                  ActionRuntimePolicy.isBrowserBundle(bundleID),
+                  ActionBrowsers.contains(bundleID),
                   let result = ScreenContext.firstYouTubeResult(
                     of: app, resultsURL: resultsURL, isCancelled: isCancelled)
             else {
@@ -360,7 +318,7 @@ final class SystemActionHost: ActionHost {
         }
     }
 
-    func foregroundWindow() -> ActionWindowIdentity? {
+    func actionWindow() -> ActionWindowIdentity? {
         onMain {
             guard let app = NSWorkspace.shared.frontmostApplication,
                   let name = app.localizedName,
@@ -458,42 +416,6 @@ final class SystemActionHost: ActionHost {
         return parts.isEmpty ? nil : parts.joined(separator: " ")
     }
 
-    /// The label of the ONE element the app says is active — a quick
-    /// switcher's highlighted row.
-    ///
-    /// This deliberately reads a single element and never flattens a subtree.
-    /// The previous version walked the results list and joined everything it
-    /// found, which against real Slack produced "Suggestions … Here are some
-    /// recent conversations: …" — a blob containing every recent contact. Any
-    /// name in the list then satisfied a check meant to confirm one specific
-    /// recipient, and a plan typed into the wrong window while reporting that
-    /// it had verified the right one. A verification that matches too much is
-    /// worse than no verification, because it manufactures confidence.
-    ///
-    /// Chromium maps `role=listbox`/`option` to AXList/AXStaticText, so
-    /// `AXSelectedRows` never resolves on web content; what it does do is fold
-    /// `aria-activedescendant` into the app's `AXFocusedUIElement`.
-    func focusedSelectionLabel() -> String? {
-        guard Permissions.accessibilityGranted,
-              let app = onMain({ NSWorkspace.shared.frontmostApplication }),
-              app.processIdentifier > 0 else { return nil }
-        let appElement = AXUIElementCreateApplication(app.processIdentifier)
-        AXUIElementSetMessagingTimeout(appElement, 0.5)
-        guard let active = ScreenContext.axElement(
-            appElement, kAXFocusedUIElementAttribute) else { return nil }
-        AXUIElementSetMessagingTimeout(active, 0.3)
-        // The element's own words only. Its value is excluded for the same
-        // reason as in `focusedElementLabel`: it is the text we just typed.
-        var parts: [String] = []
-        for attribute in [kAXTitleAttribute, kAXDescriptionAttribute] {
-            if let text = ScreenContext.axString(active, attribute),
-               !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                parts.append(String(text.prefix(160)))
-            }
-        }
-        return parts.isEmpty ? nil : parts.joined(separator: " ")
-    }
-
     /// AX role of the focused element, for observations ("AXTextField" tells
     /// the model a search box is focused; "AXButton" tells it typing is lost).
     func focusedElementRole() -> String? {
@@ -503,12 +425,12 @@ final class SystemActionHost: ActionHost {
         return ScreenContext.focusedElementRole(of: app)
     }
 
-    /// The labels visible in the frontmost window right now — what the model
-    /// looks at between turns. Bounded walk; runs on the executor's queue.
-    func visibleNames() -> [String] {
-        guard let app = onMain({ NSWorkspace.shared.frontmostApplication })
-        else { return [] }
-        return ScreenContext.visibleNames(of: app)
+    func focusedText() -> String? {
+        guard Permissions.accessibilityGranted,
+              let app = onMain({ NSWorkspace.shared.frontmostApplication }),
+              let focused = ScreenContext.focusedElement(of: app) else { return nil }
+        AXUIElementSetMessagingTimeout(focused, 0.5)
+        return ScreenContext.axString(focused, kAXValueAttribute)
     }
 
     func uiSnapshot() -> ActionUISnapshot? {
@@ -546,185 +468,65 @@ final class SystemActionHost: ActionHost {
         return snapshot.observation
     }
 
-    /// These come off the frontmost window, which is by definition what the
-    /// user is looking at.
-    var screenNamesAreUserVisible: Bool { true }
-
-    /// Legacy label-addressed fallback. The frontmost app must still be the
-    /// one the plan verified; the structured indexed path is preferred.
-    func pressElement(label: String, expecting bundleID: String?) -> Bool {
-        guard Permissions.accessibilityGranted else { return false }
-        guard let app = onMain({ NSWorkspace.shared.frontmostApplication })
-        else { return false }
-        if let bundleID, !bundleID.isEmpty, app.bundleIdentifier != bundleID {
-            return false
-        }
-        let pressed = ScreenContext.pressElement(labelled: label, in: app)
-        if pressed { clearActionTextState() }
-        return pressed
-    }
-
-    func pressElement(index: Int, snapshotID: String, label: String,
-                      role: String, expecting bundleID: String?) -> Bool {
+    /// The snapshot `snapshotID` names, while it still describes the window in
+    /// front.
+    private func current(_ snapshotID: String) -> ScreenActionUISnapshot? {
         guard Permissions.accessibilityGranted,
               let snapshot = actionUISnapshot,
-              snapshot.observation.source == .native,
               snapshot.observation.id == snapshotID,
-              let record = snapshot.observation.elements.first(where: {
-                  $0.index == index
-              }),
-              record.role == role,
-              !record.actions.contains(ActionUICapability.cuaClick),
-              AppMatcher.normalize(record.label ?? "")
-                == AppMatcher.normalize(label),
-              let app = onMain({ NSWorkspace.shared.frontmostApplication }),
-              app.bundleIdentifier == snapshot.observation.bundleID,
-              expectedBundle(bundleID, matches: snapshot.observation.bundleID)
-        else { return false }
-        let pressed = ScreenContext.pressActionElement(
-            index: index, in: snapshot)
-        // Any press can replace the tree or move focus. Never let a later
-        // indexed step reuse capabilities from the old surface.
-        actionUISnapshot = nil
-        if pressed { clearActionTextState() }
-        return pressed
+              onMain({ NSWorkspace.shared.frontmostApplication })?.processIdentifier
+                == actionUISnapshotPID
+        else { return nil }
+        return snapshot
     }
 
-    func observedToggle(_ observed: ActionObservedToggle) -> Bool {
-        guard Permissions.accessibilityGranted,
-              let snapshot = actionUISnapshot,
-              snapshot.observation.source == .native,
-              snapshot.observation.id == observed.snapshotID,
-              let record = snapshot.observation.elements.first(where: {
-                  $0.index == observed.index
-              }),
-              AppMatcher.normalize(record.label ?? "")
-                == AppMatcher.normalize(observed.label),
-              let app = onMain({ NSWorkspace.shared.frontmostApplication }),
-              app.processIdentifier == actionUISnapshotPID,
-              app.bundleIdentifier == snapshot.observation.bundleID
-        else { return false }
-        return ScreenContext.observedToggleState(
-            index: observed.index, in: snapshot) == observed.state
-    }
-
-    func setElement(index: Int, snapshotID: String, label: String,
-                    role: String, state: ActionUISetState,
-                    expecting bundleID: String?) -> ActionUISetResult {
-        guard Permissions.accessibilityGranted,
-              let snapshot = actionUISnapshot,
-              snapshot.observation.source == .native,
-              snapshot.observation.complete,
-              snapshot.observation.id == snapshotID,
-              let record = snapshot.observation.elements.first(where: {
-                  $0.index == index
-              }),
-              record.role == role, record.settable.contains(state),
-              !record.actions.contains(ActionUICapability.cuaClick),
-              AppMatcher.normalize(record.label ?? "")
-                == AppMatcher.normalize(label),
-              let app = onMain({ NSWorkspace.shared.frontmostApplication }),
-              app.processIdentifier == actionUISnapshotPID,
-              app.bundleIdentifier == snapshot.observation.bundleID,
-              expectedBundle(bundleID, matches: snapshot.observation.bundleID)
-        else { return .stale }
-        let result = ScreenContext.setActionElement(
-            index: index, state: state, in: snapshot)
-        // Like a press: the tree may have changed, so no later indexed step
-        // reuses capabilities from it.
+    func pressElement(_ element: ActionUIElement, snapshotID: String) -> ActionPressResult {
+        guard let snapshot = current(snapshotID) else { return .stale }
+        // Any press can replace the tree or move focus, so nothing listed
+        // before it may be used after it.
         actionUISnapshot = nil
+        let result = ScreenContext.pressActionElement(index: element.index, in: snapshot)
         if result != .stale { clearActionTextState() }
         return result
     }
 
-    func pressMenuItem(path: [String], snapshotID: String,
-                       expecting bundleID: String?) -> Bool {
-        guard Permissions.accessibilityGranted,
-              let snapshot = actionUISnapshot,
-              snapshot.observation.source == .native,
-              snapshot.observation.id == snapshotID,
-              let entry = snapshot.observation.menuBar?.entry(matching: path),
-              let app = onMain({ NSWorkspace.shared.frontmostApplication }),
-              app.processIdentifier == actionUISnapshotPID,
-              app.bundleIdentifier == snapshot.observation.bundleID,
-              expectedBundle(bundleID, matches: snapshot.observation.bundleID)
-        else { return false }
+    func setElement(_ element: ActionUIElement, snapshotID: String,
+                    state: ActionUISetState) -> ActionUISetResult {
+        guard let snapshot = current(snapshotID) else { return .stale }
+        actionUISnapshot = nil
+        let result = ScreenContext.setActionElement(
+            index: element.index, state: state, in: snapshot)
+        if result != .stale { clearActionTextState() }
+        return result
+    }
+
+    func pressMenuItem(path: [String], snapshotID: String) -> ActionPressResult {
+        guard let snapshot = current(snapshotID),
+              let entry = snapshot.observation.menuBar?.entry(matching: path)
+        else { return .stale }
+        actionUISnapshot = nil
         let result = ScreenContext.pressMenuItem(
             path: entry, in: snapshot, binding: .focusedWindow)
-        actionUISnapshot = nil
-        ActionMenuBarCache.shared.invalidate(pid: Int(app.processIdentifier))
-        if result == .failed {
+        ActionMenuBarCache.shared.invalidate(pid: Int(actionUISnapshotPID))
+        switch result {
+        case .pressed:
+            clearActionTextState()
+            return .pressed
+        case .refused:
+            return .stale
+        case .failed:
             menuCommandFailure =
                 "The menu command was not accepted. It was not retried."
+            return .failed
         }
-        guard result == .pressed else { return false }
-        clearActionTextState()
-        return true
     }
 
-    func findUI(text: String, expecting bundleID: String?) -> Bool {
-        guard Permissions.accessibilityGranted,
-              let snapshot = actionUISnapshot,
-              snapshot.observation.source == .native,
-              let query = ActionFindPolicy.cleanedQuery(text),
-              let app = onMain({ NSWorkspace.shared.frontmostApplication }),
-              app.processIdentifier == actionUISnapshotPID,
-              app.bundleIdentifier == snapshot.observation.bundleID,
-              expectedBundle(bundleID, matches: snapshot.observation.bundleID)
-        else { return false }
+    func findUI(text: String) -> Bool {
+        guard let snapshot = actionUISnapshot, current(snapshot.observation.id) != nil,
+              let query = ActionFindPolicy.cleanedQuery(text) else { return false }
         findQuery = FindQuery(
-            text: query, pid: app.processIdentifier,
-            window: snapshot.focusedWindow)
+            text: query, pid: actionUISnapshotPID, window: snapshot.focusedWindow)
         return true
-    }
-
-    func verifyElement(index: Int, snapshotID: String, label: String,
-                       role: String, target: String,
-                       expecting bundleID: String?,
-                       purpose: ActionVerificationPurpose) -> Bool {
-        if purpose == .target { targetState.requireVerification() }
-        guard Permissions.accessibilityGranted,
-              let snapshot = actionUISnapshot,
-              snapshot.observation.source == .native,
-              snapshot.observation.id == snapshotID,
-              let app = onMain({ NSWorkspace.shared.frontmostApplication }),
-              app.bundleIdentifier == snapshot.observation.bundleID,
-              expectedBundle(bundleID, matches: snapshot.observation.bundleID)
-        else {
-            if purpose == .target { targetState.clearTarget() }
-            return false
-        }
-        guard ScreenContext.verifyActionElement(
-            index: index, label: label, role: role, target: target,
-            in: snapshot, purpose: purpose) else {
-            if purpose == .target { targetState.clearTarget() }
-            return false
-        }
-        guard purpose == .target else { return true }
-        guard let pinned = Self.verifiedTextTarget(
-            purpose: purpose, index: index, snapshot: snapshot,
-            capture: { bundleID, element in
-                ScreenContext.keystrokeStreamTarget(
-                    bundleID: bundleID, element: element)
-            }) else {
-            targetState.clearTarget()
-            return false
-        }
-        targetState.repin(pinned, owns: ScreenContext.keystrokeStreamOwnsDraft)
-        return true
-    }
-
-    /// Converts target proof into one exact local typing capability. Goal
-    /// proof deliberately has no path to this capture closure.
-    static func verifiedTextTarget(
-        purpose: ActionVerificationPurpose,
-        index: Int,
-        snapshot: ScreenActionUISnapshot,
-        capture: (String, AXUIElement) -> ScreenKeystrokeStreamTarget?
-    ) -> ScreenKeystrokeStreamTarget? {
-        guard purpose == .target,
-              let element = snapshot.elementsByIndex[index] else { return nil }
-        return capture(snapshot.observation.bundleID, element)
     }
 
     /// URL of the frontmost page without opening a permission surface. AX
@@ -736,7 +538,7 @@ final class SystemActionHost: ActionHost {
         }
         guard Permissions.accessibilityGranted,
               let app = onMain({ NSWorkspace.shared.frontmostApplication }),
-              ActionRuntimePolicy.isBrowserBundle(app.bundleIdentifier)
+              ActionBrowsers.contains(app.bundleIdentifier)
         else { return nil }
         if BrowserPage.usesAppleScript(app.bundleIdentifier) {
             return BrowserPage.cachedInfo(
@@ -747,33 +549,30 @@ final class SystemActionHost: ActionHost {
 
     // MARK: - Input
 
-    /// Captures one proven editable AX field with a readable empty caret. A
-    /// generic focused element is insufficient: a synthesized "e" on Gmail's
-    /// document surface is an ambient keyboard shortcut, not text insertion.
+    /// The field that has the keyboard, when it is really one: a synthesized
+    /// "e" on Gmail's page surface is a shortcut, not text.
+    ///
+    /// Most fields also show their caret, and typing into those is checked
+    /// character by character. Some (custom editors, terminals) do not, and
+    /// are typed into as they are.
     var hasFocusedTextTarget: Bool {
-        guard Permissions.accessibilityGranted else {
+        guard Permissions.accessibilityGranted,
+              let app = onMain({ NSWorkspace.shared.frontmostApplication }),
+              app.processIdentifier > 0 else {
             clearActionTextState()
             return false
         }
-        if let target = targetState.target {
-            guard ScreenContext.keystrokeStreamOwnsDraft(
-                targetState.draft, target: target) else {
-                clearActionTextState()
-                return false
-            }
+        if let target = targetState.target,
+           ScreenContext.keystrokeStreamOwnsDraft(targetState.draft, target: target) {
             return true
         }
-        guard targetState.mayCaptureGeneric,
-              let app = onMain({ NSWorkspace.shared.frontmostApplication }),
-              app.processIdentifier > 0,
-              let target = ScreenContext.keystrokeStreamTarget(of: app),
-              ScreenContext.keystrokeStreamOwnsDraft("", target: target)
-        else {
-            clearActionTextState()
-            return false
+        clearActionTextState()
+        if let target = ScreenContext.keystrokeStreamTarget(of: app),
+           ScreenContext.keystrokeStreamOwnsDraft("", target: target) {
+            targetState.capture(target)
+            return true
         }
-        targetState.captureGeneric(target)
-        return true
+        return ActionSafetyGate.isEditable(ScreenContext.focusedElementRole(of: app) ?? "")
     }
 
     var canPostInput: Bool {
@@ -793,16 +592,23 @@ final class SystemActionHost: ActionHost {
         return (session["CGSSessionScreenIsLocked"] as? NSNumber)?.boolValue ?? false
     }
 
+    /// Longer text, and any with a line break, is pasted: Return typed into a
+    /// chat would send half a message.
+    private static let pasteFrom = 200
+
     func typeText(_ text: String, expecting bundleID: String?) -> Bool {
-        guard canPostInput, hasFocusedTextTarget,
-              let target = targetState.target,
-              expectedBundle(bundleID, matches: target.bundleID),
-              ScreenContext.keystrokeStreamOwnsDraft(
-                targetState.draft, target: target)
-        else {
+        guard canPostInput, hasFocusedTextTarget else {
             clearActionTextState()
             return false
         }
+        if let target = targetState.target, !expectedBundle(bundleID, matches: target.bundleID) {
+            clearActionTextState()
+            return false
+        }
+        if text.contains("\n") || text.count >= Self.pasteFrom {
+            return paste(text)
+        }
+        guard let target = targetState.target else { return typeUnread(text, expecting: bundleID) }
         let priorDraft = targetState.draft
         let resultingDraft = priorDraft + text
         // Synchronous by design: the executor's next step (often Return) must
@@ -852,25 +658,26 @@ final class SystemActionHost: ActionHost {
         return false
     }
 
-    func pasteText(_ text: String, expecting bundleID: String?) -> Bool {
-        // Single-line text keeps typing's zero-clipboard path; multi-line text
-        // uses concealed multi-type NSPasteboard paste + Cmd+V so embedded
-        // newlines never trigger premature Return/Send in chat composers.
-        if !text.contains("\n") {
-            return typeText(text, expecting: bundleID)
+    /// Types into a field that does not show its caret. The app and the
+    /// focused element are checked before every chunk; what arrived is not.
+    private func typeUnread(_ text: String, expecting bundleID: String?) -> Bool {
+        guard let app = onMain({ NSWorkspace.shared.frontmostApplication }),
+              let front = app.bundleIdentifier, expectedBundle(bundleID, matches: front),
+              let element = ScreenContext.focusedElement(of: app) else { return false }
+        let finished = DispatchSemaphore(value: 0)
+        var succeeded = false
+        inserter.insertViaTyping(text, targetBundleID: front, targetElement: element) { ok in
+            succeeded = ok
+            finished.signal()
         }
-        guard canPostInput, hasFocusedTextTarget,
-              let target = targetState.target,
-              expectedBundle(bundleID, matches: target.bundleID),
-              ScreenContext.keystrokeStreamOwnsDraft(
-                targetState.draft, target: target),
-              let vKeyCode = ActionKey.keyCode(for: "v")
-        else {
-            clearActionTextState()
-            return false
-        }
-        let priorDraft = targetState.draft
-        let resultingDraft = priorDraft + text
+        return finished.wait(timeout: .now() + .milliseconds(max(3_000, text.count * 12))) == .success
+            && succeeded
+    }
+
+    private func paste(_ text: String) -> Bool {
+        guard let vKeyCode = ActionKey.keyCode(for: "v") else { return false }
+        let target = targetState.target
+        let resultingDraft = targetState.draft + text
         let concealedType = NSPasteboard.PasteboardType("org.nspasteboard.ConcealedType")
         let saved: [[(NSPasteboard.PasteboardType, Data)]] = onMain {
             let pb = NSPasteboard.general
@@ -897,14 +704,21 @@ final class SystemActionHost: ActionHost {
         up.flags = .maskCommand
         down.post(tap: .cgAnnotatedSessionEventTap)
         up.post(tap: .cgAnnotatedSessionEventTap)
-        let landed = actionDraftIsOwned(resultingDraft, target: target, waitingUpTo: 0.6)
+        let landed: Bool
+        if let target {
+            landed = actionDraftIsOwned(resultingDraft, target: target, waitingUpTo: 0.6)
+        } else {
+            // No caret to read. Give the app time to take the clipboard.
+            sleep(ms: 400)
+            landed = true
+        }
         restorePasteboard(saved, expectedChangeCount: changeCountAfterWrite)
-        if landed {
+        if landed, target != nil {
             targetState.updateDraft(resultingDraft)
             return true
         }
         clearActionTextState()
-        return false
+        return landed
     }
 
     private func restorePasteboard(
@@ -930,35 +744,30 @@ final class SystemActionHost: ActionHost {
         }
     }
 
-    func pressKey(name: String, mods: [String], keyCode: CGKeyCode,
-                  flags: CGEventFlags, expecting bundleID: String?) -> Bool {
-        // One definition of "commits text", shared with the background host:
-        // the policy table, judged on the plan's own key name. The old
-        // keycode inference agreed only by coincidence (review finding).
-        let committing = ActionPlan.Limits.committingKeys.contains(name.lowercased())
-        if committing {
-            guard let target = targetState.target,
-                  !targetState.draft.isEmpty,
-                  expectedBundle(bundleID, matches: target.bundleID),
-                  ScreenContext.keystrokeStreamOwnsDraft(
-                    targetState.draft, target: target)
-            else {
-                clearActionTextState()
-                return false
-            }
-        }
-        guard canPostInput else {
-            if committing { clearActionTextState() }
-            return false
-        }
-        if let bundleID, !bundleID.isEmpty,
-           onMain({ NSWorkspace.shared.frontmostApplication?.bundleIdentifier }) != bundleID {
-            if committing { clearActionTextState() }
-            return false
-        }
-        let pressed = inserter.pressKey(keyCode, flags: flags)
-        if pressed { clearActionTextState() }
-        return pressed
+    func pressKey(name: String, mods: [String], expecting bundleID: String?) -> Bool {
+        guard canPostInput, let code = ActionKey.keyCode(for: name),
+              let front = onMain({ NSWorkspace.shared.frontmostApplication?.bundleIdentifier }),
+              expectedBundle(bundleID, matches: front) else { return false }
+        clearActionTextState()
+        return inserter.pressKey(code, flags: ActionModifier.flags(for: mods))
+    }
+
+    // MARK: - Native tools
+
+    func mediaControl(_ state: ActionMediaState) -> ActionMediaControlResult {
+        guard let app = onMain({ NSWorkspace.shared.frontmostApplication }),
+              let name = app.localizedName, let bundleID = app.bundleIdentifier
+        else { return .unavailable }
+        return NativeMediaAutomation.shared.perform(
+            state,
+            target: ActionProcessIdentity(
+                name: name, bundleID: bundleID, pid: Int(app.processIdentifier),
+                processIdentity: CuaProcessIdentity.capture(pid: app.processIdentifier)),
+            maySend: { true })
+    }
+
+    func runTool(_ step: ActionStep, isCancelled: @escaping () -> Bool) -> ActionToolResult {
+        NativeTools.run(step, shellAccess: shellAccessEnabled, isCancelled: isCancelled)
     }
 
     func sleep(ms: Int) {

@@ -75,11 +75,12 @@ struct SettingsDisclosureRow<Content: View>: View {
     let title: String
     var subtitle: String?
     private let content: Content
-    @State private var isExpanded = false
+    @State private var isExpanded: Bool
 
-    init(title: String, subtitle: String? = nil, @ViewBuilder content: () -> Content) {
+    init(title: String, subtitle: String? = nil, expanded: Bool = false, @ViewBuilder content: () -> Content) {
         self.title = title
         self.subtitle = subtitle
+        _isExpanded = State(initialValue: expanded)
         self.content = content()
     }
 

@@ -101,6 +101,8 @@ or updates change:
 | Microphone, input-monitoring, or accessibility denied | The app gives the correct recovery action and does not claim to be listening or inserted |
 | Screen Recording not granted | Accessibility screen-text reads still run; OCR is skipped, no permission prompt appears while recording, and mode resolution plus spoken @ tags still work |
 | Password/secure field | No text is inserted, and no action plan runs |
+| Voice action that sends ("message … that …") | Nothing is sent until Return is pressed on the HUD question, which shows the exact message; Esc and 30 s of silence both send nothing |
+| Voice action stopped with Esc while planning, waiting or asking | The HUD says cancelled and no later step runs |
 | Voice action against a real app (`velora action "…" --execute`) | The current app stays in front while the plan runs against the exact background process and window; a plan that cannot confirm that target stops without typing |
 | Voice action with the screen locked | The plan fails with "the screen is locked" and opens nothing |
 | Voice action while the target conversation is wrong | Only the switcher query is typed; the message body is never sent |

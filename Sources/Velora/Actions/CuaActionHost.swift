@@ -19,7 +19,7 @@ enum BackgroundActionGate {
                             frontmostName: String?,
                             frontmostBundleID: String?) -> Bool {
         guard enabled else { return false }
-        if ActionRuntimePolicy.isBrowserBundle(targetBundleID) { return false }
+        if ActionBrowsers.contains(targetBundleID) { return false }
         // Fail closed: if what the user is using cannot be read, nothing may
         // be driven "in the background" of it (review finding — a transient
         // nil frontmost must not disable the same-app guard).
@@ -501,8 +501,6 @@ final class BackgroundRoutingActionHost: ActionHost {
     private static let handoffPollMs = 50
     private static let appActivationWaitMs = 3_000
     private static let appActivationStableMs = 100
-    private static let verifyTimeoutMs = 1_500
-    private static let verifySamples = 2
     private static let visualTextRole = "VisualText"
     private static let visualMaxElements = 1
     private static let visualScales: Set<Double> = [1, 2]
@@ -527,9 +525,6 @@ final class BackgroundRoutingActionHost: ActionHost {
     private let nativeWrite: (
         String, String, Int, ScreenActionUISnapshot
     ) -> Bool
-    private let nativeValueEquals: (
-        String, Int, ScreenActionUISnapshot
-    ) -> Bool
     private let nativeFind: (
         ScreenActionUISnapshot, String
     ) -> ScreenActionUISnapshot?
@@ -539,7 +534,6 @@ final class BackgroundRoutingActionHost: ActionHost {
     private let nativeMenuPress: (
         [String], ScreenActionUISnapshot
     ) -> ScreenContext.MenuPressResult
-    private let nativeToggle: (Int, ScreenActionUISnapshot) -> ActionToggleState?
     private let menuBar: (Int, String) -> ActionMenuBar?
     private let invalidateMenuBar: (Int) -> Void
     private let restoreForeground: (
@@ -554,10 +548,6 @@ final class BackgroundRoutingActionHost: ActionHost {
     /// way the foreground host would open it. Only used to recognise a
     /// browser the user has not started yet.
     private let installedResolve: (String) -> (name: String, bundleID: String)?
-    /// Bundle ID of the app that opens a URL (LaunchServices' default
-    /// handler). Only a browser's web page may be handed to the foreground.
-    private let urlHandler: (URL) -> String?
-    private static let webSchemes: Set<String> = ["http", "https"]
     // Routed-target state, reset every action.
     private var routed = false
     private var sessionCommand = ""
@@ -572,56 +562,6 @@ final class BackgroundRoutingActionHost: ActionHost {
     /// True once readiness has succeeded at least once this action.
     private var everReady = false
     private var materializeTried = false
-    /// The exact element this action is writing into, pinned the first time
-    /// one is chosen. Without it the "lone editable" rule is relative to
-    /// whatever the tree looks like right now: a plan can verify against a
-    /// sidebar search field and then type into the document body that
-    /// materialized a step later, or the reverse (review finding). The
-    /// foreground host pins one AX element for the whole action; so does
-    /// this one.
-    private struct ElementIdentity: Equatable {
-        let index: Int
-        let role: String
-        let label: String?
-        let parentIndex: Int?
-        let depth: Int
-        let frame: CGRect?
-        let enabled: Bool
-        let inWebContent: Bool
-
-        init(_ element: CuaElement) {
-            index = element.index
-            role = element.role
-            label = element.authoredLabel
-            parentIndex = element.parentIndex
-            depth = element.depth
-            frame = element.frame
-            enabled = element.enabled
-            inWebContent = element.inWebContent
-        }
-
-        init(_ element: ActionUIElement) {
-            index = element.index
-            role = element.role
-            label = element.label
-            parentIndex = element.parentIndex
-            depth = element.depth
-            frame = element.frame
-            enabled = element.enabled
-            inWebContent = element.inWebContent
-        }
-    }
-    private var pinnedElement: ElementIdentity?
-    /// The exact native AX element changed by the latest content write.
-    /// A planner cannot prove completion against a sibling editable that
-    /// happens to contain the same value.
-    private var writtenElement: ElementIdentity?
-    private var writtenNativeElement: AXUIElement?
-    /// Text this action itself delivered to the pinned element — the
-    /// background analog of the foreground draft: committing keys refuse
-    /// without it, and it is dropped whenever the element or target changes.
-    private var backgroundDraft = ""
-    private var mutationOrdinal = 0
     private struct LaunchFocusLease {
         let generation: UInt64
         let pid: Int
@@ -632,35 +572,6 @@ final class BackgroundRoutingActionHost: ActionHost {
     }
     private var launchFocusLease: LaunchFocusLease?
     private var pendingMutationLease: TargetMutationLease?
-    private struct NavigationNode: Hashable {
-        let role: String
-        let label: String
-    }
-
-    private struct NavigationPath: Hashable {
-        let nodes: [NavigationNode]
-    }
-
-    private struct NavigationReceipt {
-        let process: CuaProcessIdentity
-        let windowID: Int
-        let bundleID: String
-        let mutationOrdinal: Int
-        let beforeSnapshotID: String
-        let inputGeneration: UInt64
-        let baseline: Set<NavigationPath>
-        var observedSnapshotID: String?
-    }
-    private var navigationReceipt: NavigationReceipt?
-    private struct RoutedUISnapshot {
-        let observation: ActionUISnapshot
-        let driver: CuaSnapshot
-        let pid: Int
-        let windowID: Int
-        let bundleID: String
-        let inputGeneration: UInt64
-    }
-    private var routedUISnapshot: RoutedUISnapshot?
     private struct RoutedNativeSnapshot {
         let snapshot: ScreenActionUISnapshot
         let pid: Int
@@ -737,12 +648,6 @@ final class BackgroundRoutingActionHost: ActionHost {
              ScreenContext.backgroundWriteValue(
                 value, replacing: prior, index: index, in: snapshot)
          },
-         nativeValueEquals: @escaping (
-            String, Int, ScreenActionUISnapshot
-         ) -> Bool = { value, index, snapshot in
-             ScreenContext.backgroundValueEquals(
-                value, index: index, in: snapshot)
-         },
          nativeFind: @escaping (
             ScreenActionUISnapshot, String
          ) -> ScreenActionUISnapshot? = { full, query in
@@ -760,12 +665,6 @@ final class BackgroundRoutingActionHost: ActionHost {
              ScreenContext.pressMenuItem(
                 path: path, in: snapshot, binding: .mainWindow)
          },
-         nativeToggle: @escaping (
-            Int, ScreenActionUISnapshot
-         ) -> ActionToggleState? = { index, snapshot in
-             snapshot.elementsByIndex[index].flatMap(
-                ScreenContext.liveToggleState)
-         },
          menuBar: @escaping (Int, String) -> ActionMenuBar? = { pid, bundleID in
              ActionMenuBarCache.shared.menuBar(pid: pid, bundleID: bundleID)
          },
@@ -782,9 +681,7 @@ final class BackgroundRoutingActionHost: ActionHost {
          localResolve: @escaping (String) -> (name: String, bundleID: String)?
             = BackgroundRoutingActionHost.resolveRunningApp,
          installedResolve: @escaping (String) -> (name: String, bundleID: String)?
-            = BackgroundRoutingActionHost.resolveInstalledApp,
-         urlHandler: @escaping (URL) -> String?
-            = BackgroundRoutingActionHost.urlHandlerBundle) {
+            = BackgroundRoutingActionHost.resolveInstalledApp) {
         self.system = system
         self.transport = transport
         self.backgroundEnabled = backgroundEnabled
@@ -799,25 +696,15 @@ final class BackgroundRoutingActionHost: ActionHost {
         self.nativeSnapshot = nativeSnapshot
         self.nativePress = nativePress
         self.nativeWrite = nativeWrite
-        self.nativeValueEquals = nativeValueEquals
         self.nativeFind = nativeFind
         self.nativeSet = nativeSet
         self.nativeMenuPress = nativeMenuPress
-        self.nativeToggle = nativeToggle
         self.menuBar = menuBar
         self.invalidateMenuBar = invalidateMenuBar
         self.restoreForeground = restoreForeground
         self.userFocusForWindow = userFocusForWindow
         self.localResolve = localResolve
         self.installedResolve = installedResolve
-        self.urlHandler = urlHandler
-    }
-
-    private static func urlHandlerBundle(_ url: URL) -> String? {
-        guard let app = NSWorkspace.shared.urlForApplication(toOpen: url) else {
-            return nil
-        }
-        return Bundle(url: app)?.bundleIdentifier
     }
 
     private static func resolveUserWindow(
@@ -985,11 +872,8 @@ final class BackgroundRoutingActionHost: ActionHost {
 
     func openApp(named name: String) -> String? {
         guard terminalFailureReason == nil else { return nil }
-        // Explicitly opening a conversation app to compose is a presentation
-        // request. Keep it visible even if a later recipient check refuses.
-        if ActionPlan.hasPresentationIntent(sessionCommand),
-           let local = localResolve(name) ?? installedResolve(name),
-           ActionPlan.isRecipientContent(sessionCommand, bundleID: local.bundleID) {
+        // "Open Slack and …" asks to see Slack.
+        if asksToSee(name) {
             unroute()
             return system.openApp(named: name)
         }
@@ -998,7 +882,7 @@ final class BackgroundRoutingActionHost: ActionHost {
         // installed browser as "not found" (field failure, 2026-09-28). A
         // browser that is not running yet is still a browser.
         if let local = localResolve(name) ?? installedResolve(name),
-           ActionRuntimePolicy.isBrowserBundle(local.bundleID) {
+           ActionBrowsers.contains(local.bundleID) {
             unroute()
             return system.openApp(named: name)
         }
@@ -1057,6 +941,12 @@ final class BackgroundRoutingActionHost: ActionHost {
         case .failed:
             return nil
         }
+    }
+
+    private func asksToSee(_ app: String) -> Bool {
+        let verbs: Set<String> = ["open", "show", "launch", "start", "switch", "bring", "go"]
+        return !verbs.isDisjoint(with: AppMatcher.words(sessionCommand))
+            && AppMatcher.contextMatches([app], in: [sessionCommand])
     }
 
     /// A later `open_app` inside an already-routed action. A target the gate
@@ -1188,7 +1078,7 @@ final class BackgroundRoutingActionHost: ActionHost {
         frontBefore: (name: String, bundleID: String)
     ) -> RouteResult {
         guard !materializeTried,
-              let foreground = system.foregroundWindow(),
+              let foreground = system.actionWindow(),
               foreground.bundleID.caseInsensitiveCompare(frontBefore.bundleID)
                 == .orderedSame
         else {
@@ -1311,16 +1201,9 @@ final class BackgroundRoutingActionHost: ActionHost {
         // here (review finding — `unroute` cleared this, retargeting did
         // not). The materialization allowance travels with the target, but
         // the per-action ceiling still applies.
-        pinnedElement = nil
-        routedUISnapshot = nil
         routedNativeSnapshot = nil
         findQuery = nil
         resetSnapshotLineage()
-        backgroundDraft = ""
-        writtenElement = nil
-        writtenNativeElement = nil
-        mutationOrdinal = 0
-        navigationReceipt = nil
     }
 
     // MARK: - Target readiness (drives the executor's wait_frontmost poll)
@@ -1474,7 +1357,7 @@ final class BackgroundRoutingActionHost: ActionHost {
         guard let front = system.frontmostApp(),
               front.bundleID.caseInsensitiveCompare(targetBundleID)
                 != .orderedSame,
-              let window = system.foregroundWindow(),
+              let window = system.actionWindow(),
               window.pid > 0, window.windowID > 0,
               window.bundleID.caseInsensitiveCompare(front.bundleID)
                 == .orderedSame
@@ -1649,14 +1532,7 @@ final class BackgroundRoutingActionHost: ActionHost {
         snapshotLineage = .poisoned
         targetReady = false
         nativeAXReady = false
-        routedUISnapshot = nil
         routedNativeSnapshot = nil
-        pinnedElement = nil
-        backgroundDraft = ""
-        writtenElement = nil
-        writtenNativeElement = nil
-        mutationOrdinal = 0
-        navigationReceipt = nil
     }
 
     private func resetSnapshotLineage() {
@@ -1706,59 +1582,32 @@ final class BackgroundRoutingActionHost: ActionHost {
         return (label?.isEmpty ?? true) ? nil : label
     }
 
-    func focusedSelectionLabel() -> String? {
-        routed ? nil : system.focusedSelectionLabel()
-    }
-
     func focusedElementRole() -> String? {
         guard routed else { return system.focusedElementRole() }
         guard snapshotLineage == .valid, targetReady else { return nil }
         return freshPrimaryTextElement()?.element.role
     }
 
-    /// The pinned element, re-read from a fresh tree. The first successful
-    /// call pins; every later call must find the SAME immutable element
-    /// identity or it refuses. Value and token are excluded because typing
-    /// changes the former and fresh Cua snapshots rotate the latter.
     private func freshPrimaryTextElement()
         -> (snapshot: CuaSnapshot, element: CuaElement)? {
         guard let snapshot = snapshotTarget(maxElements: Self.snapshotElements),
               !snapshot.degraded,
-              let element = snapshot.primaryTextElement else {
-            backgroundDraft = ""
-            writtenElement = nil
-            writtenNativeElement = nil
-            return nil
-        }
-        let identity = ElementIdentity(element)
-        if let pinnedElement {
-            guard pinnedElement == identity else {
-                // The draft belonged to the element that just went away.
-                backgroundDraft = ""
-                writtenElement = nil
-                writtenNativeElement = nil
-                return nil
-            }
-        } else {
-            pinnedElement = identity
-        }
+              let element = snapshot.primaryTextElement else { return nil }
         return (snapshot, element)
     }
 
-    /// False while routed: the window being driven is deliberately NOT in
-    /// front of the user, so its labels cannot vouch for URL content.
-    var screenNamesAreUserVisible: Bool {
-        routed || terminalFailureReason != nil
-            ? false : system.screenNamesAreUserVisible
+    var isDrivingInBackground: Bool { routed }
+
+    /// Some things only work, or should only happen, in view: keys, and
+    /// whatever is about to ask for the user's Return.
+    func takeForeground() -> Bool {
+        guard terminalFailureReason == nil else { return false }
+        guard routed else { return true }
+        let name = targetName
+        unroute()
+        return system.openApp(named: name) != nil
     }
 
-    /// While routed, `wait_frontmost` is polling this host's own readiness —
-    /// re-opening the app would drop the pinned window (`openTargetApp` resets
-    /// `targetWindowID`/`everReady`/`pinnedElement`) or `unroute()` into the
-    /// foreground path and take the screen.
-    var isDrivingInBackground: Bool {
-        routed || terminalFailureReason != nil
-    }
     var shellAccessEnabled: Bool { system.shellAccessEnabled }
 
     /// The foreground host's own terminal failure (a menu command that may
@@ -1767,41 +1616,18 @@ final class BackgroundRoutingActionHost: ActionHost {
         terminalFailureReason ?? system.actionFailureReason
     }
 
-    func visibleNames() -> [String] {
-        guard terminalFailureReason == nil else { return [] }
-        guard routed else { return system.visibleNames() }
-        guard snapshotLineage == .valid,
-              let snapshot = snapshotTarget(maxElements: Self.snapshotElements),
-              !snapshot.degraded
-        else { return [] }
-        var names: [String] = []
-        var seen = Set<String>()
-        for element in snapshot.elements {
-            guard let candidate = ScreenContext.nameCandidate(
-                element.authoredLabel ?? "")
-            else { continue }
-            if seen.insert(candidate.lowercased()).inserted {
-                names.append(candidate)
-            }
-            if names.count >= 40 { break }
-        }
-        return names
-    }
-
     func uiSnapshot() -> ActionUISnapshot? {
         guard terminalFailureReason == nil else { return nil }
         guard routed else { return system.uiSnapshot() }
         guard preserveUserFocus() else { return nil }
         guard snapshotLineage == .valid, targetReady,
               let windowID = targetWindowID else {
-            routedUISnapshot = nil
             routedNativeSnapshot = nil
             return nil
         }
         let inputGeneration = UserInputActivity.snapshot()
         guard targetActivitySafe(inputGeneration, windowID: windowID)
         else {
-            routedUISnapshot = nil
             routedNativeSnapshot = nil
             return nil
         }
@@ -1828,12 +1654,6 @@ final class BackgroundRoutingActionHost: ActionHost {
             // reachable on a busy window.
             var native = full
             if !full.observation.complete {
-                if navigationReceipt != nil {
-                    _ = failRoute(
-                        "The UI action produced no complete native observation. "
-                            + "It was not retried.")
-                    return nil
-                }
                 if let query = findQuery,
                    let scoped = nativeFind(full, query.text),
                    scoped.observation.isFindScoped,
@@ -1842,7 +1662,6 @@ final class BackgroundRoutingActionHost: ActionHost {
                 }
                 guard targetActivitySafe(inputGeneration, windowID: windowID),
                       exactTargetWindow() == window else {
-                    routedUISnapshot = nil
                     routedNativeSnapshot = nil
                     return nil
                 }
@@ -1851,59 +1670,21 @@ final class BackgroundRoutingActionHost: ActionHost {
                 native = native.replacingObservation(
                     native.observation.withMenuBar(bar))
             }
-            if var receipt = navigationReceipt {
-                guard receipt.observedSnapshotID == nil,
-                      receipt.process == targetProcessIdentity,
-                      receipt.windowID == windowID,
-                      receipt.bundleID.caseInsensitiveCompare(targetBundleID)
-                        == .orderedSame,
-                      receipt.mutationOrdinal == mutationOrdinal,
-                      receipt.beforeSnapshotID != native.observation.id,
-                      targetActivitySafe(
-                        receipt.inputGeneration, windowID: windowID),
-                      !Set(navigationPaths(
-                        in: native.observation).values)
-                        .isSubset(of: receipt.baseline)
-                else {
-                    _ = failRoute(
-                        "The UI action produced no verifiable state change. "
-                            + "It was not retried.")
-                    return nil
-                }
-                receipt.observedSnapshotID = native.observation.id
-                navigationReceipt = receipt
-            }
-            routedUISnapshot = nil
             routedNativeSnapshot = RoutedNativeSnapshot(
                 snapshot: native, pid: targetPID, windowID: windowID,
                 bundleID: targetBundleID,
                 inputGeneration: inputGeneration)
             return backgroundObservation(native.observation)
         }
-        if navigationReceipt != nil {
-            _ = failRoute(
-                "The UI action produced no complete native observation. "
-                    + "It was not retried.")
-            return nil
-        }
         routedNativeSnapshot = nil
 
-        guard let driver = snapshotTarget(maxElements: Self.snapshotElements),
+        // Text read off the driver's own picture: something to read, nothing
+        // to press.
+        guard snapshotTarget(maxElements: Self.snapshotElements) != nil,
+              targetActivitySafe(inputGeneration, windowID: windowID),
+              let observation = visualObservation(),
               targetActivitySafe(inputGeneration, windowID: windowID)
-        else {
-            routedUISnapshot = nil
-            return nil
-        }
-        guard let observation = visualObservation(),
-              targetActivitySafe(inputGeneration, windowID: windowID)
-        else {
-            routedUISnapshot = nil
-            return nil
-        }
-        routedUISnapshot = RoutedUISnapshot(
-            observation: observation, driver: driver, pid: targetPID,
-            windowID: windowID, bundleID: targetBundleID,
-            inputGeneration: inputGeneration)
+        else { return nil }
         return observation
     }
 
@@ -1929,8 +1710,7 @@ final class BackgroundRoutingActionHost: ActionHost {
             appName: source.appName, bundleID: source.bundleID,
             windowTitle: source.windowTitle, windowID: source.windowID,
             complete: source.complete, elements: elements,
-            capabilities: source.capabilities, scope: source.scope,
-            menuBar: source.menuBar)
+            scope: source.scope, menuBar: source.menuBar)
     }
 
     func frontmostPageURL() -> String? {
@@ -1941,15 +1721,6 @@ final class BackgroundRoutingActionHost: ActionHost {
 
     func openURL(_ url: URL) -> Bool {
         guard terminalFailureReason == nil else { return false }
-        let scheme = url.scheme?.lowercased() ?? ""
-        guard ActionPlan.Limits.allowedURLSchemes.contains(scheme) else {
-            return false
-        }
-        if Self.webSchemes.contains(scheme),
-           !ActionRuntimePolicy.isBrowserBundle(urlHandler(url)) {
-            return false
-        }
-
         // URL links open in the foreground. Routing ends first so later
         // observations describe the newly opened app/page.
         unroute()
@@ -1979,17 +1750,11 @@ final class BackgroundRoutingActionHost: ActionHost {
         targetReady = false
         nativeAXReady = false
         everReady = false
-        pinnedElement = nil
-        routedUISnapshot = nil
         routedNativeSnapshot = nil
         findQuery = nil
         resetSnapshotLineage()
-        backgroundDraft = ""
-        writtenElement = nil
-        writtenNativeElement = nil
         launchFocusLease = nil
         pendingMutationLease = nil
-        navigationReceipt = nil
     }
 
     @discardableResult
@@ -2001,24 +1766,10 @@ final class BackgroundRoutingActionHost: ActionHost {
         return false
     }
 
-    func pressElement(label: String, expecting bundleID: String?) -> Bool {
-        guard terminalFailureReason == nil else { return false }
-        guard routed else {
-            return system.pressElement(label: label, expecting: bundleID)
-        }
-        // A label alone carries no native element identity or closed
-        // postcondition. Background plans must use the structured UI path.
-        return false
-    }
-
-    func pressElement(index: Int, snapshotID: String, label: String,
-                      role: String, expecting bundleID: String?) -> Bool {
-        guard terminalFailureReason == nil else { return false }
-        guard routed else {
-            return system.pressElement(
-                index: index, snapshotID: snapshotID, label: label,
-                role: role, expecting: bundleID)
-        }
+    /// The listed control, while the window it was listed from is still the
+    /// one being driven and the user is not in it.
+    private func current(_ element: ActionUIElement, _ snapshotID: String)
+        -> (snapshot: RoutedNativeSnapshot, lease: TargetMutationLease)? {
         guard snapshotLineage == .valid,
               let cached = routedNativeSnapshot,
               cached.snapshot.observation.id == snapshotID,
@@ -2026,132 +1777,53 @@ final class BackgroundRoutingActionHost: ActionHost {
               cached.bundleID == targetBundleID,
               targetActivitySafe(
                   cached.inputGeneration, windowID: cached.windowID),
-              expectedMatchesTarget(bundleID), targetReady,
+              targetReady, element.enabled, !element.inWebContent,
               let lease = captureMutationLease(),
-              let record = cached.snapshot.observation.elements.first(where: {
-                  $0.index == index
-              }),
-              record.role == role, record.enabled, !record.inWebContent,
-              AppMatcher.normalize(record.label ?? "")
-                == AppMatcher.normalize(label),
-              !ActionPlan.pressLabelIsCommitting(label),
-              record.actions.contains(ActionUICapability.axPress),
-              !record.selected,
-              cached.snapshot.observation.complete,
               mutationLeaseIsLive(lease)
-        else { return false }
-        let expected = cached.snapshot.pressReadbacks[index]
-        // A find-scoped tree cannot carry a navigation receipt: the next
-        // full walk of a busy window is partial, which ends the route. Only
-        // a press with its own state readback is provable there.
-        if expected == nil, cached.snapshot.observation.isFindScoped {
-            return false
-        }
-        let receipt: NavigationReceipt?
-        if expected == nil {
-            guard let process = targetProcessIdentity,
-                  process.pid == pid_t(targetPID)
-            else { return false }
-            receipt = NavigationReceipt(
-                process: process, windowID: cached.windowID,
-                bundleID: cached.bundleID,
-                mutationOrdinal: mutationOrdinal + 1,
-                beforeSnapshotID: cached.snapshot.observation.id,
-                inputGeneration: lease.generation,
-                baseline: Set(navigationPaths(
-                    in: cached.snapshot.observation).values),
-                observedSnapshotID: nil)
-        } else {
-            receipt = nil
-        }
-        navigationReceipt = nil
+        else { return nil }
         routedNativeSnapshot = nil
         pendingMutationLease = lease
-        let effectAccepted = nativePress(index, expected, cached.snapshot)
-        let focusPreserved = finalizeMutation(lease)
-        guard focusPreserved else { return false }
-        guard effectAccepted else {
-            return failMutation(
-                expected == nil
-                    ? "The UI action was not accepted. It was not retried."
-                    : "The UI action could not be verified. It was not retried.")
-        }
-        backgroundDraft = ""
-        writtenElement = nil
-        writtenNativeElement = nil
-        pinnedElement = nil
-        mutationOrdinal += 1
-        navigationReceipt = receipt
-        return true
+        return (cached, lease)
     }
 
-    /// Foreground only: a routed window proves state with verify_state.
-    func observedToggle(_ observed: ActionObservedToggle) -> Bool {
-        guard terminalFailureReason == nil, !routed else { return false }
-        return system.observedToggle(observed)
-    }
-
-    func setElement(index: Int, snapshotID: String, label: String,
-                    role: String, state: ActionUISetState,
-                    expecting bundleID: String?) -> ActionUISetResult {
+    func pressElement(_ element: ActionUIElement, snapshotID: String) -> ActionPressResult {
         guard terminalFailureReason == nil else { return .stale }
         guard routed else {
-            return system.setElement(
-                index: index, snapshotID: snapshotID, label: label,
-                role: role, state: state, expecting: bundleID)
+            return system.pressElement(element, snapshotID: snapshotID)
         }
-        guard snapshotLineage == .valid,
-              let cached = routedNativeSnapshot,
-              cached.snapshot.observation.complete,
-              cached.snapshot.observation.id == snapshotID,
-              cached.pid == targetPID, cached.windowID == targetWindowID,
-              cached.bundleID == targetBundleID,
-              targetActivitySafe(
-                  cached.inputGeneration, windowID: cached.windowID),
-              expectedMatchesTarget(bundleID), targetReady,
-              let lease = captureMutationLease(),
-              let record = cached.snapshot.observation.elements.first(where: {
-                  $0.index == index
-              }),
-              record.role == role, record.enabled, !record.inWebContent,
-              record.settable.contains(state),
-              AppMatcher.normalize(record.label ?? "")
-                == AppMatcher.normalize(label),
-              !ActionPlan.setLabelIsCommitting(label, state: state),
-              mutationLeaseIsLive(lease)
-        else { return .stale }
-        // Readback-verified at the element itself: no navigation receipt.
-        navigationReceipt = nil
-        routedNativeSnapshot = nil
-        pendingMutationLease = lease
-        let result = nativeSet(index, state, cached.snapshot)
-        let focusPreserved = finalizeMutation(lease)
-        guard focusPreserved else { return .unverified }
-        switch result {
-        case .verified:
-            break
-        case .stale:
-            // Nothing was accepted; the next turn observes again.
-            return .stale
-        case .unverified:
-            _ = failMutation(
-                "The UI change could not be verified. It was not retried.")
-            return .unverified
+        guard element.actions.contains(ActionUICapability.axPress),
+              let (cached, lease) = current(element, snapshotID) else { return .stale }
+        let accepted = nativePress(
+            element.index, cached.snapshot.pressReadbacks[element.index], cached.snapshot)
+        guard finalizeMutation(lease) else { return .failed }
+        guard accepted else {
+            _ = failMutation("The UI action was not accepted. It was not retried.")
+            return .failed
         }
-        backgroundDraft = ""
-        writtenElement = nil
-        writtenNativeElement = nil
-        pinnedElement = nil
-        mutationOrdinal += 1
-        return .verified
+        return .pressed
     }
 
-    func pressMenuItem(path: [String], snapshotID: String,
-                       expecting bundleID: String?) -> Bool {
-        guard terminalFailureReason == nil else { return false }
+    func setElement(_ element: ActionUIElement, snapshotID: String,
+                    state: ActionUISetState) -> ActionUISetResult {
+        guard terminalFailureReason == nil else { return .stale }
         guard routed else {
-            return system.pressMenuItem(
-                path: path, snapshotID: snapshotID, expecting: bundleID)
+            return system.setElement(element, snapshotID: snapshotID, state: state)
+        }
+        guard element.settable.contains(state),
+              let (cached, lease) = current(element, snapshotID) else { return .stale }
+        let result = nativeSet(element.index, state, cached.snapshot)
+        guard finalizeMutation(lease) else { return .unverified }
+        if result == .unverified {
+            _ = failMutation(
+                "The UI change could not be verified. It was not retried.")
+        }
+        return result
+    }
+
+    func pressMenuItem(path: [String], snapshotID: String) -> ActionPressResult {
+        guard terminalFailureReason == nil else { return .stale }
+        guard routed else {
+            return system.pressMenuItem(path: path, snapshotID: snapshotID)
         }
         guard snapshotLineage == .valid,
               let cached = routedNativeSnapshot,
@@ -2162,506 +1834,41 @@ final class BackgroundRoutingActionHost: ActionHost {
                 matching: path),
               targetActivitySafe(
                   cached.inputGeneration, windowID: cached.windowID),
-              expectedMatchesTarget(bundleID), targetReady,
+              targetReady,
               let lease = captureMutationLease(),
               mutationLeaseIsLive(lease)
-        else { return false }
-        navigationReceipt = nil
+        else { return .stale }
         routedNativeSnapshot = nil
         pendingMutationLease = lease
         let result = nativeMenuPress(entry, cached.snapshot)
         invalidateMenuBar(cached.pid)
-        let focusPreserved = finalizeMutation(lease)
-        guard focusPreserved else { return false }
+        guard finalizeMutation(lease) else { return .failed }
         switch result {
         case .pressed:
-            break
+            return .pressed
         case .refused:
-            return false
+            return .stale
         case .failed:
-            return failMutation(
+            _ = failMutation(
                 "The menu command was not accepted. It was not retried.")
+            return .failed
         }
-        backgroundDraft = ""
-        writtenElement = nil
-        writtenNativeElement = nil
-        pinnedElement = nil
-        mutationOrdinal += 1
-        return true
     }
 
-    func findUI(text: String, expecting bundleID: String?) -> Bool {
+    func findUI(text: String) -> Bool {
         guard terminalFailureReason == nil else { return false }
         guard routed else {
-            return system.findUI(text: text, expecting: bundleID)
+            return system.findUI(text: text)
         }
         guard snapshotLineage == .valid,
               let query = ActionFindPolicy.cleanedQuery(text),
               let cached = routedNativeSnapshot,
               cached.pid == targetPID, cached.windowID == targetWindowID,
-              cached.bundleID == targetBundleID,
-              expectedMatchesTarget(bundleID), targetReady
+              cached.bundleID == targetBundleID, targetReady
         else { return false }
         findQuery = RoutedFindQuery(
             text: query, pid: cached.pid, windowID: cached.windowID)
         return true
-    }
-
-    func verifyElement(index: Int, snapshotID: String, label: String,
-                       role: String, target: String,
-                       expecting bundleID: String?,
-                       purpose: ActionVerificationPurpose) -> Bool {
-        guard terminalFailureReason == nil else { return false }
-        guard routed else {
-            return system.verifyElement(
-                index: index, snapshotID: snapshotID, label: label,
-                role: role, target: target, expecting: bundleID,
-                purpose: purpose)
-        }
-        return verifyRoutedTarget(
-            index: index, snapshotID: snapshotID, label: label,
-            role: role, target: target, expecting: bundleID,
-            purpose: purpose)
-    }
-
-    func verifyState(
-        _ check: ActionStateCheck, expecting bundleID: String?
-    ) -> ActionStateReceipt? {
-        if let cached = routedNativeSnapshot {
-            guard routed, mutationOrdinal > 0,
-                  snapshotLineage == .valid, targetReady,
-                  expectedMatchesTarget(bundleID),
-                  cached.snapshot.observation.complete,
-                  cached.snapshot.observation.id == check.snapshotID,
-                  cached.pid == targetPID,
-                  cached.windowID == targetWindowID,
-                  cached.bundleID == targetBundleID,
-                  targetActivitySafe(
-                    cached.inputGeneration, windowID: cached.windowID),
-                  let record = cached.snapshot.observation.elements.first(
-                    where: { $0.index == check.index }),
-                  let nativeElement = cached.snapshot.elementsByIndex[
-                    check.index],
-                  record.role == check.role, record.enabled,
-                  !record.inWebContent,
-                  AppMatcher.normalize(record.label ?? "")
-                    == AppMatcher.normalize(check.label)
-            else { return nil }
-            switch check.assertion {
-            case .writtenText:
-                guard let expected = check.expectedValue,
-                      !expected.isEmpty, expected == backgroundDraft,
-                      writtenElement == ElementIdentity(record),
-                      writtenNativeElement.map({
-                        CFEqual($0, nativeElement)
-                      }) == true,
-                      nativeValueEquals(
-                        expected, check.index, cached.snapshot)
-                else { return nil }
-            case .selected:
-                guard !check.label.isEmpty, check.expectedValue == nil,
-                      record.selected else {
-                    return nil
-                }
-            case .on, .off:
-                // The observation predates model inference, and an app may
-                // flip a switch on its own meanwhile: read it again now.
-                let wanted: ActionToggleState = check.assertion == .on
-                    ? .on : .off
-                guard !check.label.isEmpty, check.expectedValue == nil,
-                      record.toggle == wanted,
-                      nativeToggle(check.index, cached.snapshot) == wanted
-                else {
-                    return nil
-                }
-            }
-            guard targetActivitySafe(
-                cached.inputGeneration, windowID: cached.windowID)
-            else { return nil }
-            return stateReceipt(
-                snapshotID: check.snapshotID, assertion: check.assertion)
-        }
-        guard routed, mutationOrdinal > 0,
-              snapshotLineage == .valid, targetReady,
-              expectedMatchesTarget(bundleID), !check.label.isEmpty,
-              let windowID = targetWindowID,
-              let cached = routedUISnapshot,
-              cached.observation.source == .cua,
-              cached.observation.id == check.snapshotID,
-              cached.pid == targetPID, cached.windowID == windowID,
-              cached.bundleID == targetBundleID,
-              targetActivitySafe(
-                  cached.inputGeneration, windowID: windowID),
-              let record = cached.observation.elements.first(where: {
-                  $0.index == check.index
-              }),
-              record.role == check.role, record.enabled,
-              !record.inWebContent,
-              AppMatcher.normalize(record.label ?? "")
-                == AppMatcher.normalize(check.label),
-              let prior = cached.driver.elements.first(where: {
-                  $0.index == check.index
-              }),
-              let process = targetProcessIdentity,
-              let window = exactTargetWindow()
-        else { return nil }
-        switch check.assertion {
-        case .writtenText:
-            guard let expected = check.expectedValue,
-                  !expected.isEmpty, expected == backgroundDraft,
-                  ScreenContext.isEditableActionRole(check.role) else {
-                return nil
-            }
-        case .selected:
-            guard check.expectedValue == nil, prior.selected else { return nil }
-        case .on, .off:
-            // The driver tree carries no toggle state.
-            return nil
-        }
-        let generation = UserInputActivity.snapshot()
-        guard let current = snapshotTarget(maxElements: Self.snapshotElements),
-              !current.degraded,
-              let element = current.elements.first(where: {
-                  $0.index == check.index
-              }),
-              sameElementIdentity(
-                element, prior: prior, role: check.role,
-                label: check.label),
-              targetActivitySafe(generation, windowID: windowID)
-        else { return nil }
-
-        let elementPredicate: [String: Any]
-        switch check.assertion {
-        case .writtenText:
-            guard let expected = check.expectedValue else { return nil }
-            elementPredicate = [
-                "selector": [
-                    "role": check.role,
-                    "label_contains": check.label,
-                ],
-                "value_equals": expected,
-            ]
-        case .selected:
-            elementPredicate = [
-                "selector": [
-                    "role": check.role,
-                    "label_contains": check.label,
-                ],
-                "selected": true,
-            ]
-        case .on, .off:
-            return nil
-        }
-        let predicates: [[String: Any]] = [
-            ["window": [
-                "exists": true,
-                "bounds": [
-                    "x": window.bounds.origin.x,
-                    "y": window.bounds.origin.y,
-                    "width": window.bounds.width,
-                    "height": window.bounds.height,
-                    "tolerance_px": 0,
-                ],
-            ]],
-            ["element": elementPredicate],
-        ]
-        guard case .success(let reply) = transport.call(
-            "verify_state", arguments: [
-                "pid": targetPID, "window_id": windowID,
-                "expect": predicates,
-                "timeout_ms": Self.verifyTimeoutMs,
-                "stable_samples": Self.verifySamples,
-                "include_screenshot": false,
-            ], timeout: 3),
-              verifyStateSucceeded(reply, predicateCount: predicates.count),
-              targetActivitySafe(generation, windowID: windowID),
-              processIdentity(targetPID) == process,
-              exactTargetWindow() == window,
-              let after = snapshotTarget(maxElements: Self.snapshotElements),
-              !after.degraded,
-              let afterElement = after.elements.first(where: {
-                  $0.index == check.index
-              }),
-              sameElementIdentity(
-                afterElement, prior: prior, role: check.role,
-                label: check.label),
-              targetActivitySafe(generation, windowID: windowID)
-        else { return nil }
-        return stateReceipt(
-            snapshotID: check.snapshotID, assertion: check.assertion)
-    }
-
-    private func verifyStateSucceeded(
-        _ reply: [String: Any], predicateCount: Int
-    ) -> Bool {
-        guard reply["status"] as? String == "satisfied",
-              exactFlag(reply["stable"]) == true,
-              exactInt(reply["samples"]).map({
-                  $0 >= Self.verifySamples
-              }) == true,
-              let outcomes = reply["predicates"] as? [[String: Any]],
-              outcomes.count == predicateCount else { return false }
-        let indices = outcomes.compactMap { exactInt($0["index"]) }
-        guard indices.count == predicateCount,
-              Set(indices) == Set(0..<predicateCount) else { return false }
-        return outcomes.allSatisfy {
-            $0["status"] as? String == "satisfied"
-                && $0["unknown_reason"] is NSNull
-        }
-    }
-
-    private func verifyRoutedTarget(
-        index: Int, snapshotID: String, label: String, role: String,
-        target: String, expecting bundleID: String?,
-        purpose: ActionVerificationPurpose
-    ) -> Bool {
-        switch purpose {
-        case .target:
-            return verifyRoutedTextTarget(
-                index: index, snapshotID: snapshotID, label: label,
-                role: role, target: target, expecting: bundleID)
-        case .goal:
-            return verifyRoutedGoal(
-                index: index, snapshotID: snapshotID, label: label,
-                role: role, target: target, expecting: bundleID)
-        }
-    }
-
-    private func verifyRoutedTextTarget(
-        index: Int, snapshotID: String, label: String, role: String,
-        target: String, expecting bundleID: String?
-    ) -> Bool {
-        if let cached = routedNativeSnapshot {
-            guard snapshotLineage == .valid,
-                  expectedMatchesTarget(bundleID), targetReady,
-                  cached.snapshot.observation.complete,
-                  !cached.snapshot.observation.isFindScoped,
-                  cached.snapshot.observation.id == snapshotID,
-                  cached.pid == targetPID,
-                  cached.windowID == targetWindowID,
-                  cached.bundleID == targetBundleID,
-                  targetActivitySafe(
-                    cached.inputGeneration, windowID: cached.windowID),
-                  let record = cached.snapshot.observation.elements.first(
-                    where: { $0.index == index }),
-                  record.role == role, record.enabled,
-                  !record.inWebContent,
-                  ScreenContext.isEditableActionRole(role),
-                  AppMatcher.normalize(record.label ?? "")
-                    == AppMatcher.normalize(label),
-                  AppMatcher.bestMatch(for: target, in: [label]) != nil,
-                  nativeValueEquals(
-                    backgroundDraft, index, cached.snapshot),
-                  targetActivitySafe(
-                    cached.inputGeneration, windowID: cached.windowID)
-            else { return false }
-            return true
-        }
-        guard snapshotLineage == .valid,
-              expectedMatchesTarget(bundleID), targetReady,
-              let cached = routedUISnapshot,
-              cached.observation.complete, cached.driver.complete,
-              cached.observation.id == snapshotID,
-              cached.pid == targetPID, cached.windowID == targetWindowID,
-              cached.bundleID == targetBundleID,
-              let record = cached.observation.elements.first(where: {
-                  $0.index == index
-              }),
-              record.focused, !record.inWebContent,
-              let prior = cached.driver.elements.first(where: {
-                  $0.index == index
-              }),
-              prior == cached.driver.primaryTextElement,
-              prior.token?.isEmpty == false,
-              prior.role == role,
-              AppMatcher.normalize(prior.authoredLabel ?? "")
-                == AppMatcher.normalize(label),
-              ScreenContext.isEditableActionRole(role),
-              AppMatcher.bestMatch(for: target, in: [label]) != nil,
-              let current = snapshotTarget(maxElements: Self.snapshotElements),
-              !current.degraded, current.complete,
-              let element = current.primaryTextElement,
-              element.index == index,
-              sameElementIdentity(
-                element, prior: prior, role: role, label: label)
-        else { return false }
-        let identity = ElementIdentity(element)
-        if let pinnedElement, pinnedElement != identity {
-            return false
-        }
-        pinnedElement = identity
-        return true
-    }
-
-    private func verifyRoutedGoal(
-        index: Int, snapshotID: String, label: String, role: String,
-        target: String, expecting bundleID: String?
-    ) -> Bool {
-        if let cached = routedNativeSnapshot {
-            let receiptPath: NavigationPath?
-            if let receipt = navigationReceipt,
-               receipt.process == targetProcessIdentity,
-               receipt.windowID == cached.windowID,
-               receipt.bundleID.caseInsensitiveCompare(cached.bundleID)
-                    == .orderedSame,
-               receipt.mutationOrdinal == mutationOrdinal,
-               receipt.observedSnapshotID == snapshotID,
-               targetActivitySafe(
-                    receipt.inputGeneration, windowID: cached.windowID),
-               let path = navigationPaths(
-                    in: cached.snapshot.observation)[index],
-               !receipt.baseline.contains(path) {
-                receiptPath = path
-            } else {
-                receiptPath = nil
-            }
-            guard snapshotLineage == .valid,
-                  expectedMatchesTarget(bundleID), targetReady,
-                  cached.snapshot.observation.complete,
-                  !cached.snapshot.observation.isFindScoped,
-                  cached.snapshot.observation.id == snapshotID,
-                  cached.pid == targetPID,
-                  cached.windowID == targetWindowID,
-                  cached.bundleID == targetBundleID,
-                  targetActivitySafe(
-                    cached.inputGeneration, windowID: cached.windowID),
-                  let record = cached.snapshot.observation.elements.first(
-                    where: { $0.index == index }),
-                  record.role == role, record.enabled,
-                  !record.inWebContent,
-                  AppMatcher.normalize(record.label ?? "")
-                    == AppMatcher.normalize(label),
-                  AppMatcher.bestMatch(for: target, in: [label]) != nil,
-                  navigationReceipt == nil
-                    ? record.selected || record.focused
-                    : receiptPath != nil,
-                  ActionUIEvidencePolicy.mayVerifyGoal(
-                    index: index, source: .native,
-                    in: cached.snapshot.observation.elements),
-                  let window = exactTargetWindow(),
-                  targetActivitySafe(
-                    cached.inputGeneration, windowID: cached.windowID),
-                  exactTargetWindow() == window
-            else { return false }
-            navigationReceipt = nil
-            return true
-        }
-        guard snapshotLineage == .valid,
-              expectedMatchesTarget(bundleID), targetReady,
-              let windowID = targetWindowID,
-              let process = targetProcessIdentity,
-              process.pid == pid_t(targetPID),
-              let cached = routedUISnapshot,
-              cached.observation.source == .cua,
-              cached.observation.complete, cached.driver.complete,
-              cached.observation.id == snapshotID,
-              cached.observation.windowID == windowID,
-              cached.observation.bundleID.caseInsensitiveCompare(
-                targetBundleID) == .orderedSame,
-              cached.pid == targetPID, cached.windowID == windowID,
-              cached.bundleID.caseInsensitiveCompare(targetBundleID)
-                == .orderedSame,
-              let record = cached.observation.elements.first(where: {
-                  $0.index == index
-              }),
-              let prior = cached.driver.elements.first(where: {
-                  $0.index == index
-              }),
-              record.role == role, prior.role == role,
-              record.parentIndex == prior.parentIndex,
-              record.depth == prior.depth, record.frame == prior.frame,
-              record.enabled == prior.enabled,
-              record.selected == prior.selected,
-              record.inWebContent == prior.inWebContent,
-              AppMatcher.normalize(record.label ?? "")
-                == AppMatcher.normalize(label),
-              AppMatcher.normalize(prior.authoredLabel ?? "")
-                == AppMatcher.normalize(label),
-              AppMatcher.bestMatch(for: target, in: [label]) != nil,
-              ActionUIEvidencePolicy.mayVerifyGoal(
-                index: index, source: .cua,
-                in: cached.observation.elements)
-        else { return false }
-
-        // Goal proof is observation-only. Hold process, window, and user
-        // activity stable across the fresh exhaustive tree read.
-        let generation = UserInputActivity.snapshot()
-        guard processIdentity(targetPID) == process,
-              let window = exactTargetWindow(),
-              targetActivitySafe(generation, windowID: windowID),
-              let current = snapshotTarget(maxElements: Self.snapshotElements),
-              !current.degraded, current.complete,
-              let element = current.elements.first(where: {
-                  $0.index == index
-              }),
-              sameElementIdentity(
-                element, prior: prior, role: role, label: label),
-              !record.focused || current.primaryTextElement?.index == index,
-              ActionUIEvidencePolicy.mayVerifyGoal(
-                index: index, source: .cua,
-                in: goalElements(in: current)),
-              targetActivitySafe(generation, windowID: windowID),
-              processIdentity(targetPID) == process,
-              targetProcessIdentity == process,
-              exactTargetWindow() == window,
-              targetActivitySafe(generation, windowID: windowID)
-        else { return false }
-        return true
-    }
-
-    private func goalElements(in snapshot: CuaSnapshot) -> [ActionUIElement] {
-        let primary = snapshot.primaryTextElement
-        return snapshot.elements.map { element in
-            ActionUIElement(
-                index: element.index, parentIndex: element.parentIndex,
-                depth: element.depth, role: element.role,
-                label: element.authoredLabel, frame: element.frame,
-                actions: element.actionNames, enabled: element.enabled,
-                selected: element.selected,
-                focused: primary?.index == element.index,
-                inWebContent: element.inWebContent)
-        }
-    }
-
-    private func navigationPaths(
-        in snapshot: ActionUISnapshot
-    ) -> [Int: NavigationPath] {
-        let elements = Dictionary(
-            uniqueKeysWithValues: snapshot.elements.map { ($0.index, $0) })
-        var result: [Int: NavigationPath] = [:]
-
-        for candidate in snapshot.elements {
-            var current = candidate
-            var visited = Set<Int>()
-            var nodes: [NavigationNode] = []
-
-            while true {
-                guard visited.insert(current.index).inserted,
-                      current.actions.isEmpty else {
-                    nodes.removeAll()
-                    break
-                }
-                nodes.append(NavigationNode(
-                    role: current.role,
-                    label: AppMatcher.normalize(current.label ?? "")))
-                guard let parent = current.parentIndex else { break }
-                guard let ancestor = elements[parent] else {
-                    nodes.removeAll()
-                    break
-                }
-                current = ancestor
-            }
-            if !nodes.isEmpty {
-                result[candidate.index] = NavigationPath(
-                    nodes: nodes.reversed())
-            }
-        }
-        return result
-    }
-
-    func foregroundWindow() -> ActionWindowIdentity? {
-        routed || terminalFailureReason != nil
-            ? nil : system.foregroundWindow()
     }
 
     func actionWindow() -> ActionWindowIdentity? {
@@ -2676,20 +1883,6 @@ final class BackgroundRoutingActionHost: ActionHost {
             processIdentity: targetProcessIdentity)
     }
 
-    func actionProcess() -> ActionProcessIdentity? {
-        guard terminalFailureReason == nil else { return nil }
-        guard routed else { return system.actionProcess() }
-        guard preserveUserFocus() else { return nil }
-        guard snapshotLineage == .valid else { return nil }
-        if targetReady {
-            guard verifyTargetAlive() else { return nil }
-        } else {
-            guard advanceReadiness() else { return nil }
-        }
-        guard targetReady, everReady else { return nil }
-        return exactRoutedProcess()
-    }
-
     private func exactRoutedProcess() -> ActionProcessIdentity? {
         guard routed, targetPID > 0,
               !targetName.isEmpty, !targetBundleID.isEmpty,
@@ -2701,38 +1894,23 @@ final class BackgroundRoutingActionHost: ActionHost {
             processIdentity: targetProcessIdentity)
     }
 
-    func mediaCapabilities() -> [ActionNativeCapability] {
-        guard terminalFailureReason == nil else { return [] }
-        guard routed else {
-            return system.mediaCapabilities()
-        }
-        guard snapshotLineage == .valid, targetReady, everReady,
-              let target = exactRoutedProcess() else { return [] }
-        return nativeMedia.capabilities(for: target)
+    func mediaControl(_ state: ActionMediaState) -> ActionMediaControlResult {
+        guard terminalFailureReason == nil else { return .unavailable }
+        guard routed else { return system.mediaControl(state) }
+        guard snapshotLineage == .valid, targetReady,
+              let target = exactRoutedProcess(),
+              !userIsInTarget(), let lease = captureMutationLease(),
+              mutationLeaseIsLive(lease) else { return .unavailable }
+        pendingMutationLease = lease
+        let result = nativeMedia.perform(
+            state, target: target,
+            maySend: { !self.userIsInTarget() && self.mutationLeaseIsLive(lease) })
+        guard finalizeMutation(lease) else { return .misdirected }
+        return result
     }
 
-    func mediaControl(
-        _ control: ActionMediaControl
-    ) -> ActionMediaControlResult {
-        guard terminalFailureReason == nil else { return .unavailable }
-        switch control.capability {
-        case .cua:
-            return .unavailable
-        case .appNative:
-            guard routed, snapshotLineage == .valid, targetReady,
-                  let target = exactRoutedProcess(),
-                  !userIsInTarget(), let lease = captureMutationLease(),
-                  mutationLeaseIsLive(lease) else { return .unavailable }
-            pendingMutationLease = lease
-            let result = nativeMedia.perform(
-                control, target: target,
-                maySend: {
-                    !self.userIsInTarget()
-                        && self.mutationLeaseIsLive(lease)
-                })
-            guard finalizeMutation(lease) else { return .misdirected }
-            return result
-        }
+    func runTool(_ step: ActionStep, isCancelled: @escaping () -> Bool) -> ActionToolResult {
+        system.runTool(step, isCancelled: isCancelled)
     }
 
     private func exactInt(_ raw: Any?) -> Int? {
@@ -2755,116 +1933,20 @@ final class BackgroundRoutingActionHost: ActionHost {
         return value.isFinite ? value : nil
     }
 
-    private func sameElementIdentity(
-        _ current: CuaElement, prior: CuaElement,
-        role: String, label: String
-    ) -> Bool {
-        current.index == prior.index
-            && current.role == role
-            && current.parentIndex == prior.parentIndex
-            && current.depth == prior.depth
-            && current.frame == prior.frame
-            && current.enabled == prior.enabled
-            && current.selected == prior.selected
-            && current.inWebContent == prior.inWebContent
-            && AppMatcher.normalize(current.authoredLabel ?? "")
-                == AppMatcher.normalize(label)
-    }
-
-    func typeText(
-        _ text: String, target: ActionTextTarget,
-        expecting bundleID: String?
-    ) -> ActionStateReceipt? {
-        writeExactText(
-            text, operation: .type, target: target, expecting: bundleID)
-    }
-
-    func replaceText(
-        _ text: String, target: ActionTextTarget,
-        expecting bundleID: String?
-    ) -> ActionStateReceipt? {
-        writeExactText(
-            text, operation: .replace, target: target, expecting: bundleID)
-    }
-
-    func searchText(
-        _ text: String, target: ActionTextTarget,
-        expecting bundleID: String?
-    ) -> ActionStateReceipt? {
-        writeExactText(
-            text, operation: .search, target: target, expecting: bundleID)
-    }
-
-    private func writeExactText(
-        _ text: String, operation: ActionTextOperation,
-        target: ActionTextTarget, expecting bundleID: String?
-    ) -> ActionStateReceipt? {
-        guard routed, snapshotLineage == .valid,
-              expectedMatchesTarget(bundleID), targetReady,
-              let windowID = targetWindowID,
-              let cached = routedNativeSnapshot,
-              cached.snapshot.observation.complete,
-              !cached.snapshot.observation.isFindScoped,
-              cached.snapshot.observation.id == target.snapshotID,
-              cached.pid == targetPID, cached.windowID == windowID,
-              cached.bundleID == targetBundleID,
-              targetActivitySafe(
-                  cached.inputGeneration, windowID: windowID),
-              let record = cached.snapshot.observation.elements.first(where: {
-                  $0.index == target.index
-              }),
-              let nativeElement = cached.snapshot.elementsByIndex[
-                target.index],
-              record.role == target.role, record.enabled,
-              !record.inWebContent,
-              AppMatcher.normalize(record.label ?? "")
-                == AppMatcher.normalize(target.label),
-              ScreenContext.isEditableActionRole(target.role),
-              operation != .search || ActionPlan.isSearchTextTarget(
-                role: target.role, label: target.label),
-              let lease = captureMutationLease()
-        else { return nil }
-        navigationReceipt = nil
-        let priorValue: String
-        let expected: String
-        switch operation {
-        case .replace, .search:
-            guard let baseline = cached.snapshot.writeBaselines[target.index]
-            else { return nil }
-            priorValue = baseline
-            expected = text
-        case .type, .paste:
-            priorValue = backgroundDraft
-            expected = priorValue + text
-        }
-        routedNativeSnapshot = nil
-        guard mutationLeaseIsLive(lease) else { return nil }
-        pendingMutationLease = lease
+    /// Writes the field's whole value and reads it back. A field with text in
+    /// it keeps that text unless `replace` says otherwise.
+    func writeText(_ text: String, into element: ActionUIElement,
+                   snapshotID: String, replace: Bool) -> Bool {
+        guard terminalFailureReason == nil, routed,
+              ScreenContext.isEditableActionRole(element.role),
+              let before = routedNativeSnapshot?.snapshot.writeBaselines[element.index],
+              let (cached, lease) = current(element, snapshotID)
+        else { return false }
         let verified = nativeWrite(
-            expected, priorValue, target.index, cached.snapshot)
-        let focusPreserved = finalizeMutation(lease)
-        guard focusPreserved, verified else {
-            if focusPreserved {
-                _ = failMutation(
-                    "The text change could not be verified. It was not retried.")
-            }
-            backgroundDraft = ""
-            writtenElement = nil
-            writtenNativeElement = nil
-            return nil
-        }
-        if operation == .search {
-            backgroundDraft = ""
-            writtenElement = nil
-            writtenNativeElement = nil
-        } else {
-            backgroundDraft = expected
-            writtenElement = ElementIdentity(record)
-            writtenNativeElement = nativeElement
-        }
-        mutationOrdinal += 1
-        return stateReceipt(
-            snapshotID: target.snapshotID, assertion: .writtenText)
+            replace ? text : before + text, before, element.index, cached.snapshot)
+        guard finalizeMutation(lease) else { return false }
+        return verified || failMutation(
+            "The text change could not be verified. It was not retried.")
     }
 
     private func targetActivitySafe(
@@ -2891,7 +1973,7 @@ final class BackgroundRoutingActionHost: ActionHost {
         guard let windowID = targetWindowID,
               let process = targetProcessIdentity,
               let front = system.frontmostApp(),
-              let foreground = system.foregroundWindow(),
+              let foreground = system.actionWindow(),
               foreground.bundleID.caseInsensitiveCompare(front.bundleID)
                 == .orderedSame,
               foreground.bundleID.caseInsensitiveCompare(targetBundleID)
@@ -2914,7 +1996,7 @@ final class BackgroundRoutingActionHost: ActionHost {
             after: lease.generation, targetPID: targetPID,
             targetWindowID: lease.windowID) {
         case .unchanged:
-            return system.foregroundWindow() == lease.foreground
+            return system.actionWindow() == lease.foreground
         case .unrelated:
             return currentFocusIsNonTarget()
         case .target, .unknown:
@@ -2958,7 +2040,7 @@ final class BackgroundRoutingActionHost: ActionHost {
                 return mutationFocusFailed()
             }
 
-            if system.foregroundWindow() == prior { return true }
+            if system.actionWindow() == prior { return true }
             guard targetOwnsForeground() || userSelected else {
                 return mutationFocusFailed()
             }
@@ -2966,7 +2048,7 @@ final class BackgroundRoutingActionHost: ActionHost {
                     UserInputActivity.snapshot() == generation
                 }),
                UserInputActivity.snapshot() == generation,
-               system.foregroundWindow() == prior {
+               system.actionWindow() == prior {
                 return true
             }
         }
@@ -2982,7 +2064,6 @@ final class BackgroundRoutingActionHost: ActionHost {
 
     @discardableResult
     private func failMutation(_ reason: String) -> Bool {
-        navigationReceipt = nil
         terminalFailureReason = reason
         veloraLog("Velora: \(reason)")
         return false
@@ -3044,7 +2125,7 @@ final class BackgroundRoutingActionHost: ActionHost {
                   UserInputActivity.snapshot() == generation
               }),
               UserInputActivity.snapshot() == generation,
-              system.foregroundWindow() == foreground
+              system.actionWindow() == foreground
         else {
             return failRoute(
                 "The target app took focus and could not be restored safely.")
@@ -3054,7 +2135,7 @@ final class BackgroundRoutingActionHost: ActionHost {
 
     private func targetOwnsForeground() -> Bool {
         guard let front = system.frontmostApp(),
-              let window = system.foregroundWindow()
+              let window = system.actionWindow()
         else { return false }
         return front.bundleID.caseInsensitiveCompare(targetBundleID)
                 == .orderedSame
@@ -3064,50 +2145,20 @@ final class BackgroundRoutingActionHost: ActionHost {
                 == .orderedSame
     }
 
-    private func stateReceipt(
-        snapshotID: String, assertion: ActionStateAssertion
-    ) -> ActionStateReceipt? {
-        guard mutationOrdinal > 0, let windowID = targetWindowID else {
-            return nil
-        }
-        return ActionStateReceipt(
-            id: UUID().uuidString, appName: targetName,
-            bundleID: targetBundleID, pid: targetPID, windowID: windowID,
-            snapshotID: snapshotID, assertion: assertion,
-            mutationOrdinal: mutationOrdinal,
-            processIdentity: targetProcessIdentity)
-    }
+    // The three below need the keyboard, which goes to the window in front.
+    // The executor calls `takeForeground` first.
 
     func typeText(_ text: String, expecting bundleID: String?) -> Bool {
-        guard terminalFailureReason == nil else { return false }
-        guard routed else { return system.typeText(text, expecting: bundleID) }
-        return deliverText(text, expecting: bundleID)
+        guard terminalFailureReason == nil, !routed else { return false }
+        return system.typeText(text, expecting: bundleID)
     }
 
-    func pasteText(_ text: String, expecting bundleID: String?) -> Bool {
-        guard terminalFailureReason == nil else { return false }
-        guard routed else { return system.pasteText(text, expecting: bundleID) }
-        // AX insertion is one atomic write; there is no separate paste road.
-        return deliverText(text, expecting: bundleID)
+    func pressKey(name: String, mods: [String], expecting bundleID: String?) -> Bool {
+        guard terminalFailureReason == nil, !routed else { return false }
+        return system.pressKey(name: name, mods: mods, expecting: bundleID)
     }
 
-    private func deliverText(_ text: String, expecting bundleID: String?) -> Bool {
-        // Unstructured text has no retained native element reference. The
-        // planner must re-observe and use typeText(target:) instead.
-        return false
-    }
-
-    func pressKey(name: String, mods: [String], keyCode: CGKeyCode,
-                  flags: CGEventFlags, expecting bundleID: String?) -> Bool {
-        guard terminalFailureReason == nil else { return false }
-        guard routed else {
-            return system.pressKey(name: name, mods: mods, keyCode: keyCode,
-                                   flags: flags, expecting: bundleID)
-        }
-        // Synthesized keys have no exact-window postcondition. Routed key
-        // plans therefore fail closed instead of invoking Cua's focus lease.
-        return false
-    }
+    func focusedText() -> String? { routed ? nil : system.focusedText() }
 
     // MARK: - Machine state
 
@@ -3136,11 +2187,6 @@ final class BackgroundRoutingActionHost: ActionHost {
     func now() -> TimeInterval { system.now() }
 
     // MARK: - Helpers
-
-    private func expectedMatchesTarget(_ bundleID: String?) -> Bool {
-        guard let bundleID, !bundleID.isEmpty else { return true }
-        return bundleID.caseInsensitiveCompare(targetBundleID) == .orderedSame
-    }
 
     private func targetProcessIsCurrent() -> Bool {
         guard let targetProcessIdentity else { return false }

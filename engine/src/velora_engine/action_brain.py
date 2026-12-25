@@ -1,141 +1,276 @@
-"""Pluggable Action Mode planner backends.
+"""Action Mode brains outside the engine: Ollama and the agent CLIs.
 
-Velora's default Action Mode planner is 100% on-device via the local MLX
-cleanup worker (``backend == "local"``). Power users who already have a local
-coding/assistant CLI installed (``claude``, ``codex``, or ``pi``) can
-explicitly opt into using it as the Action Mode planner in Settings.
+`stream` yields the brain's text as it is written, so `actions.StepStream` can
+hand over the first step while the rest of the plan is still arriving. The
+on-device model stays the default and the fallback; it runs in the cleanup
+worker, not here.
 
-Every backend returns the exact same ``BrainReply`` duck-type that
-``server._run_action_turn`` consumes — every proposed turn still passes through
-``ActionSession.accept_reply`` -> ``validate_plan`` and Swift's independent
-``ActionPlan.decode`` safety gate.
+An Ollama `-cloud` model and every CLI send the command and the screen text off
+this Mac, so each is opt-in (Settings, Action planner).
 """
 
 from __future__ import annotations
 
 import asyncio
-from dataclasses import dataclass
+import contextlib
+import http.client
+import json
 import logging
 import os
-import shutil
+import signal
+import socket
+import tempfile
 import threading
+from collections.abc import AsyncIterator
+from pathlib import Path
+from urllib.parse import urlsplit
+
+from . import actions
+from .remote_cleanup import OLLAMA_KEEP_ALIVE, _search_path, cli_command, detect_clis, is_cloud_model
 
 log = logging.getLogger("velora_engine")
 
-_DEFAULT_CLI_PATHS = (
-    "/opt/homebrew/bin",
-    "/usr/local/bin",
-    "/usr/bin",
-    os.path.expanduser("~/.local/bin"),
-    os.path.expanduser("~/.bun/bin"),
-)
+CONNECT_TIMEOUT_S = 3.0
+# A local model may have to load first; a cloud one answers in about a second.
+FIRST_TOKEN_TIMEOUT_S = 45.0
+NEXT_TOKEN_TIMEOUT_S = 20.0
+CLI_TIMEOUT_S = 60.0
+MAX_REPLY_TOKENS = 2_048
+# Ollama's default window is 4k tokens, less than one screen.
+LOCAL_OLLAMA_CONTEXT = 16_384
+_STREAM_LINE_LIMIT = 4 * 1024 * 1024
+_POLL_S = 0.05
 
 
-@dataclass
-class BrainReply:
-    text: str
-    applied: bool = True
-    reason: str = ""
+class BrainError(Exception):
+    """Why a brain could not answer, in words the user can act on."""
 
 
-def resolve_cli_binary(backend: str) -> str | None:
-    if backend not in ("claude", "codex", "pi"):
-        return None
-    found = shutil.which(backend)
-    if found:
-        return found
-    for directory in _DEFAULT_CLI_PATHS:
-        candidate = os.path.join(directory, backend)
-        if os.path.isfile(candidate) and os.access(candidate, os.X_OK):
-            return candidate
-    return None
+async def stream(session: actions.ActionSession,
+                 cancel: threading.Event) -> AsyncIterator[str]:
+    """The session's brain, as text chunks. Ends early when `cancel` is set."""
+    if session.brain == "ollama":
+        source = _ollama(session.context.ollama_host, session.context.ollama_model,
+                         session.chat_messages(), cancel)
+    else:
+        source = _cli(session.brain, session.system_prompt,
+                      session.flat_message(actions.REMOTE_BUDGET), cancel)
+    async with contextlib.aclosing(source):
+        async for chunk in source:
+            yield chunk
 
 
-def build_cli_command(backend: str, binary: str, prompt: str, message: str) -> list[str]:
-    """Build the non-interactive argv for one supported local CLI brain."""
-    combined = (
-        f"{prompt}\n\n"
-        f"USER MESSAGE:\n{message}\n\n"
-        "Respond with ONLY the single JSON object and nothing else."
-    )
-    if backend == "claude":
-        return [
-            binary, "-p", combined,
-            "--output-format", "text",
-            "--no-session-persistence",
-        ]
-    if backend == "codex":
-        return [binary, "exec", "--skip-git-repo-check", combined]
-    if backend == "pi":
-        return [binary, "-p", combined]
-    raise ValueError(f"unsupported CLI brain backend: {backend}")
+# ---- Ollama ------------------------------------------------------------------
+
+def _connection(host: str) -> http.client.HTTPConnection:
+    if not actions.valid_ollama_host(host):
+        raise BrainError(f"the Ollama host is not a web address: {host[:80]}")
+    parts = urlsplit(host)
+    kind = http.client.HTTPSConnection if parts.scheme.lower() == "https" \
+        else http.client.HTTPConnection
+    return kind(parts.hostname or "", parts.port, timeout=CONNECT_TIMEOUT_S)
 
 
-async def plan_with_cli_brain(
-    backend: str,
-    message: str,
-    prompt: str,
-    *,
-    timeout_ms: int = 35_000,
-    cancel_event: threading.Event | None = None,
-) -> BrainReply:
-    """Invoke an opt-in local CLI brain (`claude`, `codex`, or `pi`) as one turn."""
-    binary = resolve_cli_binary(backend)
-    if binary is None:
-        return BrainReply(
-            text="",
-            applied=False,
-            reason=f"cli_not_found:{backend}",
-        )
+def _headers(host: str) -> dict[str, str]:
+    headers = {"Content-Type": "application/json"}
+    # A signed-in local daemon needs no key. One is only ever sent encrypted.
+    key = os.environ.get("OLLAMA_API_KEY", "").strip()
+    if key and host.lower().startswith("https://"):
+        headers["Authorization"] = f"Bearer {key}"
+    return headers
 
-    argv = build_cli_command(backend, binary, prompt, message)
+
+def _request_body(model: str, messages: list[dict[str, str]]) -> dict:
+    options: dict[str, object] = {"temperature": 0, "num_predict": MAX_REPLY_TOKENS}
+    if not is_cloud_model({"name": model}):
+        options["num_ctx"] = LOCAL_OLLAMA_CONTEXT
+    return {"model": model, "messages": messages, "stream": True,
+            # Thinking first would hold back the first step.
+            "think": False, "keep_alive": OLLAMA_KEEP_ALIVE, "options": options}
+
+
+def _http_error(status: int, body: bytes, model: str) -> BrainError:
     try:
-        proc = await asyncio.create_subprocess_exec(
-            *argv,
-            stdin=asyncio.subprocess.DEVNULL,
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE,
-        )
-    except OSError as exc:
-        log.warning("action brain %s failed to spawn: %s", backend, exc)
-        return BrainReply(text="", applied=False, reason="spawn_failed")
+        detail = str(json.loads(body).get("error") or "")
+    except (ValueError, AttributeError):
+        detail = ""
+    if status in (401, 403):
+        return BrainError("Ollama is not signed in. Run `ollama signin`")
+    if status == 404:
+        return BrainError(f"Ollama does not have {model}. Run `ollama pull {model}`")
+    if status == 429:
+        return BrainError("the Ollama usage limit was reached")
+    return BrainError(f"Ollama answered {status} {detail[:160]}".strip())
 
-    timeout_s = max(5.0, timeout_ms / 1000.0)
-    comm_task = asyncio.create_task(proc.communicate())
+
+def content_of(line: bytes) -> str:
+    """The text in one NDJSON line; raises on a mid-stream error."""
     try:
-        elapsed = 0.0
-        poll_interval = 0.1
-        while not comm_task.done():
-            if cancel_event is not None and cancel_event.is_set():
-                proc.kill()
-                comm_task.cancel()
-                return BrainReply(text="", applied=False, reason="cancelled")
-            if elapsed >= timeout_s:
-                proc.kill()
-                comm_task.cancel()
-                return BrainReply(text="", applied=False, reason="timeout")
-            done, _ = await asyncio.wait({comm_task}, timeout=poll_interval)
-            if done:
-                break
-            elapsed += poll_interval
-        stdout, stderr = await comm_task
-    except asyncio.CancelledError:
-        try:
-            proc.kill()
-        except ProcessLookupError:
-            pass
-        raise
-    except Exception as exc:  # noqa: BLE001
-        log.warning("action brain %s error: %s", backend, exc)
-        try:
-            proc.kill()
-        except ProcessLookupError:
-            pass
-        return BrainReply(text="", applied=False, reason="failed")
+        value = json.loads(line)
+    except ValueError:
+        return ""
+    if not isinstance(value, dict):
+        return ""
+    if value.get("error"):
+        raise BrainError(f"Ollama stopped: {str(value['error'])[:160]}")
+    content = (value.get("message") or {}).get("content")
+    return content if isinstance(content, str) else ""
 
-    text = stdout.decode("utf-8", errors="replace").strip()
-    if proc.returncode != 0 or not text:
-        err = stderr.decode("utf-8", errors="replace").strip()[:160]
-        log.info("action brain %s exited %s: %s", backend, proc.returncode, err)
-        return BrainReply(text="", applied=False, reason="cli_failed")
-    return BrainReply(text=text, applied=True, reason="")
+
+async def _ollama(host: str, model: str, messages: list[dict[str, str]],
+                  cancel: threading.Event) -> AsyncIterator[str]:
+    loop = asyncio.get_running_loop()
+    queue: asyncio.Queue[str | BaseException | None] = asyncio.Queue()
+    connection = _connection(host)
+    live: list[socket.socket] = []
+
+    def put(item: str | BaseException | None) -> None:
+        with contextlib.suppress(RuntimeError):  # the loop is closing
+            loop.call_soon_threadsafe(queue.put_nowait, item)
+
+    def read() -> None:
+        try:
+            body = _request_body(model, messages)
+            while True:
+                try:
+                    connection.connect()
+                except OSError as exc:
+                    raise BrainError(f"Ollama is not running at {host}") from exc
+                sock = connection.sock
+                live[:] = [sock]
+                sock.settimeout(FIRST_TOKEN_TIMEOUT_S)
+                connection.request("POST", "/api/chat", json.dumps(body), _headers(host))
+                response = connection.getresponse()
+                if response.status == 200:
+                    break
+                error = response.read(4_096)
+                connection.close()
+                # Some models reject the switch instead of ignoring it.
+                if response.status == 400 and b"think" in error.lower() and "think" in body:
+                    del body["think"]
+                    continue
+                raise _http_error(response.status, error, model)
+            for line in iter(response.readline, b""):
+                sock.settimeout(NEXT_TOKEN_TIMEOUT_S)
+                text = content_of(line)
+                if text:
+                    put(text)
+            put(None)
+        except TimeoutError:
+            put(BrainError("Ollama took too long to answer"))
+        except BrainError as exc:
+            put(exc)
+        except Exception as exc:  # noqa: BLE001 — a dropped socket is one more reason
+            put(BrainError(f"the Ollama connection failed ({type(exc).__name__})"))
+        finally:
+            connection.close()
+
+    reader = loop.run_in_executor(None, read)
+    try:
+        while not cancel.is_set():
+            try:
+                item = await asyncio.wait_for(queue.get(), _POLL_S)
+            except TimeoutError:
+                continue
+            if item is None:
+                return
+            if isinstance(item, BaseException):
+                raise item
+            yield item
+    finally:
+        # Unblocks a reader waiting on the socket; closing alone would not.
+        for sock in live:
+            with contextlib.suppress(OSError):
+                sock.shutdown(socket.SHUT_RDWR)
+        with contextlib.suppress(Exception):
+            await reader
+
+
+# ---- agent CLIs ----------------------------------------------------------------
+
+def _stream_argv(name: str, argv: list[str]) -> list[str]:
+    """The cleanup invocation (no tools, no session, no project files), asking
+    for token events where the CLI has them. Codex only prints whole messages."""
+    if name == "claude":
+        return [*argv[:2], "--output-format", "stream-json",
+                "--include-partial-messages", "--verbose", *argv[2:]]
+    if name == "pi":
+        return [*argv[:2], "--mode", "json", *argv[2:]]
+    return argv
+
+
+def cli_delta(name: str, line: bytes) -> str:
+    """The reply text in one line of a CLI's event stream."""
+    try:
+        event = json.loads(line)
+    except ValueError:
+        return ""
+    if not isinstance(event, dict):
+        return ""
+    if name == "claude":
+        delta = (event.get("event") or {}).get("delta") or {}
+        return str(delta.get("text") or "") if delta.get("type") == "text_delta" else ""
+    message = event.get("assistantMessageEvent") or {}
+    return str(message.get("delta") or "") if message.get("type") == "text_delta" else ""
+
+
+async def _cli(name: str, system: str, message: str,
+               cancel: threading.Event) -> AsyncIterator[str]:
+    loop = asyncio.get_running_loop()
+    found = await loop.run_in_executor(None, detect_clis)
+    path = next((cli["path"] for cli in found if cli["name"] == name), None)
+    if path is None:
+        raise BrainError(f"the {name} command is not installed")
+
+    # An empty working directory: no project instructions, nothing to read.
+    with tempfile.TemporaryDirectory(prefix="velora-brain-") as workdir:
+        output_file = os.path.join(workdir, "reply.txt")
+        argv, stdin_text = cli_command(name, path, system, message, output_file)
+        streams = name in ("claude", "pi")
+        process = await asyncio.create_subprocess_exec(
+            *_stream_argv(name, argv), cwd=workdir,
+            env={**os.environ, "PATH": _search_path(), "NO_COLOR": "1"},
+            stdin=asyncio.subprocess.PIPE if stdin_text is not None
+            else asyncio.subprocess.DEVNULL,
+            stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL,
+            limit=_STREAM_LINE_LIMIT,
+            # Its own group: a cancel must also end the helpers a CLI starts.
+            start_new_session=True)
+        try:
+            if stdin_text is not None:
+                process.stdin.write(stdin_text.encode("utf-8"))
+                with contextlib.suppress(ConnectionError):
+                    await process.stdin.drain()
+                process.stdin.close()
+            deadline = loop.time() + CLI_TIMEOUT_S
+            wrote = False
+            pending: asyncio.Future | None = None
+            while not cancel.is_set():
+                if loop.time() > deadline:
+                    raise BrainError(f"{name} took too long to answer")
+                pending = pending or asyncio.ensure_future(process.stdout.readline())
+                done, _ = await asyncio.wait({pending}, timeout=_POLL_S)
+                if not done:
+                    continue
+                line, pending = pending.result(), None
+                if not line:
+                    break
+                text = cli_delta(name, line) if streams else ""
+                if text:
+                    wrote = True
+                    yield text
+            if cancel.is_set():
+                return
+            code = await process.wait()
+            if not streams and os.path.exists(output_file):
+                text = Path(output_file).read_text(encoding="utf-8", errors="replace")
+                wrote = bool(text.strip())
+                yield text
+            if not wrote:
+                raise BrainError(f"{name} gave no answer (exit {code})")
+        finally:
+            if process.returncode is None:
+                with contextlib.suppress(ProcessLookupError, PermissionError):
+                    os.killpg(process.pid, signal.SIGKILL)
+                with contextlib.suppress(Exception):
+                    await asyncio.wait_for(process.wait(), 2.0)

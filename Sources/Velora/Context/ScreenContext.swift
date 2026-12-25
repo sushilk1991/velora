@@ -464,18 +464,6 @@ enum ScreenContext {
         return false
     }
 
-    static func backgroundValueEquals(
-        _ value: String,
-        index: Int,
-        in snapshot: ScreenActionUISnapshot
-    ) -> Bool {
-        guard let (record, element) = backgroundElement(
-                index: index, in: snapshot, use: .readback),
-              isEditableActionRole(record.role)
-        else { return false }
-        return axRawString(element, kAXValueAttribute) == value
-    }
-
     static func restoreActionWindow(
         _ target: ActionWindowIdentity,
         allowed: () -> Bool
@@ -793,13 +781,10 @@ enum ScreenContext {
         switch use {
         case .press:
             guard let label = record.label, !label.isEmpty,
-                  actions.contains(kAXPressAction as String),
-                  !ActionPlan.pressLabelIsCommitting(label)
+                  actions.contains(kAXPressAction as String)
             else { return nil }
-        case .set(let state):
-            guard let label = record.label, !label.isEmpty,
-                  !ActionPlan.setLabelIsCommitting(label, state: state)
-            else { return nil }
+        case .set:
+            guard let label = record.label, !label.isEmpty else { return nil }
         case .readback:
             break
         }
@@ -983,23 +968,23 @@ enum ScreenContext {
         depth: Int,
         focused: Bool
     ) -> ActionUIElement {
-        let role = axString(element, kAXRoleAttribute) ?? "AXUnknown"
+        // One round trip for everything most nodes need.
+        let values = axValues(element, [
+            kAXRoleAttribute, kAXTitleAttribute, kAXDescriptionAttribute,
+            kAXPlaceholderValueAttribute, kAXSelectedAttribute, kAXEnabledAttribute,
+        ])
+        let role = values[0] as? String ?? "AXUnknown"
         var rawActions = axActionNames(element)
-        if isEditableActionRole(role) {
-            var settable = DarwinBoolean(false)
-            if AXUIElementIsAttributeSettable(
-                element, kAXFocusedAttribute as CFString,
-                &settable) == .success, settable.boolValue {
-                rawActions.append("AXFocus")
-            }
+        if isEditableActionRole(role),
+           axAttributeIsSettable(element, kAXFocusedAttribute) {
+            rawActions.append(ActionUICapability.axFocus)
         }
         let actions = modelActionNames(from: rawActions)
-        let label = actionElementLabel(element, role: role, actions: actions)
-        let selected = label != nil
-            && axBool(element, kAXSelectedAttribute) == true
-        // Semantic state is read only for labelled elements of the few roles
-        // that carry it: a set_ui target needs a label, and every other node
-        // keeps the walk's existing cost.
+        let label = actionElementLabel(
+            element, role: role, actions: actions,
+            authored: values[1...3].map { $0 as? String })
+        let selected = label != nil && (values[4] as? NSNumber)?.boolValue == true
+        // Read only for labelled elements of the few roles that carry it.
         let semantic = label == nil
             ? SemanticState()
             : semanticState(
@@ -1007,7 +992,8 @@ enum ScreenContext {
         return ActionUIElement(
             index: index, parentIndex: parentIndex, depth: depth,
             role: role, label: label, frame: axFrame(element),
-            actions: actions, selected: selected, focused: focused,
+            actions: actions, enabled: (values[5] as? NSNumber)?.boolValue != false,
+            selected: selected, focused: focused,
             toggle: semantic.toggle, expanded: semantic.expanded,
             settable: ActionUISetState.ordered(semantic.settable))
     }
@@ -1072,13 +1058,21 @@ enum ScreenContext {
     /// borrows its AXTitleUIElement's name. AXValue of an editable role is
     /// never read here.
     static func actionElementLabel(
-        _ element: AXUIElement, role: String, actions: [String]
+        _ element: AXUIElement, role: String, actions: [String],
+        authored read: [String?]? = nil
     ) -> String? {
-        let authored = [
+        let authored = (read ?? [
             axString(element, kAXTitleAttribute),
             axString(element, kAXDescriptionAttribute),
             axString(element, kAXPlaceholderValueAttribute),
-        ].compactMap { $0 }
+        ]).compactMap { $0 }
+        // Text on screen is what a message or an article is made of. Fields
+        // are not read: their value is the user's own unfinished writing.
+        if role == kAXStaticTextRole as String, authored.allSatisfy(\.isEmpty) {
+            let text = axString(element, kAXValueAttribute)?
+                .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            return text.isEmpty ? nil : String(text.prefix(400))
+        }
         // An empty AXTitle is not an authored name: rows often report "".
         if authored.contains(where: {
             !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
@@ -1233,124 +1227,43 @@ enum ScreenContext {
         return String(label.prefix(180))
     }
 
-    /// Perform the exact AX action selected from `actionUISnapshot`. The
-    /// caller owns freshness and app/window identity; this method proves the
-    /// referenced object still exposes AXPress and refuses committing labels.
-    /// Editable controls are focused by exact AX identity; they are never sent
-    /// coordinates and the caller must observe again before typing.
+    /// Press one control of a snapshot, or focus it when it takes text. The
+    /// control must still be the one that was listed: same window, role and
+    /// name. No coordinates are involved.
     static func pressActionElement(
         index: Int,
         in snapshot: ScreenActionUISnapshot
-    ) -> Bool {
+    ) -> ActionPressResult {
         guard focusedWindowIsCurrent(snapshot),
               let record = snapshot.observation.elements.first(where: {
-            $0.index == index
-        }),
+                  $0.index == index
+              }),
               let element = snapshot.elementsByIndex[index],
-              !ActionPlan.pressLabelIsCommitting(record.label ?? "")
-        else { return false }
-        let role = axString(element, kAXRoleAttribute) ?? "AXUnknown"
-        guard role == record.role else { return false }
-        var rawActions = axActionNames(element)
-        if isEditableActionRole(role) {
-            var settable = DarwinBoolean(false)
-            if AXUIElementIsAttributeSettable(
-                element, kAXFocusedAttribute as CFString,
-                &settable) == .success, settable.boolValue {
-                rawActions.append("AXFocus")
-            }
-        }
-        let currentActions = modelActionNames(from: rawActions)
-        let currentLabel = actionElementLabel(
-            element, role: role, actions: currentActions)
-        guard AppMatcher.normalize(currentLabel ?? "")
-                == AppMatcher.normalize(record.label ?? "") else { return false }
+              axString(element, kAXRoleAttribute) == record.role
+        else { return .stale }
+        let actions = modelActionNames(from: axActionNames(element))
+        let label = actionElementLabel(element, role: record.role, actions: actions)
+        guard AppMatcher.normalize(label ?? "")
+                == AppMatcher.normalize(record.label ?? "") else { return .stale }
         guard isEditableActionRole(record.role) else {
-            return currentActions.contains(kAXPressAction as String)
-                && AXUIElementPerformAction(
-                    element, kAXPressAction as CFString) == .success
+            guard actions.contains(kAXPressAction as String) else { return .stale }
+            return AXUIElementPerformAction(
+                element, kAXPressAction as CFString) == .success ? .pressed : .failed
         }
-        guard currentActions.contains("AXFocus") else { return false }
 
-        // AXFocused is the generic Accessibility capability for that exact
-        // editable element. Do not also AXPress it: combo boxes may interpret
-        // AXPress as expansion rather than focus.
-        let focused = AXUIElementSetAttributeValue(
+        // Focus only. A combo box may read AXPress as "expand".
+        guard AXUIElementSetAttributeValue(
             element, kAXFocusedAttribute as CFString, kCFBooleanTrue) == .success
-        guard focused else { return false }
+        else { return .failed }
         for attempt in 0..<5 {
             if let current = axElement(
                 snapshot.applicationElement, kAXFocusedUIElementAttribute),
                CFEqual(current, element) {
-                return true
+                return .pressed
             }
             if attempt < 4 { Thread.sleep(forTimeInterval: 0.05) }
         }
-        return false
-    }
-
-    static func verifyActionElement(
-        index: Int,
-        label: String,
-        role: String,
-        target: String,
-        in snapshot: ScreenActionUISnapshot,
-        purpose: ActionVerificationPurpose
-    ) -> Bool {
-        guard focusedWindowIsCurrent(snapshot),
-              snapshot.observation.elements.contains(where: {
-            $0.index == index
-        }),
-              let element = snapshot.elementsByIndex[index],
-              axString(element, kAXRoleAttribute) == role else { return false }
-        switch purpose {
-        case .target:
-            guard snapshot.observation.source == .native,
-                  !snapshot.observation.isFindScoped,
-                  !snapshot.observation.bundleID.isEmpty,
-                  !snapshot.observation.windowTitle.isEmpty
-                    || snapshot.observation.windowID != nil,
-                  isEditableActionRole(role),
-                  let focused = axElement(
-                    snapshot.applicationElement, kAXFocusedUIElementAttribute),
-                  CFEqual(focused, element) else { return false }
-        case .goal:
-            guard snapshot.observation.complete,
-                  !snapshot.observation.isFindScoped,
-                  let currentElements = currentGoalElements(in: snapshot),
-                  ActionUIEvidencePolicy.mayVerifyGoal(
-                    index: index, source: .native, in: currentElements)
-            else { return false }
-        }
-        let currentLabel = actionElementLabel(
-            element, role: role,
-            actions: modelActionNames(from: axActionNames(element)))
-        guard AppMatcher.normalize(currentLabel ?? "")
-                == AppMatcher.normalize(label) else { return false }
-        if purpose == .target {
-            return AppMatcher.bestMatch(for: target, in: [label]) != nil
-        }
-        return true
-    }
-
-    private static func currentGoalElements(
-        in snapshot: ScreenActionUISnapshot
-    ) -> [ActionUIElement]? {
-        let focused = axElement(
-            snapshot.applicationElement, kAXFocusedUIElementAttribute)
-        var elements: [ActionUIElement] = []
-        elements.reserveCapacity(snapshot.observation.elements.count)
-
-        for record in snapshot.observation.elements {
-            guard let reference = snapshot.elementsByIndex[record.index] else {
-                return nil
-            }
-            elements.append(actionUIRecord(
-                reference, index: record.index,
-                parentIndex: record.parentIndex, depth: record.depth,
-                focused: focused.map { CFEqual($0, reference) } ?? false))
-        }
-        return elements
+        return .failed
     }
 
     private static func focusedWindowIsCurrent(
@@ -1363,7 +1276,7 @@ enum ScreenContext {
         return CFEqual(current, snapshot.focusedWindow)
     }
 
-    // MARK: - Semantic actions (set_ui, find_ui, menu_item)
+    // MARK: - Semantic actions (set, find, menu)
 
     /// Several attributes in one IPC round trip. Missing attributes are nil.
     private static func axValues(
@@ -1386,44 +1299,17 @@ enum ScreenContext {
         }
     }
 
-    /// Foreground `set_ui`: the exact retained element of the current
-    /// focused window, re-identified, then driven and proven by readback.
-    /// One switch's live state, after the identity recheck an indexed set
-    /// makes: the snapshot's window is still focused, and the element's live
-    /// role and label are still the recorded ones (a recycled row must not
-    /// vouch for another switch).
-    static func observedToggleState(
-        index: Int, in snapshot: ScreenActionUISnapshot
-    ) -> ActionToggleState? {
-        guard focusedWindowIsCurrent(snapshot),
-              let record = snapshot.observation.elements.first(where: {
-                  $0.index == index
-              }),
-              record.toggle != nil,
-              let label = record.label, !label.isEmpty,
-              let element = snapshot.elementsByIndex[index],
-              axString(element, kAXRoleAttribute) == record.role
-        else { return nil }
-        let current = actionElementLabel(
-            element, role: record.role,
-            actions: modelActionNames(from: axActionNames(element)))
-        guard AppMatcher.normalize(current ?? "") == AppMatcher.normalize(label)
-        else { return nil }
-        return liveToggleState(element)
-    }
-
+    /// Foreground `set`: the control as listed, driven, then read back.
     static func setActionElement(
         index: Int, state: ActionUISetState,
         in snapshot: ScreenActionUISnapshot
     ) -> ActionUISetResult {
-        guard snapshot.observation.complete,
-              focusedWindowIsCurrent(snapshot),
+        guard focusedWindowIsCurrent(snapshot),
               let record = snapshot.observation.elements.first(where: {
                   $0.index == index
               }),
               record.settable.contains(state),
               let label = record.label, !label.isEmpty,
-              !ActionPlan.setLabelIsCommitting(label, state: state),
               let element = snapshot.elementsByIndex[index],
               axString(element, kAXRoleAttribute) == record.role,
               axBool(element, kAXEnabledAttribute) != false
@@ -1715,20 +1601,13 @@ enum ScreenContext {
         let element: AXUIElement
         /// Sanitized title in comparison form ("" for separators).
         let normalized: String
-        /// The captured component, nil when the title fails the policy.
+        /// The captured component, nil for an unnamed or oversized title.
         let component: String?
         let enabled: Bool
         let submenu: AXUIElement?
         let cmdChar: String?
-        let virtualKey: Int?
-        let glyph: Int?
         let modifiers: Int?
 
-        var shortcutDenied: Bool {
-            ActionMenuPolicy.shortcutIsDenied(
-                cmdChar: cmdChar, virtualKey: virtualKey,
-                glyph: glyph, modifiers: modifiers)
-        }
         var isSettings: Bool {
             ActionMenuPolicy.isSettingsShortcut(
                 cmdChar: cmdChar, modifiers: modifiers)
@@ -1744,8 +1623,7 @@ enum ScreenContext {
             guard Date() < stopAt else { return nil }
             let values = axValues(item, [
                 kAXTitleAttribute, kAXEnabledAttribute, kAXChildrenAttribute,
-                kAXMenuItemCmdCharAttribute, kAXMenuItemCmdVirtualKeyAttribute,
-                kAXMenuItemCmdGlyphAttribute, kAXMenuItemCmdModifiersAttribute,
+                kAXMenuItemCmdCharAttribute, kAXMenuItemCmdModifiersAttribute,
             ])
             let raw = values[0] as? String ?? ""
             let children = values[2] as? [AXUIElement] ?? []
@@ -1754,14 +1632,12 @@ enum ScreenContext {
             }
             reads.append(MenuItemRead(
                 element: item,
-                normalized: AppMatcher.normalize(ActionPlan.sanitize(raw)),
+                normalized: AppMatcher.normalize(ActionStep.sanitize(raw)),
                 component: ActionMenuPolicy.capturedComponent(raw),
                 enabled: (values[1] as? NSNumber)?.boolValue != false,
                 submenu: submenu,
                 cmdChar: values[3] as? String,
-                virtualKey: (values[4] as? NSNumber)?.intValue,
-                glyph: (values[5] as? NSNumber)?.intValue,
-                modifiers: (values[6] as? NSNumber)?.intValue))
+                modifiers: (values[4] as? NSNumber)?.intValue))
         }
         return reads
     }
@@ -1776,8 +1652,8 @@ enum ScreenContext {
         return Set(counts.filter { $0.value > 1 }.keys)
     }
 
-    /// Bounded, read-only walk of one app's menu bar: enabled leaf items
-    /// that pass the menu policy, ≤600, ≤4 levels below the bar, 0.5 s.
+    /// Bounded, read-only walk of one app's menu bar: enabled leaf items,
+    /// ≤4 levels below the bar, 0.5 s.
     /// Never opens a menu; reads attributes only.
     static func actionMenuBar(
         pid: Int, bundleID: String,
@@ -1826,7 +1702,7 @@ enum ScreenContext {
                     }
                     visit(submenu, path: path + [title])
                     if !complete, Date() >= stopAt { return }
-                } else if !read.shortcutDenied {
+                } else {
                     items.append(path + [title])
                 }
             }
@@ -1882,18 +1758,17 @@ enum ScreenContext {
     }
 
     /// Resolve `path` live in the snapshot's app (exactly one normalized
-    /// match per level, enabled leaf without submenu, policy re-checked) and
+    /// match per level, enabled leaf without submenu) and
     /// AXPress it, only while `binding` still names the snapshot's window.
     static func pressMenuItem(
         path: [String], in snapshot: ScreenActionUISnapshot,
         binding: MenuWindowBinding
     ) -> MenuPressResult {
-        let wanted = path.map { AppMatcher.normalize(ActionPlan.sanitize($0)) }
+        let wanted = path.map { AppMatcher.normalize(ActionStep.sanitize($0)) }
         var pid = pid_t(0)
         guard path.count >= 2,
               path.count <= ActionMenuPolicy.maxPathComponents,
               !wanted.contains(where: \.isEmpty),
-              !path.contains(where: ActionMenuPolicy.componentIsDenied),
               snapshot.observation.source == .native,
               Permissions.accessibilityGranted,
               AXUIElementGetPid(snapshot.applicationElement, &pid) == .success,
@@ -1929,7 +1804,7 @@ enum ScreenContext {
                 guard let submenu = item.submenu else { return .refused }
                 menu = submenu
             } else {
-                guard item.submenu == nil, !item.shortcutDenied,
+                guard item.submenu == nil,
                       !isAppMenu || item.isSettings else { return .refused }
                 leaf = item
             }
@@ -2430,137 +2305,6 @@ enum ScreenContext {
         return BrowserPage.cachedInfo(bundleID: app.bundleIdentifier)?.title
     }
 
-    /// Short, name-like labels visible in the app's front window — the sidebar
-    /// rows in Slack, the chat list in WhatsApp.
-    ///
-    /// Speech recognition mishears names constantly ("Himesh" came back as
-    /// "Hermes"), and a name the planner spells wrong is a name the quick
-    /// switcher never finds. The correct spellings are usually right there on
-    /// screen, so this hands the planner the actual candidates.
-    ///
-    /// A bounded breadth-first walk: Electron trees are enormous and every read
-    /// is IPC, so this caps nodes and wall time rather than trusting the tree
-    /// to be small. Runs off the hotkey path.
-    static func visibleNames(
-        of app: NSRunningApplication?,
-        limit: Int = 40,
-        nodeBudget: Int = 700,
-        deadline: TimeInterval = 1.2
-    ) -> [String] {
-        guard let app, app.processIdentifier > 0, Permissions.accessibilityGranted else {
-            return []
-        }
-        let appElement = AXUIElementCreateApplication(app.processIdentifier)
-        AXUIElementSetMessagingTimeout(appElement, 0.3)
-        guard let window = focusedOrFirstWindow(
-            appElement, pid: app.processIdentifier) else { return [] }
-
-        let stopAt = Date().addingTimeInterval(deadline)
-        var names: [String] = []
-        var seen = Set<String>()
-        var queue: [AXUIElement] = [window]
-        var head = 0
-
-        while head < queue.count, head < nodeBudget, names.count < limit,
-              Date() < stopAt {
-            let element = queue[head]
-            head += 1
-            AXUIElementSetMessagingTimeout(element, 0.2)
-            for attribute in [kAXTitleAttribute, kAXDescriptionAttribute] {
-                var ref: CFTypeRef?
-                guard AXUIElementCopyAttributeValue(
-                        element, attribute as CFString, &ref) == .success,
-                      let text = ref as? String else { continue }
-                guard let candidate = nameCandidate(text) else { continue }
-                let key = candidate.lowercased()
-                if seen.insert(key).inserted { names.append(candidate) }
-            }
-            queue.append(contentsOf: (axChildren(element) ?? [])
-                .prefix(max(0, nodeBudget - queue.count)))
-        }
-        return names
-    }
-
-    /// Legacy fallback for an app that cannot produce a structured snapshot.
-    /// Finds the labelled control and performs only an AXPress action. New
-    /// plans address an exact index from `actionUISnapshot` instead.
-    ///
-    /// Matching is `AppMatcher.contextMatches` (whole-word, ALL terms), the
-    /// same rule `verify_context` lives by, so "Priya" cannot press
-    /// "Priyanka". The element that carries the text is often not the one
-    /// that accepts the press (Slack rows expose AXStaticText children), so
-    /// after a label match the press walks up a few ancestors looking for one
-    /// that lists AXPress. Bounded like `visibleNames`: Electron trees are
-    /// enormous and every read is IPC.
-    static func pressElement(
-        labelled label: String,
-        in app: NSRunningApplication?,
-        nodeBudget: Int = 900,
-        deadline: TimeInterval = 1.5
-    ) -> Bool {
-        guard let app, app.processIdentifier > 0, Permissions.accessibilityGranted else {
-            return false
-        }
-        let appElement = AXUIElementCreateApplication(app.processIdentifier)
-        AXUIElementSetMessagingTimeout(appElement, 0.3)
-        guard let window = focusedOrFirstWindow(
-            appElement, pid: app.processIdentifier) else { return false }
-
-        let stopAt = Date().addingTimeInterval(deadline)
-        var queue: [AXUIElement] = [window]
-        var head = 0
-
-        while head < queue.count, head < nodeBudget, Date() < stopAt {
-            let element = queue[head]
-            head += 1
-            AXUIElementSetMessagingTimeout(element, 0.2)
-            for attribute in [kAXTitleAttribute, kAXDescriptionAttribute] {
-                guard let text = axString(element, attribute),
-                      AppMatcher.contextMatches([label], in: [text]) else { continue }
-                // The denylist must judge the element's FULL text — BOTH
-                // attributes joined, not just the one that matched (review
-                // findings): "Priya Sharma" matches an element titled "Delete
-                // chat with Priya Sharma", and an element titled "Priya
-                // Sharma" can carry description "Delete conversation".
-                let fullText = [
-                    axString(element, kAXTitleAttribute),
-                    axString(element, kAXDescriptionAttribute),
-                ].compactMap { $0 }.joined(separator: " ")
-                guard !ActionPlan.pressLabelIsCommitting(fullText) else { continue }
-                if press(element) { return true }
-                // The text lives on a child; the pressable thing is the row.
-                // An ancestor that carries its OWN label gets the same
-                // judgment — an unlabeled container (the typical Electron
-                // row) is what this walk exists for.
-                var ancestor = axElement(element, kAXParentAttribute)
-                for _ in 0..<3 {
-                    guard let candidate = ancestor else { break }
-                    let ancestorText = [
-                        axString(candidate, kAXTitleAttribute),
-                        axString(candidate, kAXDescriptionAttribute),
-                    ].compactMap { $0 }.joined(separator: " ")
-                    if !ancestorText.isEmpty,
-                       ActionPlan.pressLabelIsCommitting(ancestorText) { break }
-                    if press(candidate) { return true }
-                    ancestor = axElement(candidate, kAXParentAttribute)
-                }
-            }
-            queue.append(contentsOf: (axChildren(element) ?? [])
-                .prefix(max(0, nodeBudget - queue.count)))
-        }
-        return false
-    }
-
-    /// Accessibility itself is the capability boundary: the target must
-    /// expose AXPress. App names and app-specific role tables are irrelevant.
-    private static func press(_ element: AXUIElement) -> Bool {
-        var actionsRef: CFArray?
-        guard AXUIElementCopyActionNames(element, &actionsRef) == .success,
-              let actions = actionsRef as? [String],
-              actions.contains(kAXPressAction as String) else { return false }
-        return AXUIElementPerformAction(element, kAXPressAction as CFString) == .success
-    }
-
     // MARK: - Page URL (browsers)
 
     /// Accepts only web-page URLs and strips credentials. `file:`, `chrome:`,
@@ -2714,22 +2458,6 @@ enum ScreenContext {
         guard let app, let focused = focusedElement(of: app) else { return nil }
         AXUIElementSetMessagingTimeout(focused, 0.3)
         return axString(focused, kAXRoleAttribute)
-    }
-
-    /// Keeps strings that could plausibly be a person, channel, or app name and
-    /// drops UI prose. A sentence is not a name, and neither is a single letter.
-    /// Internal (not private) because the background action host applies the
-    /// SAME policy to driver window snapshots — one rule, two readers.
-    static func nameCandidate(_ raw: String) -> String? {
-        let text = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard text.count >= 2, text.count <= 40 else { return nil }
-        let words = text.split(separator: " ")
-        guard words.count <= 4 else { return nil }
-        guard text.rangeOfCharacter(from: .letters) != nil else { return nil }
-        // Punctuation-heavy strings are labels and glyphs, not names.
-        let letters = text.unicodeScalars.filter { CharacterSet.letters.contains($0) }.count
-        guard letters * 2 >= text.count else { return nil }
-        return text
     }
 
     // MARK: - AX read

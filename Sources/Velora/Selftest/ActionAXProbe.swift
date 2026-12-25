@@ -46,14 +46,16 @@ enum ActionAXProbe {
            }) {
             result["dump"] = dump(app)
         }
-        // VELORA_PROBE_SNAPSHOT=<bundle id>: the production snapshot exactly
-        // as the engine receives it (indices, labels, toggle/set, complete).
+        // VELORA_PROBE_SNAPSHOT=<bundle id>: the window as the planner reads
+        // it, refs and all.
         if let bundle = ProcessInfo.processInfo.environment["VELORA_PROBE_SNAPSHOT"],
            let app = NSWorkspace.shared.runningApplications.first(where: {
                $0.bundleIdentifier == bundle
            }),
            let production = ScreenContext.actionUISnapshot(of: app) {
-            result["snapshot"] = production.observation.payload
+            var refs = ActionUIRefs()
+            refs.update(production.observation)
+            result["snapshot"] = refs.read().tree.components(separatedBy: "\n")
         }
         write(result, to: output)
         return 0
