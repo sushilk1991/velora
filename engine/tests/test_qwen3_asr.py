@@ -14,7 +14,6 @@ from velora_engine.server import Engine, Session
 
 @pytest.fixture
 def backend(monkeypatch, fake_stt):
-    monkeypatch.setattr(stt, "create_silence_tracker", stt.SilenceTracker)
     monkeypatch.setattr(stt, "_clear_mlx_cache", lambda: None)
     backend = stt.Qwen3ASRBackend(models.QWEN_ASR_MODEL)
     backend._model = Mock()
