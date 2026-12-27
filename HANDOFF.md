@@ -8,7 +8,7 @@ Based on v0.48.0 (`39479b8`). Not pushed. No version bump, no paid features.
 |---|---|---|
 | `velora --version` through a link on PATH | hung (killed at 4 s) | 13–18 ms; 60–80 ms with the Mac busy |
 | `velora status` through the same link | hung | 25 ms |
-| Cleanup that writes the value you ruled out | 10 wrong rewrites passed the guard, of 1,152 public test dictations | 0 of those 10 pass |
+| Cleanups that lose a spoken "not" | 10 of 1,152 public test dictations got past the guard; 7 of them wrote the value you ruled out | none of those 10 get past |
 | Good cleanups the guard wrongly rejects | – | 7 of 8,676 (0.08%) |
 | Neural voice detector | 301 lines that never ran for anyone | removed |
 
@@ -31,14 +31,13 @@ dropped 6 takes whole. The level-based trim that everyone already uses stays.
 you pick a cloud model, Settings said it gets "your dictated text". It also gets
 the app name, up to 24 short names from the screen, dictionary terms, and your
 selection or clipboard if a mode uses them. Settings, the site and the README now
-say so, though the Settings line leaves out the selection and clipboard case.
+say so, though only the privacy page mentions the selection and clipboard case.
 What is sent has not changed.
 
 **Site and README.** Corrected claims the source contradicts: Whisper as the
 default, music pausing, "no cloud round-trip, ever", no shell access, FLAC
-archives. New
-page: `site/features/cli.html`. The competitor table still says September 2026
-because the competitors were not rechecked.
+archives. New page: `site/features/cli.html`. The competitor table still says
+September 2026 because the competitors were not rechecked.
 
 ## Left out on purpose
 
