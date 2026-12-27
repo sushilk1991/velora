@@ -75,12 +75,9 @@ adjusts — then stops rather than guess when the window it expects isn't there.
 Settings also offers optional provisional dictation words, keyboard-language
 routes to installed speech models, and writing-model idle memory choices.
 The writing-model choice applies to dictation cleanup, editing, recipes,
-meeting notes, and action planning. With LFM3 Native selected, those tasks use
-LFM3; the saved standard model stays unloaded. A failed request preserves the
-original text or reports an error instead of switching models. The native
-backend remains experimental, with a 4,096-token context and 512-token output
-limit. It is tuned for dictation; other writing instructions may be less
-reliable. Speech recognition has its own separate model choice.
+meeting notes, and action planning. LFM3 Fast (1.1 GB) is the default on every
+Mac. A failed request keeps your original text or reports an error instead of
+switching models. Speech recognition has its own separate model choice.
 Dictionary can expand explicitly saved phrases into literal snippets.
 Modes also supports website assignments and optional ordered steps for cleanup
 without a writing model. Invalid edits retain the last valid configuration.
@@ -95,10 +92,24 @@ permission checks. Enable local integrations in Advanced, then choose separate
 grants for history, meetings, vocabulary, formatting, files, actions, and delivery.
 Microphone requests still need visible approval each time.
 
-When dictation starts, Velora can pause supported playback in Apple Music or
-Spotify and resume only the playback it paused. This avoids the audio-quality
-change that can happen when a Bluetooth microphone, including AirPods, becomes
-active.
+While you dictate, Velora muffles whatever is playing and fades it back when you
+stop. Settings also offers Lower, Pause, Mute, and Keep Playing. Muffling needs
+macOS 14.2; without it, Velora lowers the volume.
+
+## Use it from the terminal
+
+Turn on "Allow local CLI and agents" in Settings > Advanced and install the
+command-line tool there.
+
+```sh
+velora transcribe interview.m4a
+velora search "pricing page" --limit 5
+velora meetings export ID --format srt
+velora mcp                              # MCP server for coding agents
+```
+
+`velora --help` lists the rest. Reading meetings, changing the dictionary, and
+running actions are separate permissions that start switched off.
 
 ## The iPhone app is alpha — do not rely on it
 
@@ -156,6 +167,9 @@ and catalog hashes before copying the four actions into the app.
 ## Privacy
 
 - Dictation, cleanup, meeting processing, and history stay on the device.
+- You can choose Ollama, Claude, Codex, or another tool for cleanup or Action
+  Mode planning. If that model runs in the cloud, it gets your dictated text, or
+  your command and the text on screen. Audio is never sent.
 - Velora has no account, telemetry, advertising, or cloud transcription.
 - Meeting recording always requires confirmation and shows a persistent
   recording indicator.

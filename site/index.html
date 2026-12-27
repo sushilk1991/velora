@@ -171,7 +171,7 @@
           <span><b>no</b> account</span>
           <span><b>no</b> telemetry</span>
         </span>
-        <span class="wire-note">There’s no toggle for this. There’s nothing on the other end.</span>
+        <span class="wire-note">That’s how it ships. There’s no Velora server on the other end.</span>
       </div>
     </aside>
 
@@ -289,7 +289,7 @@
           <div class="tile-copy">
             <p class="tile-kicker">Action Mode</p>
             <h3>Say the errand. Keep doing your thing.</h3>
-            <p>Hold ⌃⇧A and say “message Priya on Slack that I’m running late.” Velora plans the steps on your Mac and carries them out in the app you’re in: a few at a time, reading what the window actually says, stopping instead of guessing. Install the open-source Cua Driver and it can drive another app in a background window while you stay in yours. Say “draft” and it writes the message but doesn’t send it.</p>
+            <p>Hold ⌃⇧A and say “message Priya on Slack that I’m running late.” Velora plans the steps on your Mac and works through them, reading what the window actually says as it goes. Before it sends, deletes or buys anything, it shows you exactly what and waits for Return. Say “draft” and it leaves the message unsent.</p>
             <a class="text-link" href="features/action-mode.html">How Action Mode works <span class="link-glyph" aria-hidden="true">→</span></a>
           </div>
           <div class="action-demo" aria-hidden="true">
@@ -298,14 +298,14 @@
               <li>Find Slack’s window</li>
               <li>Open Priya</li>
               <li>Type the message</li>
-              <li>Send</li>
+              <li>Send, once you press Return</li>
             </ol>
             <span class="stream-shortcut">⌃⇧A</span>
           </div>
         </article>
 
         <article class="tile tile-proof reveal" id="proofread" style="--reveal-order: 2">
-          <p class="tile-kicker"><span class="kicker-new">New</span> Proofread</p>
+          <p class="tile-kicker">Proofread</p>
           <h3>Fix the typos. Keep your voice.</h3>
           <p>Select any text, press ⌃⇧G. Spelling, punctuation and grammar get fixed in place; your phrasing and the names in your dictionary are left alone. No microphone involved.</p>
           <a class="text-link" href="features/proofread.html">How Proofread works <span class="link-glyph" aria-hidden="true">→</span></a>
@@ -343,12 +343,12 @@
         </article>
 
         <article class="tile tile-music reveal" style="--reveal-order: 5">
-          <p class="tile-kicker">AirPods, unharmed</p>
-          <h3>Your music pauses itself.</h3>
-          <p>For direct dictation, Velora pauses supported music players and resumes only what it paused, so your AirPods don’t drop into crunchy call-quality audio mid-song. Browser video is excluded from automatic pause and resume. Meeting capture leaves call audio running.</p>
+          <p class="tile-kicker">Sound while recording</p>
+          <h3>Your music gets out of the way.</h3>
+          <p>While you dictate, Velora muffles whatever is playing down to the beat and bass, then fades it back when you stop. That covers Spotify, Apple Music, YouTube and the rest. Prefer Lower, Pause, Mute or nothing at all? It’s one menu in Settings. Meeting capture leaves call audio running.</p>
           <div class="media-demo" aria-hidden="true">
             <span class="album-art">V</span>
-            <span class="media-copy"><b>Now playing</b><small>Paused for dictation</small><span class="media-progress"><i></i></span></span>
+            <span class="media-copy"><b>Now playing</b><small>Muffled while you talk</small><span class="media-progress"><i></i></span></span>
             <span class="media-control"><span class="pause-bars"></span><span class="play-mark">▶</span></span>
           </div>
         </article>
@@ -362,8 +362,8 @@
 
         <article class="tile tile-lang reveal" style="--reveal-order: 7">
           <p class="tile-kicker">Languages</p>
-          <h3><span class="big-number" data-count="99">99</span> languages, one model.</h3>
-          <p>The default speech model is Whisper large-v3-turbo: multilingual, including Hindi and Indian English. Set a language or let Velora detect it.</p>
+          <h3><span class="big-number" data-count="30">30</span> languages, mixed freely.</h3>
+          <p>Switch between English, Hindi and Spanish mid-sentence and the default multilingual model keeps up. Only speak English? Velora picks a smaller, faster one. Whisper is there if you need 99.</p>
           <a class="text-link" href="features/languages.html">Languages &amp; models <span class="link-glyph" aria-hidden="true">→</span></a>
         </article>
 
@@ -411,12 +411,12 @@
         <a class="findex" href="features/action-mode.html">
           <span class="findex-num" aria-hidden="true">03</span>
           <h3>Action Mode</h3>
-          <p>⌃⇧A turns a spoken sentence into real steps in real apps, planned and run on your Mac.</p>
+          <p>⌃⇧A turns a spoken sentence into real steps in real apps, and asks before anything risky.</p>
           <span class="findex-arrow" aria-hidden="true">→</span>
         </a>
         <a class="findex" href="features/proofread.html">
           <span class="findex-num" aria-hidden="true">04</span>
-          <h3>Proofread<span class="findex-new">New</span></h3>
+          <h3>Proofread</h3>
           <p>⌃⇧G fixes spelling, punctuation and grammar in whatever you selected. No microphone.</p>
           <span class="findex-arrow" aria-hidden="true">→</span>
         </a>
@@ -453,7 +453,7 @@
         <a class="findex" href="features/languages.html">
           <span class="findex-num" aria-hidden="true">10</span>
           <h3>Languages &amp; models</h3>
-          <p>99 languages through Whisper, faster English-first options through Parakeet.</p>
+          <p>30 languages by default, 99 through Whisper, and a tiny fast model if you only speak English.</p>
           <span class="findex-arrow" aria-hidden="true">→</span>
         </a>
         <a class="findex" href="features/files.html">
@@ -466,6 +466,12 @@
           <span class="findex-num" aria-hidden="true">12</span>
           <h3>The privacy model</h3>
           <p>What leaves your Mac and when, traced to the code rather than a policy page.</p>
+          <span class="findex-arrow" aria-hidden="true">→</span>
+        </a>
+        <a class="findex" href="features/cli.html">
+          <span class="findex-num" aria-hidden="true">13</span>
+          <h3>Command line &amp; MCP</h3>
+          <p>Transcribe files, search your dictations, or let a coding agent ask you a question out loud.</p>
           <span class="findex-arrow" aria-hidden="true">→</span>
         </a>
       </div>
@@ -481,7 +487,8 @@
             speech model and cleanup model are files on your disk, so there is no Velora
             server for your audio to travel to. Turn on airplane mode after setup and
             dictation keeps working, because the whole thing runs on your Mac. Three
-            things do use the network, and the ledger names them.
+            things do use the network, a fourth can if you choose it, and the ledger
+            names them all.
           </p>
           <a class="text-link" href="features/privacy.html">
             Read the privacy model <span class="link-glyph" aria-hidden="true">→</span>
@@ -520,6 +527,10 @@
           <div class="ledger-row is-net">
             <dt>Dictionary sync</dt>
             <dd>your iCloud Drive, whenever it is signed in</dd>
+          </div>
+          <div class="ledger-row is-net">
+            <dt>A cloud model, if you pick one for cleanup or Action Mode</dt>
+            <dd>gets that text, never your audio</dd>
           </div>
         </dl>
       </div>
@@ -716,7 +727,7 @@
       <div class="faq-list">
         <details class="reveal">
           <summary>Does Velora ever touch the network?</summary>
-          <div><p>Three ways, and never with your voice. The model download happens once, during setup, from Hugging Face, plus a 46 MB speaker-separation download from GitHub the first time you use meeting notes. Optional update checks ask GitHub for the latest release, and optional automatic installs download the new build from GitHub; both can be turned off in Settings. Dictionary sync goes through your own iCloud Drive whenever it is signed in and carries confirmed terms only; there is no Velora server. During dictation, speech recognition and cleanup run on your Mac; your audio and transcript are not uploaded.</p></div>
+          <div><p>Three ways on its own, and never with your voice. The model download happens once, during setup, from Hugging Face, plus a 46 MB speaker-separation download from GitHub the first time you use meeting notes. Optional update checks ask GitHub for the latest release, and optional automatic installs download the new build from GitHub; both can be turned off in Settings. Dictionary sync goes through your own iCloud Drive whenever it is signed in and carries confirmed terms only; there is no Velora server. During dictation, speech recognition and cleanup run on your Mac; your audio and transcript are not uploaded. The exception is one you’d have to make yourself: Settings lets you hand cleanup or Action Mode planning to Ollama, Claude, Codex or another tool you already use. If that model runs in the cloud, your dictated text, or your command and the text on screen, goes to it. Settings says so next to the choice, and your audio still stays put.</p></div>
         </details>
         <details class="reveal">
           <summary>Does it work offline?</summary>
@@ -724,7 +735,7 @@
         </details>
         <details class="reveal">
           <summary>What Mac do I need?</summary>
-          <div><p>An Apple Silicon Mac running macOS 14 or later. Disk use depends on which speech and cleanup models you pick; Velora chooses a cleanup tier based on how much RAM you have.</p></div>
+          <div><p>An Apple Silicon Mac running macOS 14 or later. For English, setup downloads a 0.34 GB speech model and a 1.1 GB writing model. For other languages the speech model is 1.0 GB, or 1.6 GB on Macs with 16 GB of memory or more. You can pick others in Settings.</p></div>
         </details>
         <details class="reveal">
           <summary>Is it really free?</summary>

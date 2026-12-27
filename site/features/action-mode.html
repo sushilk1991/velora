@@ -84,7 +84,7 @@
         </nav>
         <p class="eyebrow reveal" style="--reveal-order: 1"><span class="eyebrow-dot" aria-hidden="true"></span> Feature</p>
         <h1 class="reveal" style="--reveal-order: 2">Say the errand.<br><em>Watch it run<span class="stop">.</span></em></h1>
-        <p class="hero-lede reveal" style="--reveal-order: 3">Hold ⌃⇧A and speak: “message Priya on Slack that I’m running late,” “search YouTube for the match highlights.” Velora plans the steps on your Mac with the same local models that clean your dictation, then carries them out in the app you’re already in. With the open-source Cua Driver installed, it can also drive another app in a background window while yours stays in front.</p>
+        <p class="hero-lede reveal" style="--reveal-order: 3">Hold ⌃⇧A and speak: “message Priya on Slack that I’m running late,” “search YouTube for the match highlights.” Velora plans the steps with the same local model that cleans up your dictation, carries them out, and checks with you before anything you can’t take back.</p>
         <div class="hero-actions reveal" style="--reveal-order: 4">
           <a class="button button-primary" href="https://github.com/sushilk1991/velora/releases/latest">
             Download for Mac <span class="button-glyph" aria-hidden="true">↓</span>
@@ -107,7 +107,7 @@
         <article class="detail reveal" style="--reveal-order: 0">
           <p class="detail-kicker">Plan locally</p>
           <h3>Your words become steps</h3>
-          <p>The on-device language model turns your sentence into a plan of small, closed primitives: open this app, press this control, type this text. No cloud round-trip, ever.</p>
+          <p>The model on your Mac turns your sentence into small steps: open this app, press this button, type this text. If you’d rather use Ollama, Claude, Codex or Pi for planning, you can choose one in Settings.</p>
         </article>
         <article class="detail reveal" style="--reveal-order: 1">
           <p class="detail-kicker">Read the screen</p>
@@ -115,9 +115,9 @@
           <p>Velora reads what the window actually says as it goes: pressing the right person’s chat when a shortcut didn’t land, fixing a misheard name to the spelling it can see in front of it.</p>
         </article>
         <article class="detail reveal" style="--reveal-order: 2">
-          <p class="detail-kicker">Stop, don’t guess</p>
-          <h3>Wrong window, no action</h3>
-          <p>If the window in front isn’t the one it expects, Velora stops rather than act on the wrong thing. A half-done errand you can see beats a confident mistake you can’t.</p>
+          <p class="detail-kicker">Your call</p>
+          <h3>Return to approve</h3>
+          <p>Before it sends a message, deletes a file, buys something or runs a command that changes files, Velora shows you exactly what it’s about to do and waits for Return. It won’t work inside password managers at all. If it can’t find what it expects, it stops and says so.</p>
         </article>
         <article class="detail reveal" style="--reveal-order: 3">
           <p class="detail-kicker">“Draft”</p>
@@ -131,11 +131,11 @@
       <div class="truth reveal">
         <h2>The fine print</h2>
         <ul>
-          <li>Action Mode uses a closed set of primitives — it cannot run arbitrary shell commands, and Velora refuses to add that on purpose.</li>
+          <li>Shell commands and coding agents are a separate switch in Settings › Advanced. Until you turn it on, Action Mode can’t run either. With it on, Velora still asks before anything that changes files.</li>
           <li>It acts through the same accessibility permission as dictation; there is no network port and no remote control surface.</li>
-          <li>It is new and deliberately conservative: expect it to stop and tell you rather than push through ambiguity.</li>
-          <li>Every action happens on your Mac. Without the optional Cua Driver, Velora only acts in the app in front of you and refuses errands that need another app; with it, “Work in the background” drives the target app’s window while your current app stays in front. You can take the keyboard back at any time.</li>
-          <li>Web tasks read the front browser tab’s address: through accessibility in Safari and Firefox, and in Chrome-family browsers through the Automation permission that dictation asks for once. Action Mode never prompts for it and never reads page contents that way.</li>
+          <li>A cloud planner gets your command and the text on screen, but no audio and no pictures. Settings says so next to the choice.</li>
+          <li>By default Velora brings the app it needs to the front. With the open-source Cua Driver installed, “Work in the background” drives that app’s window while yours stays in front. You can take the keyboard back at any time.</li>
+          <li>Web tasks read the front tab’s address, and the page itself when you ask about it. Safari and Firefox share the address through accessibility; Chrome and its relatives use the Automation permission that dictation asks for once.</li>
           <li>With the Cua Driver, when macOS can’t expose a pinned background window’s accessibility tree, Velora reads an exact screenshot of that window using Apple’s on-device text recognition. The image and the text stay on your Mac, are read-only evidence, and never authorise a click on their own.</li>
         </ul>
       </div>

@@ -5,9 +5,9 @@
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
   <meta name="theme-color" content="#faf8f5" media="(prefers-color-scheme: light)">
   <meta name="theme-color" content="#161311" media="(prefers-color-scheme: dark)">
-  <meta name="description" content="99 languages through Whisper large-v3-turbo, 30 through Qwen3-ASR, and fast English-first Parakeet and Cohere options — every model runs on your Mac.">
+  <meta name="description" content="30 languages by default with Qwen3-ASR, 99 through Whisper, and a 0.34 GB English model that is faster than both. Every speech model runs on your Mac.">
   <meta property="og:title" content="Languages & models — Velora">
-  <meta property="og:description" content="99 languages through Whisper large-v3-turbo, 30 through Qwen3-ASR, and fast English-first Parakeet and Cohere options — every model runs on your Mac.">
+  <meta property="og:description" content="30 languages by default with Qwen3-ASR, 99 through Whisper, and a 0.34 GB English model that is faster than both. Every speech model runs on your Mac.">
   <meta property="og:type" content="website">
   <meta property="og:url" content="https://sushilk1991.github.io/velora/features/languages.html">
   <meta property="og:image" content="https://sushilk1991.github.io/velora/assets/og.png">
@@ -83,8 +83,8 @@
           <a href="../">Velora</a><span aria-hidden="true">/</span><a href="../#features">Features</a><span aria-hidden="true">/</span><b>Languages & models</b>
         </nav>
         <p class="eyebrow reveal" style="--reveal-order: 1"><span class="eyebrow-dot" aria-hidden="true"></span> Feature</p>
-        <h1 class="reveal" style="--reveal-order: 2">99 languages.<br><em>Zero uploads<span class="stop">.</span></em></h1>
-        <p class="hero-lede reveal" style="--reveal-order: 3">The default speech model — Whisper large-v3-turbo — covers 99 languages including Hindi, Indian English, Mandarin, Arabic, Spanish, and French. Set a language, or let Velora detect it mid-sentence.</p>
+        <h1 class="reveal" style="--reveal-order: 2">30 languages.<br><em>Zero uploads<span class="stop">.</span></em></h1>
+        <p class="hero-lede reveal" style="--reveal-order: 3">Setup asks one question: only English, or other languages too? Say English and you get a small, very fast model. Say more and you get one that follows you from Hindi to English and back in the same sentence.</p>
         <div class="hero-actions reveal" style="--reveal-order: 4">
           <a class="button button-primary" href="https://github.com/sushilk1991/velora/releases/latest">
             Download for Mac <span class="button-glyph" aria-hidden="true">↓</span>
@@ -99,31 +99,40 @@
         <p class="eyebrow">The model menu</p>
         <h2>Pick your trade-off. They’re all local.</h2>
         <p class="section-lede">
-          Every option downloads once and runs on your Mac. Velora defaults to the
-          best all-rounder and lets you trade accuracy, speed and disk when your
-          needs are sharper.
+          Every speech model downloads once and runs on your Mac. Velora picks one from
+          your languages and memory, and you can change it in Settings.
         </p>
       </div>
       <div class="detail-grid">
         <article class="detail reveal" style="--reveal-order: 0">
-          <p class="detail-kicker">Default · 1.6 GB</p>
-          <h3>Whisper large-v3-turbo</h3>
-          <p>Fast and multilingual — 99 languages with the best all-round balance of speed and accuracy. What most people should use, so it’s what ships selected.</p>
+          <p class="detail-kicker">English default · 0.34 GB</p>
+          <h3>Cohere Transcribe 2 Nano</h3>
+          <p>The fastest one here: in our tests, about 36 ms to transcribe a clip, with 2.6% of words wrong across 47 English recordings. It also knows 13 other European and Asian languages. No Hindi, and it can’t take hints from your dictionary.</p>
+        </article>
+        <article class="detail reveal" style="--reveal-order: 1">
+          <p class="detail-kicker">Multilingual default · 1.0–1.6 GB</p>
+          <h3>Qwen3-ASR</h3>
+          <p>30 languages, including English, Spanish, Hindi, French, German, Chinese, Japanese and Arabic, and it copes when you mix them. Your dictionary’s names go in as hints. Macs with 16 GB of memory or more get the larger version.</p>
+        </article>
+        <article class="detail reveal" style="--reveal-order: 2">
+          <p class="detail-kicker">European · fast</p>
+          <h3>Parakeet v3</h3>
+          <p>English and 24 European languages with very little wait. No Hindi, Mandarin or Arabic.</p>
         </article>
         <article class="detail reveal" style="--reveal-order: 3">
-          <p class="detail-kicker">Speed · 0.7–2.5 GB</p>
-          <h3>Parakeet v3</h3>
-          <p>The lowest-latency finals: English plus 24 European languages. No Hindi, Mandarin, or Arabic — pure speed for the languages they cover.</p>
+          <p class="detail-kicker">Widest reach · 1.6 GB</p>
+          <h3>Whisper Turbo</h3>
+          <p>99 languages. Slower than the others, and still the one to pick when your language isn’t on their lists.</p>
+        </article>
+        <article class="detail reveal" style="--reveal-order: 4">
+          <p class="detail-kicker">Writing model · 1.1 GB</p>
+          <h3>LFM3 Fast</h3>
+          <p>Turns what you said into what you meant, in about 2 GB of memory. We fine-tuned it for dictation, and the training code and test results are in the repo. Every Mac gets this one by default.</p>
         </article>
         <article class="detail reveal" style="--reveal-order: 5">
-          <p class="detail-kicker">Experimental · 0.9 GB</p>
-          <h3>Turbo via transcribe.cpp</h3>
-          <p>A faster multilingual Whisper turbo through a different runtime. Marked experimental because it is newer and less proven than the default — try it, and switch back if it lets you down.</p>
-        </article>
-        <article class="detail reveal" style="--reveal-order: 6">
-          <p class="detail-kicker">Cleanup tiers</p>
-          <h3>Qwen, sized to your RAM</h3>
-          <p>Qwen3.5 in three sizes: 2B 4-bit on Macs under 14 GB, 4B 4-bit from 14 GB, and 4B 8-bit from 24 GB. Velora picks the tier that fits your RAM; you can override it.</p>
+          <p class="detail-kicker">Writing, slower · 1.7–5.2 GB</p>
+          <h3>Qwen3.5</h3>
+          <p>Three sizes for 8, 16 and 24 GB Macs. The largest gives the cleanest prose and takes about three times as long.</p>
         </article>
       </div>
     </section>
@@ -132,9 +141,9 @@
       <div class="truth reveal">
         <h2>The fine print</h2>
         <ul>
-          <li>Language auto-detection is the Whisper family’s; the Parakeet models are English/European-first by design.</li>
-          <li>Model quality claims here come from Velora’s own saved-audio benchmarks in the repo — run them yourself if you’re curious.</li>
-          <li>Switching models re-downloads once; nothing is streamed at dictation time.</li>
+          <li>Qwen3-ASR and Whisper detect the language for you. You can also set one, or tie a language to a keyboard layout.</li>
+          <li>Speed and accuracy figures come from our own test recordings on Apple Silicon. The benchmark scripts are in the repo if you want to check them on your Mac.</li>
+          <li>A new model downloads once. The old one keeps working until the new one is ready.</li>
         </ul>
       </div>
     </section>
