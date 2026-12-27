@@ -71,7 +71,7 @@ on `main`.
 3. **Commit the release round and get it onto `main`** through a reviewed PR:
 
    ```sh
-   git add VERSION docs/releases/vX.Y.Z.md
+   git add VERSION Resources/Info.plist docs/releases/vX.Y.Z.md
    git commit -m "Release Velora X.Y.Z"
    git push -u origin <branch>
    gh pr create --base main

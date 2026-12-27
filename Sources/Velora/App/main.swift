@@ -132,8 +132,8 @@ if let probeIndex = CommandLine.arguments.firstIndex(of: "--action-probe") {
 }
 #endif
 
-// The app binary doubles as the bundled headless CLI through its exact
-// `Resources/bin/velora` symlink (or explicitly with --cli). Do this before
+// The app binary doubles as the bundled headless CLI through its
+// `Resources/bin/velora` symlink, or any link to it (or with --cli). Do this before
 // NSApplication so renamed copies of the GUI binary still launch the app.
 if VeloraCLI.shouldRun(arguments: CommandLine.arguments) {
     exit(VeloraCLI.run())
