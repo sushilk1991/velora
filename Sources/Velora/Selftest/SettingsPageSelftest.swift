@@ -135,7 +135,7 @@ extension Selftest {
         model.choose(.ollama)
         expect(model.ollamaSelection == cloudModel && model.ollamaSelectionIsCloud,
                "the engine's recommended cloud model is preselected when none is saved")
-        expect(model.targetLine?.text == "Sends your dictated text to Ollama Cloud. Audio stays on this Mac."
+        expect(model.targetLine?.text == "Sends your dictated text, the app you\u{2019}re in, on-screen names and Dictionary terms to Ollama Cloud. Audio stays on this Mac."
                    && model.showsTurnOn && !model.isOn,
                "a cloud model shows the always-visible cloud line and waits for Turn On")
         expect(fixture.config.writingBackend == defaults && fixture.reloads == 0, "clicking the Ollama segment writes nothing")
@@ -175,11 +175,11 @@ extension Selftest {
         // CLI: shown and preselected, saved only by Turn On.
         model.choose(.cli)
         expect(model.cliSelection?.name == "claude"
-                   && model.targetLine?.text == "Sends your dictated text to Claude. Audio stays on this Mac."
+                   && model.targetLine?.text == "Sends your dictated text, the app you\u{2019}re in, on-screen names and Dictionary terms to Claude. Audio stays on this Mac."
                    && fixture.config.writingBackend.backend == "ollama",
                "the CLI segment preselects the first tool and saves nothing")
         model.chooseCLI("codex")
-        expect(model.targetLine?.text == "Sends your dictated text to Codex. Audio stays on this Mac."
+        expect(model.targetLine?.text == "Sends your dictated text, the app you\u{2019}re in, on-screen names and Dictionary terms to Codex. Audio stays on this Mac."
                    && fixture.config.writingBackend.backend == "ollama"
                    && model.inUseNote == "Using llama3.2:3b until you turn this on.",
                "picking a tool saves nothing and names what is still in use")

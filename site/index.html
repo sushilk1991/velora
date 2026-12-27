@@ -530,7 +530,7 @@
           </div>
           <div class="ledger-row is-net">
             <dt>A cloud model, if you pick one for cleanup or Action Mode</dt>
-            <dd>gets that text, never your audio</dd>
+            <dd>gets the text and some screen context, never your audio</dd>
           </div>
         </dl>
       </div>
@@ -727,7 +727,7 @@
       <div class="faq-list">
         <details class="reveal">
           <summary>Does Velora ever touch the network?</summary>
-          <div><p>Three ways on its own, and never with your voice. The model download happens once, during setup, from Hugging Face, plus a 46 MB speaker-separation download from GitHub the first time you use meeting notes. Optional update checks ask GitHub for the latest release, and optional automatic installs download the new build from GitHub; both can be turned off in Settings. Dictionary sync goes through your own iCloud Drive whenever it is signed in and carries confirmed terms only; there is no Velora server. During dictation, speech recognition and cleanup run on your Mac; your audio and transcript are not uploaded. The exception is one you’d have to make yourself: Settings lets you hand cleanup or Action Mode planning to Ollama, Claude, Codex or another tool you already use. If that model runs in the cloud, your dictated text, or your command and the text on screen, goes to it. Settings says so next to the choice, and your audio still stays put.</p></div>
+          <div><p>Three ways on its own, and never with your voice. The model download happens once, during setup, from Hugging Face, plus a 46 MB speaker-separation download from GitHub the first time you use meeting notes. Optional update checks ask GitHub for the latest release, and optional automatic installs download the new build from GitHub; both can be turned off in Settings. Dictionary sync goes through your own iCloud Drive whenever it is signed in and carries confirmed terms only; there is no Velora server. During dictation, speech recognition and cleanup run on your Mac; your audio and transcript are not uploaded. The exception is one you’d have to make yourself: Settings lets you hand cleanup or Action Mode planning to Ollama, Claude, Codex or another tool you already use. If that model runs in the cloud, it gets your dictated text along with names from your screen and dictionary, or your command and the text on screen. Your audio still stays put.</p></div>
         </details>
         <details class="reveal">
           <summary>Does it work offline?</summary>

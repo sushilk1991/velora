@@ -101,16 +101,16 @@
       </div>
       <dl class="ledger reveal">
         <div class="ledger-row is-local"><dt>Your voice</dt><dd>stays on the Mac</dd></div>
-        <div class="ledger-row is-local"><dt>Transcripts &amp; history</dt><dd>stay on the Mac</dd></div>
+        <div class="ledger-row is-local"><dt>Transcripts &amp; history</dt><dd>stay on the Mac, except as listed for cloud models below</dd></div>
         <div class="ledger-row is-local"><dt>Meeting audio &amp; notes</dt><dd>stay on the Mac</dd></div>
-        <div class="ledger-row is-local"><dt>Screen context (window titles, on-screen text, optional local text recognition)</dt><dd>stays on the Mac</dd></div>
+        <div class="ledger-row is-local"><dt>Screen context (window titles, on-screen text, optional local text recognition)</dt><dd>stays on the Mac, except as listed for cloud models below</dd></div>
         <div class="ledger-row is-local"><dt>Voice Edit &amp; Proofread selections</dt><dd>stay on the Mac</dd></div>
         <div class="ledger-row is-local"><dt>Action Mode records &amp; window screenshots</dt><dd>stay on the Mac</dd></div>
         <div class="ledger-row is-local"><dt>Accounts, telemetry, ads</dt><dd>do not exist</dd></div>
         <div class="ledger-row is-net"><dt>Model download, first run (and first use of speaker separation)</dt><dd>uses the network once each</dd></div>
         <div class="ledger-row is-net"><dt>Update checks &amp; installs</dt><dd>GitHub, optional, can be turned off</dd></div>
         <div class="ledger-row is-net"><dt>Dictionary sync</dt><dd>your iCloud Drive, whenever it is signed in</dd></div>
-        <div class="ledger-row is-net"><dt>Cleanup by a cloud model, if you pick one</dt><dd>gets your dictated text, never your audio</dd></div>
+        <div class="ledger-row is-net"><dt>Cleanup by a cloud model, if you pick one</dt><dd>gets your dictated text, the app’s name, names on screen and dictionary terms, never your audio</dd></div>
         <div class="ledger-row is-net"><dt>Action Mode planning by a cloud model, if you pick one</dt><dd>gets your command and the text on screen, never audio or pictures</dd></div>
       </dl>
     </section>
@@ -144,7 +144,7 @@
         <article class="detail reveal" style="--reveal-order: 4">
           <p class="detail-kicker">Screen context</p>
           <h3>Names come from the window in front of you</h3>
-          <p>To spell names right, Velora reads the front window’s title, the site address in your browser, and short strings near your text cursor (a chat header, a file name, a recipient chip). If that is thin, it reads the rest of the front window, and if you have granted Screen Recording, Apple’s on-device text recognition reads an exact screenshot of that window, which is discarded right after. The spellings go to the engine on your Mac over a local socket, nudge the models toward the right spelling, and go nowhere else. Nothing read from the screen is saved. The reads are part of dictation and Settings has no switch that turns them off. Reading the strings near your cursor, the rest of the window, and the recognised screenshot needs macOS Accessibility, so revoking that stops those spelling reads; the front tab’s address and title arrive separately (through accessibility in Safari and Firefox, and a one-time Automation permission in Chrome, Brave, Edge, Arc and other Chromium browsers). Screen Recording is separate and optional, and revoking it drops only the text recognition.</p>
+          <p>To spell names right, Velora reads the front window’s title, the site address in your browser, and short strings near your text cursor (a chat header, a file name, a recipient chip). If that is thin, it reads the rest of the front window, and if you have granted Screen Recording, Apple’s on-device text recognition reads an exact screenshot of that window, which is discarded right after. The spellings go to the engine on your Mac over a local socket, nudge the models toward the right spelling, and go nowhere else unless you pick a cloud model for cleanup. Nothing read from the screen is saved. The reads are part of dictation and Settings has no switch that turns them off. Reading the strings near your cursor, the rest of the window, and the recognised screenshot needs macOS Accessibility, so revoking that stops those spelling reads; the front tab’s address and title arrive separately (through accessibility in Safari and Firefox, and a one-time Automation permission in Chrome, Brave, Edge, Arc and other Chromium browsers). Screen Recording is separate and optional, and revoking it drops only the text recognition.</p>
         </article>
       </div>
     </section>
@@ -154,7 +154,7 @@
         <h2>The fine print</h2>
         <ul>
           <li>The model downloads and optional update checks are real network events: they fetch speech models from Hugging Face on first run, speaker-separation models from GitHub the first time you use meeting notes, and release information and update builds from GitHub, and send nothing about you.</li>
-          <li>Cleanup and Action Mode run on your Mac until you choose otherwise in Settings. You can point either one at Ollama, or at a tool you already use such as Claude or Codex. If that model runs in the cloud, its provider’s terms apply to the text it gets. Settings names what it gets before you pick.</li>
+          <li>Cleanup and Action Mode run on your Mac until you choose otherwise in Settings. You can point either one at Ollama, or at a tool you already use such as Claude or Codex. If that model runs in the cloud, its provider’s terms apply to the text it gets. For cleanup that includes the name of the app you’re in, short names Velora picked up from the screen, your dictionary terms, and your selection or clipboard if you’ve told a mode to use them.</li>
           <li>Dictionary sync runs whenever iCloud Drive is signed in and uses your iCloud Drive under Apple’s terms: confirmed terms only, never audio or transcripts. Without iCloud Drive, the dictionary stays on this Mac.</li>
           <li>Privacy claims here describe Velora’s boundary. What other apps on your Mac do with text you paste into them is theirs.</li>
           <li>This website is static, with no analytics, cookies or third-party scripts.</li>

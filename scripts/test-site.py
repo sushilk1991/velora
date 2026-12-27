@@ -364,8 +364,9 @@ def main() -> None:
     truth_sources = "\n".join((readme, models))
     storage_sizes = re.findall(r"\b\d+(?:\.\d+)? GB\b", html)
     languages_html = (SITE / "features/languages.html").read_text(encoding="utf-8")
+    app_models = (ROOT / "Sources/Velora/Config/AppConfig.swift").read_text(encoding="utf-8")
     for name in re.findall(r"<h3>([^<]+)</h3>", languages_html):
-        assert name in models, f"languages.html: {name!r} is not in the model registry"
+        assert name in models + app_models, f"languages.html: {name!r} is not a model Velora offers"
     assert all(size in truth_sources for size in storage_sizes), (
         "site storage claims must exist in README.md or the model registry"
     )

@@ -168,8 +168,9 @@ and catalog hashes before copying the four actions into the app.
 
 - Dictation, cleanup, meeting processing, and history stay on the device.
 - You can choose Ollama, Claude, Codex, or another tool for cleanup or Action
-  Mode planning. If that model runs in the cloud, it gets your dictated text, or
-  your command and the text on screen. Audio is never sent.
+  Mode planning. If that model runs in the cloud, it gets your dictated text
+  with the app name, on-screen names, and dictionary terms, or your command and
+  the text on screen. Audio is never sent.
 - Velora has no account, telemetry, advertising, or cloud transcription.
 - Meeting recording always requires confirmation and shows a persistent
   recording indicator.
