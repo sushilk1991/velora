@@ -37,10 +37,10 @@
   engine tests, all script gates, `make test` 0.
 - Unverified: real hardware. No headset, USB unplug or lid-closed take was
   exercised; the manual rows are in `docs/TESTING.md` section B.
-- Open: Silero VAD runs only when `silero_vad.onnx` is placed in
-  `~/.velora/models/vad/`; nothing downloads it and no take A-B has been run.
-  With it present, a clip Silero hears no speech in is dropped before decode.
-  `warm` wakes the cleanup worker only; speech models stay resident from
+- Removed (2026-12-27): the Silero VAD, whose model nothing ever downloaded.
+  On 324 recorded takes it trimmed a median 0.6 s more than the level-based
+  trim, took a median 112 ms at stop to do it, and dropped 6 takes whole.
+- Open: `warm` wakes the cleanup worker only; speech models stay resident from
   startup. A mid-take stall with no device notification is not detected.
 
 ## Release 0.32.2 (2026-11-13)

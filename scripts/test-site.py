@@ -25,8 +25,9 @@ SITE_PATH_PREFIX = "/velora/"
 # Directory indexes that only forward to a page which already exists. They are
 # excluded from the sitemap and carry the target's canonical, not their own.
 REDIRECTS = {"features/index.html": "../#features"}
-# The three network paths every privacy surface must name, by the same label.
-NETWORK_PATHS = ("model download", "update check", "dictionary sync")
+# The network paths every privacy surface must name, by the same label. "cloud"
+# is the model a user can pick for cleanup or Action Mode.
+NETWORK_PATHS = ("model download", "update check", "dictionary sync", "cloud")
 
 
 class SiteParser(HTMLParser):
@@ -284,9 +285,6 @@ def main() -> None:
     assert "new line decisions" not in public_source, (
         "the demo must not imply that natural structure requires a spoken command"
     )
-    assert "browser video is excluded from automatic pause and resume" in public_source, (
-        "the playback claim must state the browser media boundary"
-    )
     assert "meeting capture leaves call audio running" in public_source, (
         "the playback claim must preserve the meeting-capture boundary"
     )
@@ -299,7 +297,7 @@ def main() -> None:
     # Model downloads, update checks, and dictionary sync are real network
     # paths, so an unqualified "no cloud" promise would be false.
     assert "no account. no cloud." not in public_source, (
-        "the hero facts must not promise 'no cloud' while three network paths exist"
+        "the hero facts must not promise 'no cloud' while network paths exist"
     )
     assert "between you and github pages" not in public_source, (
         "the site must not make claims about GitHub Pages' own visitor logs"
@@ -324,6 +322,9 @@ def main() -> None:
     action_mode = (SITE / "features/action-mode.html").read_text(encoding="utf-8").lower()
     assert "screenshot" in action_mode and "text recognition" in action_mode, (
         "Action Mode must disclose the Cua Driver screenshot and on-device text recognition"
+    )
+    assert "cloud planner" in action_mode and "settings" in action_mode, (
+        "Action Mode must disclose what an optional cloud planner receives"
     )
     meetings = (SITE / "features/meetings.html").read_text(encoding="utf-8").lower()
     assert "speaker separation" in meetings and "download" in meetings, (
@@ -362,6 +363,10 @@ def main() -> None:
 
     truth_sources = "\n".join((readme, models))
     storage_sizes = re.findall(r"\b\d+(?:\.\d+)? GB\b", html)
+    languages_html = (SITE / "features/languages.html").read_text(encoding="utf-8")
+    app_models = (ROOT / "Sources/Velora/Config/AppConfig.swift").read_text(encoding="utf-8")
+    for name in re.findall(r"<h3>([^<]+)</h3>", languages_html):
+        assert name in models + app_models, f"languages.html: {name!r} is not a model Velora offers"
     assert all(size in truth_sources for size in storage_sizes), (
         "site storage claims must exist in README.md or the model registry"
     )

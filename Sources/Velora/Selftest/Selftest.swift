@@ -7071,10 +7071,52 @@ enum Selftest {
         ]
         expectTable("CLI parses (recent limit clamps; a missing search query or path and unknown options fail)",
                     parsed) { try? CLIInvocation.parse($0) }
-        expect(VeloraCLI.shouldRun(arguments: ["/Applications/Velora.app/Contents/Resources/bin/velora", "status"]),
-               "lowercase bundled symlink selects CLI mode")
-        expect(!VeloraCLI.shouldRun(arguments: ["/Applications/Velora.app/Contents/MacOS/Velora"]),
-               "normal app executable never enters CLI mode")
+        testCLIDispatch()
+    }
+
+    /// Which launches are the command line. A `velora` on the PATH links to the
+    /// bundle's own link, and a shell passes a bare "velora" as `argv[0]`;
+    /// both used to open a second copy of the app.
+    private static func testCLIDispatch() {
+        let files = FileManager.default
+        let root = files.temporaryDirectory.appendingPathComponent("velora-cli-\(UUID().uuidString)")
+        defer { try? files.removeItem(at: root) }
+        let contents = root.appendingPathComponent("Velora.app/Contents")
+        let app = contents.appendingPathComponent("MacOS/Velora")
+        let bundled = contents.appendingPathComponent("Resources/bin/velora")
+        let brew = root.appendingPathComponent("homebrew/bin/velora")
+        let chained = root.appendingPathComponent("local/velora")
+        let renamed = root.appendingPathComponent("copies/velora")
+        let loop = root.appendingPathComponent("copies/loop")
+        do {
+            for file in [app, bundled, brew, chained, renamed] {
+                try files.createDirectory(
+                    at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
+            }
+            try Data().write(to: app)
+            try Data().write(to: renamed)
+            try files.createSymbolicLink(
+                atPath: bundled.path, withDestinationPath: "../../MacOS/Velora")
+            try files.createSymbolicLink(at: brew, withDestinationURL: bundled)
+            try files.createSymbolicLink(
+                atPath: chained.path, withDestinationPath: "../homebrew/bin/velora")
+            try files.createSymbolicLink(at: loop, withDestinationURL: loop)
+        } catch {
+            expect(false, "CLI dispatch fixture: \(error)")
+            return
+        }
+        let launches: [(String, Bool)] = [
+            (bundled.path, true), (brew.path, true), (chained.path, true),
+            (app.path, false), (renamed.path, false), (loop.path, false),
+        ]
+        for (path, isCommand) in launches {
+            expect(VeloraCLI.shouldRun(arguments: ["velora", "status"], executable: path) == isCommand,
+                   "\(path.dropFirst(root.path.count)) \(isCommand ? "runs the command line" : "opens the app")")
+        }
+        expect(VeloraCLI.shouldRun(arguments: ["Velora", "--version"], executable: app.path),
+               "--version answers from the app binary too")
+        expect(!VeloraCLI.shouldRun(arguments: ["Velora"], executable: app.path),
+               "a plain launch opens the app")
     }
 
     private static func testMCPProtocol() {

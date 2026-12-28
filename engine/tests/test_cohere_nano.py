@@ -45,7 +45,6 @@ class FakeModel:
 def backend(monkeypatch):
     monkeypatch.setitem(sys.modules, "transcribe_cpp", SimpleNamespace(Model=FakeModel))
     monkeypatch.setattr(models, "ensure_downloaded", lambda _model_id: "/cache/nano.gguf")
-    monkeypatch.setattr(stt, "create_silence_tracker", stt.SilenceTracker)
     backend = stt.TranscribeCppCohereBackend(models.COHERE_NANO_MODEL)
     backend.load()
     return backend

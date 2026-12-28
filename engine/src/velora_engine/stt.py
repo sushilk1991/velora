@@ -39,7 +39,6 @@ from . import qwen3_metal
 from .repetition import loop_cut
 from .media import quietest_cut
 from .preview_agreement import PreviewState, StreamingLocalAgreement, TimedLocalAgreement
-from .vad import NeuralSilenceTracker, VadFactory
 
 log = logging.getLogger("velora.stt")
 
@@ -144,7 +143,6 @@ class SilenceTracker:
     def __init__(self) -> None:
         self._speech_ema = self._EMA_START
         self._trailing_silence_samples = 0
-        self._speaking = False
 
     def feed(self, chunk: np.ndarray) -> bool:
         """Track one chunk; returns True when the chunk carried speech."""
@@ -154,16 +152,10 @@ class SilenceTracker:
         threshold = max(self._MIN_THRESHOLD, 0.15 * self._speech_ema)
         if rms < threshold:
             self._trailing_silence_samples += len(chunk)
-            self._speaking = False
             return False
         self._trailing_silence_samples = 0
         self._speech_ema += self._EMA_ALPHA * (rms - self._speech_ema)
-        self._speaking = True
         return True
-
-    @property
-    def is_speaking(self) -> bool:
-        return self._speaking
 
     @property
     def trailing_silence_s(self) -> float:
@@ -174,7 +166,7 @@ class SilenceTracker:
         """The adapted per-session speech RMS (EMA over speechy chunks)."""
         return self._speech_ema
 
-    def trim_silence(self, audio: np.ndarray, **_kwargs: Any) -> np.ndarray:
+    def trim_silence(self, audio: np.ndarray) -> np.ndarray:
         """Drop dead air at either end of a clip before the final decode.
 
         Returns the clip unchanged when there is nothing safe to drop, and
@@ -203,14 +195,6 @@ class SilenceTracker:
     def reset(self) -> None:
         self._speech_ema = self._EMA_START
         self._trailing_silence_samples = 0
-        self._speaking = False
-
-
-def create_silence_tracker(
-    detector_factory: VadFactory | None = None,
-) -> NeuralSilenceTracker:
-    """Build a Silero-backed silence tracker that falls back to RMS when absent."""
-    return NeuralSilenceTracker(SilenceTracker(), detector_factory=detector_factory)
 
 
 def speech_window_fraction(
@@ -609,7 +593,7 @@ class ParakeetBackend:
         self._decoded_samples = 0  # offset of the first un-decoded sample
         self._segments: list[str] = []
         self._new_segments: list[str] = []
-        self._silence = create_silence_tracker()
+        self._silence = SilenceTracker()
         # Tracker-flagged speech since the last committed span. An empty
         # decode of a span with speech is not evidence that it was empty.
         self._span_speech_samples = 0
@@ -1446,7 +1430,7 @@ class WhisperBackend:
         self._decoded_samples = 0  # offset of the first un-decoded sample
         self._segments: list[str] = []
         self._new_segments: list[str] = []
-        self._silence = create_silence_tracker()
+        self._silence = SilenceTracker()
         self._speech_rms = np.empty(0, dtype=np.float64)
         self._speech_rms_chunks = 0
         self._speech_p90 = 0.0

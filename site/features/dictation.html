@@ -121,9 +121,9 @@
           <p>Recording only counts as started once real audio is flowing. Velora waits for the first converted audio buffer instead of trusting the session flag, so a flaky Bluetooth mic fails loudly instead of recording silence.</p>
         </article>
         <article class="detail reveal" style="--reveal-order: 4">
-          <p class="detail-kicker">Your music survives</p>
-          <h3>Playback pauses itself</h3>
-          <p>Velora pauses supported players like Apple Music and Spotify when dictation starts and resumes only what it paused, so your AirPods don’t drop into crunchy call-quality audio mid-song. Browser video is excluded from automatic pause and resume.</p>
+          <p class="detail-kicker">Sound while recording</p>
+          <h3>Music steps back</h3>
+          <p>Whatever is playing gets muffled to the beat and bass while you talk, then fades back in. You can switch to Lower, Pause, Mute or Keep Playing. Pause works with Apple Music and Spotify, and resumes only what it paused.</p>
         </article>
         <article class="detail reveal" style="--reveal-order: 5">
           <p class="detail-kicker">Structure, spoken</p>
@@ -138,8 +138,9 @@
         <h2>The fine print</h2>
         <ul>
           <li>Velora needs microphone, accessibility and input-monitoring permissions; macOS asks on first launch.</li>
-          <li>Models download once during setup (the default speech model is 1.6 GB); after that, dictation is local.</li>
+          <li>Models download once during setup (about 1.4 GB in all for English); after that, dictation is local.</li>
           <li>Cleanup is a model, and models can be wrong. Every dictation keeps its raw transcript in History so the original is never lost.</li>
+          <li>Muffling needs macOS 14.2 and the System Audio Recording permission. Without them, or when your mic and speakers share one Bluetooth headset, Velora lowers the volume instead.</li>
           <li>Requires an Apple Silicon Mac on macOS 14 or later.</li>
         </ul>
       </div>

@@ -29,4 +29,6 @@ esac
 
 NEW="$MAJ.$MIN.$PAT"
 printf '%s\n' "$NEW" > VERSION
+# A bare `swift build` binary reads its version from this plist, not VERSION.
+/usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString $NEW" Resources/Info.plist
 printf '%s\n' "$NEW"

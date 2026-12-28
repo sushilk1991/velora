@@ -269,6 +269,46 @@ def _grammatical_variants(token: str) -> set[str]:
     return variants
 
 
+# "Open until six, not five" must not become "open until five". The default
+# model wrote the ruled-out value in 7 of 1,152 public dictations, and every
+# word of such a sentence comes from the input, so containment passes it.
+_NEGATIONS = frozenset(
+    "not never cannot don't doesn't didn't isn't aren't wasn't weren't won't can't "
+    "couldn't shouldn't wouldn't mustn't hasn't haven't hadn't ain't".split())
+# What may stand for one in the output: "is not any" → "is no", "without".
+_NEGATIVES = _NEGATIONS | frozenset(
+    "no none nothing nobody nowhere neither nor without".split())
+_HESITATIONS = frozenset("ah er hmm uh um".split())
+_SPOKEN_NO_RE = re.compile(r",\s*no\b|\bno,|" + _RETRACTION_RE.pattern, re.IGNORECASE)
+
+
+def _spoken_words(text: str) -> list[str]:
+    """Words without hesitations or stutters ("I don't, I don't" → "I don't")."""
+    words: list[str] = []
+    for word in _guard_tokens(text.replace("’", "'")):
+        if word in _HESITATIONS:
+            continue
+        words.append(word)
+        for size in range(1, 5):
+            if words[-size:] == words[-2 * size:-size]:
+                del words[-size:]
+                break
+    return words
+
+
+def _lost_negations(raw: str, output: str) -> int:
+    """How many spoken negations left the text without being taken back.
+
+    A spoken retraction ("the notch, no, the status bar") may take one with
+    it. English only: other languages' negations are never counted.
+    """
+    spoken = sum(word in _NEGATIONS for word in _spoken_words(raw))
+    if not spoken:
+        return 0
+    kept = sum(word in _NEGATIVES for word in _guard_tokens(output.replace("’", "'")))
+    return max(0, spoken - kept - len(_SPOKEN_NO_RE.findall(raw)))
+
+
 def check_divergence(raw: str, output: str, allowed_terms: list[str] | None = None) -> str | None:
     """Anti-over-editing guard v2. Returns a rejection reason, or None if OK.
 
@@ -293,6 +333,9 @@ def check_divergence(raw: str, output: str, allowed_terms: list[str] | None = No
         return f"script_loss({lost_script})"
     if ratio > RATIO_MAX:
         return f"ratio_high({ratio:.2f})"
+    lost_negations = _lost_negations(raw, out)
+    if lost_negations:
+        return f"negation_lost({lost_negations})"
     raw_tokens = _guard_tokens(raw)
     out_tokens = _guard_tokens(_strip_list_markers(out))
     if raw_tokens and out_tokens:

@@ -295,23 +295,60 @@ enum VeloraCLI {
                                   Paste only into the specified app if focused
           mcp                     Run the MCP stdio server
 
-        Add --json to any command except mcp for JSON output.
+          version                 Print the version
+
+        Add --json to any command except mcp and version for JSON output.
         """
 
-    static func shouldRun(arguments: [String]) -> Bool {
-        guard let executable = arguments.first else { return false }
+    /// Whether this launch is the command line rather than the app.
+    ///
+    /// `executable` is the path the kernel ran, not `argv[0]`: a shell passes a
+    /// bare "velora", and a `velora` on the PATH is usually a link to the bundle's
+    /// `Resources/bin/velora`, so links are followed until one matches.
+    /// A renamed copy of the app binary still launches the app.
+    static func shouldRun(
+        arguments: [String], executable: String? = currentExecutable()
+    ) -> Bool {
         if arguments.contains("--cli") { return true }
-        let url = URL(fileURLWithPath: executable).standardizedFileURL
-        return url.lastPathComponent == "velora"
-            && url.deletingLastPathComponent().lastPathComponent == "bin"
-            && url.deletingLastPathComponent().deletingLastPathComponent()
-                .lastPathComponent == "Resources"
+        // Nothing launches the app with these; answering is always right.
+        let options = Array(arguments.dropFirst())
+        if options == ["--version"] || options == ["--help"] { return true }
+
+        guard var path = executable else { return false }
+        for _ in 0..<8 {
+            // Resolve the folder only: resolving the whole path would skip
+            // past the link this is looking for.
+            let url = URL(fileURLWithPath: path)
+            let folder = url.deletingLastPathComponent().resolvingSymlinksInPath()
+            let link = folder.appendingPathComponent(url.lastPathComponent)
+            if link.pathComponents.suffix(3) == ["Resources", "bin", "velora"] { return true }
+            guard let target = try? FileManager.default
+                .destinationOfSymbolicLink(atPath: link.path) else { return false }
+            path = target.hasPrefix("/") ? target : folder.path + "/" + target
+        }
+        return false
+    }
+
+    /// The path this process was run from, with symbolic links unresolved.
+    static func currentExecutable() -> String? {
+        var size = UInt32(MAXPATHLEN)
+        var buffer = [CChar](repeating: 0, count: Int(size))
+        guard _NSGetExecutablePath(&buffer, &size) == 0 else { return CommandLine.arguments.first }
+        return String(cString: buffer)
+    }
+
+    static var version: String {
+        Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "unknown"
     }
 
     static func run(arguments: [String] = CommandLine.arguments) -> Int32 {
-        let raw = Array(arguments.dropFirst())
-        if raw == ["--help"] || raw == ["-h"] {
+        let raw = arguments.dropFirst().filter { $0 != "--cli" }
+        if raw == ["--help"] || raw == ["-h"] || raw == ["help"] {
             writeOutput(usage + "\n")
+            return 0
+        }
+        if raw == ["--version"] || raw == ["-v"] || raw == ["version"] {
+            writeOutput("velora \(version)\n")
             return 0
         }
         let invocation: CLIInvocation

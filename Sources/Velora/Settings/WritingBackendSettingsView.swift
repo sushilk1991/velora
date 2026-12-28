@@ -184,11 +184,11 @@ final class WritingBackendModel: ObservableObject {
         case .ollama:
             guard detection?.ollamaRunning != false, ollamaSelection != nil else { return nil }
             return ollamaSelectionIsCloud
-                ? (L10n.text("Sends your dictated text to Ollama Cloud. Audio stays on this Mac."), "icloud")
+                ? (L10n.text("Sends your dictated text, the app you\u{2019}re in, on-screen names and Dictionary terms to Ollama Cloud. Audio stays on this Mac."), "icloud")
                 : (L10n.text("Runs in Ollama on this Mac."), "desktopcomputer")
         case .cli:
             guard let tool = cliSelection else { return nil }
-            return (L10n.format("Sends your dictated text to %@. Audio stays on this Mac.", tool.title),
+            return (L10n.format("Sends your dictated text, the app you\u{2019}re in, on-screen names and Dictionary terms to %@. Audio stays on this Mac.", tool.title),
                     "arrow.up.right.square")
         }
     }

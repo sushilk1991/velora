@@ -149,7 +149,6 @@ def test_hotwords_match_the_reference_sanitizer():
 
 
 def plain_backend(monkeypatch):
-    monkeypatch.setattr(stt, "create_silence_tracker", stt.SilenceTracker)
     monkeypatch.setattr(stt, "_clear_mlx_cache", lambda: None)
     return stt.Qwen3ASRBackend(models.QWEN_ASR_MODEL)
 
@@ -1040,7 +1039,6 @@ def real(native_dir):
         patch.delenv("VELORA_FAKE_STT", raising=False)
         patch.delenv("VELORA_QWEN3_METAL", raising=False)
         patch.setenv("VELORA_NATIVE_BINARY_DIR", str(native_dir))
-        patch.setattr(stt, "create_silence_tracker", stt.SilenceTracker)
         backend = stt.Qwen3ASRBackend(path)
         backend.load()
         yield backend

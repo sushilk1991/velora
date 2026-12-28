@@ -1,10 +1,12 @@
 """Divergence guard (anti-over-editing) — pure function, no model needed."""
 
+import json
 import re
+from pathlib import Path
 
 import pytest
 
-from velora_engine.cleanup import check_divergence
+from velora_engine.cleanup import _lost_negations, check_divergence
 from velora_engine.stt import _trim_repeated_tail, guard_whisper_result
 
 RAW = (
@@ -19,6 +21,7 @@ TOLD_OUT = "Open Velora and beat Wispr Flow, then catch the Airlearn or not with
 
 OK = None  # accepted; otherwise a pattern the whole rejection reason must match
 RATIO_LOW, RATIO_HIGH, NOVEL = "ratio_low.*", "ratio_high.*", "novel_content.*"
+LOST_NOT = r"negation_lost\(1\)"
 
 # (raw, cleaned output, allowed terms, expected)
 CASES = {
@@ -41,6 +44,41 @@ CASES = {
         "1. किताबें ⏎ 2. सेब ⏎ 3. अंडे", None, OK),
     "mixed Latin and native script kept": (
         "OpenAI पर बात करनी है अभी", "OpenAI पर अभी बात करनी है।", None, OK),
+    # What the default model (LFM3 v4) wrote for public dictations: the value
+    # the speaker ruled out. Every output word is in the input.
+    "ruled-out number": (
+        "plant the tomatoes 40 centimetres apart not 14",
+        "Plant the tomatoes 14 centimeters apart.", None, LOST_NOT),
+    "ruled-out time": (
+        "the chemist is open until six not five on bank holiday monday",
+        "The chemist is open until five on bank holiday Monday.", None, LOST_NOT),
+    "ruled-out name": (
+        "dear Nora the parcel is marked for Daniel Kim not David Kim",
+        "Dear Nora,\n\nThe parcel is marked for David Kim.", None, LOST_NOT),
+    "ruled-out item": (
+        "we bought two packets of atta not maida at the shop",
+        "We bought two packets of maida at the shop.", None, LOST_NOT),
+    "denied claim dropped": (
+        "we did not say the test passed we said it started", "We said it started.",
+        None, LOST_NOT),
+    "one of two negations dropped": (
+        "don't ship it before the review and send it to Priya not Preeti",
+        "Don't ship it before the review, and send it to Preeti.", None, LOST_NOT),
+    "contrast kept": (
+        "the chemist is open until six not five on bank holiday monday",
+        "The chemist is open until six, not five, on bank holiday Monday.", None, OK),
+    "negation contracted": (
+        "we do not have the keys and there is not any time to wait for them before the visit",
+        "We don't have the keys, and there is no time to wait for them before the visit.",
+        None, OK),
+    "curly apostrophe": ("i don't think so", "I don’t think so.", None, OK),
+    "stuttered negation": (
+        "I don't, I don't think we should ship on friday", "I don't think we should ship on Friday.",
+        None, OK),
+    "retracted negation": (
+        "and don't skip, no, don't quarantine them", "And don't quarantine them.", None, OK),
+    "Spanish negation is not judged": (
+        "no quiero ir al cine mañana", "No quiero ir al cine mañana.", None, OK),
     # A spoken self-correction legitimately deletes most of the text: a
     # retraction marker relaxes the length floor.
     "no-no retraction shrinks": (
@@ -119,6 +157,24 @@ def test_check_divergence(raw, out, terms, expected):
         assert reason is None
     else:
         assert reason is not None and re.fullmatch(expected, reason, re.S)
+
+
+def test_negation_guard_accepts_reviewed_cleanups():
+    """A hit throws away a whole cleanup, so the guard must stay quiet on good ones.
+
+    Every pair here was approved as a faithful cleanup of its transcript.
+    """
+    corpus = (Path(__file__).parents[2]
+              / "training/cleanup/data/pilot_v6/reviewed_additions.jsonl")
+    pairs = [
+        (row["raw"], row["target"])
+        for row in map(json.loads, corpus.read_text(encoding="utf-8").splitlines())
+        if row.get("raw") and row.get("target") and not row.get("romanize")
+        and "system_prompt" not in row
+    ]
+    assert len(pairs) > 5_000
+    rejected = [raw for raw, target in pairs if _lost_negations(raw, target)]
+    assert len(rejected) <= 5, rejected
 
 
 # ---- whisper hallucination guard ----
