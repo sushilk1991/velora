@@ -8,8 +8,10 @@ use crate::protocol::{self, Command, Frame, ReadError};
 use crate::stt::{CancelToken, Heard, Job, Runner, SttBackend};
 use serde_json::{Map, Value, json};
 use std::collections::HashMap;
+use std::fs::{File, OpenOptions};
 use std::io::{self, BufReader};
-use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
+use std::os::fd::AsRawFd;
+use std::os::unix::fs::{FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, Sender, channel};
@@ -48,6 +50,9 @@ struct Client {
 
 pub struct Server {
     socket: PathBuf,
+    /// Exclusive lock held for the daemon's lifetime so two startups cannot
+    /// race on stale-socket cleanup.
+    _socket_lock: File,
     /// Device and inode of the socket we made, so shutdown never removes a
     /// replacement engine's.
     identity: (u64, u64),
@@ -69,7 +74,7 @@ pub struct Server {
 impl Server {
     /// Claims the socket, then starts the workers and begins accepting.
     pub fn bind(config: Config) -> io::Result<Server> {
-        let listener = listen(&config.socket)?;
+        let (listener, socket_lock) = listen(&config.socket)?;
         let metadata = std::fs::symlink_metadata(&config.socket)?;
         let (inputs, inbox) = channel();
 
@@ -108,6 +113,7 @@ impl Server {
         let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default();
         Ok(Server {
             socket: config.socket,
+            _socket_lock: socket_lock,
             identity: (metadata.dev(), metadata.ino()),
             inbox,
             inputs,
@@ -404,12 +410,33 @@ fn refusal(command: &str, message: &Map<String, Value>) -> Option<Value> {
     Some(reply)
 }
 
-/// Binds `path`, owner-only. Replaces the socket a dead engine left behind,
-/// and refuses to take one that still answers or a path that is not a socket.
-fn listen(path: &Path) -> io::Result<UnixListener> {
+/// Binds `path`, owner-only. Holds an exclusive sibling `.lock` file so two
+/// startups cannot race on stale-socket removal, replaces the socket a dead
+/// engine left behind, and refuses a path that still answers or is not a socket.
+fn listen(path: &Path) -> io::Result<(UnixListener, File)> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }
+    let mut lock_os = path.as_os_str().to_os_string();
+    lock_os.push(".lock");
+    let lock_path = PathBuf::from(lock_os);
+    let lock_file = OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .mode(0o600)
+        .open(&lock_path)?;
+    // SAFETY: `lock_file` holds an open file descriptor for this flock call.
+    let rc = unsafe { libc::flock(lock_file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+    if rc != 0 {
+        let err = io::Error::last_os_error();
+        if err.kind() == io::ErrorKind::WouldBlock {
+            return Err(io::Error::new(io::ErrorKind::AddrInUse, "another engine holds this socket"));
+        }
+        return Err(err);
+    }
+
     if let Ok(metadata) = std::fs::symlink_metadata(path) {
         if !metadata.file_type().is_socket() {
             return Err(io::Error::new(io::ErrorKind::AlreadyExists, "the socket path is not a socket"));
@@ -428,7 +455,7 @@ fn listen(path: &Path) -> io::Result<UnixListener> {
     unsafe { libc::umask(previous) };
     let listener = listener?;
     std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
-    Ok(listener)
+    Ok((listener, lock_file))
 }
 
 fn alive(pid: i32) -> bool {

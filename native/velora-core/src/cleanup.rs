@@ -297,6 +297,9 @@ impl Actor {
     }
 
     fn receive(&mut self, value: &Value) {
+        if self.worker.is_none() {
+            return;
+        }
         let text = |key: &str| value[key].as_str().unwrap_or_default();
         match text("event") {
             "ready" if value["protocol"] == PROTOCOL => {
@@ -339,6 +342,9 @@ impl Actor {
     /// The worker is gone or no longer trusted: kill what is left, answer
     /// everyone, and plan the restart.
     fn lose(&mut self, reason: &str) {
+        // Advance generation first so any delayed EOF or ready line from the
+        // worker we are tearing down cannot double-count this failure.
+        self.generation = self.generation.wrapping_add(1);
         self.ready.store(false, Ordering::Release);
         if let Some(mut worker) = self.worker.take() {
             kill_group(&mut worker.child);
