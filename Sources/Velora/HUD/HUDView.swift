@@ -402,10 +402,18 @@ struct HUDView: View {
         return "\(progress) · \(mode)"
     }
 
+    /// What ends a Dictate & Send take, in the words of how it was started.
+    static func sendBadge(sending: Bool, locked: Bool) -> String {
+        if sending { return "Sending ↵…" }
+        return locked ? "Press again to Send ↵" : "Release to Send ↵"
+    }
+
     private var livePreviewContent: some View {
         let context = model.sessionContext
         let autoSend = context?.autoSend == true
         let autoSendGuarded = context?.autoSendGuarded == true
+        // An armed card has room for one cue, and it is what sends.
+        let showsBadges = !autoSend || autoSendGuarded
         return VStack(alignment: .leading, spacing: 0) {
             HStack(alignment: .top, spacing: VeloraSpacing.m) {
                 LiveStreamingTranscriptView(
@@ -445,8 +453,8 @@ struct HUDView: View {
                         RoundedRectangle(cornerRadius: 7, style: .continuous)
                             .strokeBorder(Color.white.opacity(0.09), lineWidth: 0.75)
                     )
-                contextBadgeRow
-                if let badge = model.activeInputBadge, !badge.isEmpty {
+                if showsBadges { contextBadgeRow }
+                if showsBadges, let badge = model.activeInputBadge, !badge.isEmpty {
                     HStack(spacing: 4) {
                         Circle()
                             .fill(VeloraStatus.success)
@@ -469,7 +477,10 @@ struct HUDView: View {
                 timerText
                     .opacity(isListening ? 1 : 0)
                 if autoSend && !autoSendGuarded {
-                    Text(L10n.text(model.state == .transcribing ? "Sending ↵…" : "Release to Send ↵"))
+                    Text(L10n.text(Self.sendBadge(
+                        sending: model.state == .transcribing, locked: model.recordingLocked)))
+                        .lineLimit(1)
+                        .fixedSize()
                         .font(.system(size: 10.5, weight: .semibold))
                         .foregroundStyle(VeloraBrand.skyLink.color)
                         .padding(.horizontal, 8)
@@ -549,6 +560,7 @@ struct HUDView: View {
                 Text(L10n.text("Esc"))
                     .font(.system(size: 10, weight: .medium, design: .rounded))
                     .foregroundStyle(hudSecondaryText)
+                    .fixedSize()
                     .padding(.horizontal, 6)
                     .padding(.vertical, 3)
                     .hudKeycap()

@@ -350,6 +350,7 @@ enum Selftest {
         testMicrophoneLossKeepsCapturedTake()
         testSentMessageKeepsItsOwnSession()
         testMicrophoneLossGatesRecoveryAndCommands()
+        testDictateAndSendCancelAndEmptyTakes()
         testMicrophonePreferencePersistence()
         testAudioCaptureRequiresPCM()
         testAudioCaptureQuickReleasePreservesFirstPCM()
@@ -12823,6 +12824,7 @@ enum Selftest {
         let hud = HUDPanel(pillEnabled: { false })
         let history = HistoryStore(url: Selftest.scratchFile("mic-loss", "history.sqlite3"))
         let fixture = DictionaryRepositoryFixture()
+        let pasteboard = NSPasteboard(name: .init("com.velora.selftest.micloss.\(UUID().uuidString)"))
         var commands: [[String: Any]] = []
         private(set) lazy var controller = DictationController(
             supervisor: EngineSupervisor.forSelftest(
@@ -12830,7 +12832,7 @@ enum Selftest {
                 readyOverride: { true }, restartSink: {}),
             contextTracker: AppContextTracker(), hud: hud, history: history, sounds: SoundPlayer(cues: []),
             dictionary: Selftest.makeSyncRepository(fixture),
-            pasteboard: NSPasteboard(name: NSPasteboard.Name("com.velora.selftest.micloss.\(UUID().uuidString)")),
+            pasteboard: pasteboard,
             capture: AudioCapture(source: source, scheduleStartupCheck: { _, _ in }),
             mediaPlayback: MediaPlaybackCoordinator(
                 snapshot: { .init(processes: [], playing: []) }, postToggle: { false }, schedule: { _, _ in }),
@@ -13006,6 +13008,64 @@ enum Selftest {
         source.starts[sending].onFailure("The selected microphone disconnected")
         expect(rig.names(sendingSession).last == "cancel" && !rig.isRecording,
                "an auto-send take whose microphone disappears is cancelled")
+    }
+
+    /// Escape and silence end a Dictate & Send take with nothing delivered,
+    /// and the next ordinary dictation is not armed by it. Copy-only delivery
+    /// keeps this off the keyboard: a regression shows on the rig's pasteboard.
+    private static func testDictateAndSendCancelAndEmptyTakes() {
+        let config = AppConfig.shared
+        let (savedDelivery, savedBehavior) = (config.dictationDelivery, config.hotkeyMode)
+        config.dictationDelivery = .copyOnly
+        defer {
+            config.dictationDelivery = savedDelivery
+            config.hotkeyMode = savedBehavior
+        }
+        let rig = MicLossRig()
+        let (controller, model) = (rig.controller, rig.hud.model)
+        func press() { controller.secondaryHotkeyDown(.dictateAndSend) }
+        func finish() {
+            let stops = rig.source.stops.count
+            press()
+            if rig.source.stops.count > stops { rig.source.stops[stops]() }
+        }
+        func delivered() -> String? { rig.pasteboard.string(forType: .string) }
+
+        config.hotkeyMode = .hold
+        guard rig.record("a held take", press) != nil else { return }
+        expect(model.sessionContext?.autoSend == true && !model.recordingLocked,
+               "a held Dictate & Send take opens the armed card and waits for the release")
+        let held = rig.lastStarted
+        controller.cancel()
+        rig.final(held, "Never mind.", raw: "never mind")
+        expect(rig.names(held).last == "cancel" && controller.phase == .idle && delivered() == nil,
+               "Escape while speaking discards the message")
+
+        config.hotkeyMode = .toggle
+        guard rig.record("a toggled take", press) != nil else { return }
+        expect(model.recordingLocked, "a toggled take has no key to release")
+        let sending = rig.lastStarted
+        finish()
+        expect(controller.phase == .transcribing && !model.recordingLocked, "the second press sends the take")
+        controller.cancel()
+        rig.final(sending, "Too late.", raw: "too late")
+        expect(rig.names(sending).last == "cancel" && delivered() == nil,
+               "Escape while sending discards the message, even when its words arrive anyway")
+        controller.handleEngineEvent(.cancelled(session: sending))
+
+        guard rig.record("a silent take", press) != nil else { return }
+        let silent = rig.lastStarted
+        finish()
+        rig.final(silent, " \n", raw: "")
+        expect(controller.phase == .idle && delivered() == nil, "a silent take delivers nothing")
+
+        guard rig.record("an ordinary take", { controller.toggleFromMenu() }) != nil else { return }
+        expect(model.sessionContext?.autoSend == false, "the next ordinary dictation is not armed to send")
+        controller.cancel()
+
+        expectEqual([(false, false), (false, true), (true, false)].map(HUDView.sendBadge),
+                    ["Release to Send ↵", "Press again to Send ↵", "Sending ↵…"],
+                    "the card names the action that sends")
     }
 
     /// The machine-local microphone preferences survive a reload and drop
@@ -14126,12 +14186,12 @@ enum Selftest {
         func autoSend(
             requested: Bool = true, delivery: DictationDelivery = .pasteAndKeep,
             bundle: String = "com.apple.MobileSMS", app: String = "Messages", sendKey: AutoSendKey = .returnKey,
-            automatic: Bool = true, command: Bool = false
+            automatic: Bool = true, command: Bool = false, empty: Bool = false
         ) -> AutoSendPolicy.Decision {
             AutoSendPolicy.decide(
                 requested: requested, deliveryMode: delivery, targetBundleID: bundle, targetAppName: app,
                 blockedApps: AppConfig.defaultAutoSendBlockedApps, sendKey: sendKey,
-                allowAutomaticInsertion: automatic, isVoiceCommand: command, textIsEmpty: false)
+                allowAutomaticInsertion: automatic, isVoiceCommand: command, textIsEmpty: empty)
         }
         let gates: [(String, AutoSendPolicy.Decision, AutoSendPolicy.Decision)] = [
             ("Dictate & Send fires Return in chat apps", autoSend(), .send(.returnKey)),
@@ -14143,6 +14203,7 @@ enum Selftest {
             ("late finals never trigger auto-send", autoSend(automatic: false), .skipped),
             ("voice commands never trigger auto-send", autoSend(command: true), .skipped),
             ("ordinary dictation never triggers auto-send", autoSend(requested: false), .skipped),
+            ("silence never sends whatever is already in the message box", autoSend(empty: true), .skipped),
         ]
         for (label, decision, expected) in gates { expectEqual(decision, expected, label) }
         expect(AutoSendPolicy.settleDelay(

@@ -289,6 +289,9 @@ final class HUDModel: ObservableObject {
         }
     }
     var onPointerOverStandby: ((Bool) -> Void)?
+    /// The take records with no key held (a tap or toggle mode), so there is
+    /// nothing to release: the next press ends it.
+    @Published var recordingLocked = false
     @Published var contextBadges = HUDContextBadges()
     @Published var strip: HUDModeStrip?
     /// Whether the strip sits above the pill; below it near the top of a screen.

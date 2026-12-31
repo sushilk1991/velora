@@ -475,6 +475,11 @@ final class DictationController: NSObject {
         case transcribing
         case editing
 
+        /// Recording goes on with no key held, until the next press.
+        var isLocked: Bool {
+            self == .starting(locked: true) || self == .recording(locked: true)
+        }
+
         /// Short label for log lines.
         var label: String {
             switch self {
@@ -667,6 +672,7 @@ final class DictationController: NSObject {
                 cleanupLabelWork = nil
             }
             NSLog("Velora: phase %@ → %@", oldValue.label, phase.label)
+            hud.model.recordingLocked = phase.isLocked
             syncInRecordingSendMonitor()
             delegate?.dictationController(self, didChangePhase: phase)
             if phase == .idle {

@@ -261,11 +261,11 @@ enum SnapshotRenderer {
         ])
         func context(
             _ image: NSImage, _ mode: String, site: String? = nil, live: Bool = false,
-            switchable: Bool = true
+            sends: Bool = false, switchable: Bool = true
         ) -> HUDSessionContext {
             HUDSessionContext(
                 appIcon: image, appID: "snapshot", modeName: mode, siteName: site,
-                livePreview: live, switchable: switchable)
+                livePreview: live, autoSend: sends, switchable: switchable)
         }
         let cases: [(String, (HUDModel) -> Void)] = [
             ("hud-mode-standby-hover", { m in
@@ -292,6 +292,20 @@ enum SnapshotRenderer {
                 m.state = .listening
                 m.recordingStart = Date(timeIntervalSinceNow: -42)
                 m.sessionContext = context(safari, "Pulls", site: "github.com")
+            }),
+            ("hud-send-held", { m in
+                m.state = .listening
+                m.recordingStart = Date(timeIntervalSinceNow: -15)
+                m.sessionContext = context(notes, "Message", live: true, sends: true)
+                m.liveTranscript = "Running five minutes late, start without me."
+            }),
+            ("hud-send-locked", { m in
+                m.state = .listening
+                m.recordingLocked = true
+                m.recordingStart = Date(timeIntervalSinceNow: -15)
+                m.sessionContext = context(notes, "A Very Long Custom Mode Name For Reviews", live: true, sends: true)
+                m.activeInputBadge = "AirPods HD"
+                m.liveTranscript = "Running five minutes late, start without me."
             }),
             ("hud-mode-recording-long", { m in
                 m.state = .listening
