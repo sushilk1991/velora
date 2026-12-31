@@ -1,0 +1,2030 @@
+<!doctype html>
+<html lang="en" data-theme="dark">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Velora · Dictate &amp; Send + Live Transcript Card Proposal</title>
+<style>
+/* Velora Brand v2 tokens (mirrors Sources/Velora/HUD/HUDStyle.swift & SettingsDesign.swift) */
+:root {
+  color-scheme: light;
+  --canvas: #faf8f5;
+  --card: #ffffff;
+  --raised: #f3f1ee;
+  --group-fill: rgba(0, 0, 0, 0.028);
+  --ink: #201d1b;
+  --muted: #625c56;
+  --subtle: #8c847c;
+  --line: rgba(29, 26, 24, 0.11);
+  --line-strong: rgba(29, 26, 24, 0.18);
+  --accent: #0f74c5;
+  --accent-bright: #4dacf6;
+  --accent-soft: rgba(15, 116, 197, 0.11);
+  --on-accent: #ffffff;
+  --warm: #c06325;
+  --warm-soft: rgba(192, 99, 37, 0.12);
+  --success: #248a3d;
+  --warning: #a34a00;
+  --danger: #d70015;
+  --shadow-lg: 0 24px 60px rgba(20, 16, 12, 0.12), 0 4px 16px rgba(20, 16, 12, 0.06);
+  --shadow-sm: 0 2px 10px rgba(20, 16, 12, 0.06);
+  --r-control: 6px;
+  --r-tile: 8px;
+  --r-card: 12px;
+  --r-capsule: 14px;
+  --r-window: 18px;
+  --sky-glow: rgba(77, 172, 246, 0.15);
+  --apricot-glow: rgba(231, 138, 69, 0.12);
+}
+
+[data-theme="dark"] {
+  color-scheme: dark;
+  --canvas: #161311;
+  --card: #201d1b;
+  --raised: #2c2927;
+  --group-fill: rgba(255, 255, 255, 0.042);
+  --ink: #faf8f5;
+  --muted: #b8b0a7;
+  --subtle: #877f76;
+  --line: rgba(255, 255, 255, 0.10);
+  --line-strong: rgba(255, 255, 255, 0.18);
+  --accent: #4dacf6;
+  --accent-bright: #71bfff;
+  --accent-soft: rgba(77, 172, 246, 0.16);
+  --on-accent: #161311;
+  --warm: #e78a45;
+  --warm-soft: rgba(231, 138, 69, 0.16);
+  --success: #30d158;
+  --warning: #ff9f0a;
+  --danger: #ff453a;
+  --shadow-lg: 0 28px 70px rgba(0, 0, 0, 0.48), 0 6px 20px rgba(0, 0, 0, 0.28);
+  --shadow-sm: 0 2px 12px rgba(0, 0, 0, 0.25);
+  --sky-glow: rgba(77, 172, 246, 0.16);
+  --apricot-glow: rgba(231, 138, 69, 0.11);
+}
+
+*, *::before, *::after { box-sizing: border-box; }
+[hidden] { display: none !important; }
+
+body {
+  margin: 0;
+  background: var(--canvas);
+  color: var(--ink);
+  font: 14px/1.55 -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI", sans-serif;
+  -webkit-font-smoothing: antialiased;
+  min-height: 100vh;
+  background-image:
+    radial-gradient(640px 420px at 0% 0%, var(--sky-glow), transparent 70%),
+    radial-gradient(560px 420px at 100% 100%, var(--apricot-glow), transparent 70%);
+  background-attachment: fixed;
+}
+
+.page {
+  max-width: 1180px;
+  margin: 0 auto;
+  padding: 28px 24px 64px;
+}
+
+/* Header */
+.top-header {
+  display: flex;
+  justify-content: space-between;
+  align-items: flex-start;
+  gap: 20px;
+  margin-bottom: 22px;
+}
+
+.eyebrow {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--muted);
+  margin-bottom: 6px;
+}
+
+.brand-mark {
+  width: 22px;
+  height: 22px;
+  border-radius: 6px;
+  background: linear-gradient(135deg, #0b5ea0, #0f74c5 55%, #4dacf6);
+  display: inline-grid;
+  place-items: center;
+  color: #fff;
+  font: 600 13px/1 "New York", Georgia, serif;
+  box-shadow: inset 0 1px 0 rgba(255,255,255,0.28);
+}
+
+.serif-title {
+  margin: 0;
+  font: 400 34px/1.12 "New York", Georgia, serif;
+  letter-spacing: -0.02em;
+}
+.serif-title .dot { color: var(--warm); }
+
+.subtitle {
+  margin: 8px 0 0;
+  color: var(--muted);
+  max-width: 68ch;
+  font-size: 14px;
+}
+
+/* Buttons & Controls */
+button, select {
+  font: inherit;
+  color: var(--ink);
+  cursor: pointer;
+}
+
+.btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  height: 32px;
+  padding: 0 13px;
+  border-radius: var(--r-capsule);
+  border: 1px solid var(--line);
+  background: var(--card);
+  font-size: 12px;
+  font-weight: 500;
+  user-select: none;
+  transition: background 0.15s, border-color 0.15s, transform 0.1s, box-shadow 0.15s;
+}
+.btn:hover { border-color: var(--line-strong); background: var(--raised); }
+.btn:active { transform: scale(0.98); }
+.btn:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.btn:disabled { opacity: 0.4; cursor: not-allowed; transform: none; }
+
+.btn-primary {
+  background: var(--accent);
+  color: var(--on-accent);
+  border-color: transparent;
+  font-weight: 600;
+}
+.btn-primary:hover { background: var(--accent-bright); border-color: transparent; }
+.btn-primary.holding {
+  box-shadow: 0 0 0 3px rgba(77, 172, 246, 0.35);
+  transform: scale(0.98);
+}
+
+.btn-danger {
+  background: rgba(255, 69, 58, 0.14);
+  color: var(--danger);
+  border-color: rgba(255, 69, 58, 0.3);
+  font-weight: 600;
+}
+
+.segmented {
+  display: inline-flex;
+  padding: 2px;
+  border-radius: 9px;
+  background: var(--raised);
+  border: 1px solid var(--line);
+  gap: 2px;
+}
+.segmented button {
+  border: 0;
+  background: transparent;
+  padding: 4px 10px;
+  border-radius: 7px;
+  font-size: 11.5px;
+  font-weight: 500;
+  color: var(--muted);
+  transition: background 0.15s, color 0.15s;
+}
+.segmented button.active {
+  background: var(--card);
+  color: var(--ink);
+  box-shadow: var(--shadow-sm);
+}
+
+/* Keycaps (mirrors KeycapsLabel in SettingsDesign.swift) */
+.kbd {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 22px;
+  height: 22px;
+  padding: 0 6px;
+  border-radius: var(--r-control);
+  font: 600 11px/1 ui-rounded, -apple-system, sans-serif;
+  background: rgba(128, 128, 128, 0.14);
+  border: 1px solid var(--line-strong);
+  color: var(--ink);
+  vertical-align: middle;
+}
+
+/* Section navigation */
+.section-nav {
+  display: flex;
+  gap: 8px;
+  flex-wrap: wrap;
+  margin-bottom: 20px;
+  border-bottom: 1px solid var(--line);
+  padding-bottom: 14px;
+}
+.nav-pill {
+  padding: 6px 14px;
+  border-radius: 999px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--muted);
+  font-size: 13px;
+  font-weight: 500;
+}
+.nav-pill:hover { color: var(--ink); background: var(--group-fill); }
+.nav-pill.active {
+  background: var(--accent-soft);
+  color: var(--accent);
+  border-color: rgba(77, 172, 246, 0.28);
+  font-weight: 600;
+}
+
+/* Main Grid */
+.hero-grid {
+  display: grid;
+  grid-template-columns: minmax(0, 1.38fr) minmax(300px, 0.62fr);
+  gap: 20px;
+  align-items: start;
+}
+
+.panel-card {
+  background: var(--card);
+  border: 1px solid var(--line);
+  border-radius: var(--r-window);
+  box-shadow: var(--shadow-sm);
+  overflow: hidden;
+}
+
+/* Desktop Simulator Stage */
+.stage-toolbar {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+  padding: 11px 16px;
+  border-bottom: 1px solid var(--line);
+  background: var(--group-fill);
+}
+
+.toolbar-group {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.toolbar-label {
+  font-size: 11px;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
+  color: var(--subtle);
+}
+
+.desktop-stage {
+  position: relative;
+  height: 525px;
+  overflow: hidden;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: flex-start;
+  padding: 28px 24px 142px;
+  background:
+    radial-gradient(ellipse 90% 60% at 75% 15%, rgba(77, 172, 246, 0.34), transparent 60%),
+    radial-gradient(ellipse 75% 55% at 15% 85%, rgba(28, 142, 134, 0.32), transparent 62%),
+    linear-gradient(160deg, #102536 0%, #0c1b29 45%, #112a30 100%);
+}
+
+.mac-menubar {
+  position: absolute;
+  top: 0; left: 0; right: 0;
+  height: 24px;
+  padding: 0 12px;
+  background: rgba(12, 14, 18, 0.56);
+  backdrop-filter: blur(14px);
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  font-size: 11px;
+  color: rgba(255,255,255,0.84);
+  z-index: 4;
+}
+.mac-menubar .left { display: flex; gap: 12px; font-weight: 500; }
+.mac-menubar .right { display: flex; gap: 10px; align-items: center; opacity: 0.9; }
+.menubar-velora {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 1px 6px;
+  border-radius: 4px;
+  background: rgba(77, 172, 246, 0.22);
+  color: #71bfff;
+  font-weight: 600;
+}
+
+/* Target App Window */
+.app-window {
+  width: 100%;
+  max-width: 610px;
+  height: 350px;
+  margin-top: 12px;
+  border-radius: 14px;
+  background: #1c1c1e;
+  border: 1px solid rgba(255,255,255,0.13);
+  box-shadow: 0 22px 54px rgba(0,0,0,0.52);
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  color: #f5f5f7;
+  position: relative;
+  z-index: 2;
+}
+
+.app-titlebar {
+  height: 38px;
+  padding: 0 14px;
+  background: rgba(255,255,255,0.035);
+  border-bottom: 1px solid rgba(255,255,255,0.08);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-shrink: 0;
+}
+
+.traffic-lights { display: flex; gap: 7px; }
+.tl { width: 11px; height: 11px; border-radius: 50%; }
+.tl.r { background: #ff5f57; }
+.tl.y { background: #febc2e; }
+.tl.g { background: #28c840; }
+
+.app-title-center {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 12.5px;
+  font-weight: 600;
+}
+.app-avatar {
+  width: 20px; height: 20px;
+  border-radius: 50%;
+  display: grid;
+  place-items: center;
+  font-size: 10px;
+  font-weight: 700;
+  color: #fff;
+}
+
+.app-mode-tag {
+  font-size: 10.5px;
+  padding: 2px 7px;
+  border-radius: 999px;
+  background: rgba(255,255,255,0.08);
+  color: rgba(255,255,255,0.72);
+}
+.app-mode-tag.blocked {
+  background: rgba(255, 159, 10, 0.18);
+  color: #ffb340;
+}
+
+.app-body {
+  flex: 1;
+  padding: 14px 16px;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.bubble-row { display: flex; flex-direction: column; max-width: 78%; }
+.bubble-row.them { align-self: flex-start; }
+.bubble-row.me { align-self: flex-end; align-items: flex-end; }
+.bubble {
+  padding: 7px 12px;
+  border-radius: 16px;
+  font-size: 12.5px;
+  line-height: 1.4;
+}
+.bubble-row.them .bubble { background: #2c2c2e; color: #f2f2f7; border-bottom-left-radius: 5px; }
+.bubble-row.me .bubble {
+  background: #0a84ff; color: #fff; border-bottom-right-radius: 5px;
+  animation: bubblePop 0.24s cubic-bezier(0.2, 0.9, 0.3, 1.15);
+}
+.bubble-meta { font-size: 10px; color: rgba(255,255,255,0.45); margin-top: 2px; padding: 0 4px; }
+@keyframes bubblePop {
+  from { opacity: 0; transform: translateY(8px) scale(0.95); }
+  to { opacity: 1; transform: translateY(0) scale(1); }
+}
+
+.agent-msg {
+  padding: 9px 12px;
+  border-radius: 10px;
+  font-size: 12.5px;
+  line-height: 1.45;
+  animation: bubblePop 0.24s ease-out;
+}
+.agent-msg.user {
+  background: rgba(77, 172, 246, 0.14);
+  border: 1px solid rgba(77, 172, 246, 0.25);
+  align-self: flex-end;
+  max-width: 86%;
+}
+.agent-msg.ai {
+  background: rgba(255,255,255,0.045);
+  border: 1px solid rgba(255,255,255,0.08);
+  align-self: flex-start;
+  max-width: 90%;
+  color: rgba(255,255,255,0.85);
+}
+.agent-msg .role {
+  font-size: 10px;
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
+  color: rgba(255,255,255,0.5);
+  margin-bottom: 3px;
+  font-weight: 600;
+}
+
+.mail-headers {
+  border-bottom: 1px solid rgba(255,255,255,0.09);
+  padding-bottom: 8px;
+  margin-bottom: 6px;
+  font-size: 12px;
+  color: rgba(255,255,255,0.68);
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.mail-headers strong { color: #fff; font-weight: 500; }
+.mail-draft-body {
+  font-size: 12.5px;
+  line-height: 1.55;
+  color: rgba(255,255,255,0.9);
+  white-space: pre-wrap;
+}
+
+.app-composer {
+  padding: 10px 14px;
+  border-top: 1px solid rgba(255,255,255,0.08);
+  background: rgba(0,0,0,0.22);
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.composer-input {
+  flex: 1;
+  min-height: 32px;
+  padding: 6px 12px;
+  border-radius: 16px;
+  background: rgba(255,255,255,0.07);
+  border: 1px solid rgba(255,255,255,0.12);
+  font-size: 12.5px;
+  color: #fff;
+  display: flex;
+  align-items: center;
+  gap: 2px;
+}
+.composer-input.placeholder { color: rgba(255,255,255,0.36); }
+.composer-caret {
+  display: inline-block;
+  width: 1.5px;
+  height: 14px;
+  background: #4dacf6;
+  animation: blink 1s step-end infinite;
+}
+@keyframes blink { 50% { opacity: 0; } }
+
+.composer-send-btn {
+  width: 28px; height: 28px;
+  border-radius: 50%;
+  border: 0;
+  background: rgba(255,255,255,0.12);
+  color: rgba(255,255,255,0.5);
+  display: grid;
+  place-items: center;
+  font-size: 12px;
+  transition: background 0.15s, color 0.15s, transform 0.15s;
+}
+.composer-send-btn.ready { background: #0a84ff; color: #fff; }
+.composer-send-btn.flash { background: #30d158; color: #fff; transform: scale(1.12); }
+
+/* ========================================================
+   VELORA FLOATING HUD (ALWAYS DARK SMOKED GLASS)
+   ======================================================== */
+.hud-anchor {
+  position: absolute;
+  bottom: 22px;
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: 10;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+}
+
+.velora-hud {
+  position: relative;
+  color: rgba(255,255,255,0.95);
+  background:
+    linear-gradient(180deg, rgba(77, 172, 246, 0.11), rgba(15, 116, 197, 0.14)),
+    rgba(16, 16, 18, 0.85);
+  backdrop-filter: blur(24px) saturate(160%);
+  -webkit-backdrop-filter: blur(24px) saturate(160%);
+  border: 1px solid rgba(255, 255, 255, 0.20);
+  box-shadow: 0 18px 44px rgba(0, 0, 0, 0.48), inset 0 1px 0 rgba(255, 255, 255, 0.12);
+  transition:
+    width 0.34s cubic-bezier(0.22, 1, 0.36, 1),
+    height 0.34s cubic-bezier(0.22, 1, 0.36, 1),
+    border-radius 0.34s cubic-bezier(0.22, 1, 0.36, 1),
+    border-color 0.2s ease,
+    box-shadow 0.25s ease;
+  overflow: hidden;
+}
+
+.velora-hud.armed {
+  border-color: rgba(77, 172, 246, 0.68);
+  box-shadow:
+    0 18px 44px rgba(0, 0, 0, 0.5),
+    0 0 0 1.5px rgba(77, 172, 246, 0.34),
+    0 0 26px rgba(77, 172, 246, 0.20);
+}
+.velora-hud.sent-flash {
+  border-color: rgba(48, 209, 88, 0.62);
+  box-shadow: 0 16px 38px rgba(0, 0, 0, 0.45), 0 0 24px rgba(48, 209, 88, 0.22);
+}
+.velora-hud.warn-flash { border-color: rgba(255, 159, 10, 0.62); }
+
+.velora-hud.shape-standby {
+  width: 68px;
+  height: 32px;
+  border-radius: 16px;
+  display: grid;
+  place-items: center;
+  cursor: pointer;
+}
+.velora-hud.shape-pill {
+  width: 396px;
+  height: 56px;
+  border-radius: 28px;
+  display: flex;
+  align-items: center;
+  padding: 0 16px;
+  gap: 10px;
+}
+.velora-hud.shape-card {
+  width: 432px;
+  min-height: 106px;
+  border-radius: 20px;
+  display: flex;
+  flex-direction: column;
+}
+.velora-hud.shape-compact-status {
+  width: auto;
+  min-width: 158px;
+  max-width: 420px;
+  height: 46px;
+  border-radius: 23px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 0 18px;
+  gap: 9px;
+}
+
+.hud-card-body {
+  padding: 13px 16px 11px;
+  min-height: 64px;
+  max-height: 92px;
+  display: flex;
+  align-items: flex-start;
+}
+
+.hud-live-text {
+  font-size: 13.5px;
+  line-height: 1.44;
+  font-weight: 450;
+  color: rgba(255, 255, 255, 0.96);
+  letter-spacing: -0.005em;
+  width: 100%;
+  display: -webkit-box;
+  -webkit-line-clamp: 3;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+  word-break: break-word;
+}
+.hud-live-text.empty { color: rgba(255, 255, 255, 0.48); }
+
+.inline-wave {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  height: 13px;
+  margin-left: 6px;
+  vertical-align: -1.5px;
+}
+.inline-wave span {
+  display: block;
+  width: 2.2px;
+  border-radius: 2px;
+  background: linear-gradient(180deg, #b8e1ff, #4dacf6);
+  animation: waveBar 0.72s ease-in-out infinite;
+}
+.inline-wave span:nth-child(1) { height: 5px; animation-delay: 0s; }
+.inline-wave span:nth-child(2) { height: 12px; animation-delay: 0.14s; }
+.inline-wave span:nth-child(3) { height: 8px; animation-delay: 0.28s; }
+.inline-wave span:nth-child(4) { height: 11px; animation-delay: 0.42s; }
+@keyframes waveBar {
+  0%, 100% { transform: scaleY(0.45); opacity: 0.72; }
+  50% { transform: scaleY(1); opacity: 1; }
+}
+
+.hud-card-footer {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 7px 14px 9px;
+  border-top: 1px solid rgba(255, 255, 255, 0.09);
+  background: rgba(255, 255, 255, 0.025);
+}
+
+.hud-footer-left { display: flex; align-items: center; gap: 7px; min-width: 0; }
+.hud-footer-right { display: flex; align-items: center; gap: 10px; flex-shrink: 0; }
+
+.hud-rec-dot {
+  width: 7px; height: 7px;
+  border-radius: 50%;
+  background: #ff453a;
+  box-shadow: 0 0 8px rgba(255, 69, 58, 0.65);
+  animation: pulseDot 1.6s ease-in-out infinite;
+  flex-shrink: 0;
+}
+.hud-rec-dot.armed {
+  background: #4dacf6;
+  box-shadow: 0 0 10px rgba(77, 172, 246, 0.85);
+}
+@keyframes pulseDot { 0%, 100% { opacity: 0.55; } 50% { opacity: 1; } }
+
+.hud-app-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 11px;
+  font-weight: 500;
+  color: rgba(255, 255, 255, 0.74);
+}
+.hud-app-mini-icon {
+  width: 16px; height: 16px;
+  border-radius: 4px;
+  display: grid;
+  place-items: center;
+  font-size: 9px;
+  font-weight: 700;
+  color: #fff;
+}
+.hud-timer {
+  font: 400 11px/1 ui-monospace, "SF Mono", monospace;
+  color: rgba(255, 255, 255, 0.52);
+  font-variant-numeric: tabular-nums;
+}
+
+.autosend-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 2px 8px;
+  border-radius: 999px;
+  background: rgba(77, 172, 246, 0.20);
+  border: 1px solid rgba(77, 172, 246, 0.42);
+  color: #8fd0ff;
+  font-size: 10.5px;
+  font-weight: 600;
+}
+.autosend-badge.guarded {
+  background: rgba(255, 159, 10, 0.18);
+  border-color: rgba(255, 159, 10, 0.38);
+  color: #ffb340;
+}
+
+.hud-hint-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  border: 0;
+  background: transparent;
+  padding: 2px 5px;
+  border-radius: 6px;
+  font-size: 11px;
+  font-weight: 500;
+  color: rgba(255, 255, 255, 0.64);
+  transition: background 0.15s, color 0.15s;
+}
+.hud-hint-btn:hover { background: rgba(255, 255, 255, 0.09); color: #fff; }
+
+.hud-kbd {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  height: 17px;
+  min-width: 17px;
+  padding: 0 5px;
+  border-radius: 4px;
+  background: rgba(255, 255, 255, 0.11);
+  border: 1px solid rgba(255, 255, 255, 0.16);
+  font: 600 9.5px/1 ui-rounded, -apple-system, sans-serif;
+  color: rgba(255, 255, 255, 0.88);
+}
+
+.pill-wave {
+  display: flex;
+  align-items: center;
+  gap: 2.5px;
+  height: 28px;
+  margin: 0 auto;
+}
+.pill-wave span {
+  width: 2.5px;
+  border-radius: 2px;
+  background: linear-gradient(180deg, #e5f3ff, #71bfff);
+  animation: pillBar 0.85s ease-in-out infinite;
+}
+@keyframes pillBar {
+  0%, 100% { height: 5px; opacity: 0.65; }
+  50% { height: var(--h, 22px); opacity: 1; }
+}
+
+.status-icon {
+  width: 20px; height: 20px;
+  border-radius: 50%;
+  display: grid;
+  place-items: center;
+  font-size: 11px;
+  font-weight: 700;
+}
+.status-icon.sky { background: rgba(77, 172, 246, 0.22); color: #71bfff; }
+.status-icon.green { background: rgba(48, 209, 88, 0.22); color: #30d158; }
+.status-icon.amber { background: rgba(255, 159, 10, 0.22); color: #ffb340; }
+
+/* Action bar below stage */
+.stage-controls {
+  padding: 14px 16px;
+  border-top: 1px solid var(--line);
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.action-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.state-gallery {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  padding-top: 10px;
+  border-top: 1px solid var(--line);
+}
+.state-chip {
+  height: 26px;
+  padding: 0 10px;
+  border-radius: 999px;
+  border: 1px solid var(--line);
+  background: var(--group-fill);
+  font-size: 11.5px;
+  font-weight: 500;
+  color: var(--muted);
+}
+.state-chip:hover { color: var(--ink); border-color: var(--line-strong); }
+.state-chip.active {
+  background: var(--accent-soft);
+  color: var(--accent);
+  border-color: rgba(77, 172, 246, 0.35);
+  font-weight: 600;
+}
+
+/* Right Column */
+.side-stack { display: flex; flex-direction: column; gap: 16px; }
+.info-box {
+  background: var(--card);
+  border: 1px solid var(--line);
+  border-radius: var(--r-card);
+  padding: 16px 18px;
+}
+.info-box h3 { margin: 0 0 8px; font-size: 14px; font-weight: 650; }
+.info-box p { margin: 0 0 10px; font-size: 12.5px; color: var(--muted); }
+
+.step-list {
+  margin: 0; padding: 0; list-style: none;
+  display: flex; flex-direction: column; gap: 11px;
+}
+.step-list li {
+  display: grid;
+  grid-template-columns: 22px 1fr;
+  gap: 10px;
+  font-size: 12.5px;
+  align-items: start;
+}
+.step-num {
+  width: 22px; height: 22px;
+  border-radius: 50%;
+  background: var(--accent-soft);
+  color: var(--accent);
+  font-size: 11px;
+  font-weight: 700;
+  display: grid;
+  place-items: center;
+  margin-top: 1px;
+}
+.step-list strong { color: var(--ink); }
+.step-list li > div > span { color: var(--muted); display: block; margin-top: 2px; font-size: 12px; }
+
+.event-log {
+  font: 11.5px/1.55 ui-monospace, "SF Mono", monospace;
+  background: var(--raised);
+  border: 1px solid var(--line);
+  border-radius: 9px;
+  padding: 10px 12px;
+  max-height: 155px;
+  overflow-y: auto;
+  color: var(--muted);
+}
+.event-log .log-line { margin-bottom: 3px; }
+.event-log .log-line:last-child { margin-bottom: 0; color: var(--ink); }
+.event-log .t { color: var(--subtle); margin-right: 6px; }
+.event-log .ok { color: var(--success); }
+.event-log .sky { color: var(--accent); }
+.event-log .warn { color: var(--warning); }
+
+/* ========================================================
+   SETTINGS WINDOW MOCKUP
+   ======================================================== */
+.settings-shell {
+  display: grid;
+  grid-template-columns: 196px 1fr;
+  min-height: 500px;
+  background: var(--canvas);
+  border: 1px solid var(--line);
+  border-radius: var(--r-window);
+  box-shadow: var(--shadow-lg);
+  overflow: hidden;
+}
+
+.settings-sidebar {
+  padding: 12px 10px;
+  background: var(--group-fill);
+  border-right: 1px solid var(--line);
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+.sidebar-lights { display: flex; gap: 7px; padding: 4px 6px 18px; }
+
+.s-row {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  height: 32px;
+  padding: 0 9px;
+  border-radius: 9px;
+  border: 0;
+  background: transparent;
+  text-align: left;
+  font-size: 13px;
+  color: var(--ink);
+}
+.s-row:hover { background: var(--group-fill); }
+.s-row.active { background: var(--accent-soft); color: var(--accent); font-weight: 600; }
+.s-icon {
+  width: 20px; height: 20px;
+  border-radius: 5px;
+  display: grid;
+  place-items: center;
+  font-size: 11px;
+  color: #fff;
+}
+
+.settings-detail {
+  padding: 20px 26px 26px;
+  display: flex;
+  flex-direction: column;
+  gap: 18px;
+}
+.pane-title { margin: 0; font-size: 21px; font-weight: 700; letter-spacing: -0.02em; }
+
+.group-card-wrap { display: flex; flex-direction: column; gap: 7px; }
+.group-header {
+  display: flex; justify-content: space-between; align-items: baseline;
+  padding: 0 12px; font-size: 13px; font-weight: 600;
+}
+.group-header .link { font-size: 12px; font-weight: 500; color: var(--accent); }
+
+.group-card {
+  background: var(--group-fill);
+  border: 1px solid var(--line);
+  border-radius: var(--r-card);
+  overflow: hidden;
+}
+.group-card.highlight-new {
+  border-color: rgba(77, 172, 246, 0.45);
+  box-shadow: 0 0 0 1px rgba(77, 172, 246, 0.14);
+}
+
+.group-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  padding: 11px 14px;
+  min-height: 44px;
+}
+.group-row + .group-row { border-top: 1px solid var(--line); }
+.row-label { font-size: 13px; font-weight: 500; }
+.row-sub { font-size: 11.5px; color: var(--muted); margin-top: 2px; max-width: 52ch; }
+.group-footer { padding: 0 12px; font-size: 11.5px; color: var(--muted); }
+
+.new-badge {
+  display: inline-block;
+  font-size: 9.5px;
+  font-weight: 700;
+  letter-spacing: 0.05em;
+  text-transform: uppercase;
+  padding: 2px 6px;
+  border-radius: 999px;
+  background: var(--accent-soft);
+  color: var(--accent);
+  margin-left: 6px;
+  vertical-align: 1px;
+}
+
+.switch {
+  position: relative;
+  width: 36px; height: 20px;
+  border-radius: 999px;
+  background: var(--line-strong);
+  border: 0; padding: 0; flex-shrink: 0;
+  transition: background 0.18s;
+}
+.switch::after {
+  content: "";
+  position: absolute;
+  top: 2px; left: 2px;
+  width: 16px; height: 16px;
+  border-radius: 50%;
+  background: #fff;
+  box-shadow: 0 1px 3px rgba(0,0,0,0.28);
+  transition: transform 0.18s;
+}
+.switch[aria-checked="true"] { background: var(--accent); }
+.switch[aria-checked="true"]::after { transform: translateX(16px); }
+
+.settings-two-col { display: grid; grid-template-columns: 1fr 1fr; gap: 16px; }
+.safety-pill-list { display: flex; gap: 6px; flex-wrap: wrap; margin-top: 6px; }
+.safety-chip {
+  font-size: 11px; padding: 3px 8px; border-radius: 6px;
+  background: var(--raised); border: 1px solid var(--line); color: var(--muted);
+}
+
+/* Architecture Grid */
+.spec-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 18px; margin-top: 6px; }
+.spec-card {
+  background: var(--card);
+  border: 1px solid var(--line);
+  border-radius: var(--r-card);
+  padding: 18px 20px;
+}
+.spec-card h3 { margin: 0 0 10px; font-size: 15px; font-weight: 650; }
+.spec-card ul { margin: 0; padding-left: 18px; color: var(--muted); font-size: 13px; }
+.spec-card li { margin-bottom: 8px; }
+.spec-card li strong { color: var(--ink); }
+
+.arch-diagram {
+  background: var(--raised);
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  padding: 14px 16px;
+  font: 11.5px/1.6 ui-monospace, "SF Mono", monospace;
+  overflow-x: auto;
+  white-space: pre;
+  color: var(--ink);
+  margin: 12px 0 0;
+}
+
+.compare-table { width: 100%; border-collapse: collapse; font-size: 12.5px; margin-top: 6px; }
+.compare-table th, .compare-table td {
+  text-align: left; padding: 9px 10px; border-bottom: 1px solid var(--line); vertical-align: top;
+}
+.compare-table th {
+  font-size: 11px; text-transform: uppercase; letter-spacing: 0.05em; color: var(--subtle);
+}
+.compare-table td:first-child { font-weight: 600; color: var(--ink); white-space: nowrap; }
+.compare-table td { color: var(--muted); }
+
+code {
+  font: 11.5px/1.4 ui-monospace, "SF Mono", monospace;
+  background: var(--raised);
+  padding: 1px 5px;
+  border-radius: 4px;
+  color: var(--ink);
+}
+
+@media (max-width: 960px) {
+  .hero-grid, .spec-grid, .settings-two-col { grid-template-columns: 1fr; }
+  .settings-shell { grid-template-columns: 1fr; }
+  .settings-sidebar { flex-direction: row; overflow-x: auto; border-right: 0; border-bottom: 1px solid var(--line); }
+  .sidebar-lights { display: none; }
+}
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after { animation-duration: 0.001ms !important; transition-duration: 0.001ms !important; }
+}
+</style>
+</head>
+<body>
+<div class="page">
+
+  <!-- HEADER -->
+  <header class="top-header">
+    <div>
+      <div class="eyebrow">
+        <span class="brand-mark">V</span>
+        <span>Velora · Design proposal (shipped in cbe8f1a)</span>
+      </div>
+      <h1 class="serif-title">Hold, see your words, release to send<span class="dot">.</span></h1>
+      <p class="subtitle">
+        One dedicated <strong>Dictate &amp; Send</strong> shortcut — no mid-sentence Spacebar gymnastics. Hold your shortcut, see your live line in the floating card, and let go to paste and send automatically.
+      </p>
+    </div>
+    <div>
+      <button class="btn" id="themeToggle" type="button">Light Theme</button>
+    </div>
+  </header>
+
+  <!-- VIEW TABS -->
+  <nav class="section-nav" aria-label="Proposal sections">
+    <button class="nav-pill active" data-view="playground" type="button">1. Interactive HUD Playground</button>
+    <button class="nav-pill" data-view="settings" type="button">2. Settings UI</button>
+    <button class="nav-pill" data-view="architecture" type="button">3. How It Works Under the Hood</button>
+  </nav>
+
+  <!-- =========================================================
+       VIEW 1: INTERACTIVE HUD PLAYGROUND
+       ========================================================= -->
+  <section id="view-playground">
+    <div class="hero-grid">
+      <div class="panel-card">
+        <!-- Toolbar -->
+        <div class="stage-toolbar">
+          <div class="toolbar-group">
+            <span class="toolbar-label">App</span>
+            <div class="segmented" id="appPicker">
+              <button class="active" data-app="messages" type="button">Messages</button>
+              <button data-app="claude" type="button">Claude / Agent</button>
+              <button data-app="mail" type="button">Mail (Guarded)</button>
+            </div>
+          </div>
+
+          <div class="toolbar-group">
+            <span class="toolbar-label">Assigned Shortcut</span>
+            <div class="segmented" id="shortcutPicker">
+              <button class="active" data-sc="⌃⇧↩" type="button">⌃⇧↩</button>
+              <button data-sc="fn" type="button">fn</button>
+              <button data-sc="F19" type="button">F19</button>
+            </div>
+          </div>
+        </div>
+
+        <!-- Simulated macOS Desktop + Active Window + Velora Floating HUD -->
+        <div class="desktop-stage">
+          <div class="mac-menubar">
+            <div class="left">
+              <span></span>
+              <strong id="menubarApp">Messages</strong>
+              <span>File</span>
+              <span>Edit</span>
+              <span>View</span>
+            </div>
+            <div class="right">
+              <span class="menubar-velora" id="menubarStatus">● Velora</span>
+              <span>Tue 22:43</span>
+            </div>
+          </div>
+
+          <!-- Simulated Frontmost App Window -->
+          <div class="app-window">
+            <div class="app-titlebar">
+              <div class="traffic-lights"><span class="tl r"></span><span class="tl y"></span><span class="tl g"></span></div>
+              <div class="app-title-center">
+                <span class="app-avatar" id="appAvatar" style="background:#5e5ce6">BJ</span>
+                <span id="appWindowTitle">Brendan</span>
+              </div>
+              <span class="app-mode-tag" id="appModeTag">Chat · ↩ sends</span>
+            </div>
+
+            <div class="app-body" id="appBody"></div>
+
+            <div class="app-composer">
+              <div class="composer-input placeholder" id="composerInput">
+                <span id="composerText">iMessage</span><span class="composer-caret"></span>
+              </div>
+              <button class="composer-send-btn" id="composerSendBtn" type="button" title="Send">↑</button>
+            </div>
+          </div>
+
+          <!-- VELORA FLOATING HUD -->
+          <div class="hud-anchor">
+            <div class="velora-hud shape-standby" id="veloraHud" role="status" aria-live="polite"></div>
+          </div>
+        </div>
+
+        <!-- Live Interactive Controls -->
+        <div class="stage-controls">
+          <div class="action-row">
+            <div class="toolbar-group">
+              <button class="btn btn-primary" id="btnHoldSend" type="button">
+                ⚡ Hold to Dictate &amp; Send <span class="kbd" id="holdBtnKbd" style="background:rgba(0,0,0,0.18);color:inherit;border-color:transparent">⌃⇧↩</span>
+              </button>
+              <button class="btn" id="btnNormalDictate" type="button">
+                🎙 Normal Dictate <span class="kbd">Right ⌥</span>
+              </button>
+              <button class="btn btn-danger" id="btnCancel" type="button" disabled>
+                Cancel <span class="kbd" style="background:rgba(255,69,58,0.15);color:inherit;border-color:transparent">esc</span>
+              </button>
+            </div>
+            <button class="btn" id="btnResetThread" type="button">Reset Chat</button>
+          </div>
+
+          <!-- State Gallery Inspector -->
+          <div class="state-gallery" id="stateGallery">
+            <span class="toolbar-label" style="margin-right:4px">Inspect state:</span>
+            <button class="state-chip" data-preset="standby" type="button">Standby</button>
+            <button class="state-chip" data-preset="listening" type="button">Listening</button>
+            <button class="state-chip active" data-preset="streaming-send" type="button">Dictate &amp; Send (Live)</button>
+            <button class="state-chip" data-preset="sending" type="button">Sending ↵</button>
+            <button class="state-chip" data-preset="sent" type="button">Sent ↵</button>
+            <button class="state-chip" data-preset="mail-blocked" type="button">Mail Guard</button>
+            <button class="state-chip" data-preset="focus-lost" type="button">Focus Changed</button>
+            <button class="state-chip" data-preset="normal-pill" type="button">Normal Dictate (Pill)</button>
+          </div>
+        </div>
+      </div>
+
+      <!-- Right Column: Walkthrough & Live Telemetry -->
+      <aside class="side-stack">
+        <div class="info-box">
+          <h3>Feel how simple this is</h3>
+          <p>Press &amp; <strong>hold</strong> the blue button (or hold <span class="kbd">Space</span> on your keyboard), watch the words stream, then <strong>let go</strong>:</p>
+          <ol class="step-list">
+            <li>
+              <span class="step-num">1</span>
+              <div>
+                <strong>Hold your Dictate &amp; Send shortcut</strong>
+                <span>The Live Transcript Card pops up immediately with a glowing Sky border and <em>Release to Send ↵</em> badge — so you always know it will send.</span>
+              </div>
+            </li>
+            <li>
+              <span class="step-num">2</span>
+              <div>
+                <strong>Speak &amp; see your current line live</strong>
+                <span>Your words stream in real time with an inline waveform cursor right behind the last word.</span>
+              </div>
+            </li>
+            <li>
+              <span class="step-num">3</span>
+              <div>
+                <strong>Release → Paste + Return automatically</strong>
+                <span>Letting go finishes transcription, pastes into the focused app, waits ~100 ms for Electron/chat settle, and fires <code>↩</code>.</span>
+              </div>
+            </li>
+            <li>
+              <span class="step-num">4</span>
+              <div>
+                <strong>Change your mind? Hit <span class="kbd">esc</span></strong>
+                <span>Pressing <code>Esc</code> before releasing cancels cleanly — nothing pasted, nothing sent. And Mail/Outlook are guarded by default.</span>
+              </div>
+            </li>
+          </ol>
+        </div>
+
+        <div class="info-box">
+          <h3>Live Pipeline Trace</h3>
+          <p>Zero mid-recording key interception needed — just one clean shortcut slot.</p>
+          <div class="event-log" id="eventLog">
+            <div class="log-line"><span class="t">00:00</span>HUD idle in standby · ready</div>
+          </div>
+        </div>
+      </aside>
+    </div>
+  </section>
+
+  <!-- =========================================================
+       VIEW 2: SETTINGS UI MOCKUP
+       ========================================================= -->
+  <section id="view-settings" hidden>
+    <div class="settings-shell">
+      <div class="settings-sidebar">
+        <div class="sidebar-lights"><span class="tl r"></span><span class="tl y"></span><span class="tl g"></span></div>
+        <button class="s-row" data-stab="general" type="button">
+          <span class="s-icon" style="background:#6e6e73">⚙</span> General
+        </button>
+        <button class="s-row active" data-stab="shortcuts" type="button">
+          <span class="s-icon" style="background:#0a84ff">⌨</span> Shortcuts
+        </button>
+        <button class="s-row" disabled style="opacity:0.45;cursor:default" type="button">
+          <span class="s-icon" style="background:#ff453a">🎙</span> Dictation
+        </button>
+        <button class="s-row" disabled style="opacity:0.45;cursor:default" type="button">
+          <span class="s-icon" style="background:#bf5af2">❖</span> Models
+        </button>
+        <button class="s-row" disabled style="opacity:0.45;cursor:default" type="button">
+          <span class="s-icon" style="background:#48484a">⋯</span> Advanced
+        </button>
+      </div>
+
+      <!-- Shortcuts Tab -->
+      <div class="settings-detail" id="stab-shortcuts">
+        <h2 class="pane-title">Shortcuts</h2>
+
+        <div class="group-card-wrap">
+          <div class="group-header">
+            <span>Primary dictation</span>
+            <span class="link">Restore defaults</span>
+          </div>
+          <div class="group-card">
+            <div class="group-row">
+              <div>
+                <div class="row-label">Dictation shortcut</div>
+                <div class="row-sub">Hold to dictate and paste without sending. Esc cancels.</div>
+              </div>
+              <div><span class="kbd">Right ⌥</span></div>
+            </div>
+            <div class="group-row">
+              <div><div class="row-label">When pressed</div></div>
+              <div class="segmented">
+                <button class="active" type="button">Hold to Talk</button>
+                <button type="button">Press to Toggle</button>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <!-- ONE CLEAN DICTATE & SEND CARD -->
+        <div class="group-card-wrap">
+          <div class="group-header">
+            <span>Dictate &amp; Send <span class="new-badge">Proposed</span></span>
+          </div>
+          <div class="group-card highlight-new">
+            <div class="group-row">
+              <div>
+                <div class="row-label">Dictate &amp; Send</div>
+                <div class="row-sub">Hold to see your words live, then release to paste and immediately press Return. Assign any key or chord you like.</div>
+              </div>
+              <button class="switch" role="switch" aria-checked="true" aria-label="Dictate and Send" type="button"></button>
+            </div>
+            <div class="group-row">
+              <div><div class="row-label">Shortcut</div></div>
+              <div id="settingsShortcutDisplay" style="display:flex;gap:3px">
+                <span class="kbd">⌃</span><span class="kbd">⇧</span><span class="kbd">↩</span>
+              </div>
+            </div>
+            <div class="group-row">
+              <div>
+                <div class="row-label">Send key</div>
+                <div class="row-sub">Key pressed right after pasting your text.</div>
+              </div>
+              <div class="segmented">
+                <button class="active" type="button">↩ Return</button>
+                <button type="button">⌘↩ Cmd+Return</button>
+              </div>
+            </div>
+            <div class="group-row">
+              <div>
+                <div class="row-label">Never auto-send in these apps</div>
+                <div class="row-sub">Velora pastes your draft instead of sending, so an accidental press won't fire an email.</div>
+                <div class="safety-pill-list">
+                  <span class="safety-chip">Mail</span>
+                  <span class="safety-chip">Outlook</span>
+                  <span class="safety-chip">Superhuman</span>
+                  <span class="safety-chip" style="color:var(--accent);border-style:dashed">+ Add app…</span>
+                </div>
+              </div>
+            </div>
+          </div>
+          <div class="group-footer">
+            Needs Accessibility permission to paste and press Return. If you switch windows before transcription finishes, Velora copies instead and never sends.
+          </div>
+        </div>
+
+        <div class="settings-two-col">
+          <div class="group-card">
+            <div class="group-row">
+              <div>
+                <div class="row-label">Stream Typing</div>
+                <div class="row-sub">Words appear directly at the cursor while you speak.</div>
+              </div>
+              <div style="display:flex;gap:3px"><span class="kbd">⌃</span><span class="kbd">⇧</span><span class="kbd">S</span></div>
+            </div>
+          </div>
+          <div class="group-card">
+            <div class="group-row">
+              <div>
+                <div class="row-label">Voice Edit</div>
+                <div class="row-sub">Select text, hold shortcut, speak the edit.</div>
+              </div>
+              <div style="display:flex;gap:3px"><span class="kbd">⌥</span><span class="kbd">⇧</span><span class="kbd">E</span></div>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <!-- General Tab -->
+      <div class="settings-detail" id="stab-general" hidden>
+        <h2 class="pane-title">General</h2>
+        <div class="group-card-wrap">
+          <div class="group-header"><span>Dictation HUD <span class="new-badge">Proposed</span></span></div>
+          <div class="group-card highlight-new">
+            <div class="group-row">
+              <div>
+                <div class="row-label">Show HUD</div>
+                <div class="row-sub">Keep a small idle pill on screen or show only while dictating.</div>
+              </div>
+              <span class="btn" style="pointer-events:none;height:28px">Always (idle pill) ⌄</span>
+            </div>
+            <div class="group-row">
+              <div>
+                <div class="row-label">Normal dictation view</div>
+                <div class="row-sub">Choose whether ordinary dictation uses the Compact Pill or the Live Transcript Card. <strong>Dictate &amp; Send always shows the Live Card</strong> so you can see what's about to send.</div>
+              </div>
+              <div class="segmented" id="settingsNormalHud">
+                <button class="active" data-h="pill" type="button">Compact Pill</button>
+                <button data-h="card" type="button">Live Card</button>
+              </div>
+            </div>
+          </div>
+          <div class="group-footer">
+            Live word speed depends on your speech model: Parakeet updates almost word-by-word (~150 ms); Whisper Turbo updates in ~0.8 s bursts.
+          </div>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- =========================================================
+       VIEW 3: ARCHITECTURE
+       ========================================================= -->
+  <section id="view-architecture" hidden>
+    <div class="spec-grid">
+      <div class="spec-card">
+        <h3>Why a dedicated shortcut is cleaner</h3>
+        <ul>
+          <li><strong>Zero mid-speech mental load:</strong> One muscle memory — hold Dictate &amp; Send, watch your live words, let go. No remembering to press Space while holding Option.</li>
+          <li><strong>Fits Velora’s exact shortcut model:</strong> Just one more <code>SecondaryHotkeyRole.dictateAndSend</code> slot right alongside <code>.stream</code>, <code>.edit</code>, <code>.proofread</code>, and <code>.action</code> — supports any key, single modifier (like <code>fn</code> / <code>Right ⌘</code>), F-key, or chord.</li>
+          <li><strong>Zero key-interception risk:</strong> Never intercepts or suppresses <code>Space</code> during recording, eliminating modifier-masking edge cases completely.</li>
+          <li><strong>Live Card built in:</strong> Dictate &amp; Send always opens the Live Transcript Card (and you can optionally enable the same Live Card for normal dictation too).</li>
+        </ul>
+      </div>
+
+      <div class="spec-card">
+        <h3>Exact Velora files to touch (small, surgical diff)</h3>
+        <table class="compare-table">
+          <thead>
+            <tr><th>File</th><th>Change</th></tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td><code>HotkeyMonitor.swift</code></td>
+              <td>Add <code>SecondaryHotkeyRole.dictateAndSend</code> (reuses 100% of existing hold/combo/modifier matching).</td>
+            </tr>
+            <tr>
+              <td><code>SettingsDocument.swift</code> &amp; <code>AppConfig.swift</code></td>
+              <td>Add <code>dictateAndSend</code> hotkey, <code>dictateAndSendEnabled</code>, <code>autoSendKey</code> (<code>↩</code> / <code>⌘↩</code>), <code>autoSendBlockedApps</code> (default Mail/Outlook/Superhuman), and <code>hudStyle</code>.</td>
+            </tr>
+            <tr>
+              <td><code>HUDModel.swift</code> &amp; <code>HUDView.swift</code></td>
+              <td>Upgrade <code>livePreviewContent</code> into the 432×106 pt smoked-glass Live Transcript Card + inline waveform + Sky <em>Release to Send ↵</em> footer + <em>Sent ↵</em> state.</td>
+            </tr>
+            <tr>
+              <td><code>DictationController.swift</code></td>
+              <td>Wire <code>dictateAndSendDown/Up</code> → sets <code>sessionAutoSend = true</code> + forces <code>preview_only: true</code> → on insert success, settle 100 ms → recheck <code>deliveryAllowed</code> → <code>pressKey(36, flags: [])</code> → <code>resetContinuationContext()</code>.</td>
+            </tr>
+            <tr>
+              <td><code>SettingsViews.swift</code></td>
+              <td>Add the <strong>Dictate &amp; Send</strong> card to Shortcuts + <strong>Normal dictation view</strong> picker to General.</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+    </div>
+
+    <div class="spec-card" style="margin-top:18px">
+      <h3>Complete Lifecycle &amp; Safety Gates</h3>
+      <pre class="arch-diagram">User holds Dictate &amp; Send shortcut (e.g. ⌃⇧↩, fn, or F19)
+  └─▶ DictationController.dictateAndSendDown()
+        ├─ sessionAutoSend = true
+        ├─ engine start { context.preview_only: true }          ← already exists in server.py
+        └─ HUD morphs to Live Transcript Card (Sky border + "Release to Send ↵" + inline waveform)
+           (Pressing Esc at any moment cancels cleanly — nothing pasted, nothing sent.)
+
+User releases shortcut (or taps again if tap-locked / Toggle mode)
+  └─▶ DictationController.dictateAndSendUp()
+        └─ HUD shows "Finalizing &amp; sending…" → engine emits `final`
+
+finishInsertion()
+  ├─ Safety Gate 1: not cancelled, not empty, not late-final, not voice command, not copyOnly
+  ├─ Safety Gate 2: targetBundleID not in autoSendBlockedApps (Mail, Outlook, Superhuman)
+  │                 ↳ if blocked: paste safely + HUD shows "Pasted — auto-send off for Mail"
+  ├─ inserter.insert(text)  (⌘V paste or Unicode typing for terminals)
+  └─ on inserted == true:
+        ├─ wait 100 ms (Electron/Chromium ⌘V settle window)
+        ├─ Safety Gate 3: re-verify deliveryAllowed() + UserInputActivity unchanged
+        ├─ inserter.pressKey(36 /* Return */, flags: [])        ← explicit flags: [] (never inherits held modifiers)
+        ├─ inserter.resetContinuationContext()                  ← next message starts fresh without leading space
+        └─ HUD flashes green "Sent to Messages ↵" (800 ms) → standby</pre>
+    </div>
+  </section>
+
+</div>
+
+<script>
+(() => {
+  const $ = (id) => document.getElementById(id);
+
+  const APPS = {
+    messages: {
+      name: 'Messages',
+      title: 'Brendan',
+      avatar: 'BJ',
+      avatarBg: '#5e5ce6',
+      mode: 'Chat',
+      badgeText: 'Chat · ↩ sends',
+      placeholder: 'iMessage',
+      blocked: false,
+      initialMessages: [
+        { from: 'them', text: 'na this update actually generational' },
+        { from: 'them', text: 'are we shipping the build tonight?' }
+      ],
+      utterances: [
+        'Yeah, pushing the signed build in ten minutes — just finished testing Dictate and Send.',
+        'Holding one shortcut and letting go to send is way cleaner than hitting Space mid-sentence.',
+        'Ping me once you try it on your MacBook!'
+      ]
+    },
+    claude: {
+      name: 'Claude Code',
+      title: 'velora · Agent Session',
+      avatar: 'C',
+      avatarBg: '#c06325',
+      mode: 'Code',
+      badgeText: 'Code · ↩ sends',
+      placeholder: 'Ask Claude to inspect or build…',
+      blocked: false,
+      initialMessages: [
+        { from: 'ai', text: 'Ready in ~/Code/Github/velora. All Swift selftests and pytest suites are green.' }
+      ],
+      utterances: [
+        'Add SecondaryHotkeyRole dictateAndSend and upgrade livePreviewContent to the new Live Transcript Card.',
+        'Run make test and show me the summary before committing.'
+      ]
+    },
+    mail: {
+      name: 'Mail',
+      title: 'New Message · Sarah (VP Eng)',
+      avatar: 'M',
+      avatarBg: '#0f74c5',
+      mode: 'Email',
+      badgeText: 'Auto-Send Guarded',
+      placeholder: 'Write your email…',
+      blocked: true,
+      initialMessages: [],
+      utterances: [
+        'Hi Sarah, quick update on the Q4 release timeline — we are on track for Thursday after notarization passes.'
+      ]
+    }
+  };
+
+  const state = {
+    appKey: 'messages',
+    shortcut: '⌃⇧↩',
+    normalHudStyle: 'pill', // 'pill' | 'card'
+    hudState: 'standby',    // standby | listening | streaming-send | sending | sent | mail-blocked | focus-lost | normal-pill
+    liveText: '',
+    elapsed: 0,
+    utteranceIdx: 0,
+    isHolding: false,
+    holdStartedAt: 0,
+    streamTimer: null,
+    clockTimer: null,
+    threads: {
+      messages: [...APPS.messages.initialMessages],
+      claude: [...APPS.claude.initialMessages],
+      mail: ''
+    },
+    composerDraft: ''
+  };
+
+  function addLog(msg, cls = '') {
+    const log = $('eventLog');
+    const now = new Date();
+    const ts = `${String(now.getMinutes()).padStart(2,'0')}:${String(now.getSeconds()).padStart(2,'0')}`;
+    const line = document.createElement('div');
+    line.className = 'log-line';
+    line.innerHTML = `<span class="t">${ts}</span><span class="${cls}">${msg}</span>`;
+    log.appendChild(line);
+    log.scrollTop = log.scrollHeight;
+  }
+
+  function formatTime(sec) {
+    return `${Math.floor(sec / 60)}:${String(sec % 60).padStart(2, '0')}`;
+  }
+
+  function stopTimers() {
+    clearInterval(state.streamTimer);
+    clearInterval(state.clockTimer);
+    state.streamTimer = null;
+    state.clockTimer = null;
+  }
+
+  function escapeHTML(str) {
+    return str.replace(/[&<>"']/g, (c) => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+  }
+
+  function renderApp() {
+    const app = APPS[state.appKey];
+    $('menubarApp').textContent = app.name;
+    $('appAvatar').textContent = app.avatar;
+    $('appAvatar').style.background = app.avatarBg;
+    $('appWindowTitle').textContent = app.title;
+    $('appModeTag').textContent = app.badgeText;
+    $('appModeTag').className = 'app-mode-tag' + (app.blocked ? ' blocked' : '');
+
+    const body = $('appBody');
+    body.innerHTML = '';
+
+    if (state.appKey === 'messages') {
+      state.threads.messages.forEach((m, i) => {
+        const row = document.createElement('div');
+        row.className = `bubble-row ${m.from}`;
+        row.innerHTML = `<div class="bubble"></div>` +
+          (m.from === 'me' && i === state.threads.messages.length - 1 ? `<div class="bubble-meta">Delivered · sent via Velora ↵</div>` : '');
+        row.querySelector('.bubble').textContent = m.text;
+        body.appendChild(row);
+      });
+    } else if (state.appKey === 'claude') {
+      state.threads.claude.forEach((m) => {
+        const div = document.createElement('div');
+        div.className = `agent-msg ${m.from === 'me' ? 'user' : 'ai'}`;
+        div.innerHTML = `<div class="role">${m.from === 'me' ? 'You · sent via Velora ↵' : 'Claude'}</div><div></div>`;
+        div.lastElementChild.textContent = m.text;
+        body.appendChild(div);
+      });
+    } else {
+      const hdr = document.createElement('div');
+      hdr.className = 'mail-headers';
+      hdr.innerHTML = `<div>To: <strong>sarah@company.com</strong></div><div>Subject: <strong>Q4 Release Update</strong></div>`;
+      const draft = document.createElement('div');
+      draft.className = 'mail-draft-body';
+      draft.textContent = state.threads.mail || 'Draft body is empty. Even if you use Dictate & Send here, Velora pastes safely without sending.';
+      if (!state.threads.mail) draft.style.opacity = '0.45';
+      body.appendChild(hdr);
+      body.appendChild(draft);
+    }
+    body.scrollTop = body.scrollHeight;
+
+    const hasDraft = Boolean(state.composerDraft);
+    $('composerInput').className = 'composer-input' + (hasDraft ? '' : ' placeholder');
+    $('composerText').textContent = hasDraft ? state.composerDraft : app.placeholder;
+    $('composerSendBtn').className = 'composer-send-btn' + (hasDraft ? ' ready' : '');
+  }
+
+  function renderHUD() {
+    const hud = $('veloraHud');
+    const app = APPS[state.appKey];
+    const s = state.hudState;
+    const isRec = ['listening', 'streaming-send', 'normal-pill'].includes(s);
+
+    $('menubarStatus').textContent = isRec ? '● Recording' : s === 'sending' ? '● Sending…' : '● Velora';
+    $('btnCancel').disabled = !isRec;
+
+    document.querySelectorAll('#stateGallery .state-chip').forEach((btn) => {
+      btn.classList.toggle('active', btn.dataset.preset === s);
+    });
+
+    hud.className = 'velora-hud';
+
+    if (s === 'standby') {
+      hud.classList.add('shape-standby');
+      hud.title = 'Click to dictate';
+      hud.innerHTML = `<span style="display:inline-flex;gap:2px;align-items:center;height:14px">
+        <span style="width:2.2px;height:6px;border-radius:2px;background:rgba(255,255,255,0.65)"></span>
+        <span style="width:2.2px;height:13px;border-radius:2px;background:#4dacf6"></span>
+        <span style="width:2.2px;height:9px;border-radius:2px;background:#71bfff"></span>
+        <span style="width:2.2px;height:5px;border-radius:2px;background:rgba(255,255,255,0.65)"></span>
+      </span>`;
+      return;
+    }
+
+    if (s === 'sent') {
+      hud.classList.add('shape-compact-status', 'sent-flash');
+      hud.innerHTML = `<span class="status-icon green">↵</span><span style="font-size:12.5px;font-weight:600">Sent to ${app.name}</span>`;
+      return;
+    }
+
+    if (s === 'mail-blocked') {
+      hud.classList.add('shape-compact-status', 'warn-flash');
+      hud.innerHTML = `<span class="status-icon amber">!</span><span style="font-size:12px;font-weight:500">Pasted — auto-send off for Mail</span>`;
+      return;
+    }
+
+    if (s === 'focus-lost') {
+      hud.classList.add('shape-compact-status', 'warn-flash');
+      hud.innerHTML = `<span class="status-icon amber">⎘</span><span style="font-size:12px;font-weight:500">Focus changed. Copied (not sent)</span>`;
+      return;
+    }
+
+    if (s === 'sending') {
+      hud.classList.add('shape-compact-status', 'armed');
+      hud.innerHTML = `<span class="status-icon sky">↵</span><span style="font-size:12.5px;font-weight:500">Finalizing &amp; sending…</span>`;
+      return;
+    }
+
+    if (s === 'normal-pill') {
+      if (state.normalHudStyle === 'pill') {
+        hud.classList.add('shape-pill');
+        const bars = [8,14,22,28,18,26,15,24,19,11,16,9].map((h, i) =>
+          `<span style="--h:${h}px;animation-delay:${(i*0.07).toFixed(2)}s"></span>`).join('');
+        hud.innerHTML = `
+          <span class="hud-app-chip">
+            <span class="hud-app-mini-icon" style="background:${app.avatarBg}">${app.avatar[0]}</span>
+            <span>${app.mode}</span>
+          </span>
+          <span class="hud-rec-dot"></span>
+          <span class="pill-wave">${bars}</span>
+          <span class="hud-timer">${formatTime(state.elapsed)}</span>
+        `;
+      } else {
+        hud.classList.add('shape-card');
+        const words = state.liveText
+          ? `${escapeHTML(state.liveText)}<span class="inline-wave"><span></span><span></span><span></span><span></span></span>`
+          : `Listening…<span class="inline-wave"><span></span><span></span><span></span><span></span></span>`;
+        hud.innerHTML = `
+          <div class="hud-card-body"><div class="hud-live-text ${state.liveText ? '' : 'empty'}">${words}</div></div>
+          <div class="hud-card-footer">
+            <div class="hud-footer-left">
+              <span class="hud-rec-dot"></span>
+              <span class="hud-app-chip">
+                <span class="hud-app-mini-icon" style="background:${app.avatarBg}">${app.avatar[0]}</span>
+                <span>${app.mode}</span>
+              </span>
+              <span class="hud-timer">${formatTime(state.elapsed)}</span>
+            </div>
+            <div class="hud-footer-right">
+              <span style="font-size:11px;color:rgba(255,255,255,0.55)">Release to paste</span>
+              <button class="hud-hint-btn" id="hudCancelBtn" type="button">Cancel <span class="hud-kbd">esc</span></button>
+            </div>
+          </div>
+        `;
+        $('hudCancelBtn').onclick = cancelSession;
+      }
+      return;
+    }
+
+    // DICTATE & SEND — LIVE TRANSCRIPT CARD (listening or streaming-send)
+    hud.classList.add('shape-card', 'armed');
+    const displayWords = state.liveText
+      ? `${escapeHTML(state.liveText)}<span class="inline-wave" aria-hidden="true"><span></span><span></span><span></span><span></span></span>`
+      : `Listening…<span class="inline-wave" aria-hidden="true"><span></span><span></span><span></span><span></span></span>`;
+
+    const badge = app.blocked
+      ? `<span class="autosend-badge guarded">Mail guarded · Paste only</span>`
+      : `<span class="autosend-badge">Release to Send ↵</span>`;
+
+    hud.innerHTML = `
+      <div class="hud-card-body">
+        <div class="hud-live-text ${state.liveText ? '' : 'empty'}">${displayWords}</div>
+      </div>
+      <div class="hud-card-footer">
+        <div class="hud-footer-left">
+          <span class="hud-rec-dot armed"></span>
+          <span class="hud-app-chip">
+            <span class="hud-app-mini-icon" style="background:${app.avatarBg}">${app.avatar[0]}</span>
+            <span>${app.mode}</span>
+          </span>
+          <span class="hud-timer">${formatTime(state.elapsed)}</span>
+        </div>
+        <div class="hud-footer-right">
+          ${badge}
+          <button class="hud-hint-btn" id="hudCancelBtn" type="button">Cancel <span class="hud-kbd">esc</span></button>
+        </div>
+      </div>
+    `;
+    $('hudCancelBtn').onclick = cancelSession;
+  }
+
+  function startDictateAndSend() {
+    if (state.isHolding) return;
+    stopTimers();
+    const app = APPS[state.appKey];
+    const fullText = app.utterances[state.utteranceIdx % app.utterances.length];
+    state.utteranceIdx += 1;
+    state.isHolding = true;
+    state.holdStartedAt = Date.now();
+    state.liveText = '';
+    state.elapsed = 0;
+    state.hudState = 'listening';
+    $('btnHoldSend').classList.add('holding');
+
+    addLog(`${state.shortcut} held → Dictate & Send started (target=${app.name}, preview_only=true)`, 'sky');
+    renderHUD();
+
+    state.clockTimer = setInterval(() => {
+      state.elapsed += 1;
+      renderHUD();
+    }, 1000);
+
+    const words = fullText.split(' ');
+    let idx = 0;
+    state.streamTimer = setInterval(() => {
+      if (idx < words.length) {
+        state.liveText = words.slice(0, idx + 1).join(' ');
+        state.hudState = 'streaming-send';
+        idx += 1;
+        renderHUD();
+      } else {
+        clearInterval(state.streamTimer);
+        state.streamTimer = null;
+      }
+    }, 165);
+  }
+
+  function releaseDictateAndSend() {
+    if (!state.isHolding) return;
+    // Quick tap (< 300ms) demo fallback: let user see a full sentence stream then auto-send!
+    const heldMs = Date.now() - state.holdStartedAt;
+    if (heldMs < 320) {
+      addLog(`Quick tap detected → streaming demo sentence, then auto-sending…`, 'sky');
+      setTimeout(() => {
+        if (state.isHolding) finishDictateAndSend();
+      }, 2100);
+      return;
+    }
+    finishDictateAndSend();
+  }
+
+  function finishDictateAndSend() {
+    state.isHolding = false;
+    $('btnHoldSend').classList.remove('holding');
+    stopTimers();
+
+    const app = APPS[state.appKey];
+    const finalText = state.liveText || app.utterances[0];
+
+    addLog(`${state.shortcut} released → stopAndTranscribe(autoSend=true)`, 'sky');
+    state.hudState = 'sending';
+    renderHUD();
+
+    setTimeout(() => {
+      if (app.blocked) {
+        state.threads.mail = (state.threads.mail ? state.threads.mail + '\n\n' : '') + finalText;
+        state.hudState = 'mail-blocked';
+        addLog(`Guard blocked ↩ for ${app.name} → pasted draft safely without sending`, 'warn');
+        renderApp();
+        renderHUD();
+        setTimeout(() => {
+          if (state.hudState === 'mail-blocked') { state.hudState = 'standby'; renderHUD(); }
+        }, 2400);
+        return;
+      }
+
+      state.composerDraft = finalText;
+      renderApp();
+      addLog(`⌘V pasted (${finalText.length} chars) → settling 100 ms…`);
+
+      setTimeout(() => {
+        $('composerSendBtn').classList.add('flash');
+        state.composerDraft = '';
+        if (state.appKey === 'messages') {
+          state.threads.messages.push({ from: 'me', text: finalText });
+        } else if (state.appKey === 'claude') {
+          state.threads.claude.push({ from: 'me', text: finalText });
+          setTimeout(() => {
+            state.threads.claude.push({
+              from: 'ai',
+              text: 'On it — adding SecondaryHotkeyRole.dictateAndSend and the Live Transcript Card now.'
+            });
+            renderApp();
+          }, 550);
+        }
+        state.hudState = 'sent';
+        addLog(`deliveryAllowed() OK → pressKey(Return, flags=[]) + resetContinuationContext()`, 'ok');
+        renderApp();
+        renderHUD();
+
+        setTimeout(() => {
+          if (state.hudState === 'sent') { state.hudState = 'standby'; renderHUD(); }
+        }, 1450);
+      }, 240);
+    }, 340);
+  }
+
+  function runNormalDictationDemo() {
+    stopTimers();
+    state.isHolding = false;
+    const app = APPS[state.appKey];
+    const text = 'Quick draft pasted without auto-sending so you can edit it first.';
+    state.liveText = '';
+    state.elapsed = 0;
+    state.hudState = 'normal-pill';
+    addLog(`Right ⌥ started → Normal Dictation (autoSend=false)`);
+    renderHUD();
+
+    const words = text.split(' ');
+    let idx = 0;
+    state.streamTimer = setInterval(() => {
+      if (idx < words.length) {
+        state.liveText = words.slice(0, idx + 1).join(' ');
+        idx += 1;
+        renderHUD();
+      } else {
+        stopTimers();
+        if (state.appKey === 'mail') {
+          state.threads.mail = (state.threads.mail ? state.threads.mail + '\n\n' : '') + text;
+        } else {
+          state.composerDraft = text;
+        }
+        state.hudState = 'standby';
+        addLog(`Right ⌥ released → pasted into composer (no Return pressed)`, 'ok');
+        renderApp();
+        renderHUD();
+      }
+    }, 145);
+  }
+
+  function cancelSession() {
+    stopTimers();
+    state.isHolding = false;
+    $('btnHoldSend').classList.remove('holding');
+    state.hudState = 'standby';
+    state.liveText = '';
+    addLog('Esc pressed → cancelled cleanly (nothing pasted, nothing sent)', 'warn');
+    renderHUD();
+  }
+
+  function inspectPreset(preset) {
+    stopTimers();
+    state.isHolding = false;
+    $('btnHoldSend').classList.remove('holding');
+    state.elapsed = preset === 'listening' ? 1 : 4;
+    state.liveText = (preset === 'streaming-send' || preset === 'normal-pill')
+      ? 'Yeah, pushing the signed build in ten minutes — just finished testing Dictate and Send'
+      : '';
+    state.hudState = preset;
+    renderHUD();
+  }
+
+  // Hold button interactions (mouse + touch)
+  const holdBtn = $('btnHoldSend');
+  holdBtn.addEventListener('pointerdown', (e) => {
+    e.preventDefault();
+    startDictateAndSend();
+  });
+  window.addEventListener('pointerup', () => {
+    if (state.isHolding) releaseDictateAndSend();
+  });
+
+  $('btnNormalDictate').addEventListener('click', runNormalDictationDemo);
+  $('btnCancel').addEventListener('click', cancelSession);
+  $('veloraHud').addEventListener('click', () => {
+    if (state.hudState === 'standby') runNormalDictationDemo();
+  });
+  $('btnResetThread').addEventListener('click', () => {
+    stopTimers();
+    state.isHolding = false;
+    state.threads.messages = [...APPS.messages.initialMessages];
+    state.threads.claude = [...APPS.claude.initialMessages];
+    state.threads.mail = '';
+    state.composerDraft = '';
+    state.hudState = 'standby';
+    renderApp();
+    renderHUD();
+    addLog('Reset demo conversation');
+  });
+
+  // App picker
+  document.querySelectorAll('#appPicker button').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      document.querySelectorAll('#appPicker button').forEach((b) => b.classList.remove('active'));
+      btn.classList.add('active');
+      state.appKey = btn.dataset.app;
+      state.composerDraft = '';
+      renderApp();
+      renderHUD();
+      addLog(`Switched frontmost app → ${APPS[state.appKey].name}`);
+    });
+  });
+
+  // Assigned shortcut picker
+  document.querySelectorAll('#shortcutPicker button').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      document.querySelectorAll('#shortcutPicker button').forEach((b) => b.classList.remove('active'));
+      btn.classList.add('active');
+      state.shortcut = btn.dataset.sc;
+      $('holdBtnKbd').textContent = state.shortcut;
+      const box = $('settingsShortcutDisplay');
+      if (state.shortcut === '⌃⇧↩') {
+        box.innerHTML = '<span class="kbd">⌃</span><span class="kbd">⇧</span><span class="kbd">↩</span>';
+      } else {
+        box.innerHTML = `<span class="kbd">${state.shortcut}</span>`;
+      }
+    });
+  });
+
+  // Normal HUD style in Settings › General
+  document.querySelectorAll('#settingsNormalHud button').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      document.querySelectorAll('#settingsNormalHud button').forEach((b) => b.classList.remove('active'));
+      btn.classList.add('active');
+      state.normalHudStyle = btn.dataset.h;
+      if (state.hudState === 'normal-pill') renderHUD();
+    });
+  });
+
+  // State gallery
+  document.querySelectorAll('#stateGallery .state-chip').forEach((btn) => {
+    btn.addEventListener('click', () => inspectPreset(btn.dataset.preset));
+  });
+
+  // Top tabs
+  document.querySelectorAll('.section-nav .nav-pill').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      document.querySelectorAll('.section-nav .nav-pill').forEach((b) => b.classList.remove('active'));
+      btn.classList.add('active');
+      const v = btn.dataset.view;
+      ['playground', 'settings', 'architecture'].forEach((id) => {
+        $('view-' + id).hidden = id !== v;
+      });
+    });
+  });
+
+  // Settings sidebar tabs
+  document.querySelectorAll('.settings-sidebar .s-row[data-stab]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      document.querySelectorAll('.settings-sidebar .s-row').forEach((b) => b.classList.remove('active'));
+      btn.classList.add('active');
+      const tab = btn.dataset.stab;
+      ['general', 'shortcuts'].forEach((id) => {
+        $('stab-' + id).hidden = id !== tab;
+      });
+    });
+  });
+
+  // Switches
+  document.querySelectorAll('.switch').forEach((sw) => {
+    sw.addEventListener('click', () => {
+      const next = sw.getAttribute('aria-checked') !== 'true';
+      sw.setAttribute('aria-checked', String(next));
+    });
+  });
+
+  // Theme switcher
+  $('themeToggle').addEventListener('click', () => {
+    const isDark = document.documentElement.dataset.theme === 'dark';
+    document.documentElement.dataset.theme = isDark ? 'light' : 'dark';
+    $('themeToggle').textContent = isDark ? 'Dark Theme' : 'Light Theme';
+  });
+
+  // Hold Space on keyboard to feel hold-speak-release-send directly!
+  window.addEventListener('keydown', (e) => {
+    if ($('view-playground').hidden) return;
+    if (e.target.tagName === 'INPUT' || e.target.tagName === 'TEXTAREA') return;
+    if (e.key === 'Escape' && ['listening', 'streaming-send', 'normal-pill'].includes(state.hudState)) {
+      e.preventDefault();
+      cancelSession();
+      return;
+    }
+    if (e.code === 'Space' && !e.repeat) {
+      e.preventDefault();
+      startDictateAndSend();
+    }
+  });
+  window.addEventListener('keyup', (e) => {
+    if (e.code === 'Space' && state.isHolding) {
+      e.preventDefault();
+      finishDictateAndSend();
+    }
+  });
+
+  // Initial state: show Dictate & Send live card immediately
+  renderApp();
+  inspectPreset('streaming-send');
+})();
+</script>
+</body>
+</html>

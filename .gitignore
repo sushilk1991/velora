@@ -37,6 +37,7 @@ htmlcov/
 .claude/*
 !.claude/skills/
 .know/
+.orca/
 .vscode/
 .idea/
 
