@@ -348,6 +348,7 @@ enum Selftest {
         testLiveInputState()
         testMicrophoneLossPolicy()
         testMicrophoneLossKeepsCapturedTake()
+        testSentMessageKeepsItsOwnSession()
         testMicrophoneLossGatesRecoveryAndCommands()
         testMicrophonePreferencePersistence()
         testAudioCaptureRequiresPCM()
@@ -12910,6 +12911,36 @@ enum Selftest {
         source.starts[1].onFailure("Microphone capture was interrupted")
         expect(rig.controller.phase == .idle && rig.names(starting).last == "cancel",
                "a microphone lost before recording starts still cancels the start")
+    }
+
+    /// Space sends message one while message two records. Filed under message
+    /// two's session, it made a relaunch throw message two's audio away.
+    private static func testSentMessageKeepsItsOwnSession() {
+        let rig = MicLossRig()
+        let config = AppConfig.shared
+        let savedDelivery = config.dictationDelivery
+        config.dictationDelivery = .pasteAndKeep
+        defer { config.dictationDelivery = savedDelivery }
+        guard rig.record("a take with a sent message", { rig.controller.toggleFromMenu() }) != nil else { return }
+        let first = rig.lastStarted
+        rig.controller.inRecordingSendPressed()
+        guard let second = rig.commands.last(where: { $0["cmd"] as? String == "split" })?["next_session"] as? String
+        else { return expect(false, "Space splits the take") }
+        // The History step alone: delivery would paste into the front app.
+        rig.controller.recordSentSegment(
+            .init(session: first, context: nil, deliveryMode: .pasteAndKeep,
+                  rawTranscript: nil, sttMs: nil, durationMs: 900),
+            text: "Message one", raw: "message one", mode: nil, cleanupMs: nil,
+            cleanupApplied: false, cleanupWallMs: nil, totalMs: nil, audio: "one.ogg")
+        expect(waitUntil { rig.names(first).contains("ack_final") },
+               "a saved message releases its own recovery audio")
+        expectEqual(rig.history.recent(limit: 5).map(\.sessionID), [first],
+                    "a sent message is filed under its own session")
+        rig.controller.handleEngineEvent(.interruptedDictation(session: second, audio: "two.ogg", durationS: 1))
+        expect(!rig.names(second).contains("ack_interrupted")
+                && rig.commands.contains { $0["cmd"] as? String == "reprocess" && $0["audio"] as? String == "two.ogg" },
+               "the message recorded after it is transcribed at relaunch, not discarded")
+        rig.controller.cancel()
     }
 
     /// Which takes capture may move to another microphone, and what a kept
