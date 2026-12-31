@@ -4,7 +4,7 @@ Thanks for helping build local-first dictation. This document covers dev setup, 
 
 ## Dev setup
 
-Prerequisites: Apple Silicon Mac, macOS 14+, Command Line Tools (`xcode-select --install` — no Xcode needed), and [uv](https://docs.astral.sh/uv/).
+Prerequisites: Apple Silicon Mac, macOS 14+, Command Line Tools (`xcode-select --install` — no Xcode needed), and [uv](https://docs.astral.sh/uv/). [Rust](https://rustup.rs) is optional: without `cargo`, bundles build but the TinyASR speech models do not load.
 
 ### Swift app
 

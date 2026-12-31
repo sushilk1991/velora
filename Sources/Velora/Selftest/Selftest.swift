@@ -10186,16 +10186,18 @@ enum Selftest {
         let generations: [(String, Bool)] = [
             (STTModel.cohereNanoID, true), ("mlx-community/Qwen3-ASR-0.6B-8bit", true),
             ("mlx-community/Qwen3-ASR-1.7B-8bit", true), ("mlx-community/whisper-large-v3-turbo", false),
-            ("mlx-community/parakeet-tdt-0.6b-v3", false),
+            ("mlx-community/parakeet-tdt-0.6b-v3", false), ("TelegramMessenger/TinyASR:hi", true),
         ]
-        expectTable("current speech generation (Qwen3-ASR tiers and Cohere Nano)", generations) {
+        expectTable("current speech generation (Qwen3-ASR tiers, Cohere Nano and TinyASR)", generations) {
             STTModel.isCurrentGeneration($0)
         }
         expect(STTModel.all.map(\.id) == [
                    "mlx-community/Qwen3-ASR-1.7B-4bit", "mlx-community/Qwen3-ASR-0.6B-8bit",
                    "mlx-community/Qwen3-ASR-1.7B-5bit", STTModel.cohereNanoID,
                    "mlx-community/whisper-large-v3-turbo", "handy-computer/whisper-large-v3-turbo-gguf",
-                   "mlx-community/parakeet-tdt-0.6b-v3:int8", "mlx-community/parakeet-tdt-0.6b-v3"],
+                   "mlx-community/parakeet-tdt-0.6b-v3:int8", "mlx-community/parakeet-tdt-0.6b-v3",
+                   "TelegramMessenger/TinyASR:hi", "TelegramMessenger/TinyASR:ru",
+                   "TelegramMessenger/TinyASR:es", "TelegramMessenger/TinyASR:de"],
                "the speech menu offers only the kept models")
     }
 

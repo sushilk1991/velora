@@ -12,7 +12,7 @@ from velora_engine import download_worker as worker, models
 from velora_engine.download_cache import _File, _Manifest, _check_manifest
 from velora_engine.downloads import DownloadCoordinator
 
-IDS = (models.COHERE_NANO_MODEL, models.TRANSCRIBE_CPP_Q8_MODEL)
+IDS = (models.COHERE_NANO_MODEL, models.TRANSCRIBE_CPP_Q8_MODEL, f"{models.TINYASR_REPO}:hi")
 
 
 @pytest.mark.parametrize("model", IDS)

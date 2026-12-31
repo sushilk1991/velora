@@ -77,6 +77,22 @@ struct STTModel: Identifiable, Equatable {
             displayName: "Parakeet v3",
             size: "2.5 GB", speed: "Fastest (live streaming)", languages: "English and 24 European languages"
         ),
+        STTModel(
+            id: tinyASRPrefix + "hi", displayName: "TinyASR Hindi", size: "0.03 GB", speed: "Instant",
+            languages: "Hindi and Hinglish only. More accurate and faster than Qwen3-ASR in our tests, and keeps English words in English letters. Drops speech that is mostly English."
+        ),
+        STTModel(
+            id: tinyASRPrefix + "ru", displayName: "TinyASR Russian", size: "0.03 GB", speed: "Instant",
+            languages: "Russian only. More accurate and faster than Qwen3-ASR in our tests. Uses about 0.3 GB of memory."
+        ),
+        STTModel(
+            id: tinyASRPrefix + "es", displayName: "TinyASR Spanish", size: "0.03 GB", speed: "Instant",
+            languages: "Spanish only. The smallest download, and uses about 0.4 GB of memory. Cohere Transcribe 2 Nano makes fewer mistakes."
+        ),
+        STTModel(
+            id: tinyASRPrefix + "de", displayName: "TinyASR German", size: "0.03 GB", speed: "Instant",
+            languages: "German only. The smallest download, and uses about 0.3 GB of memory. Cohere Transcribe 2 Nano makes fewer mistakes."
+        ),
     ]
 
     /// The speech model a fresh install gets for a dictation language scope,
@@ -101,12 +117,17 @@ struct STTModel: Identifiable, Equatable {
     /// engine registry (`models.py`) carries the same ID.
     static let cohereNanoID = "handy-computer/cohere-transcribe-2.0-nano-gguf:Q4_K_M"
 
-    /// Current-generation speech models: any Qwen3-ASR tier or Cohere Nano.
-    /// Anything else (Whisper, Parakeet) predates them.
+    /// TinyASR packs, one catalog entry per language. An entry always decodes
+    /// its own language, whatever the dictation language setting says.
+    static let tinyASRPrefix = "TelegramMessenger/TinyASR:"
+
+    /// Current-generation speech models: any Qwen3-ASR tier, Cohere Nano or a
+    /// TinyASR pack. Anything else (Whisper, Parakeet) predates them.
     static func isCurrentGeneration(_ id: String) -> Bool {
         let resolved = superseded[id] ?? id
         return resolved.hasPrefix("mlx-community/Qwen3-ASR-")
             || resolved.hasPrefix("handy-computer/cohere-transcribe-")
+            || resolved.hasPrefix(tinyASRPrefix)
     }
 
     static var defaultID: String {
