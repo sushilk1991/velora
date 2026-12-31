@@ -1,6 +1,7 @@
 """Continuous Send-while-recording (`split`) integration tests over a real unix socket."""
 
 import asyncio
+import threading
 from unittest.mock import Mock
 
 import numpy as np
@@ -99,3 +100,81 @@ async def test_split_followed_by_empty_stop_and_cancel(split_engine):
     sessions = {e["event"]: e["session"] for e in events}
     assert sessions["cancelled"] == "d2"
     assert sessions["final"] == "d1"
+
+
+def gate(eng: Engine, name: str) -> threading.Event:
+    """Hold one backend call on the STT thread until the event is set."""
+    release, call = threading.Event(), getattr(eng.stt, name)
+
+    def held(*args, **kwargs):
+        release.wait(5)
+        return call(*args, **kwargs)
+
+    setattr(eng.stt, name, held)
+    return release
+
+
+def spool_samples(eng: Engine, session: str) -> int:
+    path = eng.audio.active_dir / f"{session}.pcm16.part"
+    return path.stat().st_size // 2 if path.is_file() else -1
+
+
+async def test_interrupt_while_starting_keeps_audio(split_engine):
+    eng, client = split_engine
+    release = gate(eng, "start_session")
+    try:
+        await client.send_json({"cmd": "start", "session": "q1", "context": {}})
+        await tone(client)
+        await client.send_json({"cmd": "interrupt", "session": "q1"})
+        assert await client.recv_event("interrupted", timeout=2) == {
+            "event": "interrupted", "session": "q1", "duration_s": pytest.approx(0.2)}
+        assert spool_samples(eng, "q1") == 3200
+    finally:
+        release.set()
+
+    # The abandoned start must not take the next dictation down with it.
+    await client.send_json({"cmd": "start", "session": "q2", "context": {}})
+    await tone(client)
+    await client.send_json({"cmd": "stop", "session": "q2"})
+    final = await client.recv_event("final")
+    assert final["session"] == "q2" and final["text"].strip()
+    assert spool_samples(eng, "q1") == 3200
+
+
+async def test_interrupt_keeps_a_queued_message(split_engine):
+    eng, client = split_engine
+    release = gate(eng, "finalize")
+    try:
+        await client.send_json({"cmd": "start", "session": "w1", "context": {}})
+        await tone(client)
+        await split(client, "w1", "w2")
+        await tone(client)
+        await client.send_json({"cmd": "interrupt", "session": "w2"})
+        assert await client.recv_event("interrupted", timeout=2) == {
+            "event": "interrupted", "session": "w2", "duration_s": pytest.approx(0.2)}
+    finally:
+        release.set()
+    assert (await client.recv_event("final"))["session"] == "w1"
+    assert spool_samples(eng, "w2") == 3200
+
+
+async def test_disconnect_keeps_queued_messages(split_engine):
+    eng, client = split_engine
+    release = gate(eng, "finalize")
+    try:
+        await client.send_json({"cmd": "start", "session": "x1", "context": {}})
+        await tone(client)
+        await split(client, "x1", "x2")
+        await tone(client)
+        await split(client, "x2", "x3")
+        await tone(client)
+        await client.send_json({"cmd": "ping"})
+        await client.recv_event("pong")
+        client.close()
+        for _ in range(100):
+            if eng.writer is None and not eng._pending_segments:
+                break
+            await asyncio.sleep(0.01)
+        assert [spool_samples(eng, s) for s in ("x2", "x3")] == [3200, 3200]
+    finally:
+        release.set()

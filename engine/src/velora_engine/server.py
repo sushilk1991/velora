@@ -2088,7 +2088,7 @@ class Engine:
                 self._start_task = None
                 self._start_session_id = None
                 self._start_context = {}
-            self._discard_pending_segments()
+            self._close_pending_segments()
         with contextlib.suppress(Exception):
             writer.close()
         session = self.session
@@ -2270,20 +2270,7 @@ class Engine:
                 if await self._cancel_pending_segment(msg.get("session")):
                     pass
                 elif self._start_task is not None and msg.get("session") == self._start_session_id:
-                    if self._starting_session is not None:
-                        self._starting_session.admission_cancel.set()
-                    self._start_task.cancel()
-                    self._start_audio.clear()
-                    self._start_audio_samples = 0
-                    self._start_stop = None
-                    self._start_wait_deadline = None
-                    if self._start_spool is not None:
-                        self.audio.discard_active(self._start_spool)
-                        self._start_spool = None
-                    self._start_task = None
-                    self._start_session_id = None
-                    self._recovery_paused = False
-                    self._start_next_recovery()
+                    self._abandon_start(SpoolDisposition.discard)
                     if self.session is not None and self.session.id == msg.get("session"):
                         asyncio.create_task(self._cmd_cancel(msg))
                     else:
@@ -2442,6 +2429,29 @@ class Engine:
                 self._start_task = None
                 self._start_session_id = None
                 self._start_context = {}
+
+    def _abandon_start(self, disposition: SpoolDisposition) -> None:
+        """Stop a start that is still being admitted and release its state."""
+        if self._starting_session is not None:
+            self._starting_session.admission_cancel.set()
+        self._start_task.cancel()
+        self._start_audio.clear()
+        self._start_audio_samples = 0
+        self._start_stop = None
+        self._start_wait_deadline = None
+        if self._start_spool is not None:
+            self._release_spool(self._start_spool, disposition)
+            self._start_spool = None
+        self._start_task = None
+        self._start_session_id = None
+        self._recovery_paused = False
+        self._start_next_recovery()
+
+    def _release_spool(self, spool: ActiveAudioSpool, disposition: SpoolDisposition) -> None:
+        if disposition is SpoolDisposition.discard:
+            self.audio.discard_active(spool)
+        else:
+            spool.close()
 
     async def _cmd_start(self, msg: dict[str, Any]) -> bool:
         if not self.stt_ready.is_set() or self._adopting or self._stt_quarantined:
@@ -3228,10 +3238,7 @@ class Engine:
         spool = session.spool
         session.spool = None
         if spool is not None:
-            if disposition is SpoolDisposition.discard:
-                self.audio.discard_active(spool)
-            else:
-                spool.close()
+            self._release_spool(spool, disposition)
         if detached is not None:
             detached.set()
         await self._cancel_chunk_tasks_and_wait(session)
@@ -3421,17 +3428,28 @@ class Engine:
         """Preserve drained audio for a graceful app termination, then ack."""
         session = self.session
         requested = msg.get("session")
-        if session is None:
-            await self._error("interrupt: no active session", requested)
+        queued = next((seg for seg in self._pending_segments
+                       if seg["session"] == requested), None)
+        if session is not None and requested == session.id:
+            await self._abort_session("app termination")
+            samples = session.samples
+        elif self._start_task is not None and requested == self._start_session_id:
+            samples = self._start_audio_samples
+            self._abandon_start(SpoolDisposition.preserve)
+        elif queued is not None:
+            samples = queued["samples"]
+            self._pending_segments.remove(queued)
+            if queued["spool"] is not None:
+                queued["spool"].close()
+        else:
+            await self._error(
+                "interrupt: no active session" if session is None
+                else "interrupt: session does not match active recording", requested)
             return
-        if requested != session.id:
-            await self._error("interrupt: session does not match active recording", requested)
-            return
-        await self._abort_session("app termination")
         await self._send({
             "event": "interrupted",
-            "session": session.id,
-            "duration_s": session.samples / SAMPLE_RATE,
+            "session": requested,
+            "duration_s": samples / SAMPLE_RATE,
         })
 
     async def _cmd_ack_interrupted(self, msg: dict[str, Any]) -> None:
@@ -3583,11 +3601,11 @@ class Engine:
             "stop_msg": None,
         }
 
-    def _discard_pending_segments(self) -> None:
+    def _close_pending_segments(self) -> None:
+        """Keep queued speech on disk: the next connection recovers it."""
         for seg in self._pending_segments:
             if seg["spool"] is not None:
-                self.audio.discard_active(seg["spool"])
-                seg["spool"] = None
+                seg["spool"].close()
         self._pending_segments.clear()
 
     async def _cancel_pending_segment(self, requested: Any) -> bool:

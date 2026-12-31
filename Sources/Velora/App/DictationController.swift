@@ -603,7 +603,7 @@ final class DictationController: NSObject {
     private var ordinaryDictationSession: String?
     /// One mid-recording message split by the Send key (Space) while the mic
     /// stays open for the next message.
-    private struct InFlightSendSegment {
+    struct InFlightSendSegment {
         let session: String
         let context: AppContext?
         let deliveryMode: DictationDelivery
@@ -4247,16 +4247,18 @@ final class DictationController: NSObject {
         schedulePendingRecordingLimitNotice()
     }
 
+    /// `session` names the take when it is not the one being recorded now.
     private func recordHistory(
         text: String, raw: String, context: AppContext?, mode: String?,
         cleanupMs: Int?, cleanupApplied: Bool?, cleanupWallMs: Int?,
-        finalizationMs: Int?, audio: String?
+        finalizationMs: Int?, audio: String?, session: String? = nil
     ) {
-        let record = makeHistoryRecord(
+        var record = makeHistoryRecord(
             text: text, raw: raw, context: context, mode: mode,
             cleanupMs: cleanupMs, cleanupApplied: cleanupApplied,
             cleanupWallMs: cleanupWallMs, finalizationMs: finalizationMs,
             audio: audio)
+        if let session { record.sessionID = session }
         history.insert(record) { [weak self] persisted in
             guard persisted else {
                 NSLog("Velora: retaining recovery audio after History insert failure")
@@ -4876,6 +4878,29 @@ extension DictationController: HotkeyMonitorDelegate {
         }
     }
 
+    /// Files a sent message under its own session, timing and STT stats: by
+    /// now `sessionID` names the message being recorded after it.
+    func recordSentSegment(
+        _ segment: InFlightSendSegment, text: String, raw: String, mode: String?,
+        cleanupMs: Int?, cleanupApplied: Bool?, cleanupWallMs: Int?,
+        totalMs: Int?, audio: String?
+    ) {
+        let savedRaw = rawTranscript
+        let savedStt = sttMs
+        let savedDuration = recordingDurationMs
+        rawTranscript = segment.rawTranscript ?? raw
+        sttMs = segment.sttMs
+        recordingDurationMs = segment.durationMs
+        recordHistory(
+            text: text, raw: raw, context: segment.context, mode: mode,
+            cleanupMs: cleanupMs, cleanupApplied: cleanupApplied,
+            cleanupWallMs: cleanupWallMs, finalizationMs: totalMs, audio: audio,
+            session: segment.session)
+        rawTranscript = savedRaw
+        sttMs = savedStt
+        recordingDurationMs = savedDuration
+    }
+
     private func handleInRecordingSendFinal(
         segment: InFlightSendSegment,
         text: String,
@@ -4893,21 +4918,10 @@ extension DictationController: HotkeyMonitorDelegate {
             return
         }
 
-        // Preserve History with the segment's own timing/STT stats.
-        let savedRaw = rawTranscript
-        let savedStt = sttMs
-        let savedDuration = recordingDurationMs
-        rawTranscript = segment.rawTranscript ?? raw
-        sttMs = segment.sttMs
-        recordingDurationMs = segment.durationMs
-        recordHistory(
-            text: text, raw: raw, context: segment.context, mode: mode,
-            cleanupMs: cleanupMs, cleanupApplied: cleanupApplied,
-            cleanupWallMs: cleanupWallMs, finalizationMs: totalMs, audio: audio)
-        rawTranscript = savedRaw
-        sttMs = savedStt
-        recordingDurationMs = savedDuration
-        ackFinalAudio(audio, session: segment.session)
+        recordSentSegment(
+            segment, text: text, raw: raw, mode: mode, cleanupMs: cleanupMs,
+            cleanupApplied: cleanupApplied, cleanupWallMs: cleanupWallMs,
+            totalMs: totalMs, audio: audio)
 
         let autoSendDecision = AutoSendPolicy.decide(
             requested: true,
