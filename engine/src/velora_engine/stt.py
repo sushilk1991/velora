@@ -5,6 +5,8 @@
   1.7B 4-bit model decodes on the native Metal decoder (qwen3_metal.py).
 - TranscribeCppCohereBackend: transcribe.cpp — Cohere Transcribe 2 Nano in
   clean style; same audio-only gating and lifecycle as Qwen3-ASR.
+- TinyASRBackend: TinyASR's C library (tinyasr.py) — one 32 MB pack per
+  language on the CPU; same audio-only gating.
 - ParakeetBackend: parakeet-mlx — each pause-bounded segment is decoded whole
   DURING recording, so stop→transcript only decodes the tail.
 - WhisperBackend: mlx-whisper — accumulates PCM, batch-transcribes on stop,
@@ -2643,6 +2645,56 @@ class TranscribeCppCohereBackend(WhisperBackend):
         return text.strip()
 
 
+class TinyASRBackend(WhisperBackend):
+    """One TinyASR language pack. The catalog entry fixes the language, so the
+    dictation language setting is ignored. Like Cohere it takes no hotwords
+    (no set_vocabulary) and surfaces load failures."""
+
+    preview_interval_s = _QWEN_ASR_PREVIEW_INTERVAL_S
+
+    def __init__(self, model_id: str, language: str = "auto") -> None:
+        from .models import TINYASR_PACKS
+
+        super().__init__(model_id, language)
+        # Read now: the server swaps model_id for a file path around load().
+        self._pack_language = TINYASR_PACKS[model_id].language
+        self._native: Any = None
+
+    def load(self) -> None:
+        from .models import ensure_downloaded
+        from .tinyasr import TinyASR
+
+        self._model_path = ensure_downloaded(self.model_id)
+        t0 = time.perf_counter()
+        self._native = TinyASR(self._model_path, self._pack_language)
+        self._loaded = True
+        log.info("tinyasr loaded %s in %.2fs", self.model_id, time.perf_counter() - t0)
+
+    def close(self) -> None:
+        native, self._native = self._native, None
+        self._loaded = False
+        if native is not None:
+            native.close()
+
+    def _release_decode_cache(self) -> None:
+        """The decode owns no MLX buffers."""
+
+    def _decode(
+        self, audio: np.ndarray, *, had_speech: bool | None = None,
+        ignore_stop_tail: bool = False,
+    ) -> str:
+        audio = self._speech_only_audio(
+            audio, had_speech=had_speech, ignore_stop_tail=ignore_stop_tail)
+        if audio is None:
+            return ""
+        if self._native is None:
+            raise RuntimeError("TinyASR is not loaded")
+        return self._native.transcribe(audio)
+
+    def _strip_final_prompt_echo(self, text: str) -> str:
+        return text.strip()
+
+
 class FakeBackend:
     """Deterministic backend for tests — no models, no downloads.
 
@@ -2756,6 +2808,8 @@ def create_backend(model_id: str, language: str = "auto") -> STTBackend:
         return TranscribeCppWhisperBackend(model_id, language)
     if info is not None and info.backend == "transcribe-cpp-cohere":
         return TranscribeCppCohereBackend(model_id, language)
+    if info is not None and info.backend == "tinyasr":
+        return TinyASRBackend(model_id, language)
     path = Path(model_id).expanduser()
     if path.is_file() and path.suffix.lower() in (".bin", ".gguf"):
         with path.open("rb") as handle:

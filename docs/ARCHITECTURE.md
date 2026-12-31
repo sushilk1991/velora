@@ -504,13 +504,22 @@ Qwen3-ASR, the 1.7B tier at 16 GB RAM or more and the 0.6B tier below.
 First-run acquisition waits until this language answer is committed.
 The engine reports its recommendation in status; Swift mirrors the table
 for pre-engine onboarding. The picker also offers Qwen3-ASR Max Accuracy,
-Whisper Turbo (MLX and transcribe.cpp Q8), and Parakeet v3 (8-bit and full).
+Whisper Turbo (MLX and transcribe.cpp Q8), Parakeet v3 (8-bit and full), and
+four opt-in TinyASR packs (Hindi, Russian, Spanish, German).
 Existing ggml/GGUF files can be used in place: no copy, mutation, or deletion
 of the user's file. Parakeet caches derive locally (int4 below 12 GB RAM, int8
 below 24 GB) and reload-validate before reuse; low-RAM cache failures never
 silently allocate full-precision weights. A saved choice the picker no longer
 offers (`models.REMOVED_STT_MODELS`) moves to the recommendation on config
 load, so the startup download job fetches it like a first run.
+
+**TinyASR.** Each catalog entry is one 32 MB pack and one language: TinyASR
+never detects language, so the entry decides and the dictation language setting
+is ignored. `tinyasr.py` calls the C library on the CPU. `native/tinyasr/build.sh`
+builds it from a pinned upstream commit with cargo, and `make-app.sh` puts it in
+`Resources/native`. A blank beam-search result is retried greedily, then with
+silence around the clip. It takes no Dictionary hints. Results and limits:
+`docs/research/2026-12-31-tinyasr.md`.
 
 **Qwen3-ASR decode.** The 1.7B 4-bit model generates its tokens on a native
 Metal decoder (`native/metal_qwen3`, loaded by `qwen3_metal.py` from the app's

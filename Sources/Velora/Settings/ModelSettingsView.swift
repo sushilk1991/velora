@@ -161,6 +161,10 @@ struct ModelSettingsView: View {
             if lhs.isRecommended != rhs.isRecommended {
                 return lhs.isRecommended
             }
+            // Single-language packs are tiny, but they are the specialist
+            // choice: keep them below the models that suit anyone.
+            let leftSpecialist = lhs.id.hasPrefix(STTModel.tinyASRPrefix)
+            if leftSpecialist != rhs.id.hasPrefix(STTModel.tinyASRPrefix) { return !leftSpecialist }
             let leftBytes = ModelChoiceOrder.downloadBytes(lhs.size)
             let rightBytes = ModelChoiceOrder.downloadBytes(rhs.size)
             if leftBytes != rightBytes { return leftBytes < rightBytes }

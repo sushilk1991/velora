@@ -120,16 +120,21 @@ assert manifest["supervisor_sha256"] == digest("supervise.py"), "native supervis
 PY
   "$NATIVE" --selftest >/dev/null
 fi
-echo "Verifying bundled Qwen3-ASR decoder..."
-METAL_QWEN3_LIB="$NATIVE_DIR/libmetal_qwen3.dylib"
+echo "Verifying bundled speech libraries..."
 test -s "$NATIVE_DIR/decoder.metal"
-codesign --verify --strict --verbose=2 "$METAL_QWEN3_LIB"
-METAL_QWEN3_SIGNATURE="$(codesign -dvvv --verbose=4 "$METAL_QWEN3_LIB" 2>&1)"
-grep -q '^Authority=Developer ID Application:' <<< "$METAL_QWEN3_SIGNATURE"
-validate_signature_team_value "$(sed -n 's/^TeamIdentifier=//p' <<< "$METAL_QWEN3_SIGNATURE" | head -n 1)"
-grep -q 'flags=.*runtime' <<< "$METAL_QWEN3_SIGNATURE"
-grep -q '^Timestamp=' <<< "$METAL_QWEN3_SIGNATURE"
+test -s "$NATIVE_DIR/tinyasr-vad.onnx.gz"
+METAL_QWEN3_LIB="$NATIVE_DIR/libmetal_qwen3.dylib"
+TINYASR_LIB="$NATIVE_DIR/libtinyasr.dylib"
+for library in "$METAL_QWEN3_LIB" "$TINYASR_LIB"; do
+  codesign --verify --strict --verbose=2 "$library"
+  LIBRARY_SIGNATURE="$(codesign -dvvv --verbose=4 "$library" 2>&1)"
+  grep -q '^Authority=Developer ID Application:' <<< "$LIBRARY_SIGNATURE"
+  validate_signature_team_value "$(sed -n 's/^TeamIdentifier=//p' <<< "$LIBRARY_SIGNATURE" | head -n 1)"
+  grep -q 'flags=.*runtime' <<< "$LIBRARY_SIGNATURE"
+  grep -q '^Timestamp=' <<< "$LIBRARY_SIGNATURE"
+done
 python3 -c 'import ctypes, sys; ctypes.CDLL(sys.argv[1]).qasr_destroy(None)' "$METAL_QWEN3_LIB"
+python3 -c 'import ctypes, sys; ctypes.CDLL(sys.argv[1]).tinyasr_version()' "$TINYASR_LIB"
 "$CLI" --help >/dev/null
 PROBE_PYTHON="$("$UV" python find 3.12)"
 PYTHONPATH="$ENGINE/src" "$PROBE_PYTHON" -c \

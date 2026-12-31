@@ -494,7 +494,7 @@ enum SnapshotRenderer {
                                      directory: URL(fileURLWithPath: "/tmp"), bytes: 1_600_000_000),
             ModelStorage.CachedModel(id: lfm3, directory: URL(fileURLWithPath: "/tmp"), bytes: 1_100_000_000),
         ]
-        let page = NSHostingView(rootView: ModelSettingsView(model: model, previewCachedModels: cached)
+        let page = NSHostingView(rootView: ModelSettingsView(model: model, previewCachedModels: cached, speechExpanded: true)
             .background(VeloraPanel.canvas))
         snapshot(page, size: NSSize(width: 980, height: 1180), name: "settings-models-downloading", dir: dir,
                  settle: 1.2)  // the storage `.task` and download reconcile hop land first

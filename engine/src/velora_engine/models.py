@@ -32,6 +32,33 @@ COHERE_NANO_SHA256 = "96685bb54510d43e6cd7c729d02931a232466721cc4de3cec5d5d4f343
 COHERE_NANO_LANGUAGES = frozenset({
     "en", "es", "fr", "de", "it", "pt", "el", "nl", "pl", "zh", "ja", "ko", "vi", "ar",
 })
+# TinyASR (Apache-2.0): one pack of 1-4 languages decodes one language at a
+# time and never detects it, so each catalog entry fixes both. SHA-256 is the
+# Hub LFS digest at the pinned revision.
+TINYASR_REPO = "TelegramMessenger/TinyASR"
+TINYASR_REVISION = "0b8ad96c026b90e3d47e20fa2b3d7b0c87a68239"
+
+
+@dataclass(frozen=True)
+class TinyASRPack:
+    language: str
+    file: str
+    sha256: str
+
+
+_TINYASR_FILES = {
+    "hi-mr-ur": "e3e961db0dfb0fc7508b70015280a1e7aae97d5a458840ca08b7d475e59a94ed",
+    "en-ru-uk": "5215d4e6c90b9c119f1267862d83833ba5b6ea9c28c5df4ebefe4265e26f2f53",
+    "en-es-it-pt": "7f2dcfcf16abd076769291aff538afa48ae08697c1ec69b90c7b9896f28b2e20",
+    "fr-de": "bad824503ae2250abab9004e36e863746e540209e01200a2294314e185a6b226",
+}
+TINYASR_PACKS = {
+    f"{TINYASR_REPO}:{language}": TinyASRPack(
+        language, f"models/{file}.tzf.gz", _TINYASR_FILES[file])
+    for language, file in (
+        ("hi", "hi-mr-ur"), ("ru", "en-ru-uk"), ("es", "en-es-it-pt"), ("de", "fr-de"),
+    )
+}
 # Native LFM3 writing model: Velora's own Q4_K_M fine-tune served by the
 # bundled velora-cleanup-native worker, not mlx-lm. One pinned GGUF downloads
 # from a GitHub release; native_runtime owns its SHA, size and local paths.
@@ -45,19 +72,23 @@ _BYTES_PER_GB = 10**9
 _SINGLE_FILE_MODELS = {
     TRANSCRIBE_CPP_Q8_MODEL: "whisper-large-v3-turbo-Q8_0.gguf",
     COHERE_NANO_MODEL: COHERE_NANO_FILE,
+    **{model: pack.file for model, pack in TINYASR_PACKS.items()},
 }
 # Model ids that are not themselves Hub repo ids (a colon selects one file
 # out of a many-model repository); ensure_downloaded downloads from here.
 _SINGLE_FILE_REPOS = {
     COHERE_NANO_MODEL: COHERE_NANO_REPO,
+    **dict.fromkeys(TINYASR_PACKS, TINYASR_REPO),
 }
 _SINGLE_FILE_REVISIONS = {
     TRANSCRIBE_CPP_Q8_MODEL: TRANSCRIBE_CPP_Q8_REVISION,
     COHERE_NANO_MODEL: COHERE_NANO_REVISION,
+    **dict.fromkeys(TINYASR_PACKS, TINYASR_REVISION),
 }
 _SINGLE_FILE_SHA256 = {
     TRANSCRIBE_CPP_Q8_MODEL: TRANSCRIBE_CPP_Q8_SHA256,
     COHERE_NANO_MODEL: COHERE_NANO_SHA256,
+    **{model: pack.sha256 for model, pack in TINYASR_PACKS.items()},
 }
 
 def is_english_only_whisper_cpp(model_id: str) -> bool:
@@ -119,7 +150,7 @@ class ModelInfo:
     id: str
     name: str  # short title for the Models pane ("Whisper Turbo")
     kind: str  # "stt" | "cleanup"
-    backend: str  # qwen3_asr | parakeet | whisper | transcribe-cpp | transcribe-cpp-cohere | mlx-lm
+    backend: str  # qwen3_asr | parakeet | whisper | transcribe-cpp | transcribe-cpp-cohere | tinyasr | mlx-lm
     size: str  # human-readable download size
     description: str
 
@@ -187,6 +218,39 @@ REGISTRY: list[ModelInfo] = [
         description=(
             "Fastest. English and 24 European languages. No Hindi, Mandarin "
             "or Arabic."
+        ),
+    ),
+    ModelInfo(
+        id=f"{TINYASR_REPO}:hi", name="TinyASR Hindi", kind="stt",
+        backend="tinyasr", size="0.03 GB",
+        description=(
+            "Hindi and Hinglish only. More accurate and faster than "
+            "Qwen3-ASR in our tests, and keeps English words in English "
+            "letters. Drops speech that is mostly English."
+        ),
+    ),
+    ModelInfo(
+        id=f"{TINYASR_REPO}:ru", name="TinyASR Russian", kind="stt",
+        backend="tinyasr", size="0.03 GB",
+        description=(
+            "Russian only. More accurate and faster than Qwen3-ASR in our "
+            "tests. Uses about 0.3 GB of memory."
+        ),
+    ),
+    ModelInfo(
+        id=f"{TINYASR_REPO}:es", name="TinyASR Spanish", kind="stt",
+        backend="tinyasr", size="0.03 GB",
+        description=(
+            "Spanish only. The smallest download, and uses about 0.4 GB of "
+            "memory. Cohere Transcribe 2 Nano makes fewer mistakes."
+        ),
+    ),
+    ModelInfo(
+        id=f"{TINYASR_REPO}:de", name="TinyASR German", kind="stt",
+        backend="tinyasr", size="0.03 GB",
+        description=(
+            "German only. The smallest download, and uses about 0.3 GB of "
+            "memory. Cohere Transcribe 2 Nano makes fewer mistakes."
         ),
     ),
     # --- cleanup / formatting LLMs: the native default, then MLX by size ---

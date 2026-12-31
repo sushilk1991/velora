@@ -342,6 +342,17 @@ cp native/metal_qwen3/decoder.metal "$NATIVE_DIR/decoder.metal"
 chmod 755 "$METAL_QWEN3_LIB"
 chmod 644 "$NATIVE_DIR/decoder.metal"
 
+# Ship the TinyASR library for the single-language speech models. It is built
+# from a pinned upstream commit, so it needs cargo and, once, the network.
+TINYASR_LIB="$NATIVE_DIR/libtinyasr.dylib"
+if ! native/tinyasr/build.sh "$NATIVE_DIR" >/dev/null; then
+  if [[ "${VELORA_DISTRIBUTION:-0}" == "1" ]]; then
+    echo "ERROR: distribution builds require TinyASR; see the error above." >&2
+    exit 1
+  fi
+  echo "WARNING: TinyASR did not build; its speech models will not load in this bundle"
+fi
+
 printf 'APPL????' > "$APP/Contents/PkgInfo"
 
 if [[ "${VELORA_DISTRIBUTION:-0}" == "1" ]]; then
@@ -381,6 +392,10 @@ fi
 # needs its own signature before the outer seal. Then load the signed bytes.
 codesign "${SIGN_ARGS[@]}" "$METAL_QWEN3_LIB"
 python3 -c 'import ctypes, sys; ctypes.CDLL(sys.argv[1]).qasr_destroy(None)' "$METAL_QWEN3_LIB"
+if [[ -f "$TINYASR_LIB" ]]; then
+  codesign "${SIGN_ARGS[@]}" "$TINYASR_LIB"
+  python3 -c 'import ctypes, sys; ctypes.CDLL(sys.argv[1]).tinyasr_version()' "$TINYASR_LIB"
+fi
 codesign "${SIGN_ARGS[@]}" "${APP_SIGN_ARGS[@]}" --identifier "$APP_BUNDLE_ID" "$APP"
 codesign --verify --deep --strict --verbose=2 "$APP"
 if [[ "${VELORA_DISTRIBUTION:-0}" == "1" ]]; then

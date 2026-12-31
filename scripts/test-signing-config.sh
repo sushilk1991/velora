@@ -278,7 +278,9 @@ grep -Fq 'cp native/metal_qwen3/decoder.metal "$NATIVE_DIR/decoder.metal"' scrip
 METAL_SIGN_LINE="$(grep -nF 'codesign "${SIGN_ARGS[@]}" "$METAL_QWEN3_LIB"' scripts/make-app.sh | cut -d: -f1)"
 APP_SIGN_LINE="$(grep -nF 'codesign "${SIGN_ARGS[@]}" "${APP_SIGN_ARGS[@]}" --identifier "$APP_BUNDLE_ID" "$APP"' scripts/make-app.sh | cut -d: -f1)"
 [[ -n "$METAL_SIGN_LINE" && -n "$APP_SIGN_LINE" ]] && (( METAL_SIGN_LINE < APP_SIGN_LINE ))
-grep -Fq 'codesign --verify --strict --verbose=2 "$METAL_QWEN3_LIB"' scripts/verify-dmg.sh
+TINYASR_SIGN_LINE="$(grep -nF 'codesign "${SIGN_ARGS[@]}" "$TINYASR_LIB"' scripts/make-app.sh | cut -d: -f1)"
+[[ -n "$TINYASR_SIGN_LINE" ]] && (( TINYASR_SIGN_LINE < APP_SIGN_LINE ))
+grep -Fq 'for library in "$METAL_QWEN3_LIB" "$TINYASR_LIB"; do' scripts/verify-dmg.sh
 METAL_BUILD_OUT="$TMP_DIR/metal/libmetal_qwen3.dylib"
 METAL_BUILD_LOG="$(native/metal_qwen3/build.sh "$METAL_BUILD_OUT" 2>&1 >/dev/null)"
 if [[ -n "$METAL_BUILD_LOG" ]]; then
