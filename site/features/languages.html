@@ -124,12 +124,17 @@
           <h3>Whisper Turbo</h3>
           <p>99 languages. Slower than the others, and still the one to pick when your language isn’t on their lists.</p>
         </article>
-        <article class="detail reveal" style="--reveal-order: 4">
+        <article class="detail reveal" style="--reveal-order: 4; grid-column: 1 / -1">
+          <p class="detail-kicker">One language each · 32 MB</p>
+          <h3>TinyASR</h3>
+          <p>Separate downloads for Hindi, Russian, Spanish and German. In our tests the Hindi one got 8.8% of words wrong, against 12.8% for Qwen3-ASR. It also handles Hinglish, but drops speech that is mostly English.</p>
+        </article>
+        <article class="detail reveal" style="--reveal-order: 5">
           <p class="detail-kicker">Writing model · 1.1 GB</p>
           <h3>LFM3 Fast</h3>
           <p>Turns what you said into what you meant, in about 2 GB of memory. We fine-tuned it for dictation, and the training code and test results are in the repo. Every Mac gets this one by default.</p>
         </article>
-        <article class="detail reveal" style="--reveal-order: 5">
+        <article class="detail reveal" style="--reveal-order: 6">
           <p class="detail-kicker">Writing, slower · 3.1–5.2 GB</p>
           <h3>Qwen 4B Max Accuracy</h3>
           <p>Better at heavy edits and long meetings, and about three times slower. Velora picks the version that fits your Mac’s memory.</p>
@@ -142,7 +147,7 @@
         <h2>The fine print</h2>
         <ul>
           <li>Qwen3-ASR and Whisper detect the language for you. You can also set one, or tie a language to a keyboard layout.</li>
-          <li>Speed and accuracy figures come from our own test recordings on Apple Silicon. The benchmark scripts are in the repo if you want to check them on your Mac.</li>
+          <li>Speed and accuracy figures come from our own test recordings on Apple Silicon. The benchmark scripts are in the repo if you want to check them on your Mac. The TinyASR figures come from 418 Hindi clips in FLEURS, a public set of recordings.</li>
           <li>A new model downloads once. The old one keeps working until the new one is ready.</li>
         </ul>
       </div>
