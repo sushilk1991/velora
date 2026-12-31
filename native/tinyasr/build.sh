@@ -12,6 +12,10 @@ out="${1:-$repo/build/native}"
 src="$repo/build/tinyasr-src"
 command -v cargo >/dev/null || { echo "ERROR: TinyASR needs cargo (https://rustup.rs)" >&2; exit 1; }
 
+export CARGO_TARGET_DIR="$repo/build/tinyasr-target"
+# A release never trusts a cached checkout or build.
+if [ "${VELORA_DISTRIBUTION:-0}" = 1 ]; then rm -rf "$src" "$CARGO_TARGET_DIR"; fi
+
 # The upstream repository carries over 1 GB of models: fetch only the source.
 if [ "$(git -C "$src" rev-parse --verify -q HEAD 2>/dev/null)" != "$commit" ] || [ ! -f "$src/src/lib.rs" ]; then
   rm -rf "$src"
@@ -28,7 +32,6 @@ git -C "$src" checkout -q --force --detach "$commit"
 git -C "$src" clean -fdxq
 echo "$vad_sha256  $src/models/silero_vad.onnx.gz" | shasum -a 256 -c - >/dev/null
 
-export CARGO_TARGET_DIR="$repo/build/tinyasr-target"
 export MACOSX_DEPLOYMENT_TARGET=14.0
 # cargo's own strip step leaves a library dyld refuses to load; -x drops the
 # local symbols at link time instead.
