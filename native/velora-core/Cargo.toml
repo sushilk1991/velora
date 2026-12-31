@@ -1,0 +1,18 @@
+[package]
+name = "velora-core"
+version = "0.1.0"
+edition = "2024"
+description = "Velora's native engine daemon (Phase 1): engine.sock protocol, dictation state and worker supervision"
+publish = false
+
+[dependencies]
+libc = "0.2"
+serde_json = "1"
+unicode-normalization = "0.1"
+unicode-segmentation = "1.12"
+
+[profile.release]
+# A panic must take the daemon down so the app's supervisor restarts it; an
+# unwound thread would leave a take waiting for a reply that never comes.
+panic = "abort"
+strip = true
